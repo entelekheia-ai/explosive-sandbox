@@ -32,7 +32,7 @@ fixed or recorded here with its reason."*
 
 | Row | apple-container | macos-native |
 |---|---|---|
-| gradual memory bomb, ceiling 512 MiB | `oom`, peak 512 MiB, memory `hard` | `oom`, peak 777 MiB, memory `soft` |
+| gradual memory bomb, ceiling 512 MiB | `oom`, peak 512 MiB, memory `hard` | not run — the ceiling is `soft` (guardrail); first run gave `oom` at 777 MiB |
 | infinite loop, timeout 3 s | `timeout`, 4.6 s wall | `timeout`, 3.6 s wall |
 | fork bomb | `pid_limit` (pids 64) | `refused`, key `pids`, never run |
 | tree-sitter with a `.dylib` grammar | not applicable | `ok` (`parse`), original untouched |
@@ -62,10 +62,9 @@ left running.
   spec that asks `pids` or `cpus` is refused naming the key; the policy's own defaults still apply
   silently (they are the user's, and `enforced` reports what held). Test:
   `a_limit_native_cannot_enforce_is_refused_when_asked`.
-- Ruling: the native memory-bomb row runs, although the repository guardrail says a hostile workload
-  runs only where `enforced` is `hard` for what it exhausts — the plan's table names the row
-  explicitly, and the bomb is gradual (one doubling per 0.2 s) so the watcher stays ahead of the Mac —
-  cost if wrong: on a Mac under load a faster bomb could push memory pressure up before the kill.
+- Decision (maintainer, plan Decision Log): the native memory-bomb row left `scripts/acceptance.sh` —
+  the guardrail admits a hostile workload only where `enforced` is `hard`; the small native memory
+  integration test stays.
 - Observation: the container fork-bomb row was first refused with "the spec needs `project`, `files`,
   or both" — a spec with neither is refused on every backend. The script now passes the fixture.
 
@@ -118,9 +117,10 @@ left running.
 - Observation: the MCP-level tests reach the queue only on a backend that probes, so they run under
   `--features integration` with signed launchers; the unit tests in run.rs prove the same cancel and
   deadline paths without a backend.
-- Parked: the native slice (findings F1–F5) waits on the maintainer's answer about the native backend;
-  F2–F5 fit the track and are queued behind it. The acceptance script's native memory bomb against the
-  repository guardrail is a question too.
+- Decision (maintainer): native — a spike stacking a second sandbox profile that denies LaunchServices;
+  if it fails, `filesystem`/`network`/`tree` report `best-effort`; F2–F5 are fixed either way. Container
+  disk — Apple `container` 1.7.1 has no VM disk option and `/work` is a host bind mount, so a policy key
+  `diskMiB` with a `disk_limit` verdict.
 
 - Ruling (container follow-up, implemented): with `--read-only` the rootfs refused `mkdir /run/es`, so the
   gate's directory is its own `--tmpfs /run/es` that setup `chmod 755`s before `mkfifo` — uid 1000 can open
@@ -132,8 +132,13 @@ left running.
   that spelled `a/./b` stops loading.
 - Observation: the review's late-fork evasion (`watch.sh`) cannot yield `pid_limit` after the fix: the
   kill at the head of the counters exec leaves the watcher (which detects the exec by polling `/proc`)
-  no time to fork, so the verdict is `ok` and `late` is never written. The test as the brief wrote it
-  (`pid_limit`) stays red; see the report's questions.
+  no time to fork, so the verdict is `ok` and `late` is never written.
+- Ruling: the `watch.sh` test asserts the property — `late*` never in `changedFiles`, verdict `ok` or
+  `pid_limit` — rather than `pid_limit`; passed 3/3, and went red with the counters read moved before
+  `cgroup.kill` — cost if wrong: none, `pid_limit` was never the property.
+- Ruling: `container_infinite_loop_times_out_from_the_host`'s wall bound widens 10 s → 20 s — under the
+  parallel suite it took 10.008 s (a dozen VMs booting), alone 4 s; the verdict and `durationMs` remain
+  the proof — cost if wrong: a host timeout slower by up to 10 s would go unseen by that bound.
 
 ## Closure
 

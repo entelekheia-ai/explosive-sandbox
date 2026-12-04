@@ -63,8 +63,9 @@ row() {
 }
 
 BOMB='awk "BEGIN{s=\"x\"; while(1){ s=s s; system(\"sleep 0.2\") } }"'
+# The memory bomb runs only where the ceiling is hard (repo guardrail): macos-native's is soft.
+row memory-bomb apple-container "{\"argv\":[\"sh\",\"-c\",$(printf '%s' "$BOMB" | perl -MJSON::PP -e 'print JSON::PP->new->allow_nonref->encode(scalar <STDIN>)')],\"backend\":\"apple-container\",\"project\":\"$PROJ\",\"limits\":{\"memoryMiB\":512,\"timeoutMs\":60000}}"
 for b in apple-container macos-native; do
-  row memory-bomb "$b" "{\"argv\":[\"sh\",\"-c\",$(printf '%s' "$BOMB" | perl -MJSON::PP -e 'print JSON::PP->new->allow_nonref->encode(scalar <STDIN>)')],\"backend\":\"$b\",\"project\":\"$PROJ\",\"limits\":{\"memoryMiB\":512,\"timeoutMs\":60000}}"
   row infinite-loop "$b" "{\"argv\":[\"sh\",\"-c\",\"while :; do :; done\"],\"backend\":\"$b\",\"project\":\"$PROJ\",\"limits\":{\"timeoutMs\":3000}}"
   row offline-curl "$b" "{\"argv\":[\"sh\",\"-c\",\"(curl -sS -m 5 http://1.1.1.1 || wget -q -T 5 -O- http://1.1.1.1) >/dev/null 2>&1\"],\"backend\":\"$b\",\"project\":\"$PROJ\",\"limits\":{\"timeoutMs\":20000}}"
 done
