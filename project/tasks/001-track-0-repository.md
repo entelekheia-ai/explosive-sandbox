@@ -53,9 +53,9 @@ rule naming where a hostile workload may run.
 
 ## Implementation order
 
-- [x] P0 — baseline committed (`f033b7b`); `vibe-ops check .` 69 checks, 0 failed
-- [x] P0 — norm promulgated (`6310b94`) and merged (`edf53d3`); `harness status` up to date
-- [x] P0 — gate committed (`da736c0`) through its own hook; self-test passed; moving `scripts/checks/`
+- [x] P0 — baseline committed (`5bfdb7e`); `vibe-ops check .` 69 checks, 0 failed
+- [x] P0 — norm promulgated (`36c54f8`) and merged (`ccee5cc`); `harness status` up to date
+- [x] P0 — gate committed (`17fa519`) through its own hook; self-test passed; moving `scripts/checks/`
       away makes `check.sh` exit 1
 - [x] P1 — first subgraph extracted on the local means: 34 nodes, 24 edges
 

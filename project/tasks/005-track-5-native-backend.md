@@ -117,7 +117,7 @@ pub struct RunReport { observations: Observations, outcome: RunOutcome }  // fee
   fault (reading through a symlink in `stage`); the acceptance tests went red for a real defect (the
   working-directory reset) before going green.
 
-- Reviewed: d2926e6..9e941b8 (Tracks 3 and 5, security lens). 7 BLOCKER/SHOULD-FIX findings stand;
+- Reviewed: 8d2c699..82a491d (Tracks 3 and 5, security lens). 7 BLOCKER/SHOULD-FIX findings stand;
   reproduced by rerunning the reviewer's probes: a `set -m` child held the pipes 15 s past a 1 s
   timeout with verdict `ok`; a 1.5 GB sparse file raised host RSS to 1436 MiB; a `set -m` child's
   memory went unseen (`peak_mib` 2); a FIFO at an inline-file path hung `Stage::create`.
@@ -217,7 +217,7 @@ pub struct RunReport { observations: Observations, outcome: RunOutcome }  // fee
 
 - Deferred minor: the watcher still calls `killpg` on the leader's group beside the container sweep; if the leader was already reaped the id may name a reused group (review finding 11, unverified). The sweep alone suffices; drop the call when the file is next touched.
 
-- Reviewed: e5f56ec (security re-review). Four findings stand: F1 a pid-hopping chain (each process
+- Reviewed: 16d55b9 (security re-review). Four findings stand: F1 a pid-hopping chain (each process
   forks once and exits) beats the 50-round sweep in 20 of 20 runs — the verdict is `refused`, but the
   survivor keeps running unwatched, reads the next run's clone (created before the lock), and refuses
   every later native run; F2 the lock is per data directory while the containers are per user, so two
@@ -243,12 +243,12 @@ pub struct RunReport { observations: Observations, outcome: RunOutcome }  // fee
   survivor. Container matching is equality against the three `container_data(p)` paths (F4). Cost if
   wrong: a hopper that never stops holds the native backend busy; the residual is a question for the
   maintainer (plan Open questions).
-- Observation (second follow-up, Claude — a run of the dispatch): baseline at 295b6f0 — `cargo test`
+- Observation (second follow-up, Claude — a run of the dispatch): baseline at 9d5eaf1 — `cargo test`
   90+11+3 pass; `--features integration -- --test-threads=1` 106+11+3 pass; `--features integration`
   in parallel 96 pass / 10 fail: 3 native (F2) and 7 container. The 7 container failures are not F2:
   `no_containers_left()` (src/backend/container.rs:1049-1056) asserts `container ls --all` is empty
   across the whole machine and its comment says "the suite runs on one thread". The re-review's "4 of 8"
-  predates the container acceptance tests (295b6f0), so "the parallel run must pass" cannot hold for the
+  predates the container acceptance tests (9d5eaf1), so "the parallel run must pass" cannot hold for the
   container column without changing those tests, which are outside this dispatch's files. F2 is proved
   on the native subset run in parallel.
 - Observation: `sandbox_container_path_for_pid` returns exactly
@@ -323,7 +323,7 @@ pub struct RunReport { observations: Observations, outcome: RunOutcome }  // fee
   any test.
 - Observation: further plants on the hopper test (3 and 2 runs) — SIGSTOP removed, no pause: still
   caught (`ok`, 5-7 heartbeats), so neither rule is guarded on its own; pause and no SIGSTOP together
-  (the e5f56ec sweep): the chain ran about 9 s (875-998 heartbeats), one of two runs `refused`, and the
+  (the 16d55b9 sweep): the chain ran about 9 s (875-998 heartbeats), one of two runs `refused`, and the
   test still passed because `run()` drains before returning; the same with the drain removed and the
   old 0.5 s budget: red both times, "the heartbeat grew after run()". What the hopper test guards is the
   class rule itself — `run()` never returns with a process left.
@@ -351,7 +351,7 @@ pub struct RunReport { observations: Observations, outcome: RunOutcome }  // fee
   integration suite passes in parallel (`cargo test --features integration`: 110 + 11 + 3) — cost if
   wrong: none.
 
-- Ruling: no third review round now — the follow-up 0ec008b is read again by Track 7's security review of the whole branch, which comes before anything is released — cost if wrong: a defect in 0ec008b surfaces two tracks later.
+- Ruling: no third review round now — the follow-up f7b5cc1 is read again by Track 7's security review of the whole branch, which comes before anything is released — cost if wrong: a defect in f7b5cc1 surfaces two tracks later.
 
 ## Closure
 

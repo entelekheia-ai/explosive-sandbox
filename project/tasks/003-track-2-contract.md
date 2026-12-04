@@ -160,7 +160,7 @@ starts with `// SPDX-License-Identifier: Apache-2.0`.
 - [x] P0 — gate: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`,
       `./scripts/check.sh`
 
-## Review triage (security lens, 6914fb3)
+## Review triage (security lens, c806c12)
 
 Fix in this track (follow-up dispatch):
 

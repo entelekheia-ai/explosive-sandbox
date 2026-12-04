@@ -68,7 +68,7 @@ left running.
 - Observation: the container fork-bomb row was first refused with "the spec needs `project`, `files`,
   or both" — a spec with neither is refused on every backend. The script now passes the fixture.
 
-- Reviewed: d8aa8b4..4212233, security lens, three reviewers split by concern. Reports
+- Reviewed: 17a25cc..afb7735, security lens, three reviewers split by concern. Reports
   (not kept in the repository): `sec-native.md`, `sec-container.md`, `sec-cli-mcp.md`.
 - Observation: reproduced by hand — a project that ships `Z.app` (host-cloned, so no
   quarantine) escapes App Sandbox through LaunchServices: the workload `/usr/bin/open -g -j -n Z.app`
@@ -185,7 +185,7 @@ left running.
 - Observation: `Stage::changed_files` walks the clone after a kill; whether it has an entry budget
   against millions of tiny files was not checked.
 
-### Second review round (`beafb53..94e68e5`, security lens)
+### Second review round (`2880ab0..07b5365`, security lens)
 
 - Reviewed: report `sec-round2.md` (not kept in the repository). Finding 5 (no `diskMiB` test) was false —
   the tests live in `src/backend/container.rs`, the reviewer grepped `tests/` only.
