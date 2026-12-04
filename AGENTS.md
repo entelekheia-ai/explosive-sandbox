@@ -32,8 +32,9 @@ shaped for Linux and Windows later.
 ## Commands
 
 - `cargo test` — unit tests; needs nothing installed.
-- Integration tests that run a real container or a signed launcher are gated behind a cargo feature and
-  need Apple `container` and a completed `setup`; they are skipped, not failed, without them.
+- `cargo test --features integration` adds the tests that build and sign real launchers (needs a C
+  compiler and `codesign`) or start containers (needs Apple `container` running); plain `cargo test`
+  skips them.
 - `./scripts/check.sh` — the governance gate; needs the `vibe-ops` CLI on `PATH`.
 
 ## Agent config layout

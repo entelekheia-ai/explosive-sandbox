@@ -5,9 +5,11 @@
 // their API has no caller in this binary.
 #![allow(dead_code)]
 
+mod backend;
 mod policy;
 mod queue;
 mod spec;
+mod stage;
 mod verdict;
 
 use std::io::Read;
