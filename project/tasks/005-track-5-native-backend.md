@@ -351,6 +351,8 @@ pub struct RunReport { observations: Observations, outcome: RunOutcome }  // fee
   integration suite passes in parallel (`cargo test --features integration`: 110 + 11 + 3) — cost if
   wrong: none.
 
+- Ruling: no third review round now — the follow-up 0ec008b is read again by Track 7's security review of the whole branch, which comes before anything is released — cost if wrong: a defect in 0ec008b surfaces two tracks later.
+
 ## Closure
 
 - [ ] Run `/vibe-ops:close-task` — do not just delete this file. Stays unchecked until closure actually
