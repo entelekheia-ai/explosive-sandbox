@@ -332,21 +332,24 @@ a read-write exception for the workdir. Re-signing happens only when the runtime
   repository, can be re-armed once the shim is there.
   Date / Author: 2026-12-04 / Danilo Borges (the maintainer's proposal)
 
+- Decision: the release workflow commits the version's `<version> <sha256>` line to
+  `bin/release.sha256` on the default branch itself, right after publishing the tarball. The release
+  repository is `entelekheia-ai/explosive-sandbox`.
+  Rationale: the tarball is built after the tag, so the tagged commit cannot carry its checksum; a manual
+  pin commit left a window in which an update to a bumped version found no pin and broke a working
+  install, and a marketplace entry naming the tag would always refuse. The window that remains is the
+  release run itself. Rejected: keeping the newest verified release when the new one has no pin (hides a
+  failed release), and a manual bump-plus-pin commit (a step a person forgets).
+  Date / Author: 2026-12-04 / Danilo Borges
+
 ## Open questions
 
 - **Track 8 — the outward half, after the final approval.** Create the GitHub remote and push; set the
   six signing and notarization secrets named in `.github/workflows/release.yml`; push `v0.1.0` and
   watch the first run; add the marketplace entry; install on a clean macOS account, run `setup` and
   get the memory-bomb verdict; supply a 512–2048 px icon. With the remote: confirm the repository the
-  shim and `install.sh` download from (`entelekheia-ai/explosive-sandbox` is a guess), and set `TEAM_ID`
+  shim and `install.sh` download from is `entelekheia-ai/explosive-sandbox` (decided), and set `TEAM_ID`
   in the shim once the Developer ID exists.
-- **Track 8 — where the checksum pin lands.** The tarball is built after the tag, so its sha256 cannot be
-  in the tagged commit. Two consequences: a marketplace entry or `claude plugin tag` pointing at the tag
-  gets a shim that always refuses; and while the default branch has `VERSION` bumped and no pin yet, an
-  update breaks an install that worked. Options: (a) **CI commits the pin line itself** to the default
-  branch, or to a `release` branch the marketplace names — recommended: no window, no manual step; (b)
-  the shim keeps the newest verified release it already holds when the new version has no pin; (c) the
-  version bump and the pin land in one manual commit after the release run.
 
 ## Outcomes & Retrospective
 

@@ -71,14 +71,6 @@ install on a clean account — waits for the maintainer.
   apple-container -> `verdict: oom`, `enforced.memory: hard`, `exitCode 137`, `peakMiB 512`, 6997 ms; no
   container left behind. `claude plugin validate` passes on the repo and on the built tree (icon and README
   install-line advice only).
-- Ruling: the shim downloads from `entelekheia-ai/explosive-sandbox` unless
-  `EXPLOSIVE_SANDBOX_RELEASE_REPO` says otherwise — the owner was never stated for this repository, so it
-  is a guess — wrong cost: one line in `bin/explosive-sandbox` and one in `install.sh` before the remote
-  exists.
-- Ruling: the sha256 pin cannot be in the tagged commit, because the tarball is built after the tag; the
-  release workflow prints the `<version> <sha256>` line in the release notes and the maintainer commits it
-  to `bin/release.sha256` on the default branch, which `install.sh` fetches by default (`REF=main`) —
-  wrong cost: a release dance of two commits per version.
 - Ruling: the binary takes a global `--data <dir>` (in place of `EXPLOSIVE_SANDBOX_DATA`) and `/setup`
   passes `${CLAUDE_PLUGIN_DATA}` that way, so the command's `allowed-tools` can name the binary instead of
   an environment assignment that would admit any command; the shim reads the same leading flag and passes

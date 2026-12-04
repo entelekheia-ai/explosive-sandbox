@@ -86,8 +86,6 @@ jobs:
           sum=$(shasum -a 256 "explosive-sandbox-plugin-${GITHUB_REF_NAME}.tar.gz" | awk '{ print $1 }')
           echo "${GITHUB_REF_NAME#v} $sum" > release.sha256.line
 
-      # The shim refuses a version whose checksum is not pinned in bin/release.sha256, so the release is
-      # unusable until the line below is committed to the default branch. That commit is the maintainer's.
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -101,3 +99,30 @@ jobs:
           } > notes.md
           gh release create "$GITHUB_REF_NAME" "explosive-sandbox-plugin-${GITHUB_REF_NAME}.tar.gz" \
             --notes-file notes.md --generate-notes
+
+      # The shim refuses a version whose checksum is not pinned in bin/release.sha256, and the tarball is
+      # built after the tag, so the tagged commit cannot carry it: this job commits the line to the default
+      # branch, where the marketplace entry and install.sh read the shim from. A push refused by branch
+      # protection fails the run here, visibly.
+      - name: Pin the checksum on the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for attempt in 1 2 3 4; do
+            git fetch --quiet origin "$DEFAULT_BRANCH"
+            git checkout --quiet -B pin "origin/$DEFAULT_BRANCH"
+            { grep -v "^$version " bin/release.sha256 || true; cat release.sha256.line; } > "$RUNNER_TEMP/pins"
+            cp "$RUNNER_TEMP/pins" bin/release.sha256
+            if git diff --quiet -- bin/release.sha256; then
+              echo "already pinned"
+              exit 0
+            fi
+            git commit --quiet -m "chore(release): pin the sha256 of $GITHUB_REF_NAME" -- bin/release.sha256
+            git push --quiet origin "pin:$DEFAULT_BRANCH" && exit 0
+            sleep $((attempt * 5))
+          done
+          echo "could not push the pin to $DEFAULT_BRANCH" >&2
+          exit 1
