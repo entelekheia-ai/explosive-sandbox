@@ -70,7 +70,10 @@ this plan does not repeat them.
 - Long-lived environments, cloud execution, judging whether the code under test is correct.
 - A graphical surface — a Claude Code mod panel first, a menu-bar app later — over a run journal
   (JSONL in the data directory: queued, started, peaks, verdict). Orchard already shows the `es-…`
-  containers but cannot see the queue, verdicts or native runs. A plan of its own after milestone 1.
+  containers but cannot see the queue, verdicts or native runs. Each run is one record of the journal,
+  and its identifier is a `ref:` identifier (the ref-id scheme) derived from the record, so the panel,
+  other tools and the verdict itself point at the same run; the random run id stays internal (work
+  directory, container name). A plan of its own after milestone 1.
 
 ## Design
 
