@@ -9,6 +9,7 @@
 #   NOTARY_API_KEY_P8_BASE64     App Store Connect API key (.p8), base64
 #   NOTARY_API_KEY_ID            its key id
 #   NOTARY_API_ISSUER_ID         its issuer id
+# and one repository variable, TEAM_ID: the team id inside MACOS_SIGNING_IDENTITY.
 # The launchers stay unsigned: `explosive-sandbox setup` signs them on the user's machine.
 name: release
 
@@ -65,13 +66,18 @@ jobs:
           security list-keychains -d user -s "$keychain" login.keychain-db
           rm "$RUNNER_TEMP/cert.p12"
 
+      # TEAM_ID is a repository variable: the Developer ID team this repository signs with. It is written
+      # into the pin, and the shim accepts only a binary signed by that team.
       - name: Sign the binary
         env:
           MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          TEAM_ID: ${{ vars.TEAM_ID }}
         run: |
           codesign --force --timestamp --options runtime \
             --sign "$MACOS_SIGNING_IDENTITY" dist/plugin/bin/explosive-sandbox
-          codesign --verify --strict --verbose=2 dist/plugin/bin/explosive-sandbox
+          codesign --verify --strict --verbose=2 \
+            -R="anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\"" \
+            dist/plugin/bin/explosive-sandbox
 
       - name: Notarize the binary
         env:
@@ -92,10 +98,12 @@ jobs:
           dist/plugin/bin/explosive-sandbox --help
 
       - name: Archive
+        env:
+          TEAM_ID: ${{ vars.TEAM_ID }}
         run: |
           tar -C dist/plugin -czf "explosive-sandbox-plugin-${GITHUB_REF_NAME}.tar.gz" .
           sum=$(shasum -a 256 "explosive-sandbox-plugin-${GITHUB_REF_NAME}.tar.gz" | awk '{ print $1 }')
-          echo "${GITHUB_REF_NAME#v} $sum" > release.sha256.line
+          echo "${GITHUB_REF_NAME#v} $sum $TEAM_ID" > release.sha256.line
 
       - name: Publish the release
         env:

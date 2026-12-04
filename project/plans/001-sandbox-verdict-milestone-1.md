@@ -342,14 +342,23 @@ a read-write exception for the workdir. Re-signing happens only when the runtime
   failed release), and a manual bump-plus-pin commit (a step a person forgets).
   Date / Author: 2026-12-04 / Danilo Borges
 
+- Decision: the Developer ID team is a repository variable (`TEAM_ID`), never a constant in the code.
+  The release workflow signs with it, verifies the signature against it and writes it into the pin
+  line, `<version> <sha256> <team id>`; the shim refuses a version whose line carries no team and
+  accepts only a binary signed by that team.
+  Rationale: a fork signs with its own Apple ID by setting its own variable, without editing the shim,
+  and the team check holds offline where `spctl` may need a network.
+  Date / Author: 2026-12-04 / Danilo Borges
+
 ## Open questions
 
 - **Track 8 — the outward half, after the final approval.** Create the GitHub remote and push; set the
   six signing and notarization secrets named in `.github/workflows/release.yml`; push `v0.1.0` and
   watch the first run; add the marketplace entry; install on a clean macOS account, run `setup` and
   get the memory-bomb verdict; supply a 512–2048 px icon. With the remote: confirm the repository the
-  shim and `install.sh` download from is `entelekheia-ai/explosive-sandbox` (decided), and set `TEAM_ID`
-  in the shim once the Developer ID exists.
+  shim and `install.sh` download from is `entelekheia-ai/explosive-sandbox` (decided). Done on
+  2026-12-04: the `release` environment (required reviewer, `v*` tags only) and the `TEAM_ID` repository
+  variable; the six secrets go into that environment.
 
 ## Outcomes & Retrospective
 

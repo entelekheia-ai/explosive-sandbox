@@ -13,11 +13,12 @@
 # A leading `--data <dir>` names the data directory, as the binary's own flag does, and is passed on to
 # it. `setup` without `--launchers` is given the launchers of the downloaded release.
 #
-# TEAM_ID, once the release is signed, pins the Developer ID team the binary must be signed by.
+# Each line of bin/release.sha256 is "<version> <sha256> <team id>": the release workflow writes the
+# Developer ID team it signed with (the repository's TEAM_ID variable), so a fork signed with its own
+# Apple ID pins its own team, and the shim accepts only a binary signed by that team.
 set -eu
 
 VERSION=0.1.0
-TEAM_ID=
 REPO=${EXPLOSIVE_SANDBOX_RELEASE_REPO:-entelekheia-ai/explosive-sandbox}
 ASSET=explosive-sandbox-plugin-v$VERSION.tar.gz
 URL=${EXPLOSIVE_SANDBOX_RELEASE_URL:-https://github.com/$REPO/releases/download/v$VERSION/$ASSET}
@@ -61,7 +62,10 @@ BIN="$RELEASE/bin/explosive-sandbox"
 install_release() {
   pin=$(awk -v v="$VERSION" '$1 == v { print $2 }' "$HERE/release.sha256" 2>/dev/null || true)
   printf '%s\n' "$pin" | grep -Eqx '[0-9a-f]{64}' || pin=
+  team=$(awk -v v="$VERSION" '$1 == v { print $3 }' "$HERE/release.sha256" 2>/dev/null || true)
+  printf '%s\n' "$team" | grep -Eqx '[A-Z0-9]{10}' || team=
   [ -n "$pin" ] || die "no sha256 pinned for version $VERSION in $HERE/release.sha256; refusing to download an unpinned release"
+  [ -n "$team" ] || die "no Developer ID team pinned for version $VERSION in $HERE/release.sha256"
 
   umask 077
   mkdir -p "$DATA/release"
@@ -77,10 +81,10 @@ install_release() {
 
   tar -xzf "$stage/$ASSET" -C "$tree" || die "cannot unpack $ASSET"
   [ -f "$tree/bin/explosive-sandbox" ] || die "$ASSET holds no bin/explosive-sandbox"
-  requirement=
-  [ -z "$TEAM_ID" ] || requirement="anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\""
-  codesign --verify --strict ${requirement:+-R="$requirement"} "$tree/bin/explosive-sandbox" 2>/dev/null ||
-    die "the downloaded binary has no valid code signature${TEAM_ID:+ from team $TEAM_ID}"
+  codesign --verify --strict \
+    -R="anchor apple generic and certificate leaf[subject.OU] = \"$team\"" \
+    "$tree/bin/explosive-sandbox" 2>/dev/null ||
+    die "the downloaded binary has no valid Developer ID signature from team $team"
   # `--type execute` rejects any command-line tool ("does not seem to be an app"); the open context with
   # the primary signature is the assessment that accepts a notarized Developer ID tool.
   spctl --assess --type open --context context:primary-signature "$tree/bin/explosive-sandbox" 2>/dev/null ||
