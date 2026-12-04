@@ -95,9 +95,45 @@ left running.
   `sandbox_validate` stays answerable; the server shuts down with a 5 s timeout. The data directory,
   `policy.json` and `launchers/` must be owned by the user with no group or other write bit, checked
   through descriptors at `setup` and at every run. Schema errors are collected with `take`.
+- Ruling (CLI/MCP implementation, a ruling of the run, not a maintainer decision): `Queue::acquire_unless`
+  (queue.rs) takes a `cancelled` check beside the deadline and `acquire` calls it with `|| false`;
+  `run_text_unless` (run.rs) is the cancellable entrance and `run_text` stays the CLI's — cost if wrong:
+  one more public queue method.
+- Ruling (same run): the queue wait is `max(timeout, 60 s)` and past it the refusal reads "queue wait ended
+  after N s without a free slot" — unkeyed, since no policy key is at fault. `drive` takes the wait as a
+  parameter so a unit test uses 300 ms, not 60 s.
+- Ruling (same run): the pending cap counts runs waiting and running (4), and the refusal for the fifth is
+  an unkeyed `refused` verdict (a result, not a tool error), no backend — cost if wrong: a client that
+  expects an error frame gets a verdict.
+- Ruling (same run): rmcp already drains in-flight work for 5 s after stdin closes, so the runtime's own
+  `shutdown_timeout` is 500 ms (not 5 s): the server exits about 5.5 s after stdin closes with a run it
+  cannot stop. A run in progress is abandoned, not stopped (the native launcher child may finish alone).
+- Ruling (same run): `data::check_private` checks the data directory, its `policy.json` and `launchers/`
+  by `fstat` on descriptors opened with `O_NOFOLLOW` (a link is refused), owner = effective uid and no
+  group/other WRITE bit (read bits are allowed: a 0755 directory passes). `run` calls it before the policy
+  is parsed; a `--policy` file outside the data directory is not checked. A part that is absent passes.
+  The owner branch has no test (needs another user); the mode branch has.
+- Observation: the native `RunLock::take` wait (native.rs, frozen) still has no deadline and no
+  cancellation check; a cancelled call that is already past the queue waits there. Fits the parked slice.
+- Observation: the MCP-level tests reach the queue only on a backend that probes, so they run under
+  `--features integration` with signed launchers; the unit tests in run.rs prove the same cancel and
+  deadline paths without a backend.
 - Parked: the native slice (findings F1–F5) waits on the maintainer's answer about the native backend;
   F2–F5 fit the track and are queued behind it. The acceptance script's native memory bomb against the
   repository guardrail is a question too.
+
+- Ruling (container follow-up, implemented): with `--read-only` the rootfs refused `mkdir /run/es`, so the
+  gate's directory is its own `--tmpfs /run/es` that setup `chmod 755`s before `mkfifo` — uid 1000 can open
+  the FIFO but, the directory being root's and the FIFO root's, cannot replace it — cost if wrong: a
+  workload could write into `/run/es` if the mode were left at the tmpfs default 1777.
+- Ruling (container follow-up): masks are normalised inside `compile_mask` (leading `./`, doubled and
+  trailing `/` dropped), so policy load and `Stage` (frozen, it calls `compile_mask`) agree with no edit to
+  `stage.rs`; a mask left with a `.` or `..` component, or with none, is refused — cost if wrong: a policy
+  that spelled `a/./b` stops loading.
+- Observation: the review's late-fork evasion (`watch.sh`) cannot yield `pid_limit` after the fix: the
+  kill at the head of the counters exec leaves the watcher (which detects the exec by polling `/proc`)
+  no time to fork, so the verdict is `ok` and `late` is never written. The test as the brief wrote it
+  (`pid_limit`) stays red; see the report's questions.
 
 ## Closure
 

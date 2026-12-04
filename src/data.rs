@@ -5,7 +5,9 @@
 //! launchers' read-write exception), `work/container/` and `queue/`. The queue is never under `work/`,
 //! which a native workload can write.
 
+use std::ffi::CString;
 use std::ffi::{OsStr, OsString};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
@@ -99,6 +101,114 @@ pub fn create_layout(data: &Path) -> std::io::Result<PathBuf> {
     Ok(data)
 }
 
+/// What `fstat` says of the open descriptor `fd`: its owner and mode.
+fn owner_and_mode(fd: &OwnedFd) -> std::io::Result<(u32, u32)> {
+    // SAFETY: a valid descriptor; `st` is fully written when the call returns 0.
+    let st = unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd.as_raw_fd(), &mut st) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        st
+    };
+    Ok((st.st_uid, u32::from(st.st_mode)))
+}
+
+/// Opens `name` under `dir` (or `dir` itself when `name` is `None`) without following a symlink as its
+/// last component; `None` when it does not exist.
+fn open_nofollow(
+    dir: Option<&OwnedFd>,
+    path: &Path,
+    name: Option<&str>,
+    directory: bool,
+) -> std::io::Result<Option<OwnedFd>> {
+    let flags = libc::O_RDONLY
+        | libc::O_NOFOLLOW
+        | libc::O_CLOEXEC
+        | if directory { libc::O_DIRECTORY } else { 0 };
+    // SAFETY: valid descriptor and C strings; a non-negative result is a fresh descriptor owned below.
+    let fd = unsafe {
+        match (dir, name) {
+            (Some(d), Some(n)) => libc::openat(d.as_raw_fd(), CString::new(n)?.as_ptr(), flags),
+            _ => libc::open(
+                CString::new(path.as_os_str().as_encoded_bytes())?.as_ptr(),
+                flags,
+            ),
+        }
+    };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        return if e.kind() == std::io::ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(e)
+        };
+    }
+    // SAFETY: `fd` is a fresh descriptor and nothing else owns it.
+    Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// Requires the data directory `data`, its `policy.json` and its `launchers/` to belong to the current
+/// user and to be writable by no one else: what they hold decides what a run may do, and what the
+/// native launchers execute, so anyone who can write them owns every run.
+///
+/// Each is opened without following a symlink and judged by `fstat` on the descriptor, not by its
+/// path. A part that does not exist is not an error here (a missing policy is refused elsewhere, and
+/// launchers are optional). Refuses with key `setup`, naming the path, the owner and the mode; a
+/// symlink in place of a part is refused the same way.
+pub fn check_private(data: &Path) -> Result<(), Refusal> {
+    let refuse = |path: &Path, why: String| {
+        Refusal::keyed(
+            "setup",
+            format!(
+                "{} {why}; fix its owner and mode (chmod go-w), or run setup on a directory of your own",
+                path.display()
+            ),
+        )
+    };
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    let judge = |path: &Path, fd: &OwnedFd| -> Result<(), Refusal> {
+        let (uid, mode) =
+            owner_and_mode(fd).map_err(|e| refuse(path, format!("cannot be read: {e}")))?;
+        if uid != me {
+            return Err(refuse(
+                path,
+                format!("belongs to uid {uid}, not to you (uid {me})"),
+            ));
+        }
+        if mode & 0o022 != 0 {
+            return Err(refuse(
+                path,
+                format!(
+                    "is writable by group or others (mode {:04o})",
+                    mode & 0o7777
+                ),
+            ));
+        }
+        Ok(())
+    };
+    let open = |dir: Option<&OwnedFd>, path: &Path, name: Option<&str>, directory: bool| {
+        open_nofollow(dir, path, name, directory).map_err(|e| {
+            refuse(
+                path,
+                format!("cannot be opened without following a link: {e}"),
+            )
+        })
+    };
+    let Some(root) = open(None, data, None, true)? else {
+        return Ok(());
+    };
+    judge(data, &root)?;
+    for (name, directory) in [("policy.json", false), ("launchers", true)] {
+        let path = data.join(name);
+        if let Some(fd) = open(Some(&root), &path, Some(name), directory)? {
+            judge(&path, &fd)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +251,59 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o700, "{sub}");
         }
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_private_layout_passes_and_a_missing_one_is_left_to_others() {
+        let t = tempfile::tempdir().unwrap();
+        check_private(&t.path().join("absent")).unwrap();
+        let data = create_layout(&t.path().join("d")).unwrap();
+        std::fs::write(policy_path(&data), "{}").unwrap();
+        check_private(&data).unwrap();
+    }
+
+    #[test]
+    fn a_part_open_to_group_or_others_is_refused_naming_its_path() {
+        let t = tempfile::tempdir().unwrap();
+        let data = create_layout(&t.path().join("d")).unwrap();
+        std::fs::write(policy_path(&data), "{}").unwrap();
+        for (part, mode, bad) in [
+            ("", 0o770, 0o700),
+            ("", 0o707, 0o700),
+            ("policy.json", 0o664, 0o600),
+            ("policy.json", 0o602, 0o600),
+            ("launchers", 0o720, 0o700),
+        ] {
+            let path = if part.is_empty() {
+                data.clone()
+            } else {
+                data.join(part)
+            };
+            chmod(&path, mode);
+            let e = check_private(&data).unwrap_err();
+            assert_eq!(e.key.as_deref(), Some("setup"), "{part} {mode:o}");
+            assert!(
+                e.reason.contains(&path.display().to_string()),
+                "{part} {mode:o}: {}",
+                e.reason
+            );
+            chmod(&path, bad);
+        }
+        check_private(&data).unwrap();
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_policy_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let data = create_layout(&t.path().join("d")).unwrap();
+        std::fs::write(t.path().join("elsewhere.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(t.path().join("elsewhere.json"), policy_path(&data)).unwrap();
+        let e = check_private(&data).unwrap_err();
+        assert!(e.reason.contains("policy.json"), "{}", e.reason);
     }
 }

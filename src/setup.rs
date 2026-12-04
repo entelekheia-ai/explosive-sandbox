@@ -55,7 +55,8 @@ impl Step {
 ///    A system that is not running is reported, never started.
 ///
 /// A step that cannot run stops nothing before it; the steps after step 1 are skipped only when the
-/// data directory could not be created.
+/// data directory could not be created, or when it, its `policy.json` or its `launchers/` belongs to
+/// another user or is writable by group or others (the one failed step names the path).
 pub fn setup(data: &Path, launchers: Option<&Path>, pull: bool) -> Vec<Step> {
     let data = match data::create_layout(data) {
         Ok(d) => d,
@@ -66,6 +67,11 @@ pub fn setup(data: &Path, launchers: Option<&Path>, pull: bool) -> Vec<Step> {
             ))];
         }
     };
+    // An existing directory keeps its mode, so a loose one must be caught here, before the policy and
+    // the signed launchers are put in it.
+    if let Err(refusal) = data::check_private(&data) {
+        return vec![Step::failed(format!("data directory {}", refusal.reason))];
+    }
     let mut steps = vec![Step::ok(format!("data directory {}", data.display()))];
     steps.push(write_policy(&data));
     steps.push(sign(&data, launchers));

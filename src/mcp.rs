@@ -2,17 +2,49 @@
 //! The MCP server: `sandbox_run` and `sandbox_validate` over stdio, built on the same functions the
 //! CLI calls, so a spec gives the same answer whichever way it arrives.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ServerCapabilities, ServerConfig};
-use rmcp::{ErrorData, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 
+use crate::policy::Refusal;
 use crate::spec::RunSpec;
+
+/// The most `sandbox_run` calls in flight, waiting or running. Each holds a blocking thread while it
+/// waits for a queue slot, so an unbounded burst would use up the pool `sandbox_validate` needs; the
+/// ones past the cap are refused at once.
+const MAX_PENDING_RUNS: usize = 4;
+
+/// One counted `sandbox_run` in flight; dropping it frees the place.
+struct Pending(Arc<AtomicUsize>);
+
+impl Pending {
+    /// Takes a place, or `None` when [`MAX_PENDING_RUNS`] are taken.
+    fn take(count: &Arc<AtomicUsize>) -> Option<Pending> {
+        count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_PENDING_RUNS).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Pending(Arc::clone(count)))
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// The server's state: only the tool table; policy and data directory are read per call.
 #[derive(Clone)]
 struct Sandbox {
     tool_router: ToolRouter<Self>,
+    pending_runs: Arc<AtomicUsize>,
 }
 
 /// Runs `job` on a thread that may block: a run waits for a queue slot and for the sandbox.
@@ -35,6 +67,7 @@ impl Sandbox {
     fn new() -> Self {
         Sandbox {
             tool_router: Self::tool_router(),
+            pending_runs: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -46,11 +79,27 @@ impl Sandbox {
     async fn sandbox_run(
         &self,
         Parameters(spec): Parameters<RunSpec>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let text = spec_text(&spec)?;
-        let verdict = blocking(move || match crate::data::policy_path_from_env() {
-            Ok(policy) => crate::run::run_text(&text, &policy),
-            Err(refusal) => crate::verdict::Verdict::refused(refusal, None, None),
+        let Some(place) = Pending::take(&self.pending_runs) else {
+            let refusal = Refusal::unkeyed(format!(
+                "{MAX_PENDING_RUNS} sandbox_run calls are already pending; wait for one to finish"
+            ));
+            let value = serde_json::to_value(crate::verdict::Verdict::refused(refusal, None, None))
+                .map_err(|e| ErrorData::internal_error(format!("cannot serialize: {e}"), None))?;
+            return Ok(CallToolResult::structured(value));
+        };
+        // The token is cancelled when the client sends `notifications/cancelled`; the run polls it.
+        let cancel = context.ct;
+        let verdict = blocking(move || {
+            let _place = place;
+            match crate::data::policy_path_from_env() {
+                Ok(policy) => {
+                    crate::run::run_text_unless(&text, &policy, &|| cancel.is_cancelled())
+                }
+                Err(refusal) => crate::verdict::Verdict::refused(refusal, None, None),
+            }
         })
         .await?;
         let value = serde_json::to_value(verdict)

@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: Apache-2.0
+//! What a burst of `sandbox_run` calls cannot do to the MCP server: run after being cancelled, starve
+//! `sandbox_validate`, or keep the process alive after the client left. Each test holds the only queue
+//! slot with `queue-hold`, so the calls under test stand in the queue. They reach it only on a backend
+//! that probes, so they need signed launchers (built and signed here through `setup --launchers`).
+#![cfg(feature = "integration")]
+
+mod common;
+
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Stdio};
+use std::time::Duration;
+
+use common::{McpClient, Rig, bin, policy};
+use serde_json::{Value, json};
+
+/// A rig with signed launchers, a one-slot policy and a native spec that fits it.
+fn rig_with_one_slot() -> (Rig, Value) {
+    let rig = Rig::new();
+    let project = rig.project("p", &[("input.txt", "x")]);
+    rig.setup_launchers();
+    let mut policy = policy(&rig.root, &[], "alpine");
+    policy["queue"]["maxConcurrent"] = json!(1);
+    rig.write_policy(&policy);
+    let spec = json!({
+        "argv": ["/bin/sh", "-c", "echo ran"],
+        "project": project,
+        "backend": "macos-native",
+        "limits": {"memoryMiB": 77, "timeoutMs": 60000}
+    });
+    (rig, spec)
+}
+
+/// Holds the rig's only queue slot, reserving 1 MiB, for `hold_ms`; returns once it is held.
+fn hold_slot(rig: &Rig, hold_ms: u64) -> Child {
+    let mut child = bin()
+        .args(["queue-hold", "--dir"])
+        .arg(rig.data.join("queue"))
+        .args(["--budget-mib", "4096", "--max-concurrent", "1"])
+        .args(["--ceiling-mib", "1", "--hold-ms", &hold_ms.to_string()])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.starts_with("acquired"), "{line:?}");
+    child
+}
+
+/// The ceiling last written to the queue's only slot file.
+fn slot_text(rig: &Rig) -> String {
+    std::fs::read_to_string(rig.data.join("queue/slot-0"))
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn a_cancelled_run_queued_behind_a_held_slot_never_takes_it() {
+    let (rig, spec) = rig_with_one_slot();
+    let mut holder = hold_slot(&rig, 3000);
+    let mut client = McpClient::start(&rig.data);
+    let id = client.send_call("sandbox_run", &spec);
+    std::thread::sleep(Duration::from_millis(800));
+    client.cancel(id);
+    std::thread::sleep(Duration::from_millis(400));
+    // Leave the client open past the holder: the slot is then free for a run that still wanted it.
+    std::thread::sleep(Duration::from_millis(3000));
+    assert_eq!(slot_text(&rig), "1", "the cancelled run took the slot");
+    assert!(client.close_and_wait(Duration::from_secs(6)).is_some());
+    holder.wait().unwrap();
+}
+
+#[test]
+fn with_the_pending_cap_full_validate_answers_and_the_extra_run_is_refused() {
+    let (rig, spec) = rig_with_one_slot();
+    let mut holder = hold_slot(&rig, 20_000);
+    let mut client = McpClient::start(&rig.data);
+    for _ in 0..4 {
+        client.send_call("sandbox_run", &spec);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let extra = client.send_call("sandbox_run", &spec);
+    let reply = client
+        .reply_within(extra, Duration::from_secs(2))
+        .expect("the run past the cap was answered at once");
+    let verdict = &reply["result"]["structuredContent"];
+    assert_eq!(verdict["verdict"], "refused", "{reply}");
+    assert!(
+        verdict["refusal"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("pending"),
+        "{reply}"
+    );
+    let validate = client.send_call("sandbox_validate", &spec);
+    let reply = client
+        .reply_within(validate, Duration::from_secs(2))
+        .expect("sandbox_validate was answered while runs were queued");
+    assert_eq!(reply["result"]["structuredContent"]["ok"], true, "{reply}");
+    assert!(client.close_and_wait(Duration::from_secs(8)).is_some());
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+}
+
+#[test]
+fn the_server_exits_soon_after_its_input_closes_with_a_call_queued() {
+    let (rig, spec) = rig_with_one_slot();
+    let mut holder = hold_slot(&rig, 30_000);
+    let mut client = McpClient::start(&rig.data);
+    client.send_call("sandbox_run", &spec);
+    std::thread::sleep(Duration::from_millis(800));
+    let took = client
+        .close_and_wait(Duration::from_secs(8))
+        .expect("the server was still running 8 s after its input closed");
+    assert!(took < Duration::from_secs(7), "{took:?}");
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+}
+
+#[test]
+fn the_server_exits_soon_after_its_input_closes_with_a_run_in_progress() {
+    let (rig, mut spec) = rig_with_one_slot();
+    spec["argv"] = json!(["/bin/sh", "-c", "sleep 12"]);
+    let mut client = McpClient::start(&rig.data);
+    client.send_call("sandbox_run", &spec);
+    // The run is past the queue once its slot file records the ceiling.
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while slot_text_or_empty(&rig) != "77" {
+        assert!(
+            std::time::Instant::now() < end,
+            "the run never took the slot"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let took = client
+        .close_and_wait(Duration::from_secs(10))
+        .expect("the server waited for the run it could not stop");
+    assert!(took < Duration::from_secs(7), "{took:?}");
+}
+
+fn slot_text_or_empty(rig: &Rig) -> String {
+    std::fs::read_to_string(rig.data.join("queue/slot-0"))
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}

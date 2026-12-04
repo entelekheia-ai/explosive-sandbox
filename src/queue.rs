@@ -52,6 +52,8 @@ pub enum QueueError {
     NeverFits { ceiling_mib: u64, budget_mib: u64 },
     /// The caller's deadline passed before a slot and budget were available.
     TimedOut,
+    /// The caller's `cancelled` check returned true while it waited.
+    Cancelled,
 }
 
 impl From<std::io::Error> for QueueError {
@@ -72,6 +74,7 @@ impl std::fmt::Display for QueueError {
                 "a ceiling of {ceiling_mib} MiB can never fit the {budget_mib} MiB queue budget"
             ),
             QueueError::TimedOut => write!(f, "timed out waiting for a queue slot"),
+            QueueError::Cancelled => write!(f, "cancelled while waiting for a queue slot"),
         }
     }
 }
@@ -157,6 +160,17 @@ impl Queue {
         ceiling_mib: u64,
         deadline: Option<Instant>,
     ) -> Result<(Slot, u64), QueueError> {
+        self.acquire_unless(ceiling_mib, deadline, &|| false)
+    }
+
+    /// [`Queue::acquire`] that also gives up with `Cancelled` when `cancelled()` is true, checked
+    /// before every attempt, so a caller that no longer wants the slot never takes it.
+    pub fn acquire_unless(
+        &self,
+        ceiling_mib: u64,
+        deadline: Option<Instant>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(Slot, u64), QueueError> {
         if ceiling_mib > self.budget_mib {
             return Err(QueueError::NeverFits {
                 ceiling_mib,
@@ -171,6 +185,9 @@ impl Queue {
         let start = Instant::now();
         let mut pause = FIRST_SLEEP;
         loop {
+            if cancelled() {
+                return Err(QueueError::Cancelled);
+            }
             if let Some(slot) = self.attempt(&dir, ceiling_mib)? {
                 let waited = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                 return Ok((slot, waited));

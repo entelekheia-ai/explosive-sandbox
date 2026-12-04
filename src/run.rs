@@ -5,17 +5,26 @@
 use std::ops::Deref;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::backend::Backend;
 use crate::backend::container::ContainerBackend;
 use crate::backend::native::NativeBackend;
 use crate::data;
 use crate::policy::{Policy, Refusal, ResolvedRun};
-use crate::queue::Queue;
+use crate::queue::{Queue, QueueError};
 use crate::spec::BackendId;
 use crate::stage::Stage;
 use crate::verdict::Verdict;
+
+/// The shortest a run waits for a queue slot, whatever its own timeout: a short timeout bounds the
+/// run, not the line it stands in.
+const MIN_QUEUE_WAIT: Duration = Duration::from_secs(60);
+
+/// The queue wait a run with `timeout_ms` is given: its timeout, and at least [`MIN_QUEUE_WAIT`].
+fn queue_wait(timeout_ms: u64) -> Duration {
+    Duration::from_millis(timeout_ms).max(MIN_QUEUE_WAIT)
+}
 
 /// Takes spec text to a verdict: reads it, checks it against the policy at `policy_path`, waits for a
 /// queue slot, stages the run, probes the backend, runs it, and builds the verdict.
@@ -23,12 +32,29 @@ use crate::verdict::Verdict;
 /// Never fails: every way a request can end without running is a `refused` verdict whose refusal
 /// says why, with `backend` and `enforced` set once the backend was chosen. A policy or data directory
 /// that does not exist is refused naming `setup`. `queuedMs` is the queue wait plus, for `macos-native`,
-/// the wait for the per-user native lock. Blocks for as long as the run and its queue wait take.
+/// the wait for the per-user native lock. Blocks for as long as the run and its queue wait take; the
+/// queue wait is bounded by the run's timeout (at least 60 s) and past it the run is refused naming the
+/// queue. A data directory, `policy.json` or `launchers/` that another user owns or that group or
+/// others can write to is refused naming the path.
 pub fn run_text(text: &str, policy_path: &Path) -> Verdict {
+    run_text_unless(text, policy_path, &|| false)
+}
+
+/// [`run_text`] that gives up when `cancelled()` is true: while waiting in the queue, before the
+/// stage and before the run. A cancelled run is a `refused` verdict that no one reads, and it never
+/// takes a slot it was still waiting for.
+pub fn run_text_unless(text: &str, policy_path: &Path, cancelled: &dyn Fn() -> bool) -> Verdict {
+    // Before the policy is parsed: a file another user can write is not read at all.
+    if let Ok(d) = data::data_dir()
+        && let Err(refusal) = data::check_private(&data::canonical(&d))
+    {
+        return Verdict::refused(refusal, None, None);
+    }
     let (policy, run) = match crate::validate_text(text, policy_path) {
         Ok(ok) => ok,
         Err(refusal) => return Verdict::refused(refusal, None, None),
     };
+    let wait = queue_wait(run.limits.timeout_ms);
     let data = match data::data_dir() {
         Ok(d) => data::canonical(&d),
         Err(refusal) => return Verdict::refused(refusal, None, None),
@@ -36,7 +62,7 @@ pub fn run_text(text: &str, policy_path: &Path) -> Verdict {
     match run.backend {
         BackendId::MacosNative => {
             let backend = NativeBackend::new(data.clone());
-            drive(&backend, &policy, &run, &data, |id| {
+            drive(&backend, &policy, &run, &data, wait, cancelled, |id| {
                 let started = Instant::now();
                 let stage = backend.stage(
                     id,
@@ -55,7 +81,7 @@ pub fn run_text(text: &str, policy_path: &Path) -> Verdict {
                 .clone()
                 .unwrap_or_else(|| policy.images.default.clone());
             let backend = ContainerBackend::new(image);
-            drive(&backend, &policy, &run, &data, |id| {
+            drive(&backend, &policy, &run, &data, wait, cancelled, |id| {
                 let stage = Stage::create_masked(
                     &data::container_root(&data),
                     id,
@@ -95,6 +121,8 @@ fn drive<B, S>(
     policy: &Policy,
     run: &ResolvedRun,
     data: &Path,
+    wait: Duration,
+    cancelled: &dyn Fn() -> bool,
     make_stage: impl FnOnce(&str) -> Result<(S, u64), Refusal>,
 ) -> Verdict
 where
@@ -113,14 +141,28 @@ where
         policy.queue.memory_budget_mib,
         policy.queue.max_concurrent,
     );
-    let (_slot, queue_ms) = match queue.acquire(run.limits.memory_mib, None) {
-        Ok(got) => got,
-        Err(e) => return refused(Refusal::unkeyed(e.to_string())),
-    };
+    let deadline = Instant::now() + wait;
+    let (_slot, queue_ms) =
+        match queue.acquire_unless(run.limits.memory_mib, Some(deadline), cancelled) {
+            Ok(got) => got,
+            Err(QueueError::TimedOut) => {
+                return refused(Refusal::unkeyed(format!(
+                    "queue wait ended after {:.1} s without a free slot",
+                    wait.as_secs_f64()
+                )));
+            }
+            Err(e) => return refused(Refusal::unkeyed(e.to_string())),
+        };
+    if cancelled() {
+        return refused(Refusal::unkeyed("cancelled before the stage"));
+    }
     let (stage, lock_ms) = match make_stage(&run_id()) {
         Ok(got) => got,
         Err(r) => return refused(r),
     };
+    if cancelled() {
+        return refused(Refusal::unkeyed("cancelled before the run"));
+    }
     match backend.run(run, &stage) {
         Ok(mut report) => {
             report.outcome.queued_ms = queue_ms.saturating_add(lock_ms);
@@ -194,6 +236,8 @@ mod tests {
             &Policy::default(),
             &resolved(),
             t.path(),
+            Duration::from_secs(1),
+            &|| false,
             |_| -> Result<(Box<Stage>, u64), Refusal> { panic!("a stage was built") },
         );
         assert_eq!(v.verdict, VerdictKind::Refused);
@@ -213,5 +257,90 @@ mod tests {
         assert_eq!(v.verdict, VerdictKind::Refused);
         assert_eq!(v.refusal.unwrap().key.as_deref(), Some("setup"));
         assert_eq!(v.backend, None);
+    }
+
+    /// A backend that probes fine and must not run: the tests below end in the queue.
+    struct Probed;
+
+    impl Backend for Probed {
+        fn id(&self) -> BackendId {
+            BackendId::AppleContainer
+        }
+        fn probe(&self) -> Result<(), Refusal> {
+            Ok(())
+        }
+        fn enforced(&self, r: &ResolvedRun) -> Enforced {
+            Unprobed.enforced(r)
+        }
+        fn run(&self, _: &ResolvedRun, _: &Stage) -> Result<RunReport, Refusal> {
+            panic!("a run that never got a slot was run");
+        }
+    }
+
+    fn no_stage(_: &str) -> Result<(Box<Stage>, u64), Refusal> {
+        panic!("a stage was built for a run that never got a slot");
+    }
+
+    /// Holds the only slot of `dir`'s queue, as another process would.
+    fn hold_only_slot(dir: &Path) -> crate::queue::Slot {
+        let policy = Policy::default();
+        let (slot, _) = Queue::new(data::queue_dir(dir), policy.queue.memory_budget_mib, 1)
+            .acquire(1, None)
+            .unwrap();
+        slot
+    }
+
+    fn one_slot_policy() -> Policy {
+        let mut policy = Policy::default();
+        policy.queue.max_concurrent = 1;
+        policy
+    }
+
+    #[test]
+    fn a_queue_wait_past_its_deadline_is_refused_naming_the_queue() {
+        let t = tempfile::tempdir().unwrap();
+        let _held = hold_only_slot(t.path());
+        let started = Instant::now();
+        let v = drive(
+            &Probed,
+            &one_slot_policy(),
+            &resolved(),
+            t.path(),
+            Duration::from_millis(300),
+            &|| false,
+            no_stage,
+        );
+        assert_eq!(v.verdict, VerdictKind::Refused);
+        assert!(v.refusal.unwrap().reason.contains("queue"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_cancelled_run_leaves_the_queue_and_never_takes_the_slot() {
+        let t = tempfile::tempdir().unwrap();
+        let held = hold_only_slot(t.path());
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let v = std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                drive(
+                    &Probed,
+                    &one_slot_policy(),
+                    &resolved(),
+                    t.path(),
+                    Duration::from_secs(60),
+                    &|| flag.load(Ordering::Relaxed),
+                    no_stage,
+                )
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(true, Ordering::Relaxed);
+            let v = waiter.join().unwrap();
+            drop(held);
+            v
+        });
+        assert_eq!(v.verdict, VerdictKind::Refused);
+        assert!(v.refusal.unwrap().reason.contains("cancelled"));
+        let slot = std::fs::read_to_string(data::queue_dir(t.path()).join("slot-0")).unwrap();
+        assert_eq!(slot.trim(), "1", "the cancelled run wrote its ceiling");
     }
 }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -227,21 +227,61 @@ impl McpClient {
         stdin.flush().unwrap();
     }
 
-    /// One request and its response (the one with the same id).
-    pub fn request(&mut self, method: &str, params: Value) -> Value {
+    /// Sends one request without waiting; the id to wait for with [`McpClient::reply_within`].
+    pub fn send_request(&mut self, method: &str, params: Value) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        id
+    }
+
+    /// The response to request `id`, or `None` when none arrived within `limit`. Frames for other
+    /// requests that arrive first are dropped.
+    pub fn reply_within(&mut self, id: u64, limit: Duration) -> Option<Value> {
+        let end = Instant::now() + limit;
         loop {
-            let line = self
-                .lines
-                .recv_timeout(REPLY_DEADLINE)
-                .expect("the server answered within the deadline");
+            let left = end.checked_duration_since(Instant::now())?;
+            let line = self.lines.recv_timeout(left).ok()?;
             let v: Value = serde_json::from_str(&line).expect("stdout carries only JSON frames");
             if v["id"] == json!(id) {
-                return v;
+                return Some(v);
             }
         }
+    }
+
+    /// One request and its response (the one with the same id).
+    pub fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send_request(method, params);
+        self.reply_within(id, REPLY_DEADLINE)
+            .expect("the server answered within the deadline")
+    }
+
+    /// Sends a `tools/call` without waiting; see [`McpClient::send_request`].
+    pub fn send_call(&mut self, name: &str, arguments: &Value) -> u64 {
+        self.send_request("tools/call", json!({"name": name, "arguments": arguments}))
+    }
+
+    /// Tells the server the client no longer wants the answer to request `id`.
+    pub fn cancel(&mut self, id: u64) {
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": id, "reason": "test"}
+        }));
+    }
+
+    /// Closes the server's input and returns how long it took to exit, or `None` when it was still
+    /// running after `limit` (it is killed on drop).
+    pub fn close_and_wait(&mut self, limit: Duration) -> Option<Duration> {
+        let start = Instant::now();
+        drop(self.stdin.take());
+        while start.elapsed() < limit {
+            if self.child.try_wait().unwrap().is_some() {
+                return Some(start.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
     }
 
     /// `tools/call` of `name`; the structured content of its result, asserting it is not a tool error.

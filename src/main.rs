@@ -223,6 +223,11 @@ fn print_line(line: &str) -> bool {
     writeln!(out, "{line}").and_then(|()| out.flush()).is_ok()
 }
 
+/// How long the MCP server waits for its in-flight blocking work once the transport has ended. The
+/// transport already spends up to 5 s answering what is in flight after the client closes the input,
+/// so this adds a little to that rather than a second 5 s.
+const MCP_SHUTDOWN: std::time::Duration = std::time::Duration::from_millis(500);
+
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Schema { document } => {
@@ -294,7 +299,11 @@ fn main() -> ExitCode {
                 .enable_all()
                 .build()
                 .expect("a tokio runtime starts");
-            match runtime.block_on(mcp::serve()) {
+            let result = runtime.block_on(mcp::serve());
+            // A run blocked in a queue or a sandbox is not told to stop; dropping the runtime would
+            // wait for it, so a client that left would keep the server alive for as long as it takes.
+            runtime.shutdown_timeout(MCP_SHUTDOWN);
+            match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("mcp: {e}");
