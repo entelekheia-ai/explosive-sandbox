@@ -1,6 +1,6 @@
 ---
 description: Prepare this machine for explosive-sandbox — download and verify the release, data directory, default policy, signed launchers, container image check
-allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/bin/explosive-sandbox --data:*)
+allowed-tools: Bash("${CLAUDE_PLUGIN_ROOT}/bin/explosive-sandbox" --data "${CLAUDE_PLUGIN_DATA}" setup)
 ---
 
 Run the one-time setup of explosive-sandbox on this machine. The first run downloads the signed release

@@ -86,6 +86,13 @@ install_release() {
   spctl --assess --type open --context context:primary-signature "$tree/bin/explosive-sandbox" 2>/dev/null ||
     die "the downloaded binary is not a notarized Developer ID binary (spctl refused it; it needs a network the first time)"
 
+  # A link left by an install whose tree is gone is replaced; a real directory in its place is not
+  # this shim's to delete.
+  if [ -L "$RELEASE" ] && [ ! -x "$BIN" ]; then
+    rm -f "$RELEASE"
+  elif [ -e "$RELEASE" ] && [ ! -L "$RELEASE" ] && [ ! -x "$BIN" ]; then
+    die "$RELEASE is a directory without a usable binary; remove it and run again"
+  fi
   # The release is published as a symlink to the verified tree. Creating a symlink is atomic and fails
   # when the name exists (-h: never through an existing link), so when two processes install at once
   # the first wins and the other discards its own tree.

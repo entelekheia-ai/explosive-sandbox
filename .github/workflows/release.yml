@@ -1,8 +1,8 @@
 # Release: build the binary and the unsigned launchers, sign and notarize the binary with Developer ID,
 # assemble the Claude Code plugin tree and attach it to a GitHub release.
 #
-# Never run from the repository that wrote it before the maintainer approves the release. Secrets are
-# named here and set by the maintainer in the repository settings:
+# The job runs in the `release` environment: its required reviewers approve each run, and the signing
+# secrets are environment secrets, out of reach of any other workflow or branch. Secrets:
 #   MACOS_CERT_P12_BASE64        Developer ID Application certificate, base64 of the .p12
 #   MACOS_CERT_PASSWORD          password of that .p12
 #   MACOS_SIGNING_IDENTITY       e.g. "Developer ID Application: Name (TEAMID)"
@@ -22,8 +22,19 @@ permissions:
 jobs:
   plugin:
     runs-on: macos-15
+    environment: release
     steps:
-      - uses: actions/checkout@v4
+      # v4.4.0, pinned by commit. No credentials are left in .git/config while the build runs dependency
+      # build scripts; the pin step below authenticates for its one push.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the tag is on the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: git merge-base --is-ancestor "$GITHUB_SHA" "origin/$DEFAULT_BRANCH"
 
       - name: Check the tag matches the plugin version
         run: |
@@ -107,19 +118,25 @@ jobs:
       - name: Pin the checksum on the default branch
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           version="${GITHUB_REF_NAME#v}"
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           for attempt in 1 2 3 4; do
             git fetch --quiet origin "$DEFAULT_BRANCH"
             git checkout --quiet -B pin "origin/$DEFAULT_BRANCH"
-            { grep -v "^$version " bin/release.sha256 || true; cat release.sha256.line; } > "$RUNNER_TEMP/pins"
-            cp "$RUNNER_TEMP/pins" bin/release.sha256
-            if git diff --quiet -- bin/release.sha256; then
-              echo "already pinned"
-              exit 0
+            # A version is pinned once: a second run for it must produce the same tarball or fail.
+            if grep -q "^$version " bin/release.sha256; then
+              if grep -qxF "$(cat release.sha256.line)" bin/release.sha256; then
+                echo "already pinned"
+                exit 0
+              fi
+              echo "$version is already pinned to another checksum; refusing to replace it" >&2
+              exit 1
             fi
+            cat release.sha256.line >> bin/release.sha256
             git commit --quiet -m "chore(release): pin the sha256 of $GITHUB_REF_NAME" -- bin/release.sha256
             git push --quiet origin "pin:$DEFAULT_BRANCH" && exit 0
             sleep $((attempt * 5))

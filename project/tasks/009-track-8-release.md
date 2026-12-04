@@ -90,6 +90,17 @@ install on a clean account — waits for the maintainer.
   right pin (126, spctl, staging removed); with only spctl stubbed, install + `setup` (launchers of the
   release signed into the data dir) and four concurrent first runs leave one tree. `plugin-root-paths`
   re-armed: 69 checks, 0 failed, and it fails when `bin/explosive-sandbox` is removed.
+- Reviewed: `07b5365..06d66ea`, security lens (third round, everything after round two). Four
+  should-fix, three notes, all fixed but the empty `TEAM_ID`, which waits for the Developer ID:
+  a path the kernel cut at 1024 bytes hid an open, unlinked file from the disk ceiling (reproduced end to
+  end: 403 MiB written under a 64 MiB ceiling came back `ok`; now `disk_limit`, and paths of 768 bytes
+  or more count); `curl | sh` took a local install when the working directory held a file named `sh`;
+  `/setup`'s `allowed-tools` admitted any `--data`; the release job had no approval gate, could replace a
+  pin and released a tag off the default branch; a stale `release/<version>` link never healed;
+  `actions/checkout` was unpinned and left its token in `.git/config` during the build.
+- Ruling: the release job runs in a `release` environment whose required reviewers and secrets are set
+  in the repository settings, which is the maintainer's step — wrong cost: until set, the environment
+  exists without protection the first time a tag references it.
 - Waits on the maintainer (outward half): GitHub remote and first push; secrets `MACOS_CERT_P12_BASE64`,
   `MACOS_CERT_PASSWORD`, `MACOS_SIGNING_IDENTITY`, `NOTARY_API_KEY_P8_BASE64`, `NOTARY_API_KEY_ID`,
   `NOTARY_API_ISSUER_ID`; the first tag `v0.1.0` and the release run; the marketplace entry in another

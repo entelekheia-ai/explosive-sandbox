@@ -20,6 +20,12 @@ const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
 /// `MAXPATHLEN`.
 const PATH_LEN: usize = 1024;
 
+/// The shortest path the kernel may have cut. `vip_path` holds at most `PATH_LEN` bytes, and a longer
+/// path comes back as its tail, which no longer starts with the clone. Any reported path this long is
+/// counted as if it lay under the clone: a VM's own files never sit this deep, and a guest that nests
+/// an open, unlinked file past the limit must not escape the ceiling.
+const MAYBE_TRUNCATED: usize = PATH_LEN - 256;
+
 /// `struct proc_fileinfo` of `<sys/proc_info.h>`; the `libc` crate does not declare it.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -67,12 +73,14 @@ pub struct OpenFile {
 /// `(dev, ino)` is not in `seen`, each inode once.
 ///
 /// `seen` is the walk's inode set: a file both walked and held open is counted by the walk only.
-/// Paths are compared by components, so `<clone>-other/x` is not under `<clone>`.
+/// Paths are compared by components, so `<clone>-other/x` is not under `<clone>`. A path of
+/// [`MAYBE_TRUNCATED`] bytes or more counts whatever it starts with.
 pub fn unseen_bytes(files: &[OpenFile], clone: &Path, seen: &HashSet<(u32, u64)>) -> u64 {
     let mut counted: HashSet<(u32, u64)> = HashSet::new();
     let mut bytes = 0u64;
     for f in files {
-        if !f.regular || f.path == clone || !f.path.starts_with(clone) {
+        let truncated = f.path.as_os_str().len() >= MAYBE_TRUNCATED;
+        if !f.regular || f.path == clone || !(truncated || f.path.starts_with(clone)) {
             continue;
         }
         let key = (f.dev, f.ino);
@@ -358,6 +366,16 @@ mod tests {
     fn two_descriptors_of_one_file_count_once() {
         let clone = Path::new("/c");
         let files = [file(1, 10, 100, "/c/big"), file(1, 10, 100, "/c/big")];
+        assert_eq!(unseen_bytes(&files, clone, &HashSet::new()), 100 * 512);
+    }
+
+    /// The kernel returns the tail of a path longer than `vip_path`: a file nested deep under the
+    /// clone comes back starting with a directory name, not with the clone.
+    #[test]
+    fn a_path_the_kernel_may_have_cut_counts() {
+        let clone = Path::new("/c");
+        let tail = format!("/{}/{}", "d".repeat(200), "e".repeat(800));
+        let files = [file(1, 10, 100, &tail), file(1, 11, 7, "/elsewhere/vm.img")];
         assert_eq!(unseen_bytes(&files, clone, &HashSet::new()), 100 * 512);
     }
 

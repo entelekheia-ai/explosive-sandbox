@@ -27,9 +27,12 @@ BIN_DIR=${EXPLOSIVE_SANDBOX_BIN_DIR:-$HOME/.local/bin}
 
 mkdir -p "$PREFIX/bin" "$BIN_DIR"
 
-# Piped into sh, $0 is the shell's name and not a file: never read a checkout from the working directory.
+# Piped into sh, $0 is the shell's name, and a file of that name in the working directory (a hostile
+# project, say) must not turn the pipe into a local install: only a script run as install.sh reads its
+# own checkout.
 src=$(dirname "$0")
-if [ -f "$0" ] && [ -f "$src/bin/explosive-sandbox" ] && [ -f "$src/bin/release.sha256" ]; then
+if [ "$(basename "$0")" = install.sh ] && [ -f "$0" ] &&
+  [ -f "$src/bin/explosive-sandbox" ] && [ -f "$src/bin/release.sha256" ]; then
   cp "$src/bin/explosive-sandbox" "$src/bin/release.sha256" "$PREFIX/bin/"
 else
   raw="https://raw.githubusercontent.com/$REPO/$REF/bin"
