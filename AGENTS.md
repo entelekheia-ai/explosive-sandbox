@@ -22,7 +22,10 @@ shaped for Linux and Windows later.
   path may run a command with less isolation than the spec asked for.
 - **The original project is never writable.** Every backend runs on an APFS clone with the policy's
   `masks` removed (the container backend mounts the clone); no exception or mount points at the
-  original path, and the host never follows a path inside a run directory.
+  original path, and the host never follows a path inside a run directory. On `macos-native` an app the
+  project ships can still be started through LaunchServices outside App Sandbox and reach the original,
+  which is why that backend reports `filesystem` and `network` as `best-effort`; hostile code goes to
+  `apple-container`.
 - **Policy is the user's.** Caller input — CLI flag, spec file, MCP argument — can only tighten the
   policy file's limits; a looser request is `refused` naming the policy key.
 - **The native launchers are signed at `setup`, on the user's machine**, never at build time: their
