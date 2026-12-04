@@ -34,8 +34,8 @@ shaped for Linux and Windows later.
 
 - `cargo test` — unit tests; needs nothing installed.
 - `cargo test --features integration` adds the tests that build and sign real launchers (needs a C
-  compiler and `codesign`) or start containers (needs Apple `container` running); plain `cargo test`
-  skips them.
+  compiler and `codesign`) or start containers (needs Apple `container` running with `alpine` pulled);
+  plain `cargo test` skips them. Native runs share one lock per user, so two native suites serialise.
 - `./scripts/check.sh` — the governance gate; needs the `vibe-ops` CLI on `PATH`.
 
 ## Agent config layout
