@@ -996,9 +996,11 @@ mod acceptance {
 
     /// Runs `run` in a fresh stage under `work`, masks applied, and builds its verdict.
     fn go(work: &Path, run: &ResolvedRun, label: &str, masks: &[String]) -> Verdict {
+        let id = unique(label);
+        MINE.with(|m| m.borrow_mut().push(format!("es-{id}")));
         let stage = Stage::create_masked(
             work,
-            &unique(label),
+            &id,
             run.project.as_deref(),
             &run.files,
             run.cwd.as_deref(),
@@ -1045,14 +1047,27 @@ mod acceptance {
         (t, work, p)
     }
 
-    /// No container of any state is left behind; the suite runs on one thread.
+    thread_local! {
+        /// The containers this test's runs created; each test runs on its own thread.
+        static MINE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// No container this test created is left behind, in any state. Other tests' containers are
+    /// not this test's business, so the suite also runs in parallel.
     fn no_containers_left() {
         let out = ctl(
             &["container", "ls", "--all", "--quiet"].map(str::to_owned),
             Duration::from_secs(20),
         )
         .unwrap();
-        assert_eq!(out.stdout.trim(), "", "containers left running");
+        let left: Vec<String> = MINE.with(|m| {
+            m.borrow()
+                .iter()
+                .filter(|n| out.stdout.lines().any(|l| l.trim() == n.as_str()))
+                .cloned()
+                .collect()
+        });
+        assert!(left.is_empty(), "containers left: {left:?}");
     }
 
     #[test]
@@ -1216,6 +1231,7 @@ nc -w 3 1.1.1.1 80 </dev/null; n=$?; echo wget=$w nc=$n; \
             return;
         }
         let name = unique("guard");
+        MINE.with(|m| m.borrow_mut().push(name.clone()));
         let start: Vec<String> = [
             "container",
             "run",

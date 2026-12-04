@@ -217,6 +217,140 @@ pub struct RunReport { observations: Observations, outcome: RunOutcome }  // fee
 
 - Deferred minor: the watcher still calls `killpg` on the leader's group beside the container sweep; if the leader was already reaped the id may name a reused group (review finding 11, unverified). The sweep alone suffices; drop the call when the file is next touched.
 
+- Reviewed: e5f56ec (security re-review). Four findings stand: F1 a pid-hopping chain (each process
+  forks once and exits) beats the 50-round sweep in 20 of 20 runs — the verdict is `refused`, but the
+  survivor keeps running unwatched, reads the next run's clone (created before the lock), and refuses
+  every later native run; F2 the lock is per data directory while the containers are per user, so two
+  data directories kill each other's runs (4 of 8 acceptance tests fail under parallel `cargo test`);
+  F3 the work root carries a file from run 1 to run 2 with no escape; F4 the container match is a
+  prefix, so an app signed `local.explosive-sandbox.zz-other-app` was SIGKILLed. Report:
+  `rereview-e5f56ec.md` (not kept in the repository).
+- Observation: App Sandbox confines signals to the same sandbox: a sandboxed `kill -0 <unsandboxed pid>`
+  fails with `Operation not permitted`, while a sibling in the same sandbox can be signalled. But
+  `kill(-1, 0)` from a lone sandboxed process returns 0, so whether `kill(-1, SIGKILL)` stays inside
+  the sandbox is unknown — and a wrong guess kills the user's session. Not tested with a real signal.
+
+### Second follow-up — the escape class, stated as one rule
+
+- Ruling (class *a process escapes the run*, second round — F1, F2, F5): **no process in our
+  containers ever runs unwatched.** One lock per user, at `~/Library/Caches/local.explosive-sandbox.native.lock`
+  (home from `getpwuid`, never `$HOME`; opened `O_NOFOLLOW`), held from before the stage is created
+  until the containers are empty. The pre-sweep runs before `Stage::create`. Each sweep pass sends
+  SIGSTOP to every match as soon as it is found, then SIGKILL to all of them, with no pause between
+  passes. After the run, the sweep continues for as long as any process remains, up to the run's
+  timeout again (at least 10 s); past that the run is `refused` naming the survivors, and the lock is
+  released only when they are gone — so later runs wait in the lock instead of running beside a
+  survivor. Container matching is equality against the three `container_data(p)` paths (F4). Cost if
+  wrong: a hopper that never stops holds the native backend busy; the residual is a question for the
+  maintainer (plan Open questions).
+- Observation (second follow-up, Claude — a run of the dispatch): baseline at 295b6f0 — `cargo test`
+  90+11+3 pass; `--features integration -- --test-threads=1` 106+11+3 pass; `--features integration`
+  in parallel 96 pass / 10 fail: 3 native (F2) and 7 container. The 7 container failures are not F2:
+  `no_containers_left()` (src/backend/container.rs:1049-1056) asserts `container ls --all` is empty
+  across the whole machine and its comment says "the suite runs on one thread". The re-review's "4 of 8"
+  predates the container acceptance tests (295b6f0), so "the parallel run must pass" cannot hold for the
+  container column without changing those tests, which are outside this dispatch's files. F2 is proved
+  on the native subset run in parallel.
+- Observation: `sandbox_container_path_for_pid` returns exactly
+  `<getpwuid home>/Library/Containers/local.explosive-sandbox.offline/Data` (no trailing slash) for a
+  sandboxed `sleep`; equality against that string is what the F4 match uses.
+- Ruling (F3): native runs get their own root, `<data>/work/native/`, which is the launchers'
+  read-write exception (launchers are re-signed); before each run, under the lock, every entry there
+  except the new run's directory is removed through the descriptor helpers. Container stages live under
+  `<data>/work/container/`. Cost if wrong: an interrupted native run's directory is deleted by the
+  next one rather than kept for inspection.
+
+### Second follow-up implemented (Claude, a run of the dispatch — rulings of the run, not maintainer decisions)
+
+- Ruling: a native stage is built only by `NativeBackend::stage(run_id, project, files, cwd,
+  output_cap, masks) -> Result<NativeStage, Refusal>` — `Stage::create_masked`'s arguments without the
+  work root. It takes the per-user lock, pre-sweeps, cleans the containers and empties
+  `<data>/work/native/`, then builds the stage there. `NativeStage` derefs to `Stage` (so
+  `backend.run(&run, &native_stage)` type-checks through the trait) and, dropped unrun, releases the
+  lock. The lock waits in a process-wide slot keyed by the run directory and a per-stage token;
+  `run()` takes it and refuses (unkeyed, naming `NativeBackend::stage`) a stage that does not match it
+  or lies outside the native root — the trait passes `run()` a stage already built, so nothing else lets
+  the lock precede the stage. `Stage::create`/`create_masked` keep their signatures; `stage.rs` and `container.rs` are
+  unchanged (container.rs names a work root only in its tests' temp directories). Cost if wrong: Track 6
+  (dossier 007 line 39: "build the stage only through `Stage::create_masked`") must call
+  `NativeBackend::stage` for native runs; holding an unrun native stage while asking for another
+  blocks forever.
+- Ruling: `run()` returns only when the containers are empty — after the post-run budget it keeps
+  sweeping (`drain`) and then returns `refused` naming the pids, rather than leaving a background
+  thread to hold the lock. A one-shot CLI that exits releases the `flock`, and a background sweeper would
+  die with it and free the survivor. Same for a pre-sweep survivor in `stage()`. Cost if wrong: a chain
+  that never stops makes `run()` (and the CLI or MCP call) never return, instead of only keeping the
+  backend busy.
+- Ruling: the F3 ruling's second half — container stages under `<data>/work/container/` — is not
+  implemented here: no production code in `container.rs` builds a work root (only its tests, under their
+  own temp directories), so it falls to Track 6, which builds the stages. Cost if wrong: if Track 6 put
+  container stages under `work/native/`, the next native `stage()` would delete a live container run.
+- Ruling: `sign_launchers(unsigned_dir, data_dir, runtime_prefixes)` drops its `work_root` argument
+  and signs `native_root(data_dir)` = `<data>/work/native/` as the read-write exception, so a caller
+  cannot sign a root the backend does not stage under. Cost if wrong: Track 6's `setup` passes one
+  argument fewer; launchers signed before this must be signed again.
+- Ruling: waiting for the lock is a blocking `flock`; the lock's directory `~/Library/Caches` is
+  created when missing. A first version released an abandoned stage's lock only when another `stage()`
+  in the same process noticed its directory was gone — an MCP server refusing after staging would have
+  blocked every other process — so `NativeStage`'s `Drop` releases it instead. Cost if wrong: none
+  known; the drop-unrun case is tested.
+- Ruling: the deferred minor on `killpg` is closed — the watcher no longer signals the leader's group;
+  on timeout or ceiling it runs a sweep pass on every sample until the leader is reaped. Cost if wrong:
+  none observed; the suite's timeout and ceiling tests pass.
+- Ruling: the acceptance tests time a run from after its stage is built (`run_in` returns that
+  duration), because a test in parallel now waits on the per-user lock inside `stage()`; the bounds
+  (5 s, 60 s) are unchanged. Cost if wrong: none — the verdict's `duration_ms` was already measured
+  from the spawn.
+- Ruling: the hopper test's heartbeat lives in the offline container's `Data/Library/` (kept by
+  `clean_containers`, removed by the test), because the next run's `stage()` empties the native root and
+  would delete a heartbeat kept in the run's own `tmp/`. Its oracles do not use the container match:
+  `pgrep -f` on the chain's program path, the heartbeat's size, and the next run's start time against
+  the chain's last heartbeat.
+- Ruling: the tests count survivors (`survivors()`, and the hopper test's 2 s check) while holding the
+  per-user lock without sweeping. Counting without it raced another test's live run in a parallel
+  suite (seen once: `left: 1` after an `ok` hopper run under an unrelated planted fault). Under the lock
+  no run is active, and a survivor another test's run swept first makes that run `refused` "before the
+  run", failing that test. Cost if wrong: a survivor could be reported by a different test than the one
+  that left it.
+- Observation: faults planted once on the code as it stood before the confirmed-empty sweep (the last
+  ruling below), each in a scratch copy, native subset run in parallel. That change touches none of the
+  planted rules (matching, native-root cleanup, lock path, pause) — prefix match restored: `an_app_whose_bundle_id_shares_our_prefix_survives_a_run` red;
+  native-root cleanup skipped: `a_run_cannot_read_what_a_previous_run_left_in_the_native_root` red;
+  lock per data directory: 6 red, `two_data_directories_do_not_kill_each_others_runs` among them, with
+  the loop, memory bomb, hostile-size, escape and hopper tests; 10 ms pause restored between sweep
+  passes: nothing red — the hopper was still caught (`refused=false`, 6 heartbeats), because SIGSTOP on
+  sight stops the chain where it is seen whatever the pause. The pause rule is therefore not guarded by
+  any test.
+- Observation: further plants on the hopper test (3 and 2 runs) — SIGSTOP removed, no pause: still
+  caught (`ok`, 5-7 heartbeats), so neither rule is guarded on its own; pause and no SIGSTOP together
+  (the e5f56ec sweep): the chain ran about 9 s (875-998 heartbeats), one of two runs `refused`, and the
+  test still passed because `run()` drains before returning; the same with the drain removed and the
+  old 0.5 s budget: red both times, "the heartbeat grew after run()". What the hopper test guards is the
+  class rule itself — `run()` never returns with a process left.
+- Ruling: a sweep counts the containers as empty only after 3 passes in a row over at least 50 ms find
+  nobody, rather than after one empty pass, and `drain` uses the same test. One pass can come up empty
+  while a chain lives: the pid listed for it may fork and exit before it is queried, with its child
+  born after the list was taken. Not observed — reasoned from the listing order. Cost if wrong: about
+  100 ms more per native run (one confirmation before, one after).
+- Observation: final gate — `cargo test` 90+11+3 pass; `--features integration -- --test-threads=1`
+  110+11+3 pass; `--features integration` in parallel 103 pass / 7 fail, all 7 container tests at
+  `no_containers_left()` (container.rs:1055), every native test passing (the native subset alone, in
+  parallel: 15/15 three times); clippy `-D warnings` clean; `cargo fmt --check` clean; `check.sh` 69
+  checks, 0 failed. `pgrep -fl 'hopper|launchers/|zz-other'` empty after every run. The test
+  `an_app_whose_bundle_id_shares_our_prefix_survives_a_run` leaves
+  `~/Library/Containers/local.explosive-sandbox.zz-other-app`, which the host cannot delete.
+- Observation: with SIGSTOP on sight and no pause between passes, the 2-chain hopper was caught by the
+  post-run sweep in 8 of 8 runs (`run()` returned `ok` in about 300 ms; 2-6 heartbeats written first) —
+  the refused branch never ran. Command: the test `a_pid_hopping_chain_never_runs_beside_a_later_run`
+  with a temporary print, 8 runs.
+
+- Ruling (main loop, on the implementer's questions): Track 6 branches per backend and calls
+  `NativeBackend::stage` for native; dossier 007 follows the per-user lock; `run()` that never returns
+  while a chain lives stays, and the residual is the plan's open question; lock wait counts in
+  `queuedMs` (dossier 007). The container acceptance tests now check only their own containers, so the
+  integration suite passes in parallel (`cargo test --features integration`: 110 + 11 + 3) — cost if
+  wrong: none.
+
 ## Closure
 
 - [ ] Run `/vibe-ops:close-task` — do not just delete this file. Stays unchecked until closure actually
