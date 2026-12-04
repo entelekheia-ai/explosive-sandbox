@@ -16,3 +16,7 @@ vibeops.config.local.json
 
 # Rust
 /target/
+
+# Knowledge-graph output and plan-run worktrees: per machine, never committed
+graphify-out/
+.claude/worktrees/
