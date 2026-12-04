@@ -1,0 +1,745 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The user's policy file and the tighten-only merge of a run spec into it.
+
+use std::collections::BTreeMap;
+use std::fmt::Display;
+use std::path::{Path, PathBuf};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::spec::{BackendId, NetworkProfile, RunSpec};
+
+/// Why a run or a policy was refused.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Refusal {
+    /// The policy key the request exceeded, or a pseudo-key (`policy`, `setup`); `None` when the
+    /// refusal is not about a policy key.
+    pub key: Option<String>,
+    /// One human sentence naming the requested and the allowed value.
+    pub reason: String,
+}
+
+impl Refusal {
+    /// A refusal that names no policy key.
+    pub fn unkeyed(reason: impl Into<String>) -> Self {
+        Refusal {
+            key: None,
+            reason: reason.into(),
+        }
+    }
+
+    /// A refusal naming the policy key that was exceeded.
+    pub fn keyed(key: &str, reason: impl Into<String>) -> Self {
+        Refusal {
+            key: Some(key.to_string()),
+            reason: reason.into(),
+        }
+    }
+}
+
+/// A default and the ceiling a caller may not exceed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Bound<T> {
+    /// Value used when the spec names none.
+    pub default: T,
+    /// Largest value a spec may request.
+    pub max: T,
+}
+
+/// Which backends are allowed and which is the default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Backends {
+    /// Backend used when the spec names none; must be in `allowed`.
+    pub default: BackendId,
+    /// Backends a spec may name.
+    pub allowed: Vec<BackendId>,
+}
+
+/// Which images are allowed and which is the default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Images {
+    /// Image used when the spec names none; must be in `allowed`.
+    pub default: String,
+    /// Images a spec may name.
+    pub allowed: Vec<String>,
+}
+
+/// The queue's admission budget.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QueuePolicy {
+    /// Total memory, in MiB, that concurrent runs may hold.
+    #[serde(rename = "memoryBudgetMiB")]
+    pub memory_budget_mib: u64,
+    /// How many runs may execute at once.
+    pub max_concurrent: u32,
+}
+
+/// The user's policy file. Caller input can only tighten it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Policy {
+    /// Memory limits in MiB.
+    #[serde(rename = "memoryMiB")]
+    pub memory_mib: Bound<u64>,
+    /// Timeout limits in milliseconds.
+    pub timeout_ms: Bound<u64>,
+    /// Output cap limits in bytes.
+    pub output_bytes: Bound<u64>,
+    /// Process count limits.
+    pub pids: Bound<u32>,
+    /// CPU count limits.
+    pub cpus: Bound<u32>,
+    /// Allowed backends.
+    pub backends: Backends,
+    /// Allowed network profiles.
+    pub networks: Vec<NetworkProfile>,
+    /// Allowed images.
+    pub images: Images,
+    /// `macos-native` is allowed only for a `project` under one of these.
+    pub native_paths: Vec<PathBuf>,
+    /// Queue admission budget.
+    pub queue: QueuePolicy,
+}
+
+impl Default for Policy {
+    /// The safe default that `setup` writes: offline, one container backend, small limits.
+    fn default() -> Self {
+        Policy {
+            memory_mib: Bound {
+                default: 512,
+                max: 2048,
+            },
+            timeout_ms: Bound {
+                default: 30_000,
+                max: 300_000,
+            },
+            output_bytes: Bound {
+                default: 1 << 20,
+                max: 8 << 20,
+            },
+            pids: Bound {
+                default: 256,
+                max: 1024,
+            },
+            cpus: Bound { default: 2, max: 4 },
+            backends: Backends {
+                default: BackendId::AppleContainer,
+                allowed: vec![BackendId::AppleContainer],
+            },
+            networks: vec![NetworkProfile::Offline],
+            images: Images {
+                default: "alpine".into(),
+                allowed: vec!["alpine".into()],
+            },
+            native_paths: Vec::new(),
+            queue: QueuePolicy {
+                memory_budget_mib: 4096,
+                max_concurrent: 1,
+            },
+        }
+    }
+}
+
+fn bad_policy(reason: impl Into<String>) -> Refusal {
+    Refusal::keyed("policy", reason)
+}
+
+fn check_bound<T: PartialOrd + Default + Display>(name: &str, b: &Bound<T>) -> Result<(), Refusal> {
+    let zero = T::default();
+    if b.default == zero || b.max == zero {
+        return Err(bad_policy(format!(
+            "{name}: default ({}) and max ({}) must be above zero",
+            b.default, b.max
+        )));
+    }
+    if b.default > b.max {
+        return Err(bad_policy(format!(
+            "{name}: default ({}) exceeds max ({})",
+            b.default, b.max
+        )));
+    }
+    Ok(())
+}
+
+impl Policy {
+    /// Reads and validates the policy file at `path`.
+    ///
+    /// Refuses with key `setup` when the file does not exist (`setup` has not run), with key
+    /// `policy` when it is unreadable, not valid JSON for this schema, or internally inconsistent:
+    /// a `Bound` with `default > max` or a zero, `backends.default` outside `backends.allowed`,
+    /// `images.default` outside `images.allowed`, empty `networks`, or `memoryMiB.default` above
+    /// `queue.memoryBudgetMiB`. The reason names the field.
+    pub fn load(path: &Path) -> Result<Policy, Refusal> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Refusal::keyed(
+                    "setup",
+                    format!("no policy file at {}: `setup` has not run", path.display()),
+                ));
+            }
+            Err(e) => return Err(bad_policy(format!("cannot read {}: {e}", path.display()))),
+        };
+        let policy: Policy = serde_json::from_str(&text)
+            .map_err(|e| bad_policy(format!("{} is not a valid policy: {e}", path.display())))?;
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Checks the policy's internal consistency; see [`Policy::load`] for the rules.
+    pub fn validate(&self) -> Result<(), Refusal> {
+        check_bound("memoryMiB", &self.memory_mib)?;
+        check_bound("timeoutMs", &self.timeout_ms)?;
+        check_bound("outputBytes", &self.output_bytes)?;
+        check_bound("pids", &self.pids)?;
+        check_bound("cpus", &self.cpus)?;
+        if !self.backends.allowed.contains(&self.backends.default) {
+            return Err(bad_policy(format!(
+                "backends.default ({}) is not in backends.allowed",
+                self.backends.default.as_str()
+            )));
+        }
+        if !self.images.allowed.contains(&self.images.default) {
+            return Err(bad_policy(format!(
+                "images.default ({}) is not in images.allowed",
+                self.images.default
+            )));
+        }
+        if self.networks.is_empty() {
+            return Err(bad_policy("networks must allow at least one profile"));
+        }
+        if self.memory_mib.default > self.queue.memory_budget_mib {
+            return Err(bad_policy(format!(
+                "memoryMiB.default ({}) exceeds queue.memoryBudgetMiB ({})",
+                self.memory_mib.default, self.queue.memory_budget_mib
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// The limits of a run after the policy's defaults were applied.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResolvedLimits {
+    /// Memory ceiling in MiB.
+    #[serde(rename = "memoryMiB")]
+    pub memory_mib: u64,
+    /// Timeout in milliseconds.
+    pub timeout_ms: u64,
+    /// Output cap in bytes.
+    pub output_bytes: u64,
+    /// Process cap.
+    pub pids: u32,
+    /// CPU count.
+    pub cpus: u32,
+}
+
+/// A spec with every policy-governed `Option` filled.
+///
+/// `project` and `cwd` stay optional because `None` is meaningful for them; `image` is `None`
+/// only for the `macos-native` backend, which has no image.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResolvedRun {
+    /// The command.
+    pub argv: Vec<String>,
+    /// Host path to clone, if any.
+    pub project: Option<PathBuf>,
+    /// Inline files.
+    pub files: BTreeMap<String, String>,
+    /// Working directory relative to the workdir root.
+    pub cwd: Option<String>,
+    /// Extra environment.
+    pub env: BTreeMap<String, String>,
+    /// The backend chosen.
+    pub backend: BackendId,
+    /// The network profile chosen.
+    pub network: NetworkProfile,
+    /// The container image, `None` for `macos-native`.
+    pub image: Option<String>,
+    /// Final limits.
+    pub limits: ResolvedLimits,
+}
+
+fn limit<T: Copy + PartialOrd + Default + Display>(
+    key: &str,
+    requested: Option<T>,
+    b: &Bound<T>,
+) -> Result<T, Refusal> {
+    let Some(v) = requested else {
+        return Ok(b.default);
+    };
+    if v == T::default() {
+        return Err(Refusal::keyed(
+            &format!("{key}.max"),
+            format!(
+                "{key} of 0 requested; it must be above zero (policy max {})",
+                b.max
+            ),
+        ));
+    }
+    if v > b.max {
+        return Err(Refusal::keyed(
+            &format!("{key}.max"),
+            format!(
+                "{key} of {v} requested; the policy allows at most {}",
+                b.max
+            ),
+        ));
+    }
+    Ok(v)
+}
+
+fn list<T: Display>(items: &[T]) -> String {
+    items
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Merges a spec into the policy, tighten-only.
+///
+/// A `None` takes the policy default. A request above the policy is refused, never clamped, with
+/// the offending policy key: `<limit>.max` (also for a zero), `backends.allowed`, `nativePaths`,
+/// `networks`, `images.allowed`, `image` (an image with `macos-native`) or
+/// `queue.memoryBudgetMiB`. A `macos-native` project that does not exist is refused with
+/// `key: None`. Assumes `spec.check()` passed and the policy was validated by [`Policy::load`].
+pub fn resolve(spec: &RunSpec, policy: &Policy) -> Result<ResolvedRun, Refusal> {
+    let limits = ResolvedLimits {
+        memory_mib: limit("memoryMiB", spec.limits.memory_mib, &policy.memory_mib)?,
+        timeout_ms: limit("timeoutMs", spec.limits.timeout_ms, &policy.timeout_ms)?,
+        output_bytes: limit(
+            "outputBytes",
+            spec.limits.output_bytes,
+            &policy.output_bytes,
+        )?,
+        pids: limit("pids", spec.limits.pids, &policy.pids)?,
+        cpus: limit("cpus", spec.limits.cpus, &policy.cpus)?,
+    };
+    if limits.memory_mib > policy.queue.memory_budget_mib {
+        return Err(Refusal::keyed(
+            "queue.memoryBudgetMiB",
+            format!(
+                "memoryMiB of {} requested; the queue budget is {} and the run could never be scheduled",
+                limits.memory_mib, policy.queue.memory_budget_mib
+            ),
+        ));
+    }
+
+    let backend = spec.backend.unwrap_or(policy.backends.default);
+    if !policy.backends.allowed.contains(&backend) {
+        return Err(Refusal::keyed(
+            "backends.allowed",
+            format!(
+                "backend {} requested; the policy allows: {}",
+                backend.as_str(),
+                list(
+                    &policy
+                        .backends
+                        .allowed
+                        .iter()
+                        .map(|b| b.as_str())
+                        .collect::<Vec<_>>()
+                )
+            ),
+        ));
+    }
+
+    let network = spec.network.unwrap_or(NetworkProfile::Offline);
+    if !policy.networks.contains(&network) {
+        return Err(Refusal::keyed(
+            "networks",
+            format!(
+                "network {} requested; the policy allows: {}",
+                network.as_str(),
+                list(
+                    &policy
+                        .networks
+                        .iter()
+                        .map(|n| n.as_str())
+                        .collect::<Vec<_>>()
+                )
+            ),
+        ));
+    }
+
+    let image = match backend {
+        BackendId::MacosNative => {
+            check_native_project(spec, policy)?;
+            if let Some(image) = &spec.image {
+                return Err(Refusal::keyed(
+                    "image",
+                    format!("image {image} requested; macos-native runs take no image"),
+                ));
+            }
+            None
+        }
+        BackendId::AppleContainer => {
+            let image = spec
+                .image
+                .clone()
+                .unwrap_or_else(|| policy.images.default.clone());
+            if !policy.images.allowed.contains(&image) {
+                return Err(Refusal::keyed(
+                    "images.allowed",
+                    format!(
+                        "image {image} requested; the policy allows: {}",
+                        list(&policy.images.allowed)
+                    ),
+                ));
+            }
+            Some(image)
+        }
+    };
+
+    Ok(ResolvedRun {
+        argv: spec.argv.clone(),
+        project: spec.project.clone(),
+        files: spec.files.clone(),
+        cwd: spec.cwd.clone(),
+        env: spec.env.clone(),
+        backend,
+        network,
+        image,
+        limits,
+    })
+}
+
+/// `macos-native` needs a `project` under a `nativePaths` entry, compared after canonicalizing
+/// both sides and by path component, so a symlink cannot lead out and `/a/bc` is not under `/a/b`.
+fn check_native_project(spec: &RunSpec, policy: &Policy) -> Result<(), Refusal> {
+    let outside = |what: String| {
+        Refusal::keyed(
+            "nativePaths",
+            format!(
+                "{what}; macos-native is allowed only under: {}",
+                list(
+                    &policy
+                        .native_paths
+                        .iter()
+                        .map(|p| p.display())
+                        .collect::<Vec<_>>()
+                )
+            ),
+        )
+    };
+    let Some(project) = &spec.project else {
+        return Err(outside("macos-native requires a `project`".into()));
+    };
+    let real = std::fs::canonicalize(project).map_err(|e| {
+        Refusal::unkeyed(format!(
+            "project {} cannot be resolved: {e}",
+            project.display()
+        ))
+    })?;
+    // An allowed path that does not exist cannot contain anything, so it is skipped.
+    let under = policy
+        .native_paths
+        .iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .any(|allowed| real.starts_with(allowed));
+    if under {
+        Ok(())
+    } else {
+        Err(outside(format!(
+            "project {} is not under an allowed path",
+            real.display()
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::Limits;
+
+    fn spec() -> RunSpec {
+        RunSpec {
+            argv: vec!["true".into()],
+            project: None,
+            files: BTreeMap::from([("a.txt".to_string(), "x".to_string())]),
+            cwd: None,
+            env: BTreeMap::new(),
+            backend: None,
+            network: None,
+            image: None,
+            limits: Limits::default(),
+        }
+    }
+
+    fn key(r: Result<ResolvedRun, Refusal>) -> Option<String> {
+        r.unwrap_err().key
+    }
+
+    #[test]
+    fn empty_spec_gets_every_default() {
+        let p = Policy::default();
+        let r = resolve(&spec(), &p).unwrap();
+        assert_eq!(r.limits.memory_mib, 512);
+        assert_eq!(r.limits.timeout_ms, 30_000);
+        assert_eq!(r.limits.output_bytes, 1 << 20);
+        assert_eq!(r.limits.pids, 256);
+        assert_eq!(r.limits.cpus, 2);
+        assert_eq!(r.backend, BackendId::AppleContainer);
+        assert_eq!(r.network, NetworkProfile::Offline);
+        assert_eq!(r.image.as_deref(), Some("alpine"));
+    }
+
+    #[test]
+    fn limit_above_max_or_zero_refused_with_key() {
+        let p = Policy::default();
+        type Set = fn(&mut Limits, u64);
+        let cases: [(&str, Set); 5] = [
+            ("memoryMiB.max", |l, v| l.memory_mib = Some(v)),
+            ("timeoutMs.max", |l, v| l.timeout_ms = Some(v)),
+            ("outputBytes.max", |l, v| l.output_bytes = Some(v)),
+            ("pids.max", |l, v| l.pids = Some(v as u32)),
+            ("cpus.max", |l, v| l.cpus = Some(v as u32)),
+        ];
+        for (k, set) in cases {
+            for v in [0, 100_000_000] {
+                let mut s = spec();
+                set(&mut s.limits, v);
+                assert_eq!(key(resolve(&s, &p)), Some(k.to_string()), "{k}={v}");
+            }
+        }
+    }
+
+    #[test]
+    fn limit_at_max_is_accepted() {
+        let mut s = spec();
+        s.limits.memory_mib = Some(2048);
+        assert_eq!(
+            resolve(&s, &Policy::default()).unwrap().limits.memory_mib,
+            2048
+        );
+    }
+
+    #[test]
+    fn backend_outside_allowed_refused() {
+        let mut s = spec();
+        s.backend = Some(BackendId::MacosNative);
+        assert_eq!(
+            key(resolve(&s, &Policy::default())),
+            Some("backends.allowed".into())
+        );
+    }
+
+    #[test]
+    fn network_outside_allowed_refused() {
+        let mut s = spec();
+        s.network = Some(NetworkProfile::NetClient);
+        assert_eq!(
+            key(resolve(&s, &Policy::default())),
+            Some("networks".into())
+        );
+    }
+
+    #[test]
+    fn image_outside_allowed_refused() {
+        let mut s = spec();
+        s.image = Some("ubuntu".into());
+        assert_eq!(
+            key(resolve(&s, &Policy::default())),
+            Some("images.allowed".into())
+        );
+    }
+
+    #[test]
+    fn memory_above_queue_budget_refused() {
+        let mut p = Policy::default();
+        p.queue.memory_budget_mib = 1024;
+        let mut s = spec();
+        s.limits.memory_mib = Some(2048);
+        assert_eq!(key(resolve(&s, &p)), Some("queue.memoryBudgetMiB".into()));
+    }
+
+    fn native_policy(allowed: &Path) -> Policy {
+        let mut p = Policy::default();
+        p.backends.allowed.push(BackendId::MacosNative);
+        p.native_paths = vec![allowed.to_path_buf()];
+        p
+    }
+
+    fn native_spec(project: Option<&Path>) -> RunSpec {
+        let mut s = spec();
+        s.backend = Some(BackendId::MacosNative);
+        s.project = project.map(Path::to_path_buf);
+        s
+    }
+
+    #[test]
+    fn native_without_project_refused() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(
+            key(resolve(&native_spec(None), &native_policy(d.path()))),
+            Some("nativePaths".into())
+        );
+    }
+
+    #[test]
+    fn native_under_allowed_path_accepted_and_has_no_image() {
+        let d = tempfile::tempdir().unwrap();
+        let proj = d.path().join("proj");
+        std::fs::create_dir(&proj).unwrap();
+        let r = resolve(&native_spec(Some(&proj)), &native_policy(d.path())).unwrap();
+        assert_eq!(r.backend, BackendId::MacosNative);
+        assert_eq!(r.image, None);
+    }
+
+    #[test]
+    fn native_outside_allowed_path_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(
+            key(resolve(
+                &native_spec(Some(other.path())),
+                &native_policy(d.path())
+            )),
+            Some("nativePaths".into())
+        );
+    }
+
+    #[test]
+    fn native_sibling_prefix_is_not_under() {
+        let d = tempfile::tempdir().unwrap();
+        let allowed = d.path().join("b");
+        let sibling = d.path().join("bc");
+        std::fs::create_dir(&allowed).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        assert_eq!(
+            key(resolve(
+                &native_spec(Some(&sibling)),
+                &native_policy(&allowed)
+            )),
+            Some("nativePaths".into())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_symlink_out_of_allowed_path_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let allowed = d.path().join("allowed");
+        let outside = d.path().join("outside");
+        std::fs::create_dir(&allowed).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, allowed.join("link")).unwrap();
+        assert_eq!(
+            key(resolve(
+                &native_spec(Some(&allowed.join("link"))),
+                &native_policy(&allowed)
+            )),
+            Some("nativePaths".into())
+        );
+    }
+
+    #[test]
+    fn native_nonexistent_project_refused_unkeyed() {
+        let d = tempfile::tempdir().unwrap();
+        let missing = d.path().join("nope");
+        assert_eq!(
+            key(resolve(
+                &native_spec(Some(&missing)),
+                &native_policy(d.path())
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn native_with_image_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = native_spec(Some(d.path()));
+        s.image = Some("alpine".into());
+        assert_eq!(
+            key(resolve(&s, &native_policy(d.path()))),
+            Some("image".into())
+        );
+    }
+
+    fn load_str(text: &str) -> Result<Policy, Refusal> {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("policy.json");
+        std::fs::write(&f, text).unwrap();
+        Policy::load(&f)
+    }
+
+    fn load_policy(p: &Policy) -> Result<Policy, Refusal> {
+        load_str(&serde_json::to_string(p).unwrap())
+    }
+
+    fn assert_names(p: Policy, field: &str) {
+        let r = load_policy(&p).unwrap_err();
+        assert_eq!(r.key.as_deref(), Some("policy"));
+        assert!(r.reason.contains(field), "{} lacks {field}", r.reason);
+    }
+
+    #[test]
+    fn default_policy_loads() {
+        let p = Policy::default();
+        assert_eq!(load_policy(&p).unwrap(), p);
+    }
+
+    #[test]
+    fn invalid_policies_name_their_field() {
+        let mut p = Policy::default();
+        p.memory_mib.default = 4096;
+        p.queue.memory_budget_mib = 8192;
+        assert_names(p, "memoryMiB");
+
+        let mut p = Policy::default();
+        p.timeout_ms.default = 0;
+        assert_names(p, "timeoutMs");
+
+        let mut p = Policy::default();
+        p.output_bytes.max = 0;
+        assert_names(p, "outputBytes");
+
+        let mut p = Policy::default();
+        p.pids.default = 2000;
+        assert_names(p, "pids");
+
+        let mut p = Policy::default();
+        p.cpus.default = 9;
+        assert_names(p, "cpus");
+
+        let mut p = Policy::default();
+        p.backends.default = BackendId::MacosNative;
+        assert_names(p, "backends.default");
+
+        let mut p = Policy::default();
+        p.images.default = "other".into();
+        assert_names(p, "images.default");
+
+        let mut p = Policy::default();
+        p.networks.clear();
+        assert_names(p, "networks");
+
+        let mut p = Policy::default();
+        p.queue.memory_budget_mib = 100;
+        assert_names(p, "queue.memoryBudgetMiB");
+    }
+
+    #[test]
+    fn missing_file_is_setup_refusal() {
+        let d = tempfile::tempdir().unwrap();
+        let r = Policy::load(&d.path().join("absent.json")).unwrap_err();
+        assert_eq!(r.key.as_deref(), Some("setup"));
+        assert!(r.reason.contains("setup"));
+    }
+
+    #[test]
+    fn malformed_json_is_policy_refusal() {
+        let r = load_str("{ not json").unwrap_err();
+        assert_eq!(r.key.as_deref(), Some("policy"));
+    }
+}
