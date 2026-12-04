@@ -398,6 +398,25 @@ pub fn resolve(spec: &RunSpec, policy: &Policy) -> Result<ResolvedRun, Refusal> 
         ));
     }
 
+    // A limit the caller asked for and the backend cannot enforce is refused, never run without it
+    // (AGENTS.md: refuse, never fall back). The policy's defaults still apply silently: they are the
+    // user's own, and the verdict's `enforced` says what held.
+    if backend == BackendId::MacosNative {
+        for (key, asked) in [
+            ("pids", spec.limits.pids.is_some()),
+            ("cpus", spec.limits.cpus.is_some()),
+        ] {
+            if asked {
+                return Err(Refusal::keyed(
+                    key,
+                    format!(
+                        "{key} requested; macos-native cannot enforce it (enforced.{key}: none)"
+                    ),
+                ));
+            }
+        }
+    }
+
     let network = spec.network.unwrap_or(NetworkProfile::Offline);
     if !policy.networks.contains(&network) {
         let subject = if spec.network.is_none() {
@@ -882,6 +901,22 @@ mod tests {
 
         s.project = Some(d.path().join("missing"));
         assert_eq!(key(resolve(&s, &admit)), None);
+    }
+
+    #[test]
+    fn a_limit_native_cannot_enforce_is_refused_when_asked() {
+        let d = tempfile::tempdir().unwrap();
+        for key in ["pids", "cpus"] {
+            let mut spec = native_spec(Some(d.path()));
+            if key == "pids" {
+                spec.limits.pids = Some(64);
+            } else {
+                spec.limits.cpus = Some(1);
+            }
+            let r = resolve(&spec, &native_policy(d.path())).unwrap_err();
+            assert_eq!(r.key.as_deref(), Some(key), "{r:?}");
+        }
+        resolve(&native_spec(Some(d.path())), &native_policy(d.path())).unwrap();
     }
 
     #[test]
