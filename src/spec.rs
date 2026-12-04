@@ -69,6 +69,10 @@ pub struct Limits {
     pub pids: Option<u32>,
     /// Number of CPUs.
     pub cpus: Option<u32>,
+    /// Ceiling, in MiB of allocated size, on the run's writable directory; only the container
+    /// backend enforces it, so `macos-native` refuses a spec that asks for it.
+    #[serde(rename = "diskMiB")]
+    pub disk_mib: Option<u64>,
 }
 
 /// One command to run in a disposable sandbox.

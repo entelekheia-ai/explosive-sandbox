@@ -392,6 +392,7 @@ mod tests {
                 output_bytes: Some(1024),
                 pids: Some(8),
                 cpus: Some(1),
+                disk_mib: Some(512),
             },
         };
         let json = round_trip(Document::RunSpec, &spec);
@@ -425,10 +426,12 @@ mod tests {
                 network: NetworkEnforcement::Blocked,
                 filesystem: FilesystemEnforcement::Clone,
                 pids: Strength::None,
+                disk: Strength::None,
                 tree: TreeEnforcement::BestEffort,
             },
             RunOutcome {
                 peak_mib: Some(12),
+                disk_peak_mib: None,
                 duration_ms: 5,
                 queued_ms: 1,
                 stdout: "o".into(),

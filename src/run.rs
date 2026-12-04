@@ -64,13 +64,16 @@ pub fn run_text_unless(text: &str, policy_path: &Path, cancelled: &dyn Fn() -> b
             let backend = NativeBackend::new(data.clone());
             drive(&backend, &policy, &run, &data, wait, cancelled, |id| {
                 let started = Instant::now();
-                let stage = backend.stage(
+                // The per-user native lock gets the same wait as the queue, and the same cancellation.
+                let stage = backend.stage_until(
                     id,
                     run.project.as_deref(),
                     &run.files,
                     run.cwd.as_deref(),
                     run.limits.output_bytes,
                     &policy.masks,
+                    Some(started + wait),
+                    cancelled,
                 )?;
                 Ok((stage, elapsed_ms(started)))
             })
@@ -200,6 +203,7 @@ mod tests {
                 network: NetworkEnforcement::Blocked,
                 filesystem: FilesystemEnforcement::Clone,
                 pids: Strength::Hard,
+                disk: Strength::Soft,
                 tree: TreeEnforcement::Contained,
             }
         }
@@ -224,6 +228,7 @@ mod tests {
                 output_bytes: 1024,
                 pids: 8,
                 cpus: 1,
+                disk_mib: 64,
             },
         }
     }

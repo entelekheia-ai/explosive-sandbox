@@ -140,6 +140,51 @@ left running.
   parallel suite it took 10.008 s (a dozen VMs booting), alone 4 s; the verdict and `durationMs` remain
   the proof — cost if wrong: a host timeout slower by up to 10 s would go unseen by that bound.
 
+### Native slice and the container disk ceiling
+
+- Observation: a second sandbox profile cannot be stacked from inside App Sandbox —
+  `sandbox_init`, `sandbox_init_with_parameters` and `sandbox_compile_string` + `sandbox_apply` all
+  return EPERM in the launcher. The LaunchServices escape (`open -n`, `open -a`, `open -b`,
+  `launchctl submit`, `osascript`) stays open, reproduced by
+  `a_run_cannot_start_a_project_app_through_launchservices`, kept `#[ignore]`d as the only
+  reproduction.
+- Decision applied (maintainer's fallback): native reports `filesystem: best-effort` and, offline,
+  `network: best-effort` — new `BestEffort` variants of both enums in `verdict.rs`; `tree` was already
+  best-effort. The redesign that would close it (the launcher applying a full profile of its own instead
+  of the entitlement-based App Sandbox) breaks the per-container process discovery the sweep and the
+  watcher rely on — a later plan, not this track.
+- Ruling: F2 — `stage::reset_dir` replaces a native root that is a file, a link, frozen or mode 000,
+  following no link; survivors refuse keyed `setup` naming the path and the repair.
+- Ruling: F3 — `unprotect` clears `UF_IMMUTABLE`/`UF_APPEND` (`fchflags`) and strips ACLs
+  (`acl_set_fd`) on no-follow descriptors; `UF_COMPRESSED` is kept (clearing it corrupts compressed
+  files); a system-flagged survivor refuses keyed `setup` — cost if wrong: an `schg` entry blocks native
+  runs until removed by hand.
+- Ruling: F4 — the launcher forks a watcher before `execv` that waits on the host's exit (kqueue
+  `EVFILT_PROC`) and sweeps its own sandbox container; it lists processes with `sysctl(KERN_PROC_UID)`
+  because `proc_listpids` and kin return EPERM inside App Sandbox; a watcher that cannot arm refuses the
+  run (exit 126) — cost if wrong: a workload can kill its own watcher, which matters only if the host
+  dies afterwards.
+- Ruling: F5 — paths inside the run root are checked with `fstatat(AT_SYMLINK_NOFOLLOW)` per component
+  after lexical `..` folding; host paths (`/bin/sh`, Homebrew shims) still follow links.
+- Ruling: F6 — `RunLock::take_until` and `NativeBackend::stage_until` give the native lock the queue's
+  wait and cancellation; `run.rs` calls `stage_until` with the same wait.
+- Ruling: `disk_limit` sits after `oom` and before `pid_limit` (`refused > timeout > oom > disk_limit >
+  pid_limit > exit_nonzero > ok`) — a disk kill is a host decision and explains the signal better.
+- Ruling: policy `diskMiB` default 2048, max 8192; the ceiling bounds the clone's total allocated size
+  (`st_blocks` × 512, hard links once), not its growth — APFS clones report shared blocks in full, and a
+  delta could be evaded by deleting cloned files; a project already over the limit is refused keyed
+  `diskMiB` before any container starts — cost if wrong: projects over 2 GiB need a policy edit.
+- Ruling: the walk (`openat(O_NOFOLLOW)`/`fstatat(AT_SYMLINK_NOFOLLOW)`, its own thread every 100 ms)
+  fails closed as `disk_limit` when it cannot finish — budget 1M entries, 2 s, depth 64, or an unreadable
+  directory — because `refused` means "never ran"; one last walk after the workload ends decides too, and
+  `diskPeakMiB` is a lower bound — cost if wrong: a benign `chmod 000` directory kills the run.
+- Ruling: `enforced.disk` is the `Strength` enum (`soft` for the polled clone, `none` on native, `hard`
+  reserved for the disk-image mode after milestone 1); native asking `diskMiB` is refused keyed `diskMiB`.
+- Observation: measured — 1 GiB into `/work` under `diskMiB` 128 gave `disk_limit`, `diskPeakMiB` 196
+  (68 MiB over), and the host's free space dropped 211 MiB.
+- Observation: `Stage::changed_files` walks the clone after a kill; whether it has an entry budget
+  against millions of tiny files was not checked.
+
 ## Closure
 
 - [ ] Run `/vibe-ops:close-task` — do not just delete this file. Stays unchecked until closure actually

@@ -19,6 +19,9 @@ pub enum VerdictKind {
     Oom,
     /// Killed by the host for exceeding the timeout.
     Timeout,
+    /// Killed by the host because the run's writable directory outgrew `diskMiB`, or could not be
+    /// measured within the walk's budget.
+    DiskLimit,
     /// Hit the process-count limit.
     PidLimit,
     /// Never ran: the request exceeded the policy or the backend could not honour it.
@@ -45,6 +48,9 @@ pub enum NetworkEnforcement {
     Blocked,
     /// The network was reachable.
     Open,
+    /// Traffic was blocked for the sandboxed processes, but a process could leave the sandbox
+    /// (`macos-native`: an app started through LaunchServices runs unsandboxed).
+    BestEffort,
 }
 
 /// How the workdir was isolated from the original project.
@@ -55,6 +61,9 @@ pub enum FilesystemEnforcement {
     Clone,
     /// A read-only mount.
     Mount,
+    /// A clone for the sandboxed processes, but a process could leave the sandbox and reach the
+    /// original (`macos-native`: an app started through LaunchServices runs unsandboxed).
+    BestEffort,
 }
 
 /// Whether the process tree was contained.
@@ -79,6 +88,11 @@ pub struct Enforced {
     pub filesystem: FilesystemEnforcement,
     /// Process-count limit strength (`hard` or `none`).
     pub pids: Strength,
+    /// Strength of the `diskMiB` ceiling on the run's writable directory: `soft` when the host
+    /// watches the directory's allocated size and a workload can overshoot by what it writes
+    /// between two looks, `hard` for a backend whose storage the kernel caps (none does today),
+    /// `none` when nothing bounds it.
+    pub disk: Strength,
     /// Process-tree containment.
     pub tree: TreeEnforcement,
 }
@@ -108,6 +122,10 @@ pub struct Verdict {
     /// Peak memory in MiB, if measured.
     #[serde(rename = "peakMiB")]
     pub peak_mib: Option<u64>,
+    /// Peak allocated size of the run's writable directory in MiB, as the host measured it; `None`
+    /// when the backend does not measure it. A lower bound: a poll can miss a spike.
+    #[serde(rename = "diskPeakMiB")]
+    pub disk_peak_mib: Option<u64>,
     /// Run time in milliseconds.
     pub duration_ms: u64,
     /// Time spent queued, in milliseconds.
@@ -133,6 +151,8 @@ pub struct Verdict {
 pub struct RunOutcome {
     /// Peak memory in MiB, if measured.
     pub peak_mib: Option<u64>,
+    /// Peak allocated size of the writable directory in MiB, if measured.
+    pub disk_peak_mib: Option<u64>,
     /// Run time in milliseconds.
     pub duration_ms: u64,
     /// Time spent queued, in milliseconds.
@@ -163,6 +183,7 @@ impl Verdict {
             exit_code: None,
             signal: None,
             peak_mib: None,
+            disk_peak_mib: None,
             duration_ms: 0,
             queued_ms: 0,
             stdout: String::new(),
@@ -195,6 +216,7 @@ impl Verdict {
             exit_code: o.exit_code,
             signal: o.signal,
             peak_mib: run.peak_mib,
+            disk_peak_mib: run.disk_peak_mib,
             duration_ms: run.duration_ms,
             queued_ms: run.queued_ms,
             stdout: run.stdout,
@@ -217,6 +239,9 @@ pub struct Observations {
     pub timed_out: bool,
     /// The memory ceiling killed the run.
     pub oom_killed: bool,
+    /// The writable directory outgrew `diskMiB` (or could not be measured in budget) and the host
+    /// killed the run.
+    pub disk_limit_hit: bool,
     /// The process-count limit was hit.
     pub pid_limit_hit: bool,
     /// The exit code, if the process exited.
@@ -225,7 +250,8 @@ pub struct Observations {
     pub signal: Option<i32>,
 }
 
-/// Picks the verdict kind. Precedence: `refused > timeout > oom > pid_limit > exit_nonzero > ok`.
+/// Picks the verdict kind. Precedence:
+/// `refused > timeout > oom > disk_limit > pid_limit > exit_nonzero > ok`.
 ///
 /// `ok` requires `exit_code == Some(0)` and no signal; anything else with no other condition set,
 /// including a death by signal or no exit code at all, is `exit_nonzero`.
@@ -236,6 +262,8 @@ pub fn decide(o: &Observations) -> VerdictKind {
         VerdictKind::Timeout
     } else if o.oom_killed {
         VerdictKind::Oom
+    } else if o.disk_limit_hit {
+        VerdictKind::DiskLimit
     } else if o.pid_limit_hit {
         VerdictKind::PidLimit
     } else if o.exit_code == Some(0) && o.signal.is_none() {
@@ -257,8 +285,27 @@ mod tests {
             network: NetworkEnforcement::Blocked,
             filesystem: FilesystemEnforcement::Clone,
             pids: Strength::Hard,
+            disk: Strength::Soft,
             tree: TreeEnforcement::Contained,
         }
+    }
+
+    #[test]
+    fn a_disk_limit_verdict_serialises_its_kind_peak_and_soft_enforcement() {
+        let o = Observations {
+            disk_limit_hit: true,
+            exit_code: Some(137),
+            ..Default::default()
+        };
+        let run = RunOutcome {
+            disk_peak_mib: Some(300),
+            ..Default::default()
+        };
+        let v = Verdict::finished(&o, BackendId::AppleContainer, enforced(), run);
+        let json = serde_json::to_value(&v).unwrap();
+        assert_eq!(json["verdict"], "disk_limit");
+        assert_eq!(json["diskPeakMiB"], 300);
+        assert_eq!(json["enforced"]["disk"], "soft");
     }
 
     #[test]
@@ -298,11 +345,12 @@ mod tests {
         assert_eq!(v.exit_code, Some(0));
     }
 
-    fn conditions() -> [(VerdictKind, Set); 4] {
+    fn conditions() -> [(VerdictKind, Set); 5] {
         [
             (VerdictKind::Refused, |o| o.refused = true),
             (VerdictKind::Timeout, |o| o.timed_out = true),
             (VerdictKind::Oom, |o| o.oom_killed = true),
+            (VerdictKind::DiskLimit, |o| o.disk_limit_hit = true),
             (VerdictKind::PidLimit, |o| o.pid_limit_hit = true),
         ]
     }

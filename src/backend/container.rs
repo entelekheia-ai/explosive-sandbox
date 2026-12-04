@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::os::fd::FromRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -486,6 +487,275 @@ pub struct ContainerBackend {
     image: String,
 }
 
+/// How often the host measures the clone while the workload runs. The overshoot of a soft bound is
+/// what a workload writes in one interval, plus one walk, plus the kill's latency.
+const DISK_POLL: Duration = Duration::from_millis(100);
+
+/// What one walk of a directory may cost before it is abandoned: a workload that makes millions of
+/// tiny files, or a tree too deep to follow with one descriptor per level, must not stall the host.
+#[derive(Debug, Clone, Copy)]
+struct WalkBudget {
+    /// Directory entries visited.
+    entries: u64,
+    /// Wall-clock time of one walk.
+    time: Duration,
+    /// Directory levels below the root; one descriptor is held per level.
+    depth: usize,
+}
+
+/// The budget of every walk of a run's clone.
+const WALK_BUDGET: WalkBudget = WalkBudget {
+    entries: 1_000_000,
+    time: Duration::from_secs(2),
+    depth: 64,
+};
+
+/// What one walk measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Usage {
+    /// Allocated bytes (`st_blocks` * 512) of every entry seen, sparse holes excluded.
+    bytes: u64,
+    /// The walk saw everything. `false` when the budget ran out or an entry could not be read: the
+    /// size is then a lower bound and the caller fails closed.
+    complete: bool,
+}
+
+/// Measures the allocated size of the tree under `dir`, following no symlink.
+///
+/// Every directory is opened with `O_NOFOLLOW | O_DIRECTORY` relative to its parent's descriptor and
+/// every entry is read with `fstatat(AT_SYMLINK_NOFOLLOW)`, so a link counts as itself (zero blocks)
+/// and a directory swapped for a link mid-walk is not entered. Hard-linked files count once. An entry
+/// that vanishes mid-walk is skipped; any other read failure (a directory the workload made
+/// unreadable, for one) or a spent budget makes the result incomplete.
+fn measure(dir: &Path, budget: WalkBudget) -> Usage {
+    let Ok(root) = crate::stage::open_dir(dir) else {
+        return Usage {
+            bytes: 0,
+            complete: false,
+        };
+    };
+    let mut walk = Walk {
+        bytes: 0,
+        complete: true,
+        entries: 0,
+        deadline: Instant::now() + budget.time,
+        budget,
+        linked: std::collections::HashSet::new(),
+    };
+    walk.dir(root, 0);
+    Usage {
+        bytes: walk.bytes,
+        complete: walk.complete,
+    }
+}
+
+struct Walk {
+    bytes: u64,
+    complete: bool,
+    entries: u64,
+    deadline: Instant,
+    budget: WalkBudget,
+    linked: std::collections::HashSet<(libc::dev_t, libc::ino_t)>,
+}
+
+impl Walk {
+    /// Walks one directory, consuming its descriptor.
+    fn dir(&mut self, fd: std::os::fd::OwnedFd, depth: usize) {
+        use std::os::fd::IntoRawFd;
+        let raw = fd.into_raw_fd();
+        // SAFETY: `raw` is an open directory descriptor this function owns; `fdopendir` takes it over
+        // on success, and on failure it is closed here.
+        let dirp = unsafe { libc::fdopendir(raw) };
+        if dirp.is_null() {
+            unsafe { libc::close(raw) };
+            self.complete = false;
+            return;
+        }
+        // SAFETY: `dirp` is a live stream until `closedir` below.
+        let dfd = unsafe { libc::dirfd(dirp) };
+        loop {
+            // SAFETY: errno is thread-local; it separates the end of the stream from an error.
+            unsafe { *libc::__error() = 0 };
+            // SAFETY: `dirp` is live; the entry is read before the next `readdir` on it.
+            let ent = unsafe { libc::readdir(dirp) };
+            if ent.is_null() {
+                if unsafe { *libc::__error() } != 0 {
+                    self.complete = false;
+                }
+                break;
+            }
+            // SAFETY: `d_name` is a NUL-terminated array inside the live entry.
+            let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) }.to_owned();
+            if name.to_bytes() == b"." || name.to_bytes() == b".." {
+                continue;
+            }
+            self.entries += 1;
+            if self.entries > self.budget.entries || Instant::now() > self.deadline {
+                self.complete = false;
+                break;
+            }
+            self.entry(dfd, &name, depth);
+        }
+        // SAFETY: closes the stream and the descriptor it owns.
+        unsafe { libc::closedir(dirp) };
+    }
+
+    fn entry(&mut self, parent: libc::c_int, name: &std::ffi::CStr, depth: usize) {
+        // SAFETY: an all-zero `stat` is a valid out-parameter.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `parent` is a live directory descriptor, `name` a NUL-terminated entry name.
+        let rc =
+            unsafe { libc::fstatat(parent, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+        if rc != 0 {
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT) {
+                self.complete = false;
+            }
+            return;
+        }
+        let is_dir = st.st_mode & libc::S_IFMT == libc::S_IFDIR;
+        let counted = !(st.st_mode & libc::S_IFMT == libc::S_IFREG
+            && st.st_nlink > 1
+            && !self.linked.insert((st.st_dev, st.st_ino)));
+        if counted {
+            self.bytes = self
+                .bytes
+                .saturating_add((st.st_blocks as u64).saturating_mul(512));
+        }
+        if !is_dir {
+            return;
+        }
+        if depth + 1 > self.budget.depth {
+            self.complete = false;
+            return;
+        }
+        // SAFETY: as for `fstatat`; `O_NOFOLLOW | O_DIRECTORY` refuse a link or a swapped-in file.
+        let child = unsafe {
+            libc::openat(
+                parent,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if child < 0 {
+            // A swap for a link or a file (ELOOP, ENOTDIR) or a removal is the workload racing the
+            // walk; the next walk sees what replaced it. Anything else, EACCES included, hides
+            // content the host cannot count.
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => {}
+                _ => self.complete = false,
+            }
+            return;
+        }
+        // SAFETY: `child` is a fresh descriptor nothing else owns.
+        let child = unsafe { std::os::fd::OwnedFd::from_raw_fd(child) };
+        self.dir(child, depth + 1);
+    }
+}
+
+/// What the watcher thread shares with the run loop.
+struct DiskShared {
+    /// Largest allocated size seen, in bytes.
+    peak: std::sync::atomic::AtomicU64,
+    /// A walk saw more than the ceiling, or could not finish.
+    over: std::sync::atomic::AtomicBool,
+    /// The run is over; the thread leaves.
+    stop: std::sync::atomic::AtomicBool,
+}
+
+/// Polls the allocated size of a run's clone on its own thread, so a slow walk never delays the
+/// host's timeout check, and reports when it passes the ceiling.
+struct DiskWatch {
+    shared: std::sync::Arc<DiskShared>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for DiskWatch {
+    /// Tells the thread to leave when the run ends by any path, an early error included.
+    fn drop(&mut self) {
+        self.shared
+            .stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl DiskWatch {
+    /// Starts polling `dir` every [`DISK_POLL`] against `limit_bytes`, with `baseline` already seen.
+    fn start(dir: &Path, limit_bytes: u64, baseline: Usage) -> DiskWatch {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let shared = std::sync::Arc::new(DiskShared {
+            peak: AtomicU64::new(baseline.bytes),
+            over: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        });
+        let (s, dir) = (shared.clone(), dir.to_owned());
+        let handle = std::thread::spawn(move || {
+            while !s.stop.load(Ordering::Relaxed) {
+                record(&s, measure(&dir, WALK_BUDGET), limit_bytes);
+                if s.over.load(Ordering::Relaxed) {
+                    return;
+                }
+                let until = Instant::now() + DISK_POLL;
+                while Instant::now() < until && !s.stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(POLL);
+                }
+            }
+        });
+        DiskWatch {
+            shared,
+            handle: Some(handle),
+        }
+    }
+
+    /// Whether a walk has seen the ceiling passed.
+    fn exceeded(&self) -> bool {
+        self.shared.over.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Stops the thread, measures once more (a workload that wrote and exited inside one interval
+    /// is still counted) and returns the peak in bytes and whether the ceiling was passed.
+    fn finish(mut self, dir: &Path, limit_bytes: u64) -> (u64, bool) {
+        use std::sync::atomic::Ordering;
+        self.shared.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        record(&self.shared, measure(dir, WALK_BUDGET), limit_bytes);
+        (
+            self.shared.peak.load(Ordering::Relaxed),
+            self.shared.over.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Folds one walk into the shared state: the peak rises, and the run is over the ceiling when the
+/// walk saw more than it or did not finish (fail closed: unmeasured is not within budget).
+fn record(s: &DiskShared, usage: Usage, limit_bytes: u64) {
+    use std::sync::atomic::Ordering;
+    s.peak.fetch_max(usage.bytes, Ordering::Relaxed);
+    if !usage.complete || usage.bytes > limit_bytes {
+        s.over.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The refusal for a clone that already holds more than `diskMiB` (or cannot be measured) before
+/// the workload starts. The clone's own size counts: an APFS clone reports every shared block, and
+/// a workload rewriting a cloned file costs real space `st_blocks` would not show.
+fn disk_baseline_refusal(usage: Usage, limit_mib: u64) -> Refusal {
+    let reason = if usage.complete {
+        format!(
+            "the run directory already holds {} MiB, above diskMiB of {limit_mib}",
+            usage.bytes.div_ceil(1 << 20)
+        )
+    } else {
+        format!(
+            "the run directory could not be measured within its budget (at least {} MiB seen) \
+             and diskMiB of {limit_mib} cannot be enforced on a tree that cannot be measured",
+            usage.bytes.div_ceil(1 << 20)
+        )
+    };
+    Refusal::keyed("diskMiB", reason)
+}
+
 impl ContainerBackend {
     /// A backend whose `probe` expects `image` to be present locally. `run` checks the run's own
     /// image again: it may be another of the policy's allowed images.
@@ -566,6 +836,7 @@ impl Backend for ContainerBackend {
             },
             filesystem: FilesystemEnforcement::Clone,
             pids: Strength::Hard,
+            disk: Strength::Soft,
             tree: TreeEnforcement::Contained,
         }
     }
@@ -580,6 +851,11 @@ impl Backend for ContainerBackend {
         let inv = invocations(run, &name, stage.dir())?;
         if let Some(image) = &run.image {
             ContainerBackend::check(image)?;
+        }
+        let disk_limit = run.limits.disk_mib.saturating_mul(1 << 20);
+        let baseline = measure(stage.dir(), WALK_BUDGET);
+        if !baseline.complete || baseline.bytes > disk_limit {
+            return Err(disk_baseline_refusal(baseline, run.limits.disk_mib));
         }
         let started = Instant::now();
         let mut stopper = Stopper::new(&name);
@@ -607,6 +883,7 @@ impl Backend for ContainerBackend {
         }
         // The host's clock starts when the workload may run, not when the VM booted.
         let released = Instant::now();
+        let disk = DiskWatch::start(stage.dir(), disk_limit, baseline);
         let timeout = Duration::from_millis(run.limits.timeout_ms);
         let mut timed_out = false;
         let mut killed_at = None;
@@ -620,8 +897,8 @@ impl Backend for ContainerBackend {
                 }
             }
             match killed_at {
-                None if released.elapsed() >= timeout => {
-                    timed_out = true;
+                None if released.elapsed() >= timeout || disk.exceeded() => {
+                    timed_out = released.elapsed() >= timeout;
                     // A failed kill is not fatal here: the exec stays unfinished, the grace below
                     // abandons it, and the stop ends the guest.
                     let _ = ctl(&kill_invocation(&name), Duration::from_secs(10));
@@ -644,6 +921,7 @@ impl Backend for ContainerBackend {
         )
         .and_then(|d| parse_counters(&d.stdout).map_err(Refusal::unkeyed))?;
         stopper.stop();
+        let (disk_peak, disk_limit_hit) = disk.finish(stage.dir(), disk_limit);
         let (stdout, out_cut) = collect(&out);
         let (stderr, err_cut) = collect(&err);
         let duration_ms = started.elapsed().as_millis() as u64;
@@ -653,12 +931,14 @@ impl Backend for ContainerBackend {
                 refused: false,
                 timed_out,
                 oom_killed: counters.oom_kill > 0,
+                disk_limit_hit,
                 pid_limit_hit: counters.pids_max > 0,
                 exit_code: status.code(),
                 signal: status.signal(),
             },
             outcome: RunOutcome {
                 peak_mib: Some(counters.memory_peak.div_ceil(1024 * 1024)),
+                disk_peak_mib: Some(disk_peak.div_ceil(1 << 20)),
                 duration_ms,
                 queued_ms: 0,
                 stdout: String::from_utf8_lossy(&stdout).into_owned(),
@@ -692,6 +972,7 @@ mod tests {
                 output_bytes: 1 << 20,
                 pids: 32,
                 cpus: 2,
+                disk_mib: 2048,
             },
         }
     }
@@ -976,9 +1257,164 @@ mod tests {
         let e = ContainerBackend::new("alpine").enforced(&run());
         assert_eq!(e.memory, Strength::Hard);
         assert_eq!(e.pids, Strength::Hard);
+        assert_eq!(e.disk, Strength::Soft);
         assert_eq!(e.network, NetworkEnforcement::Blocked);
         assert_eq!(e.filesystem, FilesystemEnforcement::Clone);
         assert_eq!(e.tree, TreeEnforcement::Contained);
+    }
+
+    const BIG: WalkBudget = WalkBudget {
+        entries: 10_000,
+        time: Duration::from_secs(5),
+        depth: 64,
+    };
+
+    fn write_bytes(path: &Path, len: usize) {
+        std::fs::write(path, vec![7u8; len]).unwrap();
+    }
+
+    #[test]
+    fn the_walk_counts_allocated_size_not_apparent_size() {
+        let d = tempfile::tempdir().unwrap();
+        write_bytes(&d.path().join("real"), 1 << 20);
+        let sparse = std::fs::File::create(d.path().join("sparse")).unwrap();
+        sparse.set_len(10 << 30).unwrap();
+        let u = measure(d.path(), BIG);
+        assert!(u.complete);
+        assert!(
+            (1 << 20..4 << 20).contains(&u.bytes),
+            "1 MiB real plus a 10 GiB hole measured {} bytes",
+            u.bytes
+        );
+    }
+
+    #[test]
+    fn the_walk_follows_no_symlink() {
+        let host = tempfile::tempdir().unwrap();
+        write_bytes(&host.path().join("big"), 8 << 20);
+        std::fs::create_dir(host.path().join("bigdir")).unwrap();
+        write_bytes(&host.path().join("bigdir/f"), 8 << 20);
+        let d = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(host.path().join("big"), d.path().join("file-link")).unwrap();
+        std::os::unix::fs::symlink(host.path().join("bigdir"), d.path().join("dir-link")).unwrap();
+        let u = measure(d.path(), BIG);
+        assert!(u.complete);
+        assert!(
+            u.bytes < 1 << 20,
+            "a followed link would add 16 MiB: {}",
+            u.bytes
+        );
+    }
+
+    #[test]
+    fn a_hard_linked_file_counts_once() {
+        let d = tempfile::tempdir().unwrap();
+        write_bytes(&d.path().join("a"), 4 << 20);
+        let one = measure(d.path(), BIG).bytes;
+        std::fs::hard_link(d.path().join("a"), d.path().join("b")).unwrap();
+        std::fs::hard_link(d.path().join("a"), d.path().join("c")).unwrap();
+        assert_eq!(measure(d.path(), BIG).bytes, one);
+    }
+
+    #[test]
+    fn an_unreadable_directory_makes_the_walk_incomplete() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let hidden = d.path().join("hidden");
+        std::fs::create_dir(&hidden).unwrap();
+        write_bytes(&hidden.join("f"), 1 << 20);
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let u = measure(d.path(), BIG);
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!u.complete);
+    }
+
+    #[test]
+    fn a_spent_budget_makes_the_walk_incomplete() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..50 {
+            std::fs::write(d.path().join(format!("f{i}")), "x").unwrap();
+        }
+        let few = WalkBudget { entries: 10, ..BIG };
+        assert!(!measure(d.path(), few).complete);
+        let none = WalkBudget {
+            time: Duration::ZERO,
+            ..BIG
+        };
+        assert!(!measure(d.path(), none).complete);
+        let mut deep = d.path().to_owned();
+        for _ in 0..5 {
+            deep = deep.join("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        assert!(!measure(d.path(), WalkBudget { depth: 3, ..BIG }).complete);
+        assert!(measure(d.path(), BIG).complete);
+    }
+
+    #[test]
+    fn a_missing_directory_is_incomplete_not_empty() {
+        let d = tempfile::tempdir().unwrap();
+        let u = measure(&d.path().join("gone"), BIG);
+        assert!(!u.complete);
+    }
+
+    #[test]
+    fn an_unmeasurable_or_oversized_baseline_is_refused_naming_disk_mib() {
+        let big = Usage {
+            bytes: 300 << 20,
+            complete: true,
+        };
+        let r = disk_baseline_refusal(big, 128);
+        assert_eq!(r.key.as_deref(), Some("diskMiB"));
+        assert!(r.reason.contains("300 MiB"), "{}", r.reason);
+        let part = Usage {
+            bytes: 5 << 20,
+            complete: false,
+        };
+        assert_eq!(
+            disk_baseline_refusal(part, 128).key.as_deref(),
+            Some("diskMiB")
+        );
+    }
+
+    #[test]
+    fn an_incomplete_or_oversized_walk_marks_the_run_over() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let shared = || DiskShared {
+            peak: AtomicU64::new(0),
+            over: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        };
+        let s = shared();
+        record(
+            &s,
+            Usage {
+                bytes: 100,
+                complete: true,
+            },
+            100,
+        );
+        assert!(!s.over.load(Ordering::Relaxed));
+        record(
+            &s,
+            Usage {
+                bytes: 101,
+                complete: true,
+            },
+            100,
+        );
+        assert!(s.over.load(Ordering::Relaxed));
+        assert_eq!(s.peak.load(Ordering::Relaxed), 101);
+        let s = shared();
+        record(
+            &s,
+            Usage {
+                bytes: 1,
+                complete: false,
+            },
+            100,
+        );
+        assert!(s.over.load(Ordering::Relaxed));
     }
 }
 
@@ -1025,6 +1461,7 @@ mod acceptance {
                 output_bytes: 65536,
                 pids: 32,
                 cpus: 2,
+                disk_mib: 2048,
             },
         }
     }
@@ -1362,6 +1799,202 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
         assert_eq!(v.verdict, VerdictKind::Ok, "{v:?}");
         let found: Vec<_> = v.stdout.lines().collect();
         assert_eq!(found, ["./.env", "./a/keep", "./input.txt"], "{v:?}");
+        no_containers_left();
+    }
+
+    /// Free bytes on the volume holding `path`.
+    fn free_bytes(path: &Path) -> u64 {
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::statvfs(c.as_ptr(), &mut sv) }, 0);
+        sv.f_bavail as u64 * sv.f_frsize as u64
+    }
+
+    /// Runs `run` while sampling the volume's free space every 20 ms; returns the verdict and the
+    /// largest drop in MiB below the level at the start.
+    fn go_sampling(work: &Path, run: &ResolvedRun, label: &str) -> (Verdict, u64) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let start = free_bytes(work.parent().unwrap());
+        let drop_max = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (d, s, w) = (
+            drop_max.clone(),
+            stop.clone(),
+            work.parent().unwrap().to_owned(),
+        );
+        let t = std::thread::spawn(move || {
+            while !s.load(Ordering::Relaxed) {
+                d.fetch_max(start.saturating_sub(free_bytes(&w)), Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let v = go(work, run, label, &[]);
+        stop.store(true, Ordering::Relaxed);
+        t.join().unwrap();
+        (v, drop_max.load(Ordering::Relaxed) >> 20)
+    }
+
+    fn with_disk(mut r: ResolvedRun, mib: u64) -> ResolvedRun {
+        r.limits.disk_mib = mib;
+        r
+    }
+
+    #[test]
+    fn container_a_gigabyte_into_work_under_128_mib_is_disk_limit_and_bounded_on_the_host() {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        let before = digest(&p);
+        let idle = with_disk(spec(&["true"], Some(p.clone()), 256, 60_000), 128);
+        let (_, idle_drop) = go_sampling(&work, &idle, "idle");
+        let run = with_disk(
+            spec(
+                &[
+                    "sh",
+                    "-c",
+                    "dd if=/dev/zero of=/work/big bs=1M count=1024; sleep 20",
+                ],
+                Some(p.clone()),
+                256,
+                60_000,
+            ),
+            128,
+        );
+        let (v, drop) = go_sampling(&work, &run, "diskbomb");
+        assert_eq!(v.verdict, VerdictKind::DiskLimit, "{v:?}");
+        assert_eq!(v.enforced.unwrap().disk, Strength::Soft);
+        let peak = v.disk_peak_mib.unwrap();
+        eprintln!(
+            "disk_limit: peak {peak} MiB, free-space drop {drop} MiB, idle drop {idle_drop} MiB"
+        );
+        assert!(peak >= 128, "peak {peak}");
+        // The ceiling plus one interval's overshoot, the walk and the kill; far under the 1024 MiB an
+        // unbounded run writes.
+        assert!(
+            drop.saturating_sub(idle_drop) <= 128 + 512,
+            "free space fell {drop} MiB (idle run: {idle_drop}) against a 128 MiB ceiling"
+        );
+        assert!(
+            v.duration_ms < 20_000,
+            "the host killed it, not the sleep: {v:?}"
+        );
+        assert_eq!(digest(&p), before);
+        no_containers_left();
+    }
+
+    #[test]
+    fn container_a_run_under_its_disk_limit_is_ok_and_reports_the_peak() {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        let run = with_disk(
+            spec(
+                &["dd", "if=/dev/zero", "of=/work/out", "bs=1M", "count=20"],
+                Some(p),
+                256,
+                60_000,
+            ),
+            128,
+        );
+        let v = go(&work, &run, "underlimit", &[]);
+        assert_eq!(v.verdict, VerdictKind::Ok, "{v:?}");
+        assert_eq!(v.enforced.unwrap().disk, Strength::Soft);
+        let peak = v.disk_peak_mib.unwrap();
+        assert!((20..128).contains(&peak), "peak {peak}");
+        no_containers_left();
+    }
+
+    #[test]
+    fn container_a_sparse_file_counts_its_allocated_size_only() {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        let run = with_disk(
+            spec(
+                &["truncate", "-s", "10G", "/work/sparse"],
+                Some(p),
+                256,
+                60_000,
+            ),
+            128,
+        );
+        let v = go(&work, &run, "sparse", &[]);
+        assert_eq!(v.verdict, VerdictKind::Ok, "{v:?}");
+        assert_eq!(v.enforced.unwrap().disk, Strength::Soft);
+        assert!(v.disk_peak_mib.unwrap() < 128, "{v:?}");
+        no_containers_left();
+    }
+
+    #[test]
+    fn container_a_symlink_to_a_big_host_file_is_not_counted() {
+        if !available() {
+            return;
+        }
+        let (t, work, p) = rig();
+        let big = t.path().join("hostbig");
+        std::fs::write(&big, vec![1u8; 300 << 20]).unwrap();
+        std::os::unix::fs::symlink(&big, p.join("link")).unwrap();
+        let run = with_disk(spec(&["true"], Some(p), 256, 60_000), 128);
+        let v = go(&work, &run, "symlink", &[]);
+        assert_eq!(v.verdict, VerdictKind::Ok, "{v:?}");
+        assert_eq!(v.enforced.unwrap().disk, Strength::Soft);
+        assert!(v.disk_peak_mib.unwrap() < 128, "{v:?}");
+        no_containers_left();
+    }
+
+    #[test]
+    fn container_a_directory_the_workload_hides_fails_closed_as_disk_limit() {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        let run = with_disk(
+            spec(
+                &[
+                    "sh",
+                    "-c",
+                    "mkdir /work/d; echo x > /work/d/f; chmod 000 /work/d; sleep 20",
+                ],
+                Some(p),
+                256,
+                60_000,
+            ),
+            128,
+        );
+        let v = go(&work, &run, "hidden", &[]);
+        assert_eq!(v.verdict, VerdictKind::DiskLimit, "{v:?}");
+        assert_eq!(v.enforced.unwrap().disk, Strength::Soft);
+        assert!(v.duration_ms < 20_000, "{v:?}");
+        no_containers_left();
+    }
+
+    #[test]
+    fn container_a_project_already_over_the_limit_is_refused_before_any_container() {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        std::fs::write(p.join("big"), vec![1u8; 200 << 20]).unwrap();
+        let run = with_disk(spec(&["true"], Some(p), 256, 60_000), 128);
+        let id = unique("oversize");
+        let stage = Stage::create_masked(
+            &work,
+            &id,
+            run.project.as_deref(),
+            &run.files,
+            None,
+            run.limits.output_bytes,
+            &[],
+        )
+        .unwrap();
+        let r = ContainerBackend::new("alpine")
+            .run(&run, &stage)
+            .unwrap_err();
+        assert_eq!(r.key.as_deref(), Some("diskMiB"), "{r:?}");
         no_containers_left();
     }
 

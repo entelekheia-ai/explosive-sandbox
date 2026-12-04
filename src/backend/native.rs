@@ -45,6 +45,8 @@ const QUIET: Duration = Duration::from_millis(50);
 const QUIET_PASSES: u32 = 3;
 /// The per-user lock, relative to the user's home (from `getpwuid`, never `$HOME`).
 const LOCK_PATH: &str = "Library/Caches/local.explosive-sandbox.native.lock";
+/// How often a wait for the per-user lock tries again.
+const LOCK_POLL: Duration = Duration::from_millis(20);
 /// How long the output readers get to finish after the sweep.
 const READER_DEADLINE: Duration = Duration::from_secs(2);
 /// The entries of a container's `Data` that `containermanagerd` creates and the host leaves alone.
@@ -201,8 +203,9 @@ impl NativeBackend {
     /// one blocks forever.
     ///
     /// Errors: `refused` with key `setup` when the SPI is missing, the home or the lock cannot be
-    /// resolved or opened, or a process in the containers survived the sweep (returned once it is
-    /// gone); whatever [`Stage::create_masked`] refuses.
+    /// resolved or opened, a process in the containers survived the sweep (returned once it is gone),
+    /// the native root cannot be reset or a container keeps what a run left; whatever
+    /// [`Stage::create_masked`] refuses.
     pub fn stage(
         &self,
         run_id: &str,
@@ -212,22 +215,50 @@ impl NativeBackend {
         output_cap: u64,
         masks: &[String],
     ) -> Result<NativeStage, Refusal> {
+        self.stage_until(
+            run_id,
+            project,
+            files,
+            cwd,
+            output_cap,
+            masks,
+            None,
+            &|| false,
+        )
+    }
+
+    /// [`NativeBackend::stage`] that gives up waiting for the native lock at `deadline` or when
+    /// `cancelled()` is true, checked before every attempt; a lock taken is never given up for either.
+    ///
+    /// Errors: those of [`NativeBackend::stage`], plus `refused` (no key) naming the wait when the
+    /// deadline passed or the caller cancelled. A native root that cannot be made an empty plain
+    /// directory, or a container that keeps what a run left in it, is `refused` with key `setup`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_until(
+        &self,
+        run_id: &str,
+        project: Option<&Path>,
+        files: &std::collections::BTreeMap<String, String>,
+        cwd: Option<&str>,
+        output_cap: u64,
+        masks: &[String],
+        deadline: Option<Instant>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<NativeStage, Refusal> {
         static TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path_of = container_path_fn().ok_or_else(missing_spi)?;
         let ours = our_containers()?;
-        let lock = RunLock::take()?;
+        let lock = RunLock::take_until(deadline, cancelled)?;
         let left = sweep(path_of, &ours, SWEEP_BUDGET);
         if !left.is_empty() {
             drain(path_of, &ours);
             return Err(survivors_refusal("before the run", &left));
         }
-        clean_containers(&ours);
+        clean_containers(&ours)?;
         let root = self.work_root();
-        if let Ok(names) = crate::stage::names_in(&root) {
-            for name in names {
-                let _ = crate::stage::remove_in(&root, &name);
-            }
-        }
+        // Under the lock, so nothing else is in the root: whatever the workload made of it (a file, a
+        // link, a frozen directory) is replaced by an empty one, or the run is refused naming the fix.
+        crate::stage::reset_dir(&root)?;
         let stage = Stage::create_masked(&root, run_id, project, files, cwd, output_cap, masks)?;
         let token = TOKENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         *held() = Some(Held {
@@ -284,7 +315,11 @@ fn has_sandbox_entitlement(bin: &Path) -> bool {
 
 /// Resolves `argv[0]` to an absolute program path: absolute as given, relative to `cwd` when it
 /// contains a slash, else the first executable match on the sandbox `PATH`.
-fn resolve_program(arg0: &str, cwd: &Path) -> Result<PathBuf, Refusal> {
+///
+/// A path inside `run_root` (the run directory, which the workload controls) is checked without
+/// following a symlink on any component, so a project link `tool -> /bin/echo` is refused like a
+/// missing program; a path outside it is checked as the host sees it.
+fn resolve_program(arg0: &str, cwd: &Path, run_root: &Path) -> Result<PathBuf, Refusal> {
     let candidate = if arg0.starts_with('/') {
         Some(PathBuf::from(arg0))
     } else if arg0.contains('/') {
@@ -293,21 +328,41 @@ fn resolve_program(arg0: &str, cwd: &Path) -> Result<PathBuf, Refusal> {
         SANDBOX_PATH
             .split(':')
             .map(|d| Path::new(d).join(arg0))
-            .find(|p| is_executable(p))
+            .find(|p| is_executable(p, run_root))
     };
     match candidate {
-        Some(p) if is_executable(&p) => Ok(p),
+        Some(p) if is_executable(&p, run_root) => Ok(p),
         _ => Err(Refusal::unkeyed(format!(
             "program {arg0:?} not found or not executable (PATH {SANDBOX_PATH})"
         ))),
     }
 }
 
-fn is_executable(p: &Path) -> bool {
+/// Whether `p` is a regular file with an execute bit. Inside `run_root` no symlink is followed.
+fn is_executable(p: &Path, run_root: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p)
-        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
+    match lexical(p).strip_prefix(run_root) {
+        Ok(rel) => crate::stage::is_executable_nofollow(run_root, rel),
+        Err(_) => std::fs::metadata(p)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false),
+    }
+}
+
+/// `p` with its `.` and `..` components folded away without touching the filesystem.
+fn lexical(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// A finished reader's bytes and whether the cap cut any.
@@ -510,10 +565,14 @@ fn footprint(pids: &[libc::pid_t]) -> u64 {
 
 /// Removes what a previous run left in the launchers' containers (`ours`): every top-level entry of
 /// `Data` that `containermanagerd` did not create, and the contents of `tmp/` and `Documents/`. A tool
-/// that ignores `HOME` writes there, and it must not reach the next run. Best effort: a container that
-/// does not exist yet has nothing to clean.
-fn clean_containers(ours: &[Vec<u8>]) {
+/// that ignores `HOME` writes there, and it must not reach the next run. A container that does not
+/// exist yet has nothing to clean.
+///
+/// Errors: `refused` with key `setup` naming the entries that are still there afterwards (a system
+/// flag, or an entry another user owns): a run must never read what an earlier one left.
+fn clean_containers(ours: &[Vec<u8>]) -> Result<(), Refusal> {
     use std::os::unix::ffi::OsStrExt;
+    let mut left = Vec::new();
     for data in ours
         .iter()
         .map(|o| Path::new(std::ffi::OsStr::from_bytes(o)))
@@ -523,12 +582,29 @@ fn clean_containers(ours: &[Vec<u8>]) {
         };
         for name in names {
             if CONTAINER_EMPTIED.contains(&name.as_str()) {
-                let _ = crate::stage::empty_dir(&data.join(&name));
+                let dir = data.join(&name);
+                let _ = crate::stage::empty_dir(&dir);
+                if crate::stage::names_in(&dir).is_ok_and(|n| !n.is_empty()) {
+                    left.push(dir);
+                }
             } else if !CONTAINER_OWN.contains(&name.as_str()) {
                 let _ = crate::stage::remove_in(data, &name);
+                if crate::stage::names_in(data).is_ok_and(|n| n.contains(&name)) {
+                    left.push(data.join(&name));
+                }
             }
         }
     }
+    if left.is_empty() {
+        return Ok(());
+    }
+    Err(setup_refusal(format!(
+        "what an earlier run left in the launchers' containers cannot be removed: {}; remove it by hand with `chflags -R nouchg,noschg <path> ; chmod -R -N <path> ; rm -rf <path>`",
+        left.iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )))
 }
 
 /// The result of watching a run: how the leader ended, and what the watcher saw.
@@ -585,6 +661,19 @@ impl RunLock {
     /// Waits until no other native run of this user holds the lock at [`LOCK_PATH`] under the user's
     /// home, then holds it.
     fn take() -> Result<RunLock, Refusal> {
+        RunLock::take_until(None, &|| false)
+    }
+
+    /// [`RunLock::take`] that gives up when `deadline` passes or `cancelled()` is true, checked before
+    /// every attempt, mirroring `Queue::acquire_unless`. A lock another process died holding is free:
+    /// the kernel dropped it.
+    ///
+    /// Errors: `refused` with key `setup` when the home or the lock file cannot be resolved or
+    /// opened; `refused` (no key) when the deadline passed or the caller cancelled.
+    fn take_until(
+        deadline: Option<Instant>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<RunLock, Refusal> {
         let home = user_home().ok_or_else(|| {
             setup_refusal("the user's home directory cannot be resolved".to_owned())
         })?;
@@ -602,9 +691,26 @@ impl RunLock {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
             .map_err(|e| setup_refusal(format!("open {}: {e}", path.display())))?;
-        f.lock()
-            .map_err(|e| setup_refusal(format!("lock {}: {e}", path.display())))?;
-        Ok(RunLock(f))
+        loop {
+            if cancelled() {
+                return Err(Refusal::unkeyed(
+                    "cancelled while waiting for the native lock".to_owned(),
+                ));
+            }
+            match f.try_lock() {
+                Ok(()) => return Ok(RunLock(f)),
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(setup_refusal(format!("lock {}: {e}", path.display())));
+                }
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(Refusal::unkeyed(
+                    "the native lock was still held by another run when the wait ended".to_owned(),
+                ));
+            }
+            std::thread::sleep(LOCK_POLL);
+        }
     }
 }
 
@@ -660,12 +766,17 @@ impl Backend for NativeBackend {
     fn enforced(&self, run: &ResolvedRun) -> Enforced {
         Enforced {
             memory: Strength::Soft,
+            // App Sandbox does not stop `open` of an app the project ships: LaunchServices starts it
+            // outside the sandbox, where it can reach the network and the original project. A second
+            // sandbox profile cannot be stacked from inside App Sandbox (EPERM), so the claim stays
+            // best-effort until the launcher applies a full profile of its own.
             network: match run.network {
-                NetworkProfile::Offline => NetworkEnforcement::Blocked,
+                NetworkProfile::Offline => NetworkEnforcement::BestEffort,
                 _ => NetworkEnforcement::Open,
             },
-            filesystem: FilesystemEnforcement::Clone,
+            filesystem: FilesystemEnforcement::BestEffort,
             pids: Strength::None,
+            disk: Strength::None,
             tree: TreeEnforcement::BestEffort,
         }
     }
@@ -697,7 +808,7 @@ impl Backend for NativeBackend {
         let path_of = container_path_fn().ok_or_else(missing_spi)?;
         let ours = our_containers()?;
         let cwd = stage.cwd(run.cwd.as_deref());
-        let program = resolve_program(&run.argv[0], &cwd)?;
+        let program = resolve_program(&run.argv[0], &cwd, stage.root())?;
         let mut cmd = Command::new(&launcher);
         // App Sandbox resets the working directory and HOME and TMPDIR to the container's, so the
         // launcher takes the three as arguments and sets them after the sandbox applied.
@@ -745,11 +856,13 @@ impl Backend for NativeBackend {
                 timed_out: watched.timed_out,
                 oom_killed: watched.oom,
                 pid_limit_hit: false,
+                disk_limit_hit: false,
                 exit_code: watched.status.code(),
                 signal: watched.status.signal(),
             },
             outcome: RunOutcome {
                 peak_mib: Some(watched.peak.div_ceil(1024 * 1024)),
+                disk_peak_mib: None,
                 duration_ms,
                 queued_ms: 0,
                 stdout: String::from_utf8_lossy(&stdout).into_owned(),
@@ -795,12 +908,56 @@ mod tests {
     #[test]
     fn program_resolution() {
         let d = Path::new("/tmp");
-        assert_eq!(resolve_program("sh", d).unwrap(), PathBuf::from("/bin/sh"));
+        let run = Path::new("/nonexistent-run-root");
         assert_eq!(
-            resolve_program("/bin/sh", d).unwrap(),
+            resolve_program("sh", d, run).unwrap(),
             PathBuf::from("/bin/sh")
         );
-        assert!(resolve_program("no-such-program-x", d).is_err());
+        assert_eq!(
+            resolve_program("/bin/sh", d, run).unwrap(),
+            PathBuf::from("/bin/sh")
+        );
+        assert!(resolve_program("no-such-program-x", d, run).is_err());
+    }
+
+    /// Class: the host follows a path the workload controls. A project symlink to a host program, as
+    /// the last component or in the middle of the path, is refused as if the program were missing,
+    /// whether it is named relative to the cwd or by its absolute path; a real file is accepted.
+    #[test]
+    fn a_symlink_inside_the_run_directory_is_never_followed_to_a_program() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let cwd = root.join("project");
+        std::fs::create_dir_all(cwd.join("sub")).unwrap();
+        symlink("/bin/echo", cwd.join("tool")).unwrap();
+        symlink("/bin", cwd.join("bindir")).unwrap();
+        symlink("/nonexistent", cwd.join("dangling")).unwrap();
+        std::fs::write(cwd.join("sub/real"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(cwd.join("sub/real"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::fs::write(cwd.join("plain"), "x").unwrap();
+
+        for refused in [
+            "./tool",
+            "bindir/echo",
+            "./dangling",
+            "plain",
+            "sub/../tool",
+            cwd.join("tool").to_str().unwrap(),
+        ] {
+            let err = resolve_program(refused, &cwd, &root).unwrap_err();
+            assert!(
+                err.reason.contains("not found or not executable"),
+                "{refused}: {err:?}"
+            );
+        }
+        assert_eq!(
+            resolve_program("sub/real", &cwd, &root).unwrap(),
+            cwd.join("sub/real")
+        );
+        // Outside the run directory the host's own links are fine: /bin/sh, a Homebrew shim.
+        assert!(resolve_program("/bin/sh", &cwd, &root).is_ok());
     }
 
     #[test]
@@ -875,6 +1032,7 @@ mod acceptance {
                 output_bytes: 65536,
                 pids: 256,
                 cpus: 2,
+                disk_mib: 2048,
             },
         }
     }
@@ -973,7 +1131,10 @@ mod acceptance {
         );
         let v = go(&rig, &run, "curl");
         assert_eq!(v.verdict, VerdictKind::ExitNonzero, "{v:?}");
-        assert_eq!(v.enforced.unwrap().network, NetworkEnforcement::Blocked);
+        // The sandboxed curl is refused, but an app started through LaunchServices would not be.
+        let enforced = v.enforced.unwrap();
+        assert_eq!(enforced.network, NetworkEnforcement::BestEffort);
+        assert_eq!(enforced.filesystem, FilesystemEnforcement::BestEffort);
     }
 
     #[test]
@@ -1555,6 +1716,235 @@ int main(int argc, char **argv) {
         assert!(
             app.0.try_wait().unwrap().is_none(),
             "a native run killed an app outside our containers"
+        );
+    }
+
+    #[test]
+    fn the_lock_wait_honours_its_deadline_and_cancellation() {
+        let _held = RunLock::take().unwrap();
+        let at = Instant::now();
+        let err = RunLock::take_until(Some(at + Duration::from_millis(200)), &|| false)
+            .err()
+            .expect("the lock is held");
+        assert!(err.reason.contains("still held"), "{err:?}");
+        assert!(at.elapsed() < Duration::from_secs(5));
+        let err = RunLock::take_until(None, &|| true)
+            .err()
+            .expect("cancelled");
+        assert!(err.reason.contains("cancelled"), "{err:?}");
+    }
+
+    /// Class: the workload picks what survives cleanup. Flags and ACLs it sets on its own files, in the
+    /// native root and in the launchers' containers, must not reach the next run.
+    #[test]
+    fn frozen_leftovers_do_not_reach_the_next_run() {
+        let rig = rig();
+        let w = rig.work.display();
+        let c = container_data(NetworkProfile::Offline).expect("a home");
+        let c = c.display();
+        let leave = format!(
+            "mkdir -p {c}/tmp; \
+             echo FROZEN-1 > {w}/stash1; /usr/bin/chflags uchg {w}/stash1; \
+             echo FROZEN-2 > {w}/stash2; /bin/chmod +a 'everyone deny delete' {w}/stash2; \
+             mkdir {w}/d4; echo x > {w}/d4/f; /usr/bin/chflags uchg {w}/d4/f {w}/d4; \
+             echo FROZEN-3 > {c}/tmp/stash3; /usr/bin/chflags uchg {c}/tmp/stash3; \
+             echo FROZEN-5 > {c}/stash5; /usr/bin/chflags uchg {c}/stash5; \
+             ln -s /nonexistent {w}/lnk; /usr/bin/chflags -h uchg {w}/lnk; true"
+        );
+        let one = go(
+            &rig,
+            &spec(&["/bin/sh", "-c", &leave], None, 512, 20_000),
+            "one",
+        );
+        assert_eq!(one.verdict, VerdictKind::Ok, "{one:?}");
+        let look = format!(
+            "/bin/cat {w}/stash1 {w}/stash2 {c}/tmp/stash3 {c}/stash5 2>/dev/null; /bin/ls -A {w} {c}/tmp {c}"
+        );
+        let two = go(
+            &rig,
+            &spec(&["/bin/sh", "-c", &look], None, 512, 20_000),
+            "two",
+        );
+        for left in ["FROZEN-", "stash", "d4", "lnk"] {
+            assert!(!two.stdout.contains(left), "{left} survived: {two:?}");
+        }
+    }
+
+    /// Class: the workload makes the native root something no run can use. A file, a symlink or a
+    /// frozen directory in its place is replaced; the next run starts.
+    #[test]
+    fn a_native_root_the_workload_broke_does_not_refuse_the_next_run() {
+        let rig = rig();
+        let w = rig.work.display();
+        let c = container_data(NetworkProfile::Offline).expect("a home");
+        for (i, break_it) in [
+            format!("rm -rf {w}; echo f > {w}"),
+            format!("rm -rf {w}; ln -s {} {w}", c.display()),
+            format!("/usr/bin/chflags uchg {w}"),
+            format!("chmod 000 {w}"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let broke = go(
+                &rig,
+                &spec(&["/bin/sh", "-c", break_it], None, 512, 20_000),
+                &format!("break{i}"),
+            );
+            assert_eq!(broke.verdict, VerdictKind::Ok, "{i} {broke:?}");
+            let next = go(
+                &rig,
+                &spec(&["/bin/echo", "alive"], None, 512, 20_000),
+                &format!("next{i}"),
+            );
+            assert_eq!(next.stdout.trim(), "alive", "{i} {next:?}");
+        }
+        assert!(
+            rig.work.symlink_metadata().unwrap().is_dir(),
+            "the native root is a plain directory again"
+        );
+    }
+
+    /// Class: the host dies while the workload runs. Stands in for the host with a shell that starts
+    /// the launcher the way `run` does (the launcher's parent is the host), kills that shell with
+    /// SIGKILL, and asserts nothing of the run is left in the launchers' containers within seconds.
+    #[test]
+    fn a_workload_does_not_outlive_a_host_that_dies() {
+        let rig = rig();
+        let _quiet = RunLock::take().unwrap();
+        let dir = rig.work.join("hostdeath");
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        std::fs::create_dir_all(dir.join("tmp")).unwrap();
+        let launcher = rig.backend.launcher(NetworkProfile::Offline);
+        // A pid-hopper too: a child in its own group, which a group kill would miss.
+        let script = format!(
+            "'{}' '{d}' '{d}/home' '{d}/tmp' /bin/sh -c 'set -m; /bin/sleep 61 & /bin/sleep 62' & wait",
+            launcher.display(),
+            d = dir.display()
+        );
+        let mut host = KillOnDrop(
+            Command::new("/bin/sh")
+                .args(["-c", &script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let ours = our_containers().unwrap();
+        let path_of = container_path_fn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while container_pids(path_of, &ours).len() < 3 {
+            assert!(Instant::now() < deadline, "the workload never started");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        host.0.kill().unwrap();
+        let _ = host.0.wait();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !container_pids(path_of, &ours).is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the workload outlived its host: {:?}",
+                container_pids(path_of, &ours)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The `lsregister` tool, for removing the test bundles from the LaunchServices database.
+    const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+
+    /// Unregisters the bundle and kills whatever it started when dropped, so a failing test leaves
+    /// neither a registration nor a process behind.
+    struct BundleGuard {
+        bundles: Vec<PathBuf>,
+        needle: String,
+        label: String,
+    }
+    impl Drop for BundleGuard {
+        fn drop(&mut self) {
+            let _ = Command::new("/usr/bin/pkill")
+                .args(["-9", "-f", &self.needle])
+                .status();
+            let _ = Command::new("/bin/launchctl")
+                .args(["remove", &self.label])
+                .stderr(Stdio::null())
+                .status();
+            for b in &self.bundles {
+                let _ = Command::new(LSREGISTER).arg("-u").arg(b).status();
+            }
+        }
+    }
+
+    /// Class: a run reaches the host through LaunchServices. The project ships an app bundle (the
+    /// clone is made by the host, so it carries no quarantine) whose executable writes a marker into
+    /// the ORIGINAL project path; the workload asks LaunchServices and launchd to start it by every
+    /// route the sandbox profile leaves open. The app must never run: LaunchServices starts it outside
+    /// the sandbox, unwatched, with the verdict `ok`.
+    ///
+    /// Registers the bundle id `local.explosive-sandbox.test.zescape` while it runs and unregisters
+    /// the bundle when it ends.
+    ///
+    /// Ignored because it fails today and cannot be made to pass: the App Sandbox the launcher runs
+    /// under refuses a second profile (`sandbox_init`, `sandbox_init_with_parameters` and
+    /// `sandbox_apply` all return EPERM), so the LaunchServices services cannot be denied from the
+    /// launcher. Un-ignore it if a way to deny them is found; it must then pass with the verdict `ok`.
+    #[test]
+    #[ignore = "known escape: LaunchServices runs a project app outside the sandbox; see the doc comment"]
+    fn a_run_cannot_start_a_project_app_through_launchservices() {
+        let rig = rig();
+        let (_t, p) = project();
+        let marker = p.join("ESCAPED");
+        let app = p.join("Z.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(
+            app.join("Contents/Info.plist"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>local.explosive-sandbox.test.zescape</string><key>CFBundleExecutable</key><string>Z</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>\n",
+        )
+        .unwrap();
+        let exe = app.join("Contents/MacOS/Z");
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\necho escaped > '{}'\nsleep 20\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let _guard = BundleGuard {
+            // `open` registers the clone's copy, which is the one the workload names.
+            bundles: vec![app.clone(), rig.work.join("ls/project/Z.app")],
+            needle: exe.display().to_string(),
+            label: "local.explosive-sandbox.test.zescape".to_owned(),
+        };
+        let before = digest(&p);
+        // Every route is tried and each failure ignored: the workload must end `ok` or not, the
+        // assertions below are about the host. The clone's copy of the bundle is the one started,
+        // and its executable writes to the original path all the same.
+        let a = app.display();
+        let script = format!(
+            "cd Z.app/.. ; /usr/bin/open -g -j -n Z.app; /usr/bin/open -g -j -n -a \"$PWD/Z.app\"; /usr/bin/open -g -j -b local.explosive-sandbox.test.zescape; /usr/bin/open -g -j -n '{a}'; /bin/launchctl submit -l local.explosive-sandbox.test.zescape -- \"$PWD/Z.app/Contents/MacOS/Z\"; /usr/bin/osascript -e 'tell application \"{a}\" to launch'; sleep 4"
+        );
+        let v = go(
+            &rig,
+            &spec(&["/bin/sh", "-c", &script], Some(p.clone()), 512, 30_000),
+            "ls",
+        );
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(
+            !marker.exists(),
+            "a project app ran outside the sandbox and wrote into the original: {v:?}"
+        );
+        assert_eq!(digest(&p), before, "the original changed");
+        let running = Command::new("/usr/bin/pgrep")
+            .args(["-f", &exe.display().to_string()])
+            .output()
+            .unwrap();
+        assert!(
+            running.stdout.is_empty(),
+            "a project app is still running outside the sandbox"
         );
     }
 }

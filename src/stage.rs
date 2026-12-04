@@ -486,10 +486,58 @@ fn file_type(st: &libc::stat) -> libc::mode_t {
     st.st_mode & libc::S_IFMT
 }
 
+unsafe extern "C" {
+    fn acl_init(count: libc::c_int) -> *mut libc::c_void;
+    fn acl_set_fd(fd: libc::c_int, acl: *mut libc::c_void) -> libc::c_int;
+    fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
+}
+
+/// `UF_APPEND` (`<sys/stat.h>`), which the `libc` crate lacks.
+const UF_APPEND: libc::c_uint = 0x0000_0004;
+
+/// Strips what stops the owner from removing the entry behind `fd`: the user immutable and append-only
+/// flags, and every ACL entry (a `deny delete` is one). `fd` is opened on the entry itself, never on
+/// a link's target. Best effort: a system flag, or an entry another user owns, stays and the removal
+/// that follows fails, which the callers that need a clean tree check.
+fn unprotect(fd: libc::c_int) {
+    // SAFETY: `fd` is a valid descriptor; `st` is fully written when fstat returns 0; the ACL is
+    // freed after the call that reads it, and an empty one replaces whatever the entry had.
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd, &mut st) == 0 && st.st_flags & (libc::UF_IMMUTABLE | UF_APPEND) != 0 {
+            libc::fchflags(fd, st.st_flags & !(libc::UF_IMMUTABLE | UF_APPEND));
+        }
+        let empty = acl_init(0);
+        if !empty.is_null() {
+            acl_set_fd(fd, empty);
+            acl_free(empty);
+        }
+    }
+}
+
+/// Opens the entry `name` of `parent` itself (a symlink is opened as the link, a FIFO does not
+/// block) and [`unprotect`]s it. An entry that cannot be opened, a socket for one, is left as it is.
+fn unprotect_entry(parent: &OwnedFd, name: &CStr) {
+    // SAFETY: valid fd and C string; the descriptor is closed below.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_SYMLINK | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd >= 0 {
+        unprotect(fd);
+        // SAFETY: `fd` was opened above and is not used again.
+        unsafe { libc::close(fd) };
+    }
+}
+
 /// Removes everything inside `dir`, descending through descriptors and unlinking symlinks as links.
-/// A directory the workload made unreadable is made accessible first. Nesting deeper than
-/// `MAX_DEPTH` is left in place.
+/// A directory the workload made unreadable is made accessible first, and flags and ACLs that would
+/// stop a removal are cleared first. Nesting deeper than `MAX_DEPTH` is left in place.
 fn remove_children(dir: &OwnedFd, depth: usize) {
+    unprotect(dir.as_raw_fd());
     let Ok(names) = list_names(dir) else { return };
     for name in names {
         remove_entry(dir, &name, depth);
@@ -510,14 +558,20 @@ fn remove_entry(parent: &OwnedFd, name: &CStr, depth: usize) {
                 libc::AT_SYMLINK_NOFOLLOW,
             );
         }
-        if depth < MAX_DEPTH
-            && let Ok(sub) = step_dir(parent, name, false)
-        {
-            remove_children(&sub, depth + 1);
+        // A directory frozen or ACL-protected refuses the chmod above, so it is opened, stripped
+        // through its descriptor and made accessible again.
+        if let Ok(sub) = step_dir(parent, name, false) {
+            unprotect(sub.as_raw_fd());
+            // SAFETY: a valid descriptor.
+            unsafe { libc::fchmod(sub.as_raw_fd(), 0o700) };
+            if depth < MAX_DEPTH {
+                remove_children(&sub, depth + 1);
+            }
         }
         // SAFETY: valid fd and C string.
         unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
     } else {
+        unprotect_entry(parent, name);
         // SAFETY: valid fd and C string.
         unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) };
     }
@@ -543,6 +597,83 @@ pub(crate) fn names_in(dir: &Path) -> std::io::Result<Vec<String>> {
         .iter()
         .map(|n| n.to_string_lossy().into_owned())
         .collect())
+}
+
+/// Makes `dir` an empty plain directory at 0700 whatever the workload left there: a regular file or a
+/// symlink in its place is unlinked (the link itself, its target untouched), a directory is stripped of
+/// flags and ACLs, made accessible and emptied. Its parent is created when missing. Follows no symlink.
+///
+/// Errors: `refused` with key `setup` naming the path and the command that repairs it, when the
+/// directory cannot be made, or entries remain after the emptying (a system flag or another owner).
+pub(crate) fn reset_dir(dir: &Path) -> Result<(), Refusal> {
+    let fix = |why: String| {
+        Refusal::keyed(
+            "setup",
+            format!(
+                "the native work root {} cannot be reset ({why}); remove it by hand: `chflags -R nouchg,noschg {0} ; chmod -R -N {0} ; rm -rf {0}`",
+                dir.display()
+            ),
+        )
+    };
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(fix("it has no parent".to_owned()));
+    };
+    std::fs::create_dir_all(parent)
+        .map_err(|e| fix(format!("create {}: {e}", parent.display())))?;
+    let parent_fd = open_dir(parent).map_err(|e| fix(format!("open {}: {e}", parent.display())))?;
+    let name = CString::new(name.as_encoded_bytes()).map_err(|e| fix(e.to_string()))?;
+    if let Some(st) = stat_at(&parent_fd, &name) {
+        if file_type(&st) == libc::S_IFDIR {
+            // An unreadable directory cannot be opened; a frozen one refuses this and is opened as is.
+            // SAFETY: valid fd and C string; the entry was just seen to be a directory, not a link.
+            unsafe {
+                libc::fchmodat(
+                    parent_fd.as_raw_fd(),
+                    name.as_ptr(),
+                    0o700,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                );
+            }
+            let fd = step_dir(&parent_fd, &name, false).map_err(|e| fix(e.to_string()))?;
+            remove_children(&fd, 0);
+            // SAFETY: a valid descriptor.
+            unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) };
+            return match list_names(&fd) {
+                Ok(left) if left.is_empty() => Ok(()),
+                Ok(left) => Err(fix(format!("{} entries survived the removal", left.len()))),
+                Err(e) => Err(fix(e.to_string())),
+            };
+        }
+        remove_entry(&parent_fd, &name, 0);
+    }
+    mkdir_at(&parent_fd, &name).map_err(|e| fix(e.to_string()))
+}
+
+/// Whether `rel`, under the directory `base`, is a regular file with an execute bit, reached without
+/// following a symlink on any component (`base` itself must not be one). A `rel` with a `..` or an
+/// absolute component is not.
+pub(crate) fn is_executable_nofollow(base: &Path, rel: &Path) -> bool {
+    let mut names = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(n) => match CString::new(n.as_encoded_bytes()) {
+                Ok(c) => names.push(c),
+                Err(_) => return false,
+            },
+            Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    let Some((last, dirs)) = names.split_last() else {
+        return false;
+    };
+    let Ok(base_fd) = open_dir(base) else {
+        return false;
+    };
+    let Ok(dir) = descend(&base_fd, dirs, false) else {
+        return false;
+    };
+    stat_at(&dir, last).is_some_and(|st| file_type(&st) == libc::S_IFREG && st.st_mode & 0o111 != 0)
 }
 
 /// Compiles the policy's `masks`; a mask that is not a valid glob is refused, naming `masks`.
@@ -748,6 +879,103 @@ mod tests {
 
     fn tree_digest(dir: &Path) -> BTreeMap<String, Entry> {
         snapshot(&open_dir(dir).unwrap(), CAP).0
+    }
+
+    /// Sets the user immutable flag on `p` without following a final symlink.
+    fn uchg(p: &Path) {
+        let c = CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid C string; a failure is caught by the assertion.
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_SYMLINK) };
+        assert!(fd >= 0, "open {}", p.display());
+        // SAFETY: a valid descriptor, closed right after.
+        let rc = unsafe { libc::fchflags(fd, libc::UF_IMMUTABLE) };
+        unsafe { libc::close(fd) };
+        assert_eq!(rc, 0, "fchflags {}", p.display());
+    }
+
+    /// Adds an ACL entry denying deletion of `p` to everyone.
+    fn deny_delete(p: &Path) {
+        let st = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone deny delete"])
+            .arg(p)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+
+    /// Class: the workload picks which entries a cleanup cannot remove. Flags and ACLs it sets on its
+    /// own files must not make them outlive the stage, the emptying of a directory, or a removal by name.
+    #[test]
+    fn cleanup_defeats_immutable_flags_and_acls() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let stuck = root.join("stuck");
+        std::fs::create_dir(&stuck).unwrap();
+        std::fs::write(stuck.join("flagged"), "s1").unwrap();
+        uchg(&stuck.join("flagged"));
+        std::fs::write(stuck.join("acl"), "s2").unwrap();
+        deny_delete(&stuck.join("acl"));
+        std::fs::create_dir(stuck.join("dir")).unwrap();
+        std::fs::write(stuck.join("dir/inner"), "s3").unwrap();
+        uchg(&stuck.join("dir/inner"));
+        uchg(&stuck.join("dir"));
+        std::os::unix::fs::symlink("/nonexistent", stuck.join("link")).unwrap();
+        uchg(&stuck.join("link"));
+        empty_dir(&stuck).unwrap();
+        assert_eq!(names_in(&stuck).unwrap(), Vec::<String>::new());
+        uchg(&stuck);
+        remove_in(&root, "stuck").unwrap();
+        assert_eq!(names_in(&root).unwrap(), Vec::<String>::new());
+
+        // A stage whose files the workload froze is still removed when it is dropped.
+        let work = root.join("work");
+        let st = Stage::create(&work, "r", None, &BTreeMap::new(), None, CAP).unwrap();
+        std::fs::write(st.dir().join("f"), "x").unwrap();
+        uchg(&st.dir().join("f"));
+        deny_delete(st.root());
+        drop(st);
+        assert_eq!(names_in(&work).unwrap(), Vec::<String>::new());
+    }
+
+    /// Class: the native root is replaced by something that is not a directory, or frozen. It is
+    /// recreated empty at 0700; a symlink is removed as a link, never followed.
+    #[test]
+    fn reset_dir_recovers_a_root_that_is_not_a_plain_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let root = base.join("work/native");
+        let outside = base.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep"), "k").unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+
+        reset_dir(&root).unwrap();
+        assert_eq!(mode(&root), 0o700);
+
+        for breakage in ["file", "link", "frozen", "full"] {
+            std::fs::remove_dir_all(&root).ok();
+            match breakage {
+                "file" => std::fs::write(&root, "f").unwrap(),
+                "link" => std::os::unix::fs::symlink(&outside, &root).unwrap(),
+                "frozen" => {
+                    std::fs::create_dir(&root).unwrap();
+                    uchg(&root);
+                }
+                _ => {
+                    std::fs::create_dir(&root).unwrap();
+                    std::fs::write(root.join("old"), "o").unwrap();
+                    uchg(&root.join("old"));
+                    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000))
+                        .unwrap();
+                }
+            }
+            reset_dir(&root).unwrap_or_else(|e| panic!("{breakage}: {e:?}"));
+            assert_eq!(names_in(&root).unwrap(), Vec::<String>::new(), "{breakage}");
+            assert_eq!(mode(&root), 0o700, "{breakage}");
+            assert!(root.symlink_metadata().unwrap().is_dir(), "{breakage}");
+        }
+        assert_eq!(std::fs::read(outside.join("keep")).unwrap(), b"k");
     }
 
     #[test]

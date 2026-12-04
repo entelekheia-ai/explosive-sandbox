@@ -95,6 +95,10 @@ pub struct Policy {
     pub pids: Bound<u32>,
     /// CPU count limits.
     pub cpus: Bound<u32>,
+    /// Limits, in MiB of allocated size, on a run's writable directory (the container's `/work`).
+    /// Absent in a policy file written before the key existed: the default below applies.
+    #[serde(rename = "diskMiB", default = "default_disk_mib")]
+    pub disk_mib: Bound<u64>,
     /// Allowed backends.
     pub backends: Backends,
     /// Allowed network profiles.
@@ -114,6 +118,15 @@ pub struct Policy {
     pub masks: Vec<String>,
     /// Queue admission budget.
     pub queue: QueuePolicy,
+}
+
+/// The default `diskMiB` bound: 2 GiB holds an ordinary project, since the clone's own size counts,
+/// plus what a build writes; the 8 GiB max leaves a loose policy well under a laptop's free space.
+fn default_disk_mib() -> Bound<u64> {
+    Bound {
+        default: 2048,
+        max: 8192,
+    }
 }
 
 impl Default for Policy {
@@ -137,6 +150,7 @@ impl Default for Policy {
                 max: 1024,
             },
             cpus: Bound { default: 2, max: 4 },
+            disk_mib: default_disk_mib(),
             backends: Backends {
                 default: BackendId::AppleContainer,
                 allowed: vec![BackendId::AppleContainer],
@@ -242,6 +256,7 @@ impl Policy {
         check_bound("outputBytes", &self.output_bytes)?;
         check_bound("pids", &self.pids)?;
         check_bound("cpus", &self.cpus)?;
+        check_bound("diskMiB", &self.disk_mib)?;
         if !self.backends.allowed.contains(&self.backends.default) {
             return Err(bad_policy(format!(
                 "backends.default ({}) is not in backends.allowed",
@@ -300,6 +315,9 @@ pub struct ResolvedLimits {
     pub pids: u32,
     /// CPU count.
     pub cpus: u32,
+    /// Ceiling in MiB on the allocated size of the run's writable directory.
+    #[serde(rename = "diskMiB")]
+    pub disk_mib: u64,
 }
 
 /// A spec with every policy-governed `Option` filled.
@@ -371,7 +389,7 @@ fn list<T: Display>(items: &[T]) -> String {
 /// A `None` takes the policy default. A request above the policy is refused, never clamped, with
 /// the offending policy key: `<limit>.max` (also for a zero), `backends.allowed`, `nativePaths`,
 /// `networks`, `images.allowed`, `image` (an image with `macos-native`) or
-/// `queue.memoryBudgetMiB`, `pids` or `cpus` (asked of `macos-native`, which enforces neither), or
+/// `queue.memoryBudgetMiB`, `pids`, `cpus` or `diskMiB` (asked of `macos-native`, which enforces none), or
 /// `projectPaths` (a `project` outside every `projectPaths` entry, for
 /// every backend; the empty default admits none). A `project` that does not exist is refused with
 /// `key: None`. The
@@ -387,6 +405,7 @@ pub fn resolve(spec: &RunSpec, policy: &Policy) -> Result<ResolvedRun, Refusal> 
         )?,
         pids: limit("pids", spec.limits.pids, &policy.pids)?,
         cpus: limit("cpus", spec.limits.cpus, &policy.cpus)?,
+        disk_mib: limit("diskMiB", spec.limits.disk_mib, &policy.disk_mib)?,
     };
     if limits.memory_mib > policy.queue.memory_budget_mib {
         return Err(Refusal::keyed(
@@ -424,6 +443,7 @@ pub fn resolve(spec: &RunSpec, policy: &Policy) -> Result<ResolvedRun, Refusal> 
         for (key, asked) in [
             ("pids", spec.limits.pids.is_some()),
             ("cpus", spec.limits.cpus.is_some()),
+            ("diskMiB", spec.limits.disk_mib.is_some()),
         ] {
             if asked {
                 return Err(Refusal::keyed(
@@ -618,6 +638,7 @@ mod tests {
         assert_eq!(r.limits.output_bytes, 1 << 20);
         assert_eq!(r.limits.pids, 256);
         assert_eq!(r.limits.cpus, 2);
+        assert_eq!(r.limits.disk_mib, 2048);
         assert_eq!(r.backend, BackendId::AppleContainer);
         assert_eq!(r.network, NetworkProfile::Offline);
         assert_eq!(r.image.as_deref(), Some("alpine"));
@@ -627,12 +648,13 @@ mod tests {
     fn limit_above_max_or_zero_refused_with_key() {
         let p = Policy::default();
         type Set = fn(&mut Limits, u64);
-        let cases: [(&str, Set); 5] = [
+        let cases: [(&str, Set); 6] = [
             ("memoryMiB.max", |l, v| l.memory_mib = Some(v)),
             ("timeoutMs.max", |l, v| l.timeout_ms = Some(v)),
             ("outputBytes.max", |l, v| l.output_bytes = Some(v)),
             ("pids.max", |l, v| l.pids = Some(v as u32)),
             ("cpus.max", |l, v| l.cpus = Some(v as u32)),
+            ("diskMiB.max", |l, v| l.disk_mib = Some(v)),
         ];
         for (k, set) in cases {
             for v in [0, 100_000_000] {
@@ -641,6 +663,40 @@ mod tests {
                 assert_eq!(key(resolve(&s, &p)), Some(k.to_string()), "{k}={v}");
             }
         }
+    }
+
+    #[test]
+    fn a_spec_may_tighten_disk_mib_but_never_loosen_it() {
+        let p = Policy::default();
+        let mut s = spec();
+        s.limits.disk_mib = Some(128);
+        assert_eq!(resolve(&s, &p).unwrap().limits.disk_mib, 128);
+        s.limits.disk_mib = Some(p.disk_mib.max + 1);
+        let r = resolve(&s, &p).unwrap_err();
+        assert_eq!(r.key.as_deref(), Some("diskMiB.max"), "{r:?}");
+        // A policy that lowers the max binds a spec that fits the stock one.
+        let tight = Policy {
+            disk_mib: Bound {
+                default: 100,
+                max: 200,
+            },
+            ..Policy::default()
+        };
+        s.limits.disk_mib = Some(300);
+        assert_eq!(
+            resolve(&s, &tight).unwrap_err().key.as_deref(),
+            Some("diskMiB.max")
+        );
+    }
+
+    #[test]
+    fn a_policy_file_written_before_disk_mib_existed_loads_with_the_default() {
+        let d = tempfile::tempdir().unwrap();
+        let mut json = serde_json::to_value(Policy::default()).unwrap();
+        json.as_object_mut().unwrap().remove("diskMiB").unwrap();
+        let path = d.path().join("policy.json");
+        std::fs::write(&path, json.to_string()).unwrap();
+        assert_eq!(Policy::load(&path).unwrap().disk_mib, default_disk_mib());
     }
 
     #[test]
@@ -845,6 +901,10 @@ mod tests {
         assert_names(p, "cpus");
 
         let mut p = Policy::default();
+        p.disk_mib.default = 9000;
+        assert_names(p, "diskMiB");
+
+        let mut p = Policy::default();
         p.backends.default = BackendId::MacosNative;
         assert_names(p, "backends.default");
 
@@ -923,12 +983,12 @@ mod tests {
     #[test]
     fn a_limit_native_cannot_enforce_is_refused_when_asked() {
         let d = tempfile::tempdir().unwrap();
-        for key in ["pids", "cpus"] {
+        for key in ["pids", "cpus", "diskMiB"] {
             let mut spec = native_spec(Some(d.path()));
-            if key == "pids" {
-                spec.limits.pids = Some(64);
-            } else {
-                spec.limits.cpus = Some(1);
+            match key {
+                "pids" => spec.limits.pids = Some(64),
+                "cpus" => spec.limits.cpus = Some(1),
+                _ => spec.limits.disk_mib = Some(64),
             }
             let r = resolve(&spec, &native_policy(d.path())).unwrap_err();
             assert_eq!(r.key.as_deref(), Some(key), "{r:?}");
