@@ -8,7 +8,7 @@ shaped for Linux and Windows later.
 
 | What | Where |
 |---|---|
-| Why it exists, the approaches considered, the measured platform facts | [`docs/explanation/`](docs/explanation/) once written; until then the plan's design section |
+| Why it exists, the approaches considered, the measured platform facts | [`docs/explanation/sandbox-verdict-design.md`](docs/explanation/sandbox-verdict-design.md), and the decisions since in [Plan-001](project/plans/001-sandbox-verdict-milestone-1.md) |
 | The run spec and the verdict | the Rust types in `src/spec` — the published JSON Schema is generated from them, never hand-edited |
 | Decisions | [`project/adr/`](project/adr/) |
 | Work in flight | [`project/plans/`](project/plans/) and [`project/tasks/`](project/tasks/) |

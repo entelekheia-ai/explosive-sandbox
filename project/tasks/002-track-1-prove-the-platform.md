@@ -10,7 +10,7 @@ vibe-ops-template: task@3
 | Created | 2026-12-04 |
 | Author | Danilo Borges |
 | Issue | none — the repository has no remote until the release track |
-| Plan | Plan-001 (explosive-sandbox milestone 1), Track 1 |
+| Plan | [Plan-001](../plans/001-sandbox-verdict-milestone-1.md) (explosive-sandbox milestone 1), Track 1 |
 
 ---
 
@@ -63,7 +63,7 @@ the OOM path, a child cgroup's `pids.max`, guest memory size, boot time.
   Evidence: the first run's progress lines `[4/6] Fetching init image … 66,2 MB`, 11.3 s wall time
   against about 0.5 s afterwards.
 - Ruling: whether a host-only (`--internal`) network reaches the host's own ports was not measured —
-  starting a listener on the host was refused by this session's permission classifier, and the
+  starting a listener on the host was refused by the run's permission classifier, and the
   question stopped mattering once `--network none` proved to block everything — cost if wrong: none
   for this milestone; an `--internal` profile, if ever wanted, needs that probe first.
 - Ruling: `setup` should pull the init image and the chosen images ahead of the first run, so a

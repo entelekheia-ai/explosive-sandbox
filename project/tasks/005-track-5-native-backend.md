@@ -10,7 +10,7 @@ vibe-ops-template: task@3
 | Created | 2026-12-04 |
 | Author | Danilo Borges |
 | Issue | none — the repository has no remote until the release track |
-| Plan | Plan-001 (explosive-sandbox milestone 1), Track 5 |
+| Plan | [Plan-001](../plans/001-sandbox-verdict-milestone-1.md) (explosive-sandbox milestone 1), Track 5 |
 
 ---
 
@@ -23,7 +23,7 @@ the container's, and its verdict says so.
 
 Plan text: *"Launchers, `stage`, watcher, host timeout, process-group kill. Acceptance: the native
 column of the acceptance table passes; the original folder's checksum is unchanged after every run."*
-The plan keeps this track in the main loop: it is a judgement about what a verdict may claim.
+The plan keeps this track with its author rather than delegating it: it is a judgement about what a verdict may claim.
 
 ## Work items
 
@@ -344,7 +344,7 @@ pub struct RunReport { observations: Observations, outcome: RunOutcome }  // fee
   the refused branch never ran. Command: the test `a_pid_hopping_chain_never_runs_beside_a_later_run`
   with a temporary print, 8 runs.
 
-- Ruling (main loop, on the implementer's questions): Track 6 branches per backend and calls
+- Ruling (on the delegate's questions): Track 6 branches per backend and calls
   `NativeBackend::stage` for native; dossier 007 follows the per-user lock; `run()` that never returns
   while a chain lives stays, and the residual is the plan's open question; lock wait counts in
   `queuedMs` (dossier 007). The container acceptance tests now check only their own containers, so the

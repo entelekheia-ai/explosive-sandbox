@@ -10,7 +10,7 @@ vibe-ops-template: task@3
 | Created | 2026-12-04 |
 | Author | Danilo Borges |
 | Issue | none — the repository has no remote until the release track |
-| Plan | Plan-001 (explosive-sandbox milestone 1), Track 4 |
+| Plan | [Plan-001](../plans/001-sandbox-verdict-milestone-1.md) (explosive-sandbox milestone 1), Track 4 |
 
 ---
 
@@ -48,12 +48,12 @@ exit, no egress. The original folder's checksum is unchanged after every run.
 
 | # | Priority | Item | By | Effort |
 |---|---|---|---|---|
-| 1 | P0 | `policy.rs`: `projectPaths`, `masks`; `resolve()` refuses a `project` outside `projectPaths` (key `projectPaths`), keeps `nativePaths` as the native gate | implementer | S |
-| 2 | P0 | `stage.rs`: apply `masks` after the clone, through the descriptor walk; masked paths never appear in `changedFiles` | implementer | S |
-| 3 | P0 | `src/backend/container.rs` — argument builder, pure, unit-tested against each probe line | implementer | M |
-| 4 | P0 | the pid arrangement proved end to end (below) | main loop | M |
-| 5 | P0 | runner: start, timeout from the host (`container stop`), read counters, map to `RunOutcome` | main loop | M |
-| 6 | P0 | integration suite, the container column, gated on `container` and `--features integration` | main loop | M |
+| 1 | P0 | `policy.rs`: `projectPaths`, `masks`; `resolve()` refuses a `project` outside `projectPaths` (key `projectPaths`), keeps `nativePaths` as the native gate | delegate | S |
+| 2 | P0 | `stage.rs`: apply `masks` after the clone, through the descriptor walk; masked paths never appear in `changedFiles` | delegate | S |
+| 3 | P0 | `src/backend/container.rs` — argument builder, pure, unit-tested against each probe line | delegate | M |
+| 4 | P0 | the pid arrangement proved end to end (below) | author | M |
+| 5 | P0 | runner: start, timeout from the host (`container stop`), read counters, map to `RunOutcome` | author | M |
+| 6 | P0 | integration suite, the container column, gated on `container` and `--features integration` | author | M |
 
 ### The pid arrangement — to prove before the runner is written
 
@@ -74,7 +74,7 @@ reports what was enforced and the gap is parked for the maintainer.
 
 ## Implementation order
 
-- [x] P0 — items 1–3 (implementer, after Track 5's follow-up lands: it owns `stage.rs` now)
+- [x] P0 — items 1–3 (delegate, after Track 5's follow-up lands: it owns `stage.rs` now)
 - [x] P0 — the pid arrangement (Surprises & Discoveries, first entry)
 - [x] P0 — runner and the container column (items 5–6)
 - [x] P0 — gate
@@ -133,17 +133,17 @@ reports what was enforced and the gap is parked for the maintainer.
 - Observation: `AGENTS.md` still says "a read-only mount for the container backend"; the ruling above
   says the clone is mounted read-write (not in this run's file set).
 
-- Ruling (main loop, on the implementer's `create_masked` ruling): masks fail open if a caller uses
+- Ruling (on the delegate's `create_masked` ruling): masks fail open if a caller uses
   `Stage::create` — so Track 6's runner MUST build every stage through `create_masked(…, &policy.masks)`,
   and Track 6's acceptance MUST include a test that a masked file is absent inside a run started through
   `run`, on both backends — cost if wrong: a refactor of 13 test call sites deferred to Track 6.
 
-- Observation (items 5–6, main loop, 2026-12-04): a clone with the strictest host modes — `project/` 0700,
+- Observation (items 5–6, 2026-12-04): a clone with the strictest host modes — `project/` 0700,
   files 0600, owned by the host user — is writable by uid 1000 in the guest (the virtiofs mount does not
   enforce the host owner's mode): `container_writes_land_in_the_clone…` and `container_writes_in_an_empty_stage_directory`
   (the stage's own 0700 `project/`) pass, `id -u` prints 1000. So `stage.rs` gets no 0777 line and was not
   touched.
-- Ruling (main loop, a ruling of the run, not a maintainer decision): `ContainerBackend::new(image)` holds
+- Ruling (a ruling of the run, not a maintainer decision): `ContainerBackend::new(image)` holds
   the image `probe()` checks, because `Backend::probe` takes no run; `run()` checks the run's own image
   again (same refusal, key `setup`) — cost if wrong: a caller builds one backend per image, or probes with
   the policy default.

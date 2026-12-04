@@ -10,7 +10,7 @@ vibe-ops-template: task@3
 | Created | 2026-12-04 |
 | Author | Danilo Borges |
 | Issue | none — the repository has no remote until the release track |
-| Plan | Plan-001 (explosive-sandbox milestone 1), Track 7 |
+| Plan | [Plan-001](../plans/001-sandbox-verdict-milestone-1.md) (explosive-sandbox milestone 1), Track 7 |
 
 ---
 
@@ -70,7 +70,7 @@ left running.
 
 - Reviewed: d8aa8b4..4212233, security lens, three reviewers split by concern. Reports
   (not kept in the repository): `sec-native.md`, `sec-container.md`, `sec-cli-mcp.md`.
-- Observation: reproduced in the main loop — a project that ships `Z.app` (host-cloned, so no
+- Observation: reproduced by hand — a project that ships `Z.app` (host-cloned, so no
   quarantine) escapes App Sandbox through LaunchServices: the workload `/usr/bin/open -g -j -n Z.app`
   got verdict `ok` with `filesystem: clone`, while Z ran as the user outside every sandbox and wrote a
   file into the original project. Parked for the maintainer (plan Open questions).
@@ -187,10 +187,10 @@ left running.
 
 ### Second review round (`beafb53..94e68e5`, security lens)
 
-- Reviewed: report `sec-round2.md` in the session scratchpad. Finding 5 (no `diskMiB` test) was false —
+- Reviewed: report `sec-round2.md` (not kept in the repository). Finding 5 (no `diskMiB` test) was false —
   the tests live in `src/backend/container.rs`, the reviewer grepped `tests/` only.
 - Observation: the container disk ceiling missed a file deleted while still open (`diskMiB` 128, 1000
-  MiB written, verdict `ok`); probed in the main loop: the host's
+  MiB written, verdict `ok`); probed by hand: the host's
   `com.apple.Virtualization.VirtualMachine` process holds the deleted file open under the clone path,
   with its size, so the host can count it through `libproc` without trusting the guest. Maintainer
   chose that (plan Decision Log).

@@ -10,7 +10,7 @@ vibe-ops-template: task@3
 | Created | 2026-12-04 |
 | Author | Danilo Borges |
 | Issue | none — the repository has no remote until the release track |
-| Plan | Plan-001 (explosive-sandbox milestone 1), Track 8 |
+| Plan | [Plan-001](../plans/001-sandbox-verdict-milestone-1.md) (explosive-sandbox milestone 1), Track 8 |
 
 ---
 

@@ -10,7 +10,7 @@ vibe-ops-template: task@3
 | Created | 2026-12-04 |
 | Author | Danilo Borges |
 | Issue | none — the repository has no remote until the release track |
-| Plan | Plan-001 (explosive-sandbox milestone 1), Track 0 |
+| Plan | [Plan-001](../plans/001-sandbox-verdict-milestone-1.md) (explosive-sandbox milestone 1), Track 0 |
 
 ---
 
@@ -71,7 +71,7 @@ rule naming where a hostile workload may run.
   that package's `SOURCES.tsv`, because `get-license.sh` reported it could not find the licence texts —
   cost if wrong: none observable; the text differs from the pinned one only in the holder line.
 - Ruling: `vibeops.config.mjs` declares an empty exposure ledger — the inherited config switched the
-  `file-path` exposure check off with a reason true only of the parent directory, and this repository is
+  `file-path` exposure check off with a reason true only of a directory above this repository, and this repository is
   meant to be published — cost if wrong: a machine path in a draft becomes a red commit.
 - Observation: `vibe-ops harness sync` has no `--confirm` flag; the setup skill's Step 7 names one.
   Evidence: `vibe-ops harness sync --dry-run --confirm` → `error: Unknown option '--confirm'` (vibe-ops
