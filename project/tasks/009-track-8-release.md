@@ -55,6 +55,27 @@ install on a clean account — waits for the maintainer.
 
 ## Surprises & Discoveries
 
+- Ruling: `setup.md` is a slash command in `commands/` that runs the binary through Bash with the data dir
+  passed inline (`EXPLOSIVE_SANDBOX_DATA="${CLAUDE_PLUGIN_DATA}"`) — a command is not an MCP server, so the
+  `env` block of `mcpServers` does not reach it — wrong cost: the command's `allowed-tools` pattern may need
+  a tweak after a real install.
+- Ruling: `plugin.json` carries `author` (Danilo Borges, from the dossier) — `claude plugin validate` warned
+  without it — wrong cost: one field.
+- Ruling: `bin/` is gitignored and `scripts/package-plugin.sh` writes `dist/plugin` by default (already
+  ignored); the plugin tree is built, never committed — wrong cost: the marketplace must point at a built
+  artifact, see the question in the report.
+- Ruling: the workflow is triggered by a `v*` tag, checks tag == plugin.json == Cargo.toml version, signs only
+  the binary, notarizes it (not stapled: a bare Mach-O cannot be) and publishes a tarball with `gh release
+  create` — wrong cost: edit the workflow before the first run.
+- Measured: local acceptance through the packaged tree over stdio MCP: `sandbox_run` memory bomb, 512 MiB,
+  apple-container -> `verdict: oom`, `enforced.memory: hard`, `exitCode 137`, `peakMiB 512`, 6997 ms; no
+  container left behind. `claude plugin validate` passes on the repo and on the built tree (icon and README
+  install-line advice only).
+- Waits on the maintainer (outward half): GitHub remote and first push; secrets `MACOS_CERT_P12_BASE64`,
+  `MACOS_CERT_PASSWORD`, `MACOS_SIGNING_IDENTITY`, `NOTARY_API_KEY_P8_BASE64`, `NOTARY_API_KEY_ID`,
+  `NOTARY_API_ISSUER_ID`; the first tag `v0.1.0` and the release run; the marketplace entry in another
+  repository; the install on a clean account; `claude plugin tag`; an icon (512-2048 px PNG) for the directory.
+
 ## Closure
 
 - [ ] Run `/vibe-ops:close-task` — do not just delete this file. Stays unchecked until closure actually

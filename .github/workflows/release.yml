@@ -1,0 +1,88 @@
+# Release: build the binary and the unsigned launchers, sign and notarize the binary with Developer ID,
+# assemble the Claude Code plugin tree and attach it to a GitHub release.
+#
+# Never run from the repository that wrote it before the maintainer approves the release. Secrets are
+# named here and set by the maintainer in the repository settings:
+#   MACOS_CERT_P12_BASE64        Developer ID Application certificate, base64 of the .p12
+#   MACOS_CERT_PASSWORD          password of that .p12
+#   MACOS_SIGNING_IDENTITY       e.g. "Developer ID Application: Name (TEAMID)"
+#   NOTARY_API_KEY_P8_BASE64     App Store Connect API key (.p8), base64
+#   NOTARY_API_KEY_ID            its key id
+#   NOTARY_API_ISSUER_ID         its issuer id
+# The launchers stay unsigned: `explosive-sandbox setup` signs them on the user's machine.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  plugin:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches the plugin version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          manifest=$(sed -n 's/.*"version": "\(.*\)",/\1/p' .claude-plugin/plugin.json)
+          cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          test "$version" = "$manifest" && test "$version" = "$cargo_version"
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Assemble the plugin tree
+        run: scripts/package-plugin.sh dist/plugin
+
+      - name: Import the Developer ID certificate
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          security create-keychain -p "" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "" "$keychain"
+          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "" "$keychain"
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          rm "$RUNNER_TEMP/cert.p12"
+
+      - name: Sign the binary
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+        run: |
+          codesign --force --timestamp --options runtime \
+            --sign "$MACOS_SIGNING_IDENTITY" dist/plugin/bin/explosive-sandbox
+          codesign --verify --strict --verbose=2 dist/plugin/bin/explosive-sandbox
+
+      - name: Notarize the binary
+        env:
+          NOTARY_API_KEY_P8_BASE64: ${{ secrets.NOTARY_API_KEY_P8_BASE64 }}
+          NOTARY_API_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          NOTARY_API_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
+        run: |
+          echo "$NOTARY_API_KEY_P8_BASE64" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          ditto -c -k --keepParent dist/plugin/bin/explosive-sandbox "$RUNNER_TEMP/explosive-sandbox.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/explosive-sandbox.zip" --wait \
+            --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_API_KEY_ID" --issuer "$NOTARY_API_ISSUER_ID"
+          rm "$RUNNER_TEMP/notary.p8"
+          # A bare Mach-O cannot be stapled; Gatekeeper checks the notarization online.
+
+      - name: Smoke test the assembled tree
+        run: |
+          export EXPLOSIVE_SANDBOX_DATA="$RUNNER_TEMP/data"
+          dist/plugin/bin/explosive-sandbox --help
+
+      - name: Archive
+        run: tar -C dist/plugin -czf "explosive-sandbox-plugin-${GITHUB_REF_NAME}.tar.gz" .
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" "explosive-sandbox-plugin-${GITHUB_REF_NAME}.tar.gz" --generate-notes

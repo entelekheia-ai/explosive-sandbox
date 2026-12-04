@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+#
+# Lay out the Claude Code plugin tree: manifest, commands, the release binary and the unsigned launchers.
+# The release workflow runs the same script, then signs bin/explosive-sandbox with Developer ID.
+#
+#   scripts/package-plugin.sh [out-dir]       # default: dist/plugin
+#
+# Set SKIP_CARGO_BUILD=1 to reuse an existing target/release/explosive-sandbox.
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+OUT=${1:-$ROOT/dist/plugin}
+
+if [ -z "${SKIP_CARGO_BUILD:-}" ]; then
+  (cd "$ROOT" && cargo build --release --locked)
+fi
+
+rm -rf "$OUT"
+mkdir -p "$OUT/.claude-plugin" "$OUT/commands" "$OUT/bin"
+cp "$ROOT/.claude-plugin/plugin.json" "$OUT/.claude-plugin/plugin.json"
+cp "$ROOT/commands/"*.md "$OUT/commands/"
+cp "$ROOT/LICENSE" "$ROOT/README.md" "$OUT/"
+cp "$ROOT/target/release/explosive-sandbox" "$OUT/bin/explosive-sandbox"
+"$ROOT/scripts/build-launchers.sh" "$OUT/bin/launchers"
+# The Info.plist scratch files are build inputs, already embedded in each launcher.
+rm -f "$OUT"/bin/launchers/*.Info.plist
+echo "plugin tree: $OUT"

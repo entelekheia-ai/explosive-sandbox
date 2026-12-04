@@ -1,0 +1,17 @@
+{
+  "name": "explosive-sandbox",
+  "version": "0.1.0",
+  "description": "Run untrusted code in a disposable, memory-capped sandbox and get back a typed verdict of how it ended.",
+  "author": { "name": "Danilo Borges" },
+  "license": "Apache-2.0",
+  "keywords": ["sandbox", "security", "memory-limit", "macos"],
+  "mcpServers": {
+    "explosive-sandbox": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/explosive-sandbox",
+      "args": ["mcp"],
+      "env": {
+        "EXPLOSIVE_SANDBOX_DATA": "${CLAUDE_PLUGIN_DATA}"
+      }
+    }
+  }
+}
