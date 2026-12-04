@@ -79,12 +79,21 @@ install on a clean account — waits for the maintainer.
   release workflow prints the `<version> <sha256>` line in the release notes and the maintainer commits it
   to `bin/release.sha256` on the default branch, which `install.sh` fetches by default (`REF=main`) —
   wrong cost: a release dance of two commits per version.
-- Ruling: the shim takes a leading `--data <dir>` and `/setup` passes `${CLAUDE_PLUGIN_DATA}` that way, so
-  the command's `allowed-tools` can name the binary instead of an environment assignment that would admit
-  any command — wrong cost: one flag outside the binary's own CLI.
+- Ruling: the binary takes a global `--data <dir>` (in place of `EXPLOSIVE_SANDBOX_DATA`) and `/setup`
+  passes `${CLAUDE_PLUGIN_DATA}` that way, so the command's `allowed-tools` can name the binary instead of
+  an environment assignment that would admit any command; the shim reads the same leading flag and passes
+  it on, so `/setup` works in the repository tree and in the release tree alike — wrong cost: none.
+- Measured: `spctl --assess --type execute` rejects every bare command-line tool, Apple's own notarized
+  `container` included ("does not seem to be an app"); `spctl --assess --type open --context
+  context:primary-signature` accepts it (`source=Notarized Developer ID`) and rejects an ad-hoc `gh`. The
+  shim uses the second. `TEAM_ID` in the shim, empty until the Developer ID exists, adds a `codesign -R`
+  team requirement that holds offline.
 - Ruling: the verified release is published as a symlink `release/<version>` to its tree, created with
   `ln -sh`; a plain `mv` onto an existing directory nests the tree inside it, which four concurrent first
   runs reproduced — wrong cost: none measured.
+- Measured: through the shim with only spctl stubbed, `/setup`'s command line and then MCP `sandbox_run`
+  of the memory bomb, 512 MiB, apple-container -> `oom`, exit 137, `peakMiB 512`, `enforced.memory: hard`;
+  no container left behind. fmt, clippy `-D warnings` and `cargo test` green.
 - Measured: shim refusals — no pin (126), wrong pin (126, staging removed), an unnotarized binary with the
   right pin (126, spctl, staging removed); with only spctl stubbed, install + `setup` (launchers of the
   release signed into the data dir) and four concurrent first runs leave one tree. `plugin-root-paths`

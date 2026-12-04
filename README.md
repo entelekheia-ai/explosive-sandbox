@@ -30,8 +30,9 @@ command. Once a release is published and listed in a marketplace:
 pinned in `bin/release.sha256` and macOS accepts its Developer ID signature and notarization (this first
 check needs a network). It then creates the data directory and a default policy, signs the native
 launchers for this machine and checks that Apple `container` and the `alpine` image are present; it prints
-one line per step. The plugin's `bin/explosive-sandbox` is that downloading shim: the repository carries
-no built binary.
+one line per step. Run it before the first sandbox call: the MCP server starts through the same shim,
+and a first download there can outlast the client's startup timeout. The plugin's
+`bin/explosive-sandbox` is that downloading shim: the repository carries no built binary.
 
 For the CLI alone, outside Claude Code: `sh install.sh` from a checkout links the same shim into
 `~/.local/bin` and runs `setup`, with its data in `~/Library/Application Support/explosive-sandbox`.

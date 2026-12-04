@@ -27,8 +27,9 @@ BIN_DIR=${EXPLOSIVE_SANDBOX_BIN_DIR:-$HOME/.local/bin}
 
 mkdir -p "$PREFIX/bin" "$BIN_DIR"
 
+# Piped into sh, $0 is the shell's name and not a file: never read a checkout from the working directory.
 src=$(dirname "$0")
-if [ -f "$src/bin/explosive-sandbox" ] && [ -f "$src/bin/release.sha256" ]; then
+if [ -f "$0" ] && [ -f "$src/bin/explosive-sandbox" ] && [ -f "$src/bin/release.sha256" ]; then
   cp "$src/bin/explosive-sandbox" "$src/bin/release.sha256" "$PREFIX/bin/"
 else
   raw="https://raw.githubusercontent.com/$REPO/$REF/bin"

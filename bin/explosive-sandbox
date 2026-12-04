@@ -10,12 +10,14 @@
 #   EXPLOSIVE_SANDBOX_RELEASE_REPO  owner/name of the GitHub repository the release comes from
 #   EXPLOSIVE_SANDBOX_RELEASE_URL   the tarball's full URL, overriding the one built from the repository
 #
-# A leading `--data <dir>` sets EXPLOSIVE_SANDBOX_DATA (the plugin's /setup command passes the plugin's
-# data directory that way, since a command line cannot carry an environment assignment through the
-# command's tool allowlist). `setup` without `--launchers` is given the launchers of the downloaded release.
+# A leading `--data <dir>` names the data directory, as the binary's own flag does, and is passed on to
+# it. `setup` without `--launchers` is given the launchers of the downloaded release.
+#
+# TEAM_ID, once the release is signed, pins the Developer ID team the binary must be signed by.
 set -eu
 
 VERSION=0.1.0
+TEAM_ID=
 REPO=${EXPLOSIVE_SANDBOX_RELEASE_REPO:-entelekheia-ai/explosive-sandbox}
 ASSET=explosive-sandbox-plugin-v$VERSION.tar.gz
 URL=${EXPLOSIVE_SANDBOX_RELEASE_URL:-https://github.com/$REPO/releases/download/v$VERSION/$ASSET}
@@ -36,10 +38,11 @@ while [ -L "$self" ]; do
 done
 HERE=$(cd "$(dirname "$self")" && pwd -P)
 
+DATA_ARG=
 if [ "${1:-}" = --data ]; then
   [ $# -ge 2 ] || die "--data needs a directory"
+  DATA_ARG=$2
   EXPLOSIVE_SANDBOX_DATA=$2
-  export EXPLOSIVE_SANDBOX_DATA
   shift 2
 fi
 
@@ -74,9 +77,13 @@ install_release() {
 
   tar -xzf "$stage/$ASSET" -C "$tree" || die "cannot unpack $ASSET"
   [ -f "$tree/bin/explosive-sandbox" ] || die "$ASSET holds no bin/explosive-sandbox"
-  codesign --verify --strict "$tree/bin/explosive-sandbox" 2>/dev/null ||
-    die "the downloaded binary has no valid code signature"
-  spctl --assess --type execute "$tree/bin/explosive-sandbox" 2>/dev/null ||
+  requirement=
+  [ -z "$TEAM_ID" ] || requirement="anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\""
+  codesign --verify --strict ${requirement:+-R="$requirement"} "$tree/bin/explosive-sandbox" 2>/dev/null ||
+    die "the downloaded binary has no valid code signature${TEAM_ID:+ from team $TEAM_ID}"
+  # `--type execute` rejects any command-line tool ("does not seem to be an app"); the open context with
+  # the primary signature is the assessment that accepts a notarized Developer ID tool.
+  spctl --assess --type open --context context:primary-signature "$tree/bin/explosive-sandbox" 2>/dev/null ||
     die "the downloaded binary is not a notarized Developer ID binary (spctl refused it; it needs a network the first time)"
 
   # The release is published as a symlink to the verified tree. Creating a symlink is atomic and fails
@@ -97,8 +104,11 @@ if [ "${1:-}" = setup ]; then
     *" --launchers "* | *" --launchers="*) ;;
     *)
       shift
-      exec "$BIN" setup --launchers "$RELEASE/bin/launchers" "$@"
+      set -- setup --launchers "$RELEASE/bin/launchers" "$@"
       ;;
   esac
+fi
+if [ -n "$DATA_ARG" ]; then
+  exec "$BIN" --data "$DATA_ARG" "$@"
 fi
 exec "$BIN" "$@"

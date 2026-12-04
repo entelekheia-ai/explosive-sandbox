@@ -31,6 +31,9 @@ use crate::verdict::Verdict;
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
+    /// The data directory, in place of `EXPLOSIVE_SANDBOX_DATA`.
+    #[arg(long, global = true, value_name = "DIR")]
+    data: Option<std::ffi::OsString>,
     #[command(subcommand)]
     command: Command,
 }
@@ -229,7 +232,14 @@ fn print_line(line: &str) -> bool {
 const MCP_SHUTDOWN: std::time::Duration = std::time::Duration::from_millis(500);
 
 fn main() -> ExitCode {
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    if let Some(dir) = cli.data {
+        // SAFETY: the first statement after parsing, before any thread is spawned, so nothing reads the
+        // environment concurrently. Every reader of the data directory goes through `data::data_dir`,
+        // which applies the same checks to this value as to one set by the caller.
+        unsafe { std::env::set_var("EXPLOSIVE_SANDBOX_DATA", dir) };
+    }
+    match cli.command {
         Command::Schema { document } => {
             let text =
                 serde_json::to_string_pretty(&schema_of(document)).expect("schema serializes");
