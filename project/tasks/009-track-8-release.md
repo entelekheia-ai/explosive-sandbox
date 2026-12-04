@@ -101,9 +101,13 @@ install on a clean account — waits for the maintainer.
 - Ruling: the release job runs in a `release` environment whose required reviewers and secrets are set
   in the repository settings, which is the maintainer's step — wrong cost: until set, the environment
   exists without protection the first time a tag references it.
-- Waits on the maintainer (outward half): GitHub remote and first push; secrets `MACOS_CERT_P12_BASE64`,
-  `MACOS_CERT_PASSWORD`, `MACOS_SIGNING_IDENTITY`, `NOTARY_API_KEY_P8_BASE64`, `NOTARY_API_KEY_ID`,
-  `NOTARY_API_ISSUER_ID`; the first tag `v0.1.0` and the release run; the marketplace entry in another
+- Ruling: the release workflow uses the secret names and the notarization scheme of the maintainer's
+  other signed product (a base64 `.p12`, notarization by Apple ID and app-specific password), so the same
+  values serve both and no App Store Connect API key is needed; the signing identity is found in the
+  imported keychain by `TEAM_ID` instead of being a secret — wrong cost: an API key is the sturdier
+  notarization credential, and switching back is three secrets and one step.
+- Waits on the maintainer (outward half): GitHub remote and first push; the four secrets of the `release`
+  environment, `MAC_CERTS`, `MAC_CERT_PASSWORD`, `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`; the first tag `v0.1.0` and the release run; the marketplace entry in another
   repository; the install on a clean account; `claude plugin tag`; an icon (512-2048 px PNG) for the directory.
 
 ## Closure
