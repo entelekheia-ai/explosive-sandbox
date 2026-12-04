@@ -352,13 +352,12 @@ a read-write exception for the workdir. Re-signing happens only when the runtime
 
 ## Open questions
 
-- **Track 8 — the outward half, after the final approval.** Create the GitHub remote and push; set the
-  four signing and notarization secrets named in `.github/workflows/release.yml`; push `v0.1.0` and
-  watch the first run; add the marketplace entry; install on a clean macOS account, run `setup` and
-  get the memory-bomb verdict; supply a 512–2048 px icon. With the remote: confirm the repository the
-  shim and `install.sh` download from is `entelekheia-ai/explosive-sandbox` (decided). Done on
-  2026-12-04: the `release` environment (required reviewer, `v*` tags only) and the `TEAM_ID` repository
-  variable; the four secrets go into that environment.
+- **Track 8 — what is left of the outward half.** `v0.1.0` is released (2026-12-04): the run signed,
+  notarized, published and pinned `bin/release.sha256` on `main` by itself, and the committed shim then
+  downloaded it, accepted it (`TeamIdentifier=WKLPC7FNAD`, `source=Notarized Developer ID`), ran `setup`
+  and returned `oom`, `memory: hard` for the memory bomb through MCP; `curl … install.sh | sh` installs
+  and sets up the same way. Left: the marketplace entry, the install on a clean macOS account, and a
+  512–2048 px icon.
 
 ## Outcomes & Retrospective
 

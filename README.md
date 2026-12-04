@@ -16,8 +16,19 @@ enforced.
 
 ## Install
 
-No release is published yet, and the plugin is not in any marketplace. What works today is building
-from source:
+The CLI, from the latest signed and notarized release:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/entelekheia-ai/explosive-sandbox/main/install.sh | sh
+```
+
+It installs the shim described below into `~/.local/bin` and runs `setup`, which creates the data
+directory and a default policy, signs the native launchers for this machine and checks that Apple
+`container` and the `alpine` image are present, printing one line per step.
+
+The plugin is not in a Claude Code marketplace yet.
+
+To build from source instead:
 
 ```bash
 cargo build --release
@@ -25,14 +36,11 @@ scripts/build-launchers.sh                      # unsigned launchers into target
 target/release/explosive-sandbox --data "$HOME/sandbox-data" setup --launchers target/launchers
 ```
 
-`setup` creates the data directory and a default policy, signs the native launchers for this machine and
-checks that Apple `container` and the `alpine` image are present, printing one line per step.
-
 The repository's `bin/explosive-sandbox` is not a built binary but a shell shim. On first run it downloads
 the release tarball for its `VERSION`, refuses it unless the tarball's sha256 is pinned in
 `bin/release.sha256` and macOS accepts the binary's Developer ID signature and notarization (the first
-check needs a network), then runs it. Until a release has pinned its checksum the shim refuses to
-download anything. It serves two entry points:
+check needs a network), then runs it. It refuses a version whose checksum and signing team are not
+pinned. It serves two entry points:
 
 - **Claude Code plugin** (`.claude-plugin/plugin.json`): starts the MCP server (`sandbox_run`,
   `sandbox_validate`) through the shim and adds a `/explosive-sandbox:setup` command that runs `setup`

@@ -106,6 +106,10 @@ install on a clean account — waits for the maintainer.
   values serve both and no App Store Connect API key is needed; the signing identity is found in the
   imported keychain by `TEAM_ID` instead of being a secret — wrong cost: an API key is the sturdier
   notarization credential, and switching back is three secrets and one step.
+- Measured: `v0.1.0` released by its first run (approval through the `release` environment); the CI pin
+  commit landed on `main`; the shim, unpatched, downloaded the release, passed the team requirement and
+  `spctl` (`source=Notarized Developer ID`), `setup` signed the launchers, and the memory bomb through
+  MCP returned `oom`, exit 137, `memory: hard`. `curl … install.sh | sh` into a scratch home did the same.
 - Waits on the maintainer (outward half): GitHub remote and first push; the four secrets of the `release`
   environment, `MAC_CERTS`, `MAC_CERT_PASSWORD`, `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`; the first tag `v0.1.0` and the release run; the marketplace entry in another
   repository; the install on a clean account; `claude plugin tag`; an icon (512-2048 px PNG) for the directory.
