@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 mod policy;
+mod queue;
 mod spec;
 mod verdict;
 
@@ -43,6 +44,25 @@ enum Command {
         /// Policy file; default `$EXPLOSIVE_SANDBOX_DATA/policy.json`, else the Application Support one.
         #[arg(long)]
         policy: Option<PathBuf>,
+    },
+    /// Hold a queue slot for a while; used only by the two-process queue tests.
+    #[command(hide = true)]
+    QueueHold {
+        /// Queue directory.
+        #[arg(long)]
+        dir: PathBuf,
+        /// Memory budget of the queue, in MiB.
+        #[arg(long)]
+        budget_mib: u64,
+        /// Cap on concurrent slots.
+        #[arg(long)]
+        max_concurrent: u32,
+        /// Ceiling this holder reserves, in MiB.
+        #[arg(long)]
+        ceiling_mib: u64,
+        /// How long to hold the slot, in milliseconds.
+        #[arg(long)]
+        hold_ms: u64,
     },
 }
 
@@ -230,6 +250,28 @@ fn main() -> ExitCode {
                 code
             } else {
                 ExitCode::FAILURE
+            }
+        }
+        Command::QueueHold {
+            dir,
+            budget_mib,
+            max_concurrent,
+            ceiling_mib,
+            hold_ms,
+        } => {
+            let queue = queue::Queue::new(dir, budget_mib, max_concurrent);
+            match queue.acquire(ceiling_mib, None) {
+                Ok((_slot, queued_ms)) => {
+                    if !print_line(&format!("acquired queued_ms={queued_ms}")) {
+                        return ExitCode::FAILURE;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(hold_ms));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("queue-hold: {e}");
+                    ExitCode::FAILURE
+                }
             }
         }
     }
