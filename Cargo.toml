@@ -1,0 +1,10 @@
+[package]
+name = "explosive-sandbox"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+description = "Run untrusted code in a disposable, memory-capped sandbox and get back a typed verdict of how it ended."
+publish = false
+
+[dependencies]

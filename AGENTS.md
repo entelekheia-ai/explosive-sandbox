@@ -1,0 +1,62 @@
+# AGENTS.md — explosive-sandbox
+
+One Rust binary that serves a CLI and an MCP server: it runs a command in a disposable sandbox under a
+memory ceiling and returns a typed verdict of how the run ended. macOS only for now; the backend trait is
+shaped for Linux and Windows later.
+
+## Source of truth
+
+| What | Where |
+|---|---|
+| Why it exists, the approaches considered, the measured platform facts | [`docs/explanation/`](docs/explanation/) once written; until then the plan's design section |
+| The run spec and the verdict | the Rust types in `src/spec` — the published JSON Schema is generated from them, never hand-edited |
+| Decisions | [`project/adr/`](project/adr/) |
+| Work in flight | [`project/plans/`](project/plans/) and [`project/tasks/`](project/tasks/) |
+
+## Invariants — break one and the product lies
+
+- **A verdict never claims more than the backend enforced.** Every run copies its backend's
+  capabilities into `enforced`; a soft memory ceiling is reported as `soft`, an uncontained process tree
+  as `best-effort`. A test that asserts a verdict also asserts `enforced`.
+- **Refuse, never fall back.** A backend whose probe fails returns `refused` with the reason. No code
+  path may run a command with less isolation than the spec asked for.
+- **The original project is never writable.** Runs work on an APFS clone (or a read-only mount for the
+  container backend); no exception or mount points at the original path.
+- **Policy is the user's.** Caller input — CLI flag, spec file, MCP argument — can only tighten the
+  policy file's limits; a looser request is `refused` naming the policy key.
+- **The native launchers are signed at `setup`, on the user's machine**, never at build time: their
+  entitlements carry machine-specific paths. A launcher without an embedded `Info.plist` dies at start
+  with exit 133.
+- **Timeouts are enforced by the host**, never trusted to the guest.
+
+## Commands
+
+- `cargo test` — unit tests; needs nothing installed.
+- Integration tests that run a real container or a signed launcher are gated behind a cargo feature and
+  need Apple `container` and a completed `setup`; they are skipped, not failed, without them.
+- `./scripts/check.sh` — the governance gate; needs the `vibe-ops` CLI on `PATH`.
+
+## Agent config layout
+
+Rules live in [`.agents/rules/`](.agents/rules/) and reach Claude Code through relative symlinks in
+`.claude/rules/`; never put a real file in `.claude/rules/`.
+
+## License rules
+
+- New `.md` documents need **no license header** — the root [`LICENSE`](LICENSE) covers the repository.
+- Non-code example/fixture files need no header either.
+- Source files (`*.rs *.c`) carry a one-line SPDX header at the top:
+
+  ```text
+  // SPDX-License-Identifier: Apache-2.0
+  ```
+
+  Follow the existing pattern in the file's neighbors; don't invent a different header style.
+
+## Keeping this file current
+
+1. When you list the repository, compare it with this file.
+2. Update it when a backend is added, a module under `src/` becomes authoritative for something, an
+   invariant above stops being true, a cargo feature gates a new class of test, or a rule or skill is
+   added under `.agents/`.
+3. Edit the one affected line, and mention the edit in the task that caused it.
