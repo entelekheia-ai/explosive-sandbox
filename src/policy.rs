@@ -101,8 +101,17 @@ pub struct Policy {
     pub networks: Vec<NetworkProfile>,
     /// Allowed images.
     pub images: Images,
-    /// `macos-native` is allowed only for a `project` under one of these.
+    /// A `project` is admitted, for every backend, only under one of these absolute paths. Empty by
+    /// default: no project is admitted until the user names a directory.
+    #[serde(default)]
+    pub project_paths: Vec<PathBuf>,
+    /// `macos-native` is allowed only for a `project` under one of these, which must also be under
+    /// `projectPaths`.
     pub native_paths: Vec<PathBuf>,
+    /// Globs relative to the project root; every file or directory they match is removed from the
+    /// clone before anything runs (`.env`, `.env.*`, `**/*.pem`). `*` and `?` do not cross a `/`.
+    #[serde(default)]
+    pub masks: Vec<String>,
     /// Queue admission budget.
     pub queue: QueuePolicy,
 }
@@ -137,13 +146,27 @@ impl Default for Policy {
                 default: "alpine".into(),
                 allowed: vec!["alpine".into()],
             },
+            project_paths: Vec::new(),
             native_paths: Vec::new(),
+            masks: Vec::new(),
             queue: QueuePolicy {
                 memory_budget_mib: 4096,
                 max_concurrent: 1,
             },
         }
     }
+}
+
+/// Compiles one `masks` glob; the error says what is wrong with it. A mask is relative to the project
+/// root, so an absolute one or one with a `..` component can never match and is refused.
+pub(crate) fn compile_mask(mask: &str) -> Result<glob::Pattern, String> {
+    if mask.is_empty() || Path::new(mask).is_absolute() {
+        return Err("must be a non-empty path relative to the project root".into());
+    }
+    if mask.split('/').any(|c| c == "..") {
+        return Err("must not contain a `..` component".into());
+    }
+    glob::Pattern::new(mask).map_err(|e| format!("is not a valid glob: {e}"))
 }
 
 fn bad_policy(reason: impl Into<String>) -> Refusal {
@@ -174,7 +197,8 @@ impl Policy {
     /// `policy` when it is unreadable, not valid JSON for this schema, or internally inconsistent:
     /// a `Bound` with `default > max` or a zero, `backends.default` outside `backends.allowed`,
     /// `images.default` outside `images.allowed`, empty `networks`, or `memoryMiB.default` above
-    /// `queue.memoryBudgetMiB`, a non-absolute `nativePaths` entry, or `queue.maxConcurrent` of zero.
+    /// `queue.memoryBudgetMiB`, a non-absolute `projectPaths` or `nativePaths` entry, a `masks` entry
+    /// that is not a valid glob, is absolute or has a `..` component, or `queue.maxConcurrent` of zero.
     /// The reason names the field.
     pub fn load(path: &Path) -> Result<Policy, Refusal> {
         let text = match std::fs::read_to_string(path) {
@@ -217,6 +241,15 @@ impl Policy {
                 "nativePaths entry {} must be an absolute path",
                 p.display()
             )));
+        }
+        if let Some(p) = self.project_paths.iter().find(|p| !p.is_absolute()) {
+            return Err(bad_policy(format!(
+                "projectPaths entry {} must be an absolute path",
+                p.display()
+            )));
+        }
+        for m in &self.masks {
+            compile_mask(m).map_err(|why| bad_policy(format!("masks entry {m:?} {why}")))?;
         }
         if self.queue.max_concurrent == 0 {
             return Err(bad_policy("queue.maxConcurrent must be above zero"));
@@ -320,7 +353,9 @@ fn list<T: Display>(items: &[T]) -> String {
 /// A `None` takes the policy default. A request above the policy is refused, never clamped, with
 /// the offending policy key: `<limit>.max` (also for a zero), `backends.allowed`, `nativePaths`,
 /// `networks`, `images.allowed`, `image` (an image with `macos-native`) or
-/// `queue.memoryBudgetMiB`. A `project` that does not exist is refused with `key: None`. The
+/// `queue.memoryBudgetMiB`, or `projectPaths` (a `project` outside every `projectPaths` entry, for
+/// every backend; the empty default admits none). A `project` that does not exist is refused with
+/// `key: None`. The
 /// resolved `project` is the canonical path, for every backend. Assumes `spec.check()` passed and the policy was validated by [`Policy::load`].
 pub fn resolve(spec: &RunSpec, policy: &Policy) -> Result<ResolvedRun, Refusal> {
     let limits = ResolvedLimits {
@@ -389,6 +424,9 @@ pub fn resolve(spec: &RunSpec, policy: &Policy) -> Result<ResolvedRun, Refusal> 
     }
 
     let mut project = spec.project.clone();
+    if let Some(p) = &spec.project {
+        project = Some(check_project_admitted(p, policy)?);
+    }
     let image = match backend {
         BackendId::MacosNative => {
             project = Some(check_native_project(spec, policy)?);
@@ -413,9 +451,6 @@ pub fn resolve(spec: &RunSpec, policy: &Policy) -> Result<ResolvedRun, Refusal> 
                         list(&policy.images.allowed)
                     ),
                 ));
-            }
-            if let Some(p) = &spec.project {
-                project = Some(canonical_project(p)?);
             }
             Some(image)
         }
@@ -444,6 +479,42 @@ fn canonical_project(project: &Path) -> Result<PathBuf, Refusal> {
     })
 }
 
+/// A `project` must be under a `projectPaths` entry, compared like `nativePaths`: canonicalized on both
+/// sides and by path component. Returns the canonical path it checked.
+fn check_project_admitted(project: &Path, policy: &Policy) -> Result<PathBuf, Refusal> {
+    let real = canonical_project(project)?;
+    if under_any(&real, &policy.project_paths) {
+        return Ok(real);
+    }
+    Err(Refusal::keyed(
+        "projectPaths",
+        format!(
+            "project {} is not under an allowed path; the policy admits projects only under: {}",
+            real.display(),
+            if policy.project_paths.is_empty() {
+                "(none: projectPaths is empty)".to_string()
+            } else {
+                list(
+                    &policy
+                        .project_paths
+                        .iter()
+                        .map(|p| p.display())
+                        .collect::<Vec<_>>(),
+                )
+            }
+        ),
+    ))
+}
+
+/// Whether `real` (canonical) is under one of `allowed`; an allowed path that does not exist cannot
+/// contain anything, so it is skipped.
+fn under_any(real: &Path, allowed: &[PathBuf]) -> bool {
+    allowed
+        .iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .any(|a| real.starts_with(a))
+}
+
 /// `macos-native` needs a `project` under a `nativePaths` entry, compared after canonicalizing
 /// both sides and by path component, so a symlink cannot lead out and `/a/bc` is not under `/a/b`.
 ///
@@ -469,13 +540,7 @@ fn check_native_project(spec: &RunSpec, policy: &Policy) -> Result<PathBuf, Refu
         return Err(outside("macos-native requires a `project`".into()));
     };
     let real = canonical_project(project)?;
-    // An allowed path that does not exist cannot contain anything, so it is skipped.
-    let under = policy
-        .native_paths
-        .iter()
-        .filter_map(|p| std::fs::canonicalize(p).ok())
-        .any(|allowed| real.starts_with(allowed));
-    if under {
+    if under_any(&real, &policy.native_paths) {
         Ok(real)
     } else {
         Err(outside(format!(
@@ -595,6 +660,8 @@ mod tests {
         let mut p = Policy::default();
         p.backends.allowed.push(BackendId::MacosNative);
         p.native_paths = vec![allowed.to_path_buf()];
+        // Admit every project so these tests isolate the `nativePaths` gate.
+        p.project_paths = vec![PathBuf::from("/")];
         p
     }
 
@@ -806,11 +873,15 @@ mod tests {
 
         let mut s = spec();
         s.project = Some(link.clone());
-        let r = resolve(&s, &Policy::default()).unwrap();
+        let admit = Policy {
+            project_paths: vec![d.path().to_path_buf()],
+            ..Policy::default()
+        };
+        let r = resolve(&s, &admit).unwrap();
         assert_eq!(r.project, Some(canon));
 
         s.project = Some(d.path().join("missing"));
-        assert_eq!(key(resolve(&s, &Policy::default())), None);
+        assert_eq!(key(resolve(&s, &admit)), None);
     }
 
     #[test]
@@ -827,5 +898,105 @@ mod tests {
         let mut p = Policy::default();
         p.queue.max_concurrent = 0;
         assert_names(p, "queue.maxConcurrent");
+    }
+
+    fn container_spec(project: &Path) -> RunSpec {
+        let mut s = spec();
+        s.project = Some(project.to_path_buf());
+        s
+    }
+
+    #[test]
+    fn project_with_empty_project_paths_is_refused_for_every_backend() {
+        let d = tempfile::tempdir().unwrap();
+        let mut p = native_policy(d.path());
+        p.project_paths.clear();
+        assert_eq!(
+            key(resolve(&container_spec(d.path()), &p)),
+            Some("projectPaths".into())
+        );
+        assert_eq!(
+            key(resolve(&native_spec(Some(d.path())), &p)),
+            Some("projectPaths".into())
+        );
+        let r = resolve(&container_spec(d.path()), &Policy::default()).unwrap_err();
+        assert_eq!(r.key.as_deref(), Some("projectPaths"));
+        assert!(r.reason.contains("projectPaths is empty"), "{}", r.reason);
+    }
+
+    #[test]
+    fn project_outside_project_paths_is_refused_and_inside_is_admitted() {
+        let d = tempfile::tempdir().unwrap();
+        let allowed = d.path().join("b");
+        let inside = allowed.join("proj");
+        let sibling = d.path().join("bc");
+        for dir in [&inside, &sibling] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let p = Policy {
+            project_paths: vec![allowed],
+            ..Policy::default()
+        };
+        assert!(resolve(&container_spec(&inside), &p).is_ok());
+        assert_eq!(
+            key(resolve(&container_spec(&sibling), &p)),
+            Some("projectPaths".into())
+        );
+        let escape = inside.join("../../bc");
+        assert_eq!(
+            key(resolve(&container_spec(&escape), &p)),
+            Some("projectPaths".into())
+        );
+    }
+
+    #[test]
+    fn native_project_under_native_paths_but_not_project_paths_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let mut p = native_policy(d.path());
+        let elsewhere = tempfile::tempdir().unwrap();
+        p.project_paths = vec![elsewhere.path().to_path_buf()];
+        assert_eq!(
+            key(resolve(&native_spec(Some(d.path())), &p)),
+            Some("projectPaths".into())
+        );
+    }
+
+    #[test]
+    fn projectless_container_run_needs_no_project_paths() {
+        assert!(resolve(&spec(), &Policy::default()).is_ok());
+    }
+
+    #[test]
+    fn non_absolute_project_path_is_a_policy_refusal() {
+        let p = Policy {
+            project_paths: vec!["relative/dir".into()],
+            ..Policy::default()
+        };
+        assert_names(p, "projectPaths");
+    }
+
+    #[test]
+    fn bad_masks_are_policy_refusals_naming_masks() {
+        for bad in ["", "/etc/passwd", "../x", "a/../b", "[unclosed"] {
+            let p = Policy {
+                masks: vec![bad.into()],
+                ..Policy::default()
+            };
+            assert_names(p, "masks");
+        }
+        let ok = Policy {
+            masks: vec![".env".into(), ".env.*".into(), "**/*.pem".into()],
+            ..Policy::default()
+        };
+        assert_eq!(load_policy(&ok).unwrap(), ok);
+    }
+
+    #[test]
+    fn a_policy_file_without_the_new_keys_still_loads() {
+        let mut v = serde_json::to_value(Policy::default()).unwrap();
+        v.as_object_mut().unwrap().remove("projectPaths");
+        v.as_object_mut().unwrap().remove("masks");
+        let p = load_str(&v.to_string()).unwrap();
+        assert!(p.project_paths.is_empty() && p.masks.is_empty());
     }
 }

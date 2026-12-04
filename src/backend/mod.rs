@@ -2,6 +2,7 @@
 //! The contract every backend implements. A backend runs one resolved spec inside a stage and
 //! reports what it observed; the verdict is built from that report by the caller.
 
+pub mod container;
 pub mod native;
 
 use crate::policy::{Refusal, ResolvedRun};

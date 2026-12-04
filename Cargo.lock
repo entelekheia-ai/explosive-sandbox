@@ -301,6 +301,7 @@ name = "explosive-sandbox"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "glob",
  "jsonschema",
  "libc",
  "libproc",

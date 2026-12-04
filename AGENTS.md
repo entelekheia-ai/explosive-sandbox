@@ -20,8 +20,9 @@ shaped for Linux and Windows later.
   as `best-effort`. A test that asserts a verdict also asserts `enforced`.
 - **Refuse, never fall back.** A backend whose probe fails returns `refused` with the reason. No code
   path may run a command with less isolation than the spec asked for.
-- **The original project is never writable.** Runs work on an APFS clone (or a read-only mount for the
-  container backend); no exception or mount points at the original path.
+- **The original project is never writable.** Every backend runs on an APFS clone with the policy's
+  `masks` removed (the container backend mounts the clone); no exception or mount points at the
+  original path, and the host never follows a path inside a run directory.
 - **Policy is the user's.** Caller input — CLI flag, spec file, MCP argument — can only tighten the
   policy file's limits; a looser request is `refused` naming the policy key.
 - **The native launchers are signed at `setup`, on the user's machine**, never at build time: their

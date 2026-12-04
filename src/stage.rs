@@ -71,6 +71,28 @@ impl Stage {
         cwd: Option<&str>,
         output_cap: u64,
     ) -> Result<Stage, Refusal> {
+        Stage::create_masked(work_root, run_id, project, files, cwd, output_cap, &[])
+    }
+
+    /// [`Stage::create`] that also removes from the clone, before the inline files are written and the
+    /// snapshot is taken, every file, symlink or directory whose path relative to the project root
+    /// matches one of `masks` (the policy's globs; see [`mask_matcher`]). A masked path is therefore
+    /// absent from the run and never appears in `changed_files`; a matching inline file is the
+    /// caller's own and is written. Matching ignores case, because the project's volume may.
+    ///
+    /// Refuses, removing the run directory, a mask that is not a valid glob, a masked path that could
+    /// not be removed, and a clone nested deeper than the walk goes (an unwalked directory could hide a
+    /// masked file).
+    pub fn create_masked(
+        work_root: &Path,
+        run_id: &str,
+        project: Option<&Path>,
+        files: &BTreeMap<String, String>,
+        cwd: Option<&str>,
+        output_cap: u64,
+        masks: &[String],
+    ) -> Result<Stage, Refusal> {
+        let masks = mask_matcher(masks)?;
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -96,7 +118,7 @@ impl Stage {
             run_id: id,
             before: BTreeMap::new(),
         };
-        stage.fill(project, files, cwd, output_cap)?;
+        stage.fill(project, files, cwd, output_cap, &masks)?;
         Ok(stage)
     }
 
@@ -106,6 +128,7 @@ impl Stage {
         files: &BTreeMap<String, String>,
         cwd: Option<&str>,
         output_cap: u64,
+        masks: &[glob::Pattern],
     ) -> Result<(), Refusal> {
         let name = |s: &str| CString::new(s).expect("a literal without NUL");
         match project {
@@ -120,6 +143,7 @@ impl Stage {
         let project_fd = self
             .project_fd()
             .map_err(|e| symlink_refusal("project", &e))?;
+        apply_masks(&project_fd, "", masks, 0)?;
         for (rel, content) in files {
             write_nofollow(&project_fd, rel, content.as_bytes())?;
         }
@@ -521,6 +545,70 @@ pub(crate) fn names_in(dir: &Path) -> std::io::Result<Vec<String>> {
         .collect())
 }
 
+/// Compiles the policy's `masks`; a mask that is not a valid glob is refused, naming `masks`.
+fn mask_matcher(masks: &[String]) -> Result<Vec<glob::Pattern>, Refusal> {
+    masks
+        .iter()
+        .map(|m| {
+            crate::policy::compile_mask(m)
+                .map_err(|why| Refusal::keyed("masks", format!("masks entry {m:?} {why}")))
+        })
+        .collect()
+}
+
+const MASK_OPTIONS: glob::MatchOptions = glob::MatchOptions {
+    case_sensitive: false,
+    require_literal_separator: true,
+    require_literal_leading_dot: false,
+};
+
+/// Removes from the tree under `dir` every entry whose path relative to the walk's root matches a
+/// mask, through descriptors that follow no symlink; a matched directory goes whole and is not entered.
+/// Fails closed: an entry that is still there after its removal, or a directory below `MAX_DEPTH`,
+/// refuses the stage.
+fn apply_masks(
+    dir: &OwnedFd,
+    prefix: &str,
+    masks: &[glob::Pattern],
+    depth: usize,
+) -> Result<(), Refusal> {
+    if masks.is_empty() {
+        return Ok(());
+    }
+    let names = list_names(dir).map_err(|e| symlink_refusal(prefix, &e))?;
+    for name in names {
+        let leaf = name.to_string_lossy();
+        let rel = if prefix.is_empty() {
+            leaf.into_owned()
+        } else {
+            format!("{prefix}/{leaf}")
+        };
+        if masks.iter().any(|m| m.matches_with(&rel, MASK_OPTIONS)) {
+            remove_entry(dir, &name, 0);
+            if stat_at(dir, &name).is_some() {
+                return Err(Refusal::unkeyed(format!(
+                    "the masked path {rel:?} could not be removed from the clone"
+                )));
+            }
+            continue;
+        }
+        let Some(st) = stat_at(dir, &name) else {
+            continue;
+        };
+        if file_type(&st) != libc::S_IFDIR {
+            continue;
+        }
+        if depth >= MAX_DEPTH {
+            return Err(Refusal::unkeyed(format!(
+                "directory {rel:?} is nested deeper than masks are applied"
+            )));
+        }
+        let sub = step_dir(dir, &name, false).map_err(|e| symlink_refusal(&rel, &e))?;
+        apply_masks(&sub, &rel, masks, depth + 1)?;
+    }
+    Ok(())
+}
+
 /// What `walk` reports about the directory tree.
 struct Walked {
     /// The callback asked to stop.
@@ -905,5 +993,133 @@ mod tests {
         );
         let grown = maxrss_bytes().saturating_sub(rss_before);
         assert!(grown < 256 << 20, "host memory grew by {} MiB", grown >> 20);
+    }
+
+    fn masked_project(masks: &[&str]) -> (tempfile::TempDir, Stage) {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("p");
+        std::fs::create_dir_all(p.join("sub/deep")).unwrap();
+        std::fs::create_dir_all(p.join("secrets")).unwrap();
+        for f in [
+            "keep.txt",
+            ".env",
+            ".env.local",
+            "env.txt",
+            "a.pem",
+            "sub/b.pem",
+            "sub/deep/c.pem",
+            "sub/ok.txt",
+            "secrets/s",
+        ] {
+            std::fs::write(p.join(f), "x").unwrap();
+        }
+        let masks: Vec<String> = masks.iter().map(|m| m.to_string()).collect();
+        let stage = Stage::create_masked(
+            &t.path().join("w"),
+            "m",
+            Some(&p),
+            &files(&[]),
+            None,
+            CAP,
+            &masks,
+        )
+        .unwrap();
+        (t, stage)
+    }
+
+    fn present(stage: &Stage) -> Vec<String> {
+        let mut v: Vec<String> = tree_digest(stage.dir()).into_keys().collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn masks_remove_matching_files_and_directories_from_the_clone_not_the_original() {
+        let (t, stage) = masked_project(&[".env", ".env.*", "**/*.pem", "secrets"]);
+        assert_eq!(present(&stage), ["env.txt", "keep.txt", "sub/ok.txt"]);
+        assert!(!stage.dir().join("secrets").exists());
+        assert!(t.path().join("p/.env").exists(), "the original was touched");
+        assert!(t.path().join("p/secrets/s").exists());
+    }
+
+    #[test]
+    fn masked_paths_never_appear_in_changed_files() {
+        let (_t, stage) = masked_project(&["**/*.pem", ".env*"]);
+        std::fs::write(stage.dir().join("new.txt"), "n").unwrap();
+        let (changed, cut) = stage.changed_files(CAP);
+        assert!(!cut);
+        let paths: Vec<_> = changed.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["new.txt"]);
+    }
+
+    #[test]
+    fn a_mask_is_relative_to_the_root_and_a_star_stops_at_a_slash() {
+        let (_t, stage) = masked_project(&["*.pem", "sub/*.pem"]);
+        assert_eq!(
+            present(&stage),
+            [
+                ".env",
+                ".env.local",
+                "env.txt",
+                "keep.txt",
+                "secrets/s",
+                "sub/deep/c.pem",
+                "sub/ok.txt"
+            ]
+        );
+    }
+
+    #[test]
+    fn masks_match_case_insensitively() {
+        let (_t, stage) = masked_project(&[".ENV"]);
+        assert!(!stage.dir().join(".env").exists());
+    }
+
+    #[test]
+    fn no_masks_leave_the_clone_whole() {
+        let (_t, stage) = masked_project(&[]);
+        assert_eq!(present(&stage).len(), 9);
+    }
+
+    #[test]
+    fn an_invalid_mask_refuses_the_stage_naming_masks_and_leaves_no_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let r = Stage::create_masked(
+            &t.path().join("w"),
+            "m",
+            None,
+            &files(&[]),
+            None,
+            CAP,
+            &["[".to_string()],
+        )
+        .unwrap_err();
+        assert_eq!(r.key.as_deref(), Some("masks"));
+        assert!(!t.path().join("w/m").exists());
+    }
+
+    #[test]
+    fn a_symlink_planted_in_the_project_is_masked_as_a_link_never_followed() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("p");
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.pem"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, p.join("link")).unwrap();
+        std::os::unix::fs::symlink(&outside, p.join("key.pem")).unwrap();
+        let stage = Stage::create_masked(
+            &t.path().join("w"),
+            "m",
+            Some(&p),
+            &files(&[]),
+            None,
+            CAP,
+            &["**/*.pem".to_string(), "link".to_string()],
+        )
+        .unwrap();
+        assert!(std::fs::symlink_metadata(stage.dir().join("key.pem")).is_err());
+        assert!(std::fs::symlink_metadata(stage.dir().join("link")).is_err());
+        assert!(outside.join("secret.pem").exists(), "a link was followed");
     }
 }
