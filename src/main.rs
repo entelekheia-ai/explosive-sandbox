@@ -6,8 +6,12 @@
 #![allow(dead_code)]
 
 mod backend;
+mod data;
+mod mcp;
 mod policy;
 mod queue;
+mod run;
+mod setup;
 mod spec;
 mod stage;
 mod verdict;
@@ -47,6 +51,26 @@ enum Command {
         #[arg(long)]
         policy: Option<PathBuf>,
     },
+    /// Prepare this machine: data directory, default policy, signed launchers, container image check.
+    Setup {
+        /// Directory of the unsigned launchers (`scripts/build-launchers.sh` output) to sign.
+        #[arg(long)]
+        launchers: Option<PathBuf>,
+        /// Pull the policy's default image when it is not present.
+        #[arg(long)]
+        pull: bool,
+    },
+    /// Run a spec in the sandbox and print the verdict; the exit code is 0 whatever the verdict says.
+    Run {
+        /// Path to the spec JSON, or `-` for standard input.
+        #[arg(long)]
+        spec: String,
+        /// Policy file; default `$EXPLOSIVE_SANDBOX_DATA/policy.json`, else the Application Support one.
+        #[arg(long)]
+        policy: Option<PathBuf>,
+    },
+    /// Serve the `sandbox_run` and `sandbox_validate` tools over MCP on standard input and output.
+    Mcp,
     /// Hold a queue slot for a while; used only by the two-process queue tests.
     #[command(hide = true)]
     QueueHold {
@@ -102,45 +126,8 @@ const MAX_SPEC_BYTES: u64 = 16 << 20;
 /// The most schema errors a refusal lists.
 const MAX_SCHEMA_ERRORS: usize = 10;
 
-/// Where the policy lives when `--policy` is not given, from the two environment values.
-///
-/// Refuses with key `setup` when a value that is set is empty or not absolute, or when neither
-/// `EXPLOSIVE_SANDBOX_DATA` nor `HOME` is set, so the path is never relative to the working
-/// directory, where an attacker-planted policy could sit.
-fn policy_path_from(
-    data: Option<std::ffi::OsString>,
-    home: Option<std::ffi::OsString>,
-) -> Result<PathBuf, Refusal> {
-    let absolute = |name: &str, v: &std::ffi::OsStr| -> Result<PathBuf, Refusal> {
-        let p = PathBuf::from(v);
-        if p.is_absolute() {
-            Ok(p)
-        } else {
-            Err(Refusal::keyed(
-                "setup",
-                format!("{name} must be an absolute path; pass --policy or fix it"),
-            ))
-        }
-    };
-    if let Some(dir) = data {
-        return Ok(absolute("EXPLOSIVE_SANDBOX_DATA", &dir)?.join("policy.json"));
-    }
-    match home {
-        Some(h) => Ok(absolute("HOME", &h)?
-            .join("Library/Application Support/explosive-sandbox")
-            .join("policy.json")),
-        None => Err(Refusal::keyed(
-            "setup",
-            "neither EXPLOSIVE_SANDBOX_DATA nor HOME is set; pass --policy",
-        )),
-    }
-}
-
 fn default_policy_path() -> Result<PathBuf, Refusal> {
-    policy_path_from(
-        std::env::var_os("EXPLOSIVE_SANDBOX_DATA"),
-        std::env::var_os("HOME"),
-    )
+    data::policy_path_from_env()
 }
 
 /// Reads the spec text from a file or, for `-`, standard input; refuses past [`MAX_SPEC_BYTES`].
@@ -178,11 +165,12 @@ fn cap_errors(errors: &[String]) -> String {
     text
 }
 
-/// Reads spec text, then `check()`s and `resolve()`s it against the policy.
+/// Reads spec text, then `check()`s and `resolve()`s it against the policy; returns the policy too,
+/// because a run needs its masks and queue budget.
 ///
 /// The text is deserialized first, so serde rejects a repeated key; only when that fails is the
 /// schema pass run, to name the instance paths of what is wrong.
-fn validate_text(text: &str, policy_path: &Path) -> Result<policy::ResolvedRun, Refusal> {
+fn validate_text(text: &str, policy_path: &Path) -> Result<(Policy, policy::ResolvedRun), Refusal> {
     let spec: RunSpec = match serde_json::from_str(text) {
         Ok(spec) => spec,
         Err(read_error) => {
@@ -209,7 +197,23 @@ fn validate_text(text: &str, policy_path: &Path) -> Result<policy::ResolvedRun, 
     }
     spec.check()?;
     let policy = Policy::load(policy_path)?;
-    resolve(&spec, &policy)
+    let resolved = resolve(&spec, &policy)?;
+    Ok((policy, resolved))
+}
+
+/// The output of `validate` and `sandbox_validate`: `{ok: true, resolved}` or `{ok: false, refusal}`,
+/// and whether it is the first.
+fn validate_output(result: Result<policy::ResolvedRun, Refusal>) -> (serde_json::Value, bool) {
+    match result {
+        Ok(resolved) => (
+            serde_json::json!({ "ok": true, "resolved": resolved }),
+            true,
+        ),
+        Err(refusal) => (
+            serde_json::json!({ "ok": false, "refusal": refusal }),
+            false,
+        ),
+    }
 }
 
 /// Prints one line to standard output; `false` when it could not be written (a closed pipe).
@@ -236,22 +240,66 @@ fn main() -> ExitCode {
                     Some(p) => p,
                     None => default_policy_path()?,
                 };
-                validate_text(&t, &policy_path)
+                validate_text(&t, &policy_path).map(|(_, resolved)| resolved)
             });
-            let (out, code) = match result {
-                Ok(resolved) => (
-                    serde_json::json!({ "ok": true, "resolved": resolved }),
-                    ExitCode::SUCCESS,
-                ),
-                Err(refusal) => (
-                    serde_json::json!({ "ok": false, "refusal": refusal }),
-                    ExitCode::FAILURE,
-                ),
+            let (out, ok) = validate_output(result);
+            let code = if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
             };
             if print_line(&out.to_string()) {
                 code
             } else {
                 ExitCode::FAILURE
+            }
+        }
+        Command::Setup { launchers, pull } => {
+            let steps = data::data_dir()
+                .map(|d| setup::setup(&d, launchers.as_deref(), pull))
+                .unwrap_or_else(|r| vec![setup::Step::failed(r.reason)]);
+            let mut all_ok = true;
+            for step in &steps {
+                all_ok &= step.ok;
+                if !print_line(&step.line) {
+                    return ExitCode::FAILURE;
+                }
+            }
+            if all_ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Command::Run { spec, policy } => {
+            let verdict = match read_spec(&spec).and_then(|text| {
+                let policy_path = match policy {
+                    Some(p) => p,
+                    None => default_policy_path()?,
+                };
+                Ok(run::run_text(&text, &policy_path))
+            }) {
+                Ok(verdict) => verdict,
+                Err(refusal) => Verdict::refused(refusal, None, None),
+            };
+            let text = serde_json::to_string(&verdict).expect("a verdict serializes");
+            if print_line(&text) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Command::Mcp => {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("a tokio runtime starts");
+            match runtime.block_on(mcp::serve()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("mcp: {e}");
+                    ExitCode::FAILURE
+                }
             }
         }
         Command::QueueHold {

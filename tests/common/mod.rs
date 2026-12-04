@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Shared by the end-to-end tests: a rig with its own data directory, the CLI, and an MCP client that
+//! speaks JSON-RPC to the built binary over stdio.
+#![allow(dead_code)]
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::OnceLock;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+pub fn bin() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_explosive-sandbox"))
+}
+
+/// One test's world: a canonical temporary root holding the data directory and the projects.
+pub struct Rig {
+    _tmp: tempfile::TempDir,
+    pub root: PathBuf,
+    pub data: PathBuf,
+}
+
+impl Rig {
+    pub fn new() -> Rig {
+        let tmp = tempfile::tempdir().unwrap();
+        // Canonical: the native sandbox matches its exceptions against real paths.
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let data = root.join("data");
+        Rig {
+            _tmp: tmp,
+            root,
+            data,
+        }
+    }
+
+    /// The binary with this rig's data directory in its environment.
+    pub fn cmd(&self) -> Command {
+        let mut c = bin();
+        c.env("EXPLOSIVE_SANDBOX_DATA", &self.data);
+        c
+    }
+
+    /// A project directory holding `files`.
+    pub fn project(&self, name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let p = self.root.join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        for (rel, content) in files {
+            std::fs::write(p.join(rel), content).unwrap();
+        }
+        p
+    }
+
+    pub fn write_policy(&self, policy: &Value) {
+        std::fs::create_dir_all(&self.data).unwrap();
+        std::fs::write(self.data.join("policy.json"), policy.to_string()).unwrap();
+    }
+
+    /// Builds the launchers once per test binary, then runs `setup --launchers` on this rig. Returns
+    /// the lines `setup` printed; its exit code is not asserted because the container step depends on
+    /// the machine.
+    pub fn setup_launchers(&self) -> String {
+        let out = self
+            .cmd()
+            .args(["setup", "--launchers"])
+            .arg(built_launchers())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(text.contains("signed the launchers"), "setup said: {text}");
+        text
+    }
+
+    /// `run --spec -` through the CLI: the verdict it printed. Asserts the exit code is 0.
+    pub fn run_cli(&self, spec: &Value) -> Value {
+        let mut child = self
+            .cmd()
+            .args(["run", "--spec", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(spec.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "a printed verdict exits 0");
+        serde_json::from_slice(&out.stdout).expect("stdout is one verdict")
+    }
+
+    /// `sandbox_run` through a fresh MCP server on this rig.
+    pub fn run_mcp(&self, spec: &Value) -> Value {
+        let mut client = McpClient::start(&self.data);
+        let verdict = client.call("sandbox_run", spec);
+        client.finish();
+        verdict
+    }
+}
+
+/// A policy allowing both backends, projects under `root`, and the masks given.
+pub fn policy(root: &Path, masks: &[&str], image: &str) -> Value {
+    json!({
+        "memoryMiB": {"default": 256, "max": 512},
+        "timeoutMs": {"default": 30000, "max": 120000},
+        "outputBytes": {"default": 1048576, "max": 8388608},
+        "pids": {"default": 256, "max": 1024},
+        "cpus": {"default": 2, "max": 4},
+        "backends": {"default": "apple-container", "allowed": ["apple-container", "macos-native"]},
+        "networks": ["offline"],
+        "images": {"default": image, "allowed": [image]},
+        "projectPaths": [root],
+        "nativePaths": [root],
+        "masks": masks,
+        "queue": {"memoryBudgetMiB": 4096, "maxConcurrent": 2}
+    })
+}
+
+/// The unsigned launchers, built once per test binary by `scripts/build-launchers.sh`.
+pub fn built_launchers() -> &'static Path {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("launchers");
+        let st = Command::new("sh")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/scripts/build-launchers.sh"
+            ))
+            .arg(&out)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(st.success(), "building the launchers failed");
+        out
+    })
+}
+
+/// Whether Apple `container` runs here with `image` present; a test that needs it is skipped otherwise.
+pub fn container_ready(image: &str) -> bool {
+    let ok = |args: &[&str]| {
+        Command::new("container")
+            .args(args)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    ok(&["system", "status"])
+        && Command::new("container")
+            .args(["image", "ls"])
+            .output()
+            .is_ok_and(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .any(|l| l.split_whitespace().next() == Some(image))
+            })
+}
+
+/// The fields of a verdict that vary between two runs of one spec: durations, the queue wait and the
+/// measured peak.
+pub fn without_timings(mut v: Value) -> Value {
+    for key in ["durationMs", "queuedMs", "peakMiB"] {
+        v[key] = Value::Null;
+    }
+    v
+}
+
+/// A client of `explosive-sandbox mcp`, spoken to over the binary's stdio.
+pub struct McpClient {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    next_id: u64,
+}
+
+const REPLY_DEADLINE: Duration = Duration::from_secs(120);
+
+impl McpClient {
+    /// Spawns the server on `data` and completes the initialize handshake.
+    pub fn start(data: &Path) -> McpClient {
+        let mut child = bin()
+            .arg("mcp")
+            .env("EXPLOSIVE_SANDBOX_DATA", data)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let stdin = child.stdin.take();
+        let mut client = McpClient {
+            child,
+            stdin,
+            lines,
+            next_id: 1,
+        };
+        let init = client.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "0"}
+            }),
+        );
+        assert!(
+            init["result"]["capabilities"]["tools"].is_object(),
+            "{init}"
+        );
+        client.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        client
+    }
+
+    fn send(&mut self, message: &Value) {
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{message}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    /// One request and its response (the one with the same id).
+    pub fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(REPLY_DEADLINE)
+                .expect("the server answered within the deadline");
+            let v: Value = serde_json::from_str(&line).expect("stdout carries only JSON frames");
+            if v["id"] == json!(id) {
+                return v;
+            }
+        }
+    }
+
+    /// `tools/call` of `name`; the structured content of its result, asserting it is not a tool error.
+    pub fn call(&mut self, name: &str, arguments: &Value) -> Value {
+        let reply = self.request("tools/call", json!({"name": name, "arguments": arguments}));
+        assert!(reply["error"].is_null(), "{reply}");
+        assert_ne!(reply["result"]["isError"], json!(true), "{reply}");
+        reply["result"]["structuredContent"].clone()
+    }
+
+    /// Closes the server's input and waits for it to exit cleanly.
+    pub fn finish(mut self) {
+        drop(self.stdin.take());
+        let status = self.child.wait().unwrap();
+        assert!(status.success(), "the server exits 0 when its input closes");
+    }
+}
+
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
