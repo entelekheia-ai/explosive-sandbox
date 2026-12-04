@@ -32,6 +32,14 @@ shaped for Linux and Windows later.
   entitlements carry machine-specific paths. A launcher without an embedded `Info.plist` dies at start
   with exit 133.
 - **Timeouts are enforced by the host**, never trusted to the guest.
+- **`bin/explosive-sandbox` is a committed `sh` shim, never a built binary.** It downloads the release
+  tarball for its `VERSION` and execs it only if the tarball's sha256 is pinned in `bin/release.sha256`
+  and `codesign` and `spctl` accept the binary. Never hand-edit `release.sha256`: the release workflow
+  commits its lines. `VERSION`, `Cargo.toml` and `.claude-plugin/plugin.json` carry one version, and the
+  tag `v<version>` must match all three or the release fails.
+- **The data directory has one resolver, `data::data_dir`.** `--data <dir>` (global flag) sets
+  `EXPLOSIVE_SANDBOX_DATA` for the process; add no other way to find it. It must be absolute: a relative
+  path is refused so a planted policy in the working directory is never read.
 
 ## Commands
 
@@ -39,6 +47,8 @@ shaped for Linux and Windows later.
 - `cargo test --features integration` adds the tests that build and sign real launchers (needs a C
   compiler and `codesign`) or start containers (needs Apple `container` running with `alpine` pulled);
   plain `cargo test` skips them. Native runs share one lock per user, so two native suites serialise.
+- `scripts/package-plugin.sh [out-dir]` builds the release tree (real binary under `bin/`), not the
+  plugin tree the repository holds; `.github/workflows/release.yml` runs it on a `v*` tag.
 - `./scripts/check.sh` — the governance gate; needs the `vibe-ops` CLI on `PATH`.
 
 ## Agent config layout

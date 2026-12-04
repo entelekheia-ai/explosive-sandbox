@@ -8,43 +8,64 @@ App Sandbox for code that needs macOS binaries — and answers with a verdict a 
 `ok`, `exit_nonzero`, `oom`, `timeout`, `disk_limit`, `pid_limit` or `refused`, together with what the sandbox actually
 enforced.
 
-> Under construction: the Claude Code plugin below is built and checked locally, but no release has been published yet.
-
 ## Requirements
 
 - macOS on Apple silicon.
-- Rust 1.89 or newer to build.
-- Apple `container` for the default backend.
+- Apple `container` for the default backend, with the `alpine` image pulled.
+- To build from source: Rust 1.89 or newer and a C compiler.
 
-## Install as a Claude Code plugin
+## Install
 
-The plugin starts the MCP server (`sandbox_run`) from the released binary and adds a `/explosive-sandbox:setup`
-command. Once a release is published and listed in a marketplace:
+No release is published yet, and the plugin is not in any marketplace. What works today is building
+from source:
 
-```text
-/plugin install explosive-sandbox@<marketplace>
-/explosive-sandbox:setup
+```bash
+cargo build --release
+scripts/build-launchers.sh                      # unsigned launchers into target/launchers
+target/release/explosive-sandbox --data "$HOME/sandbox-data" setup --launchers target/launchers
 ```
 
-`setup` downloads the release for the plugin's version and refuses it unless its sha256 matches the one
-pinned in `bin/release.sha256` and macOS accepts its Developer ID signature and notarization (this first
-check needs a network). It then creates the data directory and a default policy, signs the native
-launchers for this machine and checks that Apple `container` and the `alpine` image are present; it prints
-one line per step. Run it before the first sandbox call: the MCP server starts through the same shim,
-and a first download there can outlast the client's startup timeout. The plugin's
-`bin/explosive-sandbox` is that downloading shim: the repository carries no built binary.
+`setup` creates the data directory and a default policy, signs the native launchers for this machine and
+checks that Apple `container` and the `alpine` image are present, printing one line per step.
 
-For the CLI alone, outside Claude Code: `sh install.sh` from a checkout links the same shim into
-`~/.local/bin` and runs `setup`, with its data in `~/Library/Application Support/explosive-sandbox`.
+The repository's `bin/explosive-sandbox` is not a built binary but a shell shim. On first run it downloads
+the release tarball for its `VERSION`, refuses it unless the tarball's sha256 is pinned in
+`bin/release.sha256` and macOS accepts the binary's Developer ID signature and notarization (the first
+check needs a network), then runs it. Until a release has pinned its checksum the shim refuses to
+download anything. It serves two entry points:
 
-To build the release tree yourself (macOS, Rust, a C compiler): `scripts/package-plugin.sh [out-dir]`, which
-writes `dist/plugin` by default with the binary and the unsigned launchers under `bin/`. Validate it with
+- **Claude Code plugin** (`.claude-plugin/plugin.json`): starts the MCP server (`sandbox_run`,
+  `sandbox_validate`) through the shim and adds a `/explosive-sandbox:setup` command that runs `setup`
+  with the plugin's data directory. Run it before the first sandbox call: a first download inside the
+  MCP server's startup can outlast the client's timeout.
+- **CLI outside Claude Code**: `sh install.sh` from a checkout copies the shim and its checksums to
+  `~/.local/share/explosive-sandbox`, links it into `~/.local/bin` and runs `setup`.
+
+`scripts/package-plugin.sh [out-dir]` builds the release tree the shim downloads (default `dist/plugin`,
+with the real binary and the unsigned launchers under `bin/`). Validate it with
 `claude plugin validate <out-dir>`.
+
+## Usage
+
+```text
+explosive-sandbox [--data <dir>] <command>
+
+  schema <run-spec|verdict|policy>   print a document's JSON Schema
+  validate --spec <file|->           check a run spec against the policy without running it
+  run --spec <file|->                run a spec and print the verdict as JSON
+  setup [--launchers <dir>] [--pull] prepare this machine
+  mcp                                serve the sandbox tools over MCP on stdin/stdout
+```
+
+`explosive-sandbox schema run-spec` prints the shape of a spec. `run` exits 0 whatever the verdict says;
+read the verdict, not the exit code. A request can only tighten the policy: a looser one comes back as
+`refused`, naming the policy key.
 
 ### Data directory
 
-The plugin keeps all its state in `${CLAUDE_PLUGIN_DATA}`, which Claude Code hands to both the MCP server
-and `setup` as `EXPLOSIVE_SANDBOX_DATA` and which survives plugin updates:
+All state lives in one directory: `--data <dir>`, else `EXPLOSIVE_SANDBOX_DATA`, else
+`~/Library/Application Support/explosive-sandbox`. The plugin points it at `${CLAUDE_PLUGIN_DATA}`, which
+survives plugin updates.
 
 | Path | Holds |
 |---|---|
@@ -53,15 +74,6 @@ and `setup` as `EXPLOSIVE_SANDBOX_DATA` and which survives plugin updates:
 | `launchers/` | The launchers signed by `setup` for this machine. |
 | `work/native/`, `work/container/` | Per-run working directories. |
 | `queue/` | Runs waiting for the memory budget. |
-
-Outside the plugin, the CLI uses `~/Library/Application Support/explosive-sandbox` unless
-`EXPLOSIVE_SANDBOX_DATA` is set.
-
-## Development
-
-```bash
-cargo test
-```
 
 ## License
 
