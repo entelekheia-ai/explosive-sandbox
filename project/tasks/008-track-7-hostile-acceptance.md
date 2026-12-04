@@ -69,6 +69,36 @@ left running.
 - Observation: the container fork-bomb row was first refused with "the spec needs `project`, `files`,
   or both" — a spec with neither is refused on every backend. The script now passes the fixture.
 
+- Reviewed: d8aa8b4..4212233, security lens, three reviewers split by concern. Reports
+  (not kept in the repository): `sec-native.md`, `sec-container.md`, `sec-cli-mcp.md`.
+- Observation: reproduced in the main loop — a project that ships `Z.app` (host-cloned, so no
+  quarantine) escapes App Sandbox through LaunchServices: the workload `/usr/bin/open -g -j -n Z.app`
+  got verdict `ok` with `filesystem: clone`, while Z ran as the user outside every sandbox and wrote a
+  file into the original project. Parked for the maintainer (plan Open questions).
+
+### Follow-up after the whole-branch review
+
+- Ruling (container, finding 1 — the second instance of *a process escapes the run*, now in the guest):
+  the counters exec first writes `1` to `work/cgroup.kill` and waits for `cgroup.events` `populated 0`
+  (bounded, else the run is refused), then reads; `tree: contained` then holds before the read, not
+  only after `container stop` — cost if wrong: none.
+- Ruling (container, finding 2, part a): the container runs `--read-only --tmpfs /tmp` (probe line
+  `rootfs-readonly`), so the guest's own disk takes no writes; the bound on `/work` waits on the
+  maintainer — cost if wrong: a workload expecting a writable `/` outside `/tmp` and `/work` fails.
+- Ruling (container, findings 3–5): a mask with a trailing `/`, `./` or `//` is normalised at load, and a
+  mask that still contains `.` or `..` components is refused; the native refusal names `none` instead
+  of a field `Enforced` lacks, and `resolve`'s doc lists `pids`/`cpus`; the workload runs with
+  `exec -- "$@"`.
+- Ruling (CLI/MCP, findings 1, 2, 4): the queue wait gets a deadline (the run's timeout, at least 60 s)
+  and refuses past it; `sandbox_run` checks rmcp's cancellation token in the queue loop and before the
+  stage and the run; at most 4 `sandbox_run` calls are pending, the rest refused at once, so
+  `sandbox_validate` stays answerable; the server shuts down with a 5 s timeout. The data directory,
+  `policy.json` and `launchers/` must be owned by the user with no group or other write bit, checked
+  through descriptors at `setup` and at every run. Schema errors are collected with `take`.
+- Parked: the native slice (findings F1–F5) waits on the maintainer's answer about the native backend;
+  F2–F5 fit the track and are queued behind it. The acceptance script's native memory bomb against the
+  repository guardrail is a question too.
+
 ## Closure
 
 - [ ] Run `/vibe-ops:close-task` — do not just delete this file. Stays unchecked until closure actually
