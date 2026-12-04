@@ -1,8 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
 #
-# Lay out the Claude Code plugin tree: manifest, commands, the release binary and the unsigned launchers.
-# The release workflow runs the same script, then signs bin/explosive-sandbox with Developer ID.
+# Lay out the release tarball's tree: manifest, commands, the release binary and the unsigned launchers.
+# The release workflow runs the same script, then signs bin/explosive-sandbox with Developer ID. In the
+# repository bin/explosive-sandbox is the shim that downloads this tree; here it is the real binary.
 #
 #   scripts/package-plugin.sh [out-dir]       # default: dist/plugin
 #

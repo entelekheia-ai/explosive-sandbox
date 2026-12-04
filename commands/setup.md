@@ -1,15 +1,17 @@
 ---
-description: Prepare this machine for explosive-sandbox — data directory, default policy, signed launchers, container image check
-allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/bin/explosive-sandbox setup:*)
+description: Prepare this machine for explosive-sandbox — download and verify the release, data directory, default policy, signed launchers, container image check
+allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/bin/explosive-sandbox --data:*)
 ---
 
-Run the one-time setup of explosive-sandbox on this machine. The launchers are signed here, never at
-build time, because their entitlements carry paths of this machine.
+Run the one-time setup of explosive-sandbox on this machine. The first run downloads the signed release
+for this plugin's version and refuses it unless its checksum matches the one pinned in the plugin and
+macOS accepts its signature and notarization. The launchers are then signed here, never at build time,
+because their entitlements carry paths of this machine.
 
 Run exactly this command:
 
 ```bash
-EXPLOSIVE_SANDBOX_DATA="${CLAUDE_PLUGIN_DATA}" "${CLAUDE_PLUGIN_ROOT}/bin/explosive-sandbox" setup --launchers "${CLAUDE_PLUGIN_ROOT}/bin/launchers"
+"${CLAUDE_PLUGIN_ROOT}/bin/explosive-sandbox" --data "${CLAUDE_PLUGIN_DATA}" setup
 ```
 
 Report every line it prints, in order, without summarising. If a line says a step failed or was skipped,

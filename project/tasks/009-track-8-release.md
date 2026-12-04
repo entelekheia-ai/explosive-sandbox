@@ -71,6 +71,24 @@ install on a clean account — waits for the maintainer.
   apple-container -> `verdict: oom`, `enforced.memory: hard`, `exitCode 137`, `peakMiB 512`, 6997 ms; no
   container left behind. `claude plugin validate` passes on the repo and on the built tree (icon and README
   install-line advice only).
+- Ruling: the shim downloads from `entelekheia-ai/explosive-sandbox` unless
+  `EXPLOSIVE_SANDBOX_RELEASE_REPO` says otherwise — the owner was never stated for this repository, so it
+  is a guess — wrong cost: one line in `bin/explosive-sandbox` and one in `install.sh` before the remote
+  exists.
+- Ruling: the sha256 pin cannot be in the tagged commit, because the tarball is built after the tag; the
+  release workflow prints the `<version> <sha256>` line in the release notes and the maintainer commits it
+  to `bin/release.sha256` on the default branch, which `install.sh` fetches by default (`REF=main`) —
+  wrong cost: a release dance of two commits per version.
+- Ruling: the shim takes a leading `--data <dir>` and `/setup` passes `${CLAUDE_PLUGIN_DATA}` that way, so
+  the command's `allowed-tools` can name the binary instead of an environment assignment that would admit
+  any command — wrong cost: one flag outside the binary's own CLI.
+- Ruling: the verified release is published as a symlink `release/<version>` to its tree, created with
+  `ln -sh`; a plain `mv` onto an existing directory nests the tree inside it, which four concurrent first
+  runs reproduced — wrong cost: none measured.
+- Measured: shim refusals — no pin (126), wrong pin (126, staging removed), an unnotarized binary with the
+  right pin (126, spctl, staging removed); with only spctl stubbed, install + `setup` (launchers of the
+  release signed into the data dir) and four concurrent first runs leave one tree. `plugin-root-paths`
+  re-armed: 69 checks, 0 failed, and it fails when `bin/explosive-sandbox` is removed.
 - Waits on the maintainer (outward half): GitHub remote and first push; secrets `MACOS_CERT_P12_BASE64`,
   `MACOS_CERT_PASSWORD`, `MACOS_SIGNING_IDENTITY`, `NOTARY_API_KEY_P8_BASE64`, `NOTARY_API_KEY_ID`,
   `NOTARY_API_ISSUER_ID`; the first tag `v0.1.0` and the release run; the marketplace entry in another

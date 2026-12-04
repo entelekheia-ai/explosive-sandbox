@@ -1,0 +1,3 @@
+# The sha256 of each released plugin tarball (explosive-sandbox-plugin-v<version>.tar.gz), one line per
+# version: "<version> <sha256>". The release workflow prints the line in the release notes; it is
+# committed here after the release run, and the shim refuses any version without one.

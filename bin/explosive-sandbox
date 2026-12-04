@@ -1,0 +1,104 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+#
+# The committed front of explosive-sandbox. The repository never carries a built binary: on first run
+# this shim downloads the release tarball for VERSION into the data directory, refuses it unless its
+# sha256 equals the one pinned in bin/release.sha256 and the binary inside passes Developer ID and
+# notarization checks, then execs that binary with the same arguments. Later runs exec it directly.
+#
+#   EXPLOSIVE_SANDBOX_DATA          data directory (default: ~/Library/Application Support/explosive-sandbox)
+#   EXPLOSIVE_SANDBOX_RELEASE_REPO  owner/name of the GitHub repository the release comes from
+#   EXPLOSIVE_SANDBOX_RELEASE_URL   the tarball's full URL, overriding the one built from the repository
+#
+# A leading `--data <dir>` sets EXPLOSIVE_SANDBOX_DATA (the plugin's /setup command passes the plugin's
+# data directory that way, since a command line cannot carry an environment assignment through the
+# command's tool allowlist). `setup` without `--launchers` is given the launchers of the downloaded release.
+set -eu
+
+VERSION=0.1.0
+REPO=${EXPLOSIVE_SANDBOX_RELEASE_REPO:-entelekheia-ai/explosive-sandbox}
+ASSET=explosive-sandbox-plugin-v$VERSION.tar.gz
+URL=${EXPLOSIVE_SANDBOX_RELEASE_URL:-https://github.com/$REPO/releases/download/v$VERSION/$ASSET}
+
+die() {
+  echo "explosive-sandbox: $*" >&2
+  exit 126
+}
+
+# The shim's own directory, through any symlink (install.sh links to it from a bin directory on PATH).
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case $link in
+    /*) self=$link ;;
+    *) self=$(dirname "$self")/$link ;;
+  esac
+done
+HERE=$(cd "$(dirname "$self")" && pwd -P)
+
+if [ "${1:-}" = --data ]; then
+  [ $# -ge 2 ] || die "--data needs a directory"
+  EXPLOSIVE_SANDBOX_DATA=$2
+  export EXPLOSIVE_SANDBOX_DATA
+  shift 2
+fi
+
+if [ -n "${EXPLOSIVE_SANDBOX_DATA:-}" ]; then
+  DATA=$EXPLOSIVE_SANDBOX_DATA
+elif [ -n "${HOME:-}" ]; then
+  DATA="$HOME/Library/Application Support/explosive-sandbox"
+else
+  die "neither EXPLOSIVE_SANDBOX_DATA nor HOME is set"
+fi
+case $DATA in /*) ;; *) die "the data directory must be an absolute path: $DATA" ;; esac
+
+RELEASE="$DATA/release/$VERSION"
+BIN="$RELEASE/bin/explosive-sandbox"
+
+install_release() {
+  pin=$(awk -v v="$VERSION" '$1 == v { print $2 }' "$HERE/release.sha256" 2>/dev/null || true)
+  printf '%s\n' "$pin" | grep -Eqx '[0-9a-f]{64}' || pin=
+  [ -n "$pin" ] || die "no sha256 pinned for version $VERSION in $HERE/release.sha256; refusing to download an unpinned release"
+
+  umask 077
+  mkdir -p "$DATA/release"
+  stage=$(mktemp -d "$DATA/release/.stage.XXXXXX")
+  tree=$(mktemp -d "$DATA/release/.$VERSION.XXXXXX")
+  trap 'rm -rf "$stage" "$tree"' EXIT INT TERM
+
+  echo "explosive-sandbox: downloading $VERSION from $URL" >&2
+  curl --fail --silent --show-error --location --proto '=https,file' --output "$stage/$ASSET" "$URL" ||
+    die "download failed: $URL"
+  got=$(shasum -a 256 "$stage/$ASSET" | awk '{ print $1 }')
+  [ "$got" = "$pin" ] || die "sha256 mismatch for $ASSET: got $got, pinned $pin"
+
+  tar -xzf "$stage/$ASSET" -C "$tree" || die "cannot unpack $ASSET"
+  [ -f "$tree/bin/explosive-sandbox" ] || die "$ASSET holds no bin/explosive-sandbox"
+  codesign --verify --strict "$tree/bin/explosive-sandbox" 2>/dev/null ||
+    die "the downloaded binary has no valid code signature"
+  spctl --assess --type execute "$tree/bin/explosive-sandbox" 2>/dev/null ||
+    die "the downloaded binary is not a notarized Developer ID binary (spctl refused it; it needs a network the first time)"
+
+  # The release is published as a symlink to the verified tree. Creating a symlink is atomic and fails
+  # when the name exists (-h: never through an existing link), so when two processes install at once
+  # the first wins and the other discards its own tree.
+  if ln -sh "$(basename "$tree")" "$RELEASE" 2>/dev/null; then
+    tree=
+  fi
+  [ -x "$BIN" ] || die "cannot install the release into $RELEASE"
+  rm -rf "$stage" ${tree:+"$tree"}
+  trap - EXIT INT TERM
+}
+
+[ -x "$BIN" ] || install_release
+
+if [ "${1:-}" = setup ]; then
+  case " $* " in
+    *" --launchers "* | *" --launchers="*) ;;
+    *)
+      shift
+      exec "$BIN" setup --launchers "$RELEASE/bin/launchers" "$@"
+      ;;
+  esac
+fi
+exec "$BIN" "$@"

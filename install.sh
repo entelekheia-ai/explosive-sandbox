@@ -1,0 +1,48 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+#
+# Install the explosive-sandbox CLI outside Claude Code (macOS). It installs the same committed shim the
+# plugin runs, with its pinned release checksums, links it onto PATH, and runs `setup`, which downloads
+# and verifies the signed release on first use.
+#
+#   sh install.sh                                 # from a checkout: installs that checkout's shim
+#   curl -fsSL <raw URL of install.sh> | sh       # otherwise: fetches the shim from REF
+#
+#   EXPLOSIVE_SANDBOX_PREFIX        where the shim is kept (default: ~/.local/share/explosive-sandbox)
+#   EXPLOSIVE_SANDBOX_BIN_DIR       where the command is linked (default: ~/.local/bin)
+#   EXPLOSIVE_SANDBOX_RELEASE_REPO  owner/name of the GitHub repository (default: the shim's own)
+#   REF                             git ref the shim is fetched from (default: main, which carries the
+#                                   checksum of the latest release; a release tag predates its checksum)
+set -eu
+
+[ "$(uname -s)" = Darwin ] || {
+  echo "install.sh: explosive-sandbox runs on macOS only" >&2
+  exit 1
+}
+
+REPO=${EXPLOSIVE_SANDBOX_RELEASE_REPO:-entelekheia-ai/explosive-sandbox}
+REF=${REF:-main}
+PREFIX=${EXPLOSIVE_SANDBOX_PREFIX:-$HOME/.local/share/explosive-sandbox}
+BIN_DIR=${EXPLOSIVE_SANDBOX_BIN_DIR:-$HOME/.local/bin}
+
+mkdir -p "$PREFIX/bin" "$BIN_DIR"
+
+src=$(dirname "$0")
+if [ -f "$src/bin/explosive-sandbox" ] && [ -f "$src/bin/release.sha256" ]; then
+  cp "$src/bin/explosive-sandbox" "$src/bin/release.sha256" "$PREFIX/bin/"
+else
+  raw="https://raw.githubusercontent.com/$REPO/$REF/bin"
+  for f in explosive-sandbox release.sha256; do
+    curl --fail --silent --show-error --location --proto '=https' --output "$PREFIX/bin/$f" "$raw/$f"
+  done
+fi
+chmod 0755 "$PREFIX/bin/explosive-sandbox"
+ln -sf "$PREFIX/bin/explosive-sandbox" "$BIN_DIR/explosive-sandbox"
+echo "installed: $BIN_DIR/explosive-sandbox -> $PREFIX/bin/explosive-sandbox"
+
+case ":$PATH:" in
+  *":$BIN_DIR:"*) ;;
+  *) echo "add $BIN_DIR to PATH to run explosive-sandbox by name" ;;
+esac
+
+"$BIN_DIR/explosive-sandbox" setup

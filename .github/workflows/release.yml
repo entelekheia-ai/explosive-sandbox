@@ -30,7 +30,8 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           manifest=$(sed -n 's/.*"version": "\(.*\)",/\1/p' .claude-plugin/plugin.json)
           cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          test "$version" = "$manifest" && test "$version" = "$cargo_version"
+          shim_version=$(sed -n 's/^VERSION=//p' bin/explosive-sandbox)
+          test "$version" = "$manifest" && test "$version" = "$cargo_version" && test "$version" = "$shim_version"
 
       - name: Test
         run: cargo test --locked
@@ -80,9 +81,23 @@ jobs:
           dist/plugin/bin/explosive-sandbox --help
 
       - name: Archive
-        run: tar -C dist/plugin -czf "explosive-sandbox-plugin-${GITHUB_REF_NAME}.tar.gz" .
+        run: |
+          tar -C dist/plugin -czf "explosive-sandbox-plugin-${GITHUB_REF_NAME}.tar.gz" .
+          sum=$(shasum -a 256 "explosive-sandbox-plugin-${GITHUB_REF_NAME}.tar.gz" | awk '{ print $1 }')
+          echo "${GITHUB_REF_NAME#v} $sum" > release.sha256.line
 
+      # The shim refuses a version whose checksum is not pinned in bin/release.sha256, so the release is
+      # unusable until the line below is committed to the default branch. That commit is the maintainer's.
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" "explosive-sandbox-plugin-${GITHUB_REF_NAME}.tar.gz" --generate-notes
+        run: |
+          {
+            echo "Pin for \`bin/release.sha256\`:"
+            echo
+            echo '```text'
+            cat release.sha256.line
+            echo '```'
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" "explosive-sandbox-plugin-${GITHUB_REF_NAME}.tar.gz" \
+            --notes-file notes.md --generate-notes

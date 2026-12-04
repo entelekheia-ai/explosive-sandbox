@@ -323,8 +323,10 @@ a read-write exception for the workdir. Re-signing happens only when the runtime
   `/setup` does the same download and then signs the launchers; an `install.sh` (brew-style) serves the
   CLI outside Claude Code. Replaces the open question on how a marketplace install gets a built tree
   (a `release` branch written by CI, a release tarball named by the marketplace entry, or a signed
-  `bin/` committed on `main`). Status: decided; its implementation is the remaining local work of
-  Track 8 and is not done yet.
+  `bin/` committed on `main`). Status: implemented locally — the shim, `bin/release.sha256`, `/setup`
+  through the shim and `install.sh`. The pin for a version is committed after its release run, which
+  prints it in the release notes, so the marketplace entry names a commit that carries it; the path that
+  accepts a notarized binary runs for the first time on that release.
   Rationale: nothing built enters git, the marketplace installs from a plain git ref, and the
   `plugin-root-paths` check, switched off in `vibeops.config.mjs` because `bin/` does not exist in the
   repository, can be re-armed once the shim is there.
