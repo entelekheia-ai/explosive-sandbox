@@ -74,10 +74,10 @@ reports what was enforced and the gap is parked for the maintainer.
 
 ## Implementation order
 
-- [ ] P0 — items 1–3 (implementer, after Track 5's follow-up lands: it owns `stage.rs` now)
+- [x] P0 — items 1–3 (implementer, after Track 5's follow-up lands: it owns `stage.rs` now)
 - [x] P0 — the pid arrangement (Surprises & Discoveries, first entry)
-- [ ] P0 — runner and the container column
-- [ ] P0 — gate
+- [x] P0 — runner and the container column (items 5–6)
+- [x] P0 — gate
 
 ## Surprises & Discoveries
 
@@ -137,6 +137,40 @@ reports what was enforced and the gap is parked for the maintainer.
   `Stage::create` — so Track 6's runner MUST build every stage through `create_masked(…, &policy.masks)`,
   and Track 6's acceptance MUST include a test that a masked file is absent inside a run started through
   `run`, on both backends — cost if wrong: a refactor of 13 test call sites deferred to Track 6.
+
+- Observation (items 5–6, main loop, 2026-12-04): a clone with the strictest host modes — `project/` 0700,
+  files 0600, owned by the host user — is writable by uid 1000 in the guest (the virtiofs mount does not
+  enforce the host owner's mode): `container_writes_land_in_the_clone…` and `container_writes_in_an_empty_stage_directory`
+  (the stage's own 0700 `project/`) pass, `id -u` prints 1000. So `stage.rs` gets no 0777 line and was not
+  touched.
+- Ruling (main loop, a ruling of the run, not a maintainer decision): `ContainerBackend::new(image)` holds
+  the image `probe()` checks, because `Backend::probe` takes no run; `run()` checks the run's own image
+  again (same refusal, key `setup`) — cost if wrong: a caller builds one backend per image, or probes with
+  the policy default.
+- Ruling: the container is named `es-<run id>` (the stage root's directory name); an id the builder refuses
+  (characters outside `[A-Za-z0-9_.-]`) refuses the run unkeyed — cost if wrong: a caller must pass
+  container-safe run ids, which the queue's ids are.
+- Ruling: `capped_reader`/`collect` are duplicated from `native.rs` into `container.rs` (about 25 lines)
+  because `native.rs` is outside this run's write set and the other copy is private — cost if wrong: two
+  copies to keep in step until a later track moves them to `backend/mod.rs`.
+- Ruling: the release script retries 50 × 0.1 s for a uid-1000 process in `/proc` and counts only moves
+  that succeeded; with none it exits 1 and never opens the gate, so the run is refused unkeyed with the
+  script's stderr — cost if wrong: a slow guest needing more than 5 s is refused, not run.
+- Ruling: the control commands (`start`, `setup`, `release`, `counters`, `stop`, `kill`) run with a deadline
+  (60 s; 20 s for stop and the probe; 10 s for kill) and are killed at it; a counters read that fails or
+  lacks a value refuses the run rather than guessing zeros — cost if wrong: a flaky `container exec` after
+  the workload ended costs a refused run whose workload already ran.
+- Ruling: `duration_ms` counts from just before the container starts (VM boot included), while the timeout
+  clock starts at release — cost if wrong: a `timeout` verdict reports more than `timeoutMs`; the test pins
+  `>= 3000` and wall `< 10 s`.
+- Ruling: `Enforced` values used exist as-is: memory `Hard`, pids `Hard`, network `Blocked` for `offline`
+  (else `Open`, unreachable because the builder refuses it), filesystem `Clone`, tree `Contained`; no enum
+  variant was added.
+- Observation: a workload command that itself exits 125 or 124 is reported `exit_nonzero` like any
+  other; the gate's own 124/125 cannot occur after a release that succeeded.
+- Fault planted in a scratch copy (outcome from the exit status only: `oom_killed = exit == 137`,
+  `pid_limit_hit = false`): `container_fork_bomb_is_pid_limit_though_it_exits_zero` failed, the other
+  seven container tests passed (the bomb exits 0, so the verdict was `ok`).
 
 ## Closure
 

@@ -11,10 +11,21 @@
 //! `scripts/probe-container.sh` that proves it, as `probe: <id>`.
 
 use std::collections::BTreeMap;
+use std::io::Read;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
 
+use super::{Backend, RunReport};
 use crate::policy::{Refusal, ResolvedRun};
 use crate::spec::{BackendId, NetworkProfile};
+use crate::stage::Stage;
+use crate::verdict::{
+    Enforced, FilesystemEnforcement, NetworkEnforcement, Observations, RunOutcome, Strength,
+    TreeEnforcement,
+};
 
 /// Index of the invocation that starts the supervisor container.
 pub const START: usize = 0;
@@ -37,6 +48,8 @@ pub const MEMORY_HEADROOM_MIB: u64 = 128;
 const SUP_PIDS: u32 = 64;
 /// Seconds the supervisor outlives the timeout, as a backstop if the host never stops it.
 const SUPERVISOR_SLACK_SECS: u64 = 60;
+/// Seconds the release waits for the workload's uid-1000 process to exist.
+const RELEASE_WAIT_SECS: u32 = 5;
 /// The FIFO the workload waits on.
 const GATE: &str = "/run/es/gate";
 /// The delimiter of each counters section in the counters invocation's output.
@@ -217,14 +230,18 @@ fn workload_script() -> String {
     )
 }
 
-/// Root, after the workload waits: every uid-1000 process into `work`, then the gate opens. A move
-/// that fails on a vanished pid does not stop the release; the workload's own check refuses to run
-/// outside `work`.
+/// Root, after the workload's process exists: every uid-1000 process into `work`, then the gate opens.
+/// It retries for up to [`RELEASE_WAIT_SECS`] until it has moved at least one process and exits
+/// non-zero, without opening the gate, when none ever appears. A move that fails on a vanished pid
+/// does not count; the workload's own check refuses to run outside `work`.
 fn release_script() -> String {
     format!(
-        "cd /sys/fs/cgroup; for d in /proc/[0-9]*; do \
-[ \"$(stat -c %u $d 2>/dev/null)\" = 1000 ] && echo ${{d#/proc/}} > work/cgroup.procs 2>/dev/null; \
-done; echo go > {GATE}"
+        "cd /sys/fs/cgroup; n=0; i=0; while [ $i -lt {} ]; do \
+for d in /proc/[0-9]*; do \
+[ \"$(stat -c %u $d 2>/dev/null)\" = 1000 ] && echo ${{d#/proc/}} > work/cgroup.procs 2>/dev/null && n=$((n+1)); \
+done; [ $n -gt 0 ] && break; i=$((i+1)); sleep 0.1; done; \
+[ $n -gt 0 ] || {{ echo 'no workload process appeared' >&2; exit 1; }}; echo go > {GATE}",
+        RELEASE_WAIT_SECS * 10
     )
 }
 
@@ -234,6 +251,403 @@ fn counters_script() -> String {
         "for f in {}; do echo \"{COUNTER_MARK}$f\"; cat /sys/fs/cgroup/work/$f; done",
         COUNTER_FILES.join(" ")
     )
+}
+
+/// The root `exec` that kills every process of `work` at once (`cgroup.kill`, which also reaps the
+/// workload's descendants), for the container named `name`.
+pub fn kill_invocation(name: &str) -> Vec<String> {
+    [
+        "container",
+        "exec",
+        name,
+        "sh",
+        "-c",
+        "echo 1 > /sys/fs/cgroup/work/cgroup.kill",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+/// The command that stops, and with `--rm` removes, the container named `name`.
+pub fn stop_invocation(name: &str) -> Vec<String> {
+    ["container", "stop", "--time", "2", name]
+        .map(str::to_owned)
+        .to_vec()
+}
+
+/// What the guest's `work` cgroup counted, read after the workload ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// `memory.peak`, in bytes.
+    pub memory_peak: u64,
+    /// `memory.events` `oom_kill`: processes the memory ceiling killed.
+    pub oom_kill: u64,
+    /// `pids.events` `max`: forks refused by the process cap.
+    pub pids_max: u64,
+}
+
+/// Parses the output of the counters invocation. Refuses, naming the first gap, when a file's
+/// section or the value the verdict reads from it is missing: a verdict never guesses a counter.
+pub fn parse_counters(out: &str) -> Result<Counters, String> {
+    let mut sections: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut current = None;
+    for line in out.lines() {
+        if let Some(name) = line.strip_prefix(COUNTER_MARK) {
+            current = Some(name.trim());
+            sections.entry(name.trim()).or_default();
+        } else if let Some(name) = current {
+            sections.entry(name).or_default().push(line);
+        }
+    }
+    let value = |file: &str, key: Option<&str>| -> Result<u64, String> {
+        let lines = sections
+            .get(file)
+            .ok_or_else(|| format!("the counters have no {file} section"))?;
+        let text = match key {
+            None => lines.first().copied(),
+            Some(k) => lines
+                .iter()
+                .find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix(' '))),
+        };
+        text.and_then(|t| t.trim().parse().ok())
+            .ok_or_else(|| format!("{file} has no readable {}", key.unwrap_or("value")))
+    };
+    Ok(Counters {
+        memory_peak: value("memory.peak", None)?,
+        oom_kill: value("memory.events", Some("oom_kill"))?,
+        pids_max: value("pids.events", Some("max"))?,
+    })
+}
+
+fn setup_refusal(reason: impl Into<String>) -> Refusal {
+    Refusal::keyed("setup", reason)
+}
+
+/// How long the control commands (`start`, `setup`, `release`, `counters`) may take.
+const CONTROL_DEADLINE: Duration = Duration::from_secs(60);
+/// How long the workload exec gets to end after `cgroup.kill` before the host abandons it.
+const KILL_GRACE: Duration = Duration::from_secs(2);
+/// How long the output readers get to finish once the container is stopped.
+const READER_DEADLINE: Duration = Duration::from_secs(2);
+/// How often the host looks at the workload and the clock.
+const POLL: Duration = Duration::from_millis(10);
+/// The most a control command's output is kept, to bound the host's memory.
+const CONTROL_OUTPUT_CAP: u64 = 64 * 1024;
+
+type Captured = (Vec<u8>, bool);
+
+/// Reads a stream to its end on a thread, keeping at most `cap` bytes; the receiver gets the bytes and
+/// whether bytes were dropped.
+fn capped_reader<R: Read + Send + 'static>(mut r: R, cap: u64) -> Receiver<Captured> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut cut = false;
+        let mut buf = [0u8; 8192];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let room = cap.saturating_sub(kept.len() as u64) as usize;
+                    cut |= n > room;
+                    kept.extend_from_slice(&buf[..n.min(room)]);
+                }
+            }
+        }
+        tx.send((kept, cut)).ok();
+    });
+    rx
+}
+
+/// A reader's bytes, or nothing flagged as cut when it outlives `READER_DEADLINE`.
+fn collect(rx: &Receiver<Captured>) -> Captured {
+    match rx.recv_timeout(READER_DEADLINE) {
+        Ok(c) => c,
+        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => (Vec::new(), true),
+    }
+}
+
+/// A finished control command.
+struct Done {
+    status: ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+/// Runs `args` to completion, killing it at `deadline`. `Err` says what stopped it from running.
+fn ctl(args: &[String], deadline: Duration) -> Result<Done, String> {
+    let mut child = Command::new(&args[0])
+        .args(&args[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "could not run `{}`: {e}",
+                args[..2.min(args.len())].join(" ")
+            )
+        })?;
+    let out = capped_reader(child.stdout.take().expect("piped"), CONTROL_OUTPUT_CAP);
+    let err = capped_reader(child.stderr.take().expect("piped"), CONTROL_OUTPUT_CAP);
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if start.elapsed() < deadline => std::thread::sleep(POLL),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "`{}` did not finish in {deadline:?}",
+                    args[..2.min(args.len())].join(" ")
+                ));
+            }
+            Err(e) => return Err(format!("waiting for `{}`: {e}", args[0])),
+        }
+    };
+    let text = |rx| String::from_utf8_lossy(&collect(&rx).0).into_owned();
+    Ok(Done {
+        status,
+        stdout: text(out),
+        stderr: text(err),
+    })
+}
+
+/// Stops the run's container when it goes out of scope, on every path out of the run, a panic
+/// included. Stopping a container that is already gone is harmless.
+struct Stopper {
+    name: String,
+    stopped: bool,
+}
+
+impl Stopper {
+    fn new(name: &str) -> Stopper {
+        Stopper {
+            name: name.to_owned(),
+            stopped: false,
+        }
+    }
+
+    fn stop(&mut self) {
+        if !std::mem::replace(&mut self.stopped, true) {
+            let _ = ctl(&stop_invocation(&self.name), Duration::from_secs(20));
+        }
+    }
+}
+
+impl Drop for Stopper {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Whether `container image ls` lists `image` (`name[:tag]`, tag `latest` by default; a digest
+/// reference is never found).
+fn image_listed(listing: &str, image: &str) -> bool {
+    let image = image
+        .strip_prefix("docker.io/library/")
+        .or_else(|| image.strip_prefix("docker.io/"))
+        .unwrap_or(image);
+    let (name, tag) = match image.rsplit_once(':') {
+        Some((n, t)) if !t.contains('/') => (n, t),
+        _ => (image, "latest"),
+    };
+    listing.lines().skip(1).any(|l| {
+        let mut c = l.split_whitespace();
+        c.next() == Some(name) && c.next() == Some(tag)
+    })
+}
+
+/// The apple-container backend: one Linux VM per run, memory and processes bounded by cgroup v2
+/// limits the workload cannot rewrite, and no network.
+#[derive(Debug, Clone)]
+pub struct ContainerBackend {
+    image: String,
+}
+
+impl ContainerBackend {
+    /// A backend whose `probe` expects `image` to be present locally. `run` checks the run's own
+    /// image again: it may be another of the policy's allowed images.
+    pub fn new(image: impl Into<String>) -> ContainerBackend {
+        ContainerBackend {
+            image: image.into(),
+        }
+    }
+
+    /// Refuses, naming `setup`, unless the container system runs and `image` is present locally.
+    /// Never pulls: a pull is a network fetch the user did not ask for.
+    fn check(image: &str) -> Result<(), Refusal> {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let status = ctl(
+            &args(&["container", "system", "status"]),
+            Duration::from_secs(20),
+        )
+        .map_err(|e| setup_refusal(format!("apple `container` is not usable: {e}")))?;
+        let running = status.status.success()
+            && status
+                .stdout
+                .lines()
+                .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["status", "running"]);
+        if !running {
+            return Err(setup_refusal(
+                "the container system is not running: start it with `container system start`",
+            ));
+        }
+        let images = ctl(
+            &args(&["container", "image", "ls"]),
+            Duration::from_secs(20),
+        )
+        .map_err(|e| setup_refusal(format!("listing images: {e}")))?;
+        if !images.status.success() || !image_listed(&images.stdout, image) {
+            return Err(setup_refusal(format!(
+                "image {image} is not present locally: pull it with `container image pull {image}`"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Fails the run, with the command's own words, when `done` did not succeed.
+fn must_succeed(what: &str, done: Result<Done, String>) -> Result<Done, Refusal> {
+    let done = done.map_err(|e| Refusal::unkeyed(format!("{what}: {e}")))?;
+    if done.status.success() {
+        Ok(done)
+    } else {
+        Err(Refusal::unkeyed(format!(
+            "{what} failed ({}): {}",
+            done.status,
+            done.stderr.trim()
+        )))
+    }
+}
+
+/// Ends the workload's `container exec` client after a failed run step.
+fn reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+impl Backend for ContainerBackend {
+    fn id(&self) -> BackendId {
+        BackendId::AppleContainer
+    }
+
+    fn probe(&self) -> Result<(), Refusal> {
+        ContainerBackend::check(&self.image)
+    }
+
+    fn enforced(&self, run: &ResolvedRun) -> Enforced {
+        Enforced {
+            memory: Strength::Hard,
+            network: match run.network {
+                NetworkProfile::Offline => NetworkEnforcement::Blocked,
+                _ => NetworkEnforcement::Open,
+            },
+            filesystem: FilesystemEnforcement::Clone,
+            pids: Strength::Hard,
+            tree: TreeEnforcement::Contained,
+        }
+    }
+
+    fn run(&self, run: &ResolvedRun, stage: &Stage) -> Result<RunReport, Refusal> {
+        let id = stage
+            .root()
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let name = format!("es-{id}");
+        let inv = invocations(run, &name, stage.dir())?;
+        if let Some(image) = &run.image {
+            ContainerBackend::check(image)?;
+        }
+        let started = Instant::now();
+        let mut stopper = Stopper::new(&name);
+
+        must_succeed("starting the container", ctl(&inv[START], CONTROL_DEADLINE))?;
+        must_succeed("preparing the cgroups", ctl(&inv[SETUP], CONTROL_DEADLINE))?;
+
+        let mut child = Command::new(&inv[WORKLOAD][0])
+            .args(&inv[WORKLOAD][1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| Refusal::unkeyed(format!("could not start the workload: {e}")))?;
+        let cap = run.limits.output_bytes;
+        let out = capped_reader(child.stdout.take().expect("piped"), cap);
+        let err = capped_reader(child.stderr.take().expect("piped"), cap);
+
+        if let Err(refusal) = must_succeed(
+            "releasing the workload",
+            ctl(&inv[RELEASE], CONTROL_DEADLINE),
+        ) {
+            reap(&mut child);
+            return Err(refusal);
+        }
+        // The host's clock starts when the workload may run, not when the VM booted.
+        let released = Instant::now();
+        let timeout = Duration::from_millis(run.limits.timeout_ms);
+        let mut timed_out = false;
+        let mut killed_at = None;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break s,
+                Ok(None) => {}
+                Err(e) => {
+                    reap(&mut child);
+                    return Err(Refusal::unkeyed(format!("waiting for the workload: {e}")));
+                }
+            }
+            match killed_at {
+                None if released.elapsed() >= timeout => {
+                    timed_out = true;
+                    // A failed kill is not fatal here: the exec stays unfinished, the grace below
+                    // abandons it, and the stop ends the guest.
+                    let _ = ctl(&kill_invocation(&name), Duration::from_secs(10));
+                    killed_at = Some(Instant::now());
+                }
+                Some(at) if at.elapsed() >= KILL_GRACE => {
+                    reap(&mut child);
+                    break child
+                        .wait()
+                        .map_err(|e| Refusal::unkeyed(format!("reaping the workload: {e}")))?;
+                }
+                _ => {}
+            }
+            std::thread::sleep(POLL);
+        };
+
+        let counters = must_succeed(
+            "reading the counters",
+            ctl(&inv[COUNTERS], CONTROL_DEADLINE),
+        )
+        .and_then(|d| parse_counters(&d.stdout).map_err(Refusal::unkeyed))?;
+        stopper.stop();
+        let (stdout, out_cut) = collect(&out);
+        let (stderr, err_cut) = collect(&err);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let (changed_files, files_cut) = stage.changed_files(cap);
+        Ok(RunReport {
+            observations: Observations {
+                refused: false,
+                timed_out,
+                oom_killed: counters.oom_kill > 0,
+                pid_limit_hit: counters.pids_max > 0,
+                exit_code: status.code(),
+                signal: status.signal(),
+            },
+            outcome: RunOutcome {
+                peak_mib: Some(counters.memory_peak.div_ceil(1024 * 1024)),
+                duration_ms,
+                queued_ms: 0,
+                stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                truncated: out_cut || err_cut || files_cut,
+                changed_files,
+            },
+        })
+    }
 }
 
 #[cfg(test)]
@@ -448,5 +862,385 @@ mod tests {
             assert!(refusal(&r, bad, "/c").contains("container name"), "{bad:?}");
         }
         assert!(refusal(&r, "n", "/runs/a,readonly/project").contains("comma"));
+    }
+
+    #[test]
+    fn release_waits_for_a_workload_process_and_fails_closed_without_one() {
+        let script = release_script();
+        let wait = script.find("sleep 0.1").expect("retries");
+        let fail = script.find("[ $n -gt 0 ] || {").expect("fails closed");
+        let open = script.find("echo go > /run/es/gate").unwrap();
+        assert!(wait < fail && fail < open, "{script}");
+        assert!(script.contains("-lt 50"), "5 s of 0.1 s rounds: {script}");
+        assert!(script.contains("exit 1"));
+    }
+
+    #[test]
+    fn kill_and_stop_target_the_named_container() {
+        let k = kill_invocation("es-x");
+        assert_eq!(&k[..3], ["container", "exec", "es-x"]);
+        assert!(k[5].contains("echo 1 > /sys/fs/cgroup/work/cgroup.kill"));
+        assert_eq!(
+            stop_invocation("es-x"),
+            ["container", "stop", "--time", "2", "es-x"]
+        );
+    }
+
+    #[test]
+    fn counters_parse_the_values_the_verdict_reads() {
+        let out = "== memory.peak\n536870912\n== memory.events\nlow 0\nhigh 0\nmax 9\noom 1\noom_kill 1\n\
+== pids.peak\n32\n== pids.events\nmax 93\n";
+        assert_eq!(
+            parse_counters(out).unwrap(),
+            Counters {
+                memory_peak: 536_870_912,
+                oom_kill: 1,
+                pids_max: 93
+            }
+        );
+        let quiet = "== memory.peak\n1\n== memory.events\noom_kill 0\n== pids.peak\n1\n== pids.events\nmax 0\n";
+        let c = parse_counters(quiet).unwrap();
+        assert_eq!((c.oom_kill, c.pids_max), (0, 0));
+    }
+
+    #[test]
+    fn a_missing_counter_is_an_error_never_a_zero() {
+        assert!(parse_counters("").unwrap_err().contains("memory.peak"));
+        let no_oom =
+            "== memory.peak\n1\n== memory.events\nlow 0\n== pids.peak\n1\n== pids.events\nmax 0\n";
+        assert!(parse_counters(no_oom).unwrap_err().contains("oom_kill"));
+        let junk = "== memory.peak\ncat: no such file\n";
+        assert!(parse_counters(junk).is_err());
+    }
+
+    #[test]
+    fn the_image_must_be_listed_by_name_and_tag() {
+        let ls =
+            "NAME    TAG     DIGEST\nalpine  latest  694479177966\nnode    alpine  0b8e30cad395\n";
+        assert!(image_listed(ls, "alpine"));
+        assert!(image_listed(ls, "alpine:latest"));
+        assert!(image_listed(ls, "docker.io/library/alpine"));
+        assert!(image_listed(ls, "node:alpine"));
+        assert!(!image_listed(ls, "alpine:3.20"));
+        assert!(!image_listed(ls, "node"));
+        assert!(!image_listed(ls, "alpine@sha256:abc"));
+        assert!(!image_listed("NAME TAG DIGEST\n", "alpine"));
+    }
+
+    #[test]
+    fn the_verdict_claims_what_the_arrangement_enforces() {
+        let e = ContainerBackend::new("alpine").enforced(&run());
+        assert_eq!(e.memory, Strength::Hard);
+        assert_eq!(e.pids, Strength::Hard);
+        assert_eq!(e.network, NetworkEnforcement::Blocked);
+        assert_eq!(e.filesystem, FilesystemEnforcement::Clone);
+        assert_eq!(e.tree, TreeEnforcement::Contained);
+    }
+}
+
+/// The container column of the acceptance table, against a real `container` and a local `alpine`
+/// image. Skipped, not failed, when either is missing: `cargo test --features integration`, one
+/// thread, because a run boots a VM and the memory bomb fills one.
+#[cfg(all(test, feature = "integration"))]
+mod acceptance {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::*;
+    use crate::policy::ResolvedLimits;
+    use crate::verdict::{Verdict, VerdictKind};
+
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    fn available() -> bool {
+        let ok = ContainerBackend::check("alpine").is_ok();
+        if !ok {
+            eprintln!("skipped: `container` is not running or has no local alpine image");
+        }
+        ok
+    }
+
+    fn spec(
+        argv: &[&str],
+        project: Option<PathBuf>,
+        memory_mib: u64,
+        timeout_ms: u64,
+    ) -> ResolvedRun {
+        ResolvedRun {
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            project,
+            files: BTreeMap::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            backend: BackendId::AppleContainer,
+            network: NetworkProfile::Offline,
+            image: Some("alpine".into()),
+            limits: ResolvedLimits {
+                memory_mib,
+                timeout_ms,
+                output_bytes: 65536,
+                pids: 32,
+                cpus: 2,
+            },
+        }
+    }
+
+    /// A unique run id per call, so no two runs share a container name.
+    fn unique(label: &str) -> String {
+        format!(
+            "t{}-{}-{label}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        )
+    }
+
+    /// Runs `run` in a fresh stage under `work`, masks applied, and builds its verdict.
+    fn go(work: &Path, run: &ResolvedRun, label: &str, masks: &[String]) -> Verdict {
+        let stage = Stage::create_masked(
+            work,
+            &unique(label),
+            run.project.as_deref(),
+            &run.files,
+            run.cwd.as_deref(),
+            run.limits.output_bytes,
+            masks,
+        )
+        .unwrap();
+        let backend = ContainerBackend::new("alpine");
+        let report = backend.run(run, &stage).unwrap();
+        Verdict::finished(
+            &report.observations,
+            BackendId::AppleContainer,
+            backend.enforced(run),
+            report.outcome,
+        )
+    }
+
+    fn digest(dir: &Path) -> String {
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg("find . -type f -print0 | sort -z | xargs -0 shasum -a 256")
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// A canonical temp directory holding the work root and a `project` with two files.
+    fn rig() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let p = root.join("project");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("input.txt"), "do not touch").unwrap();
+        std::fs::write(p.join(".env"), "SECRET=hunter2").unwrap();
+        // The strictest modes a host user's project can have: the clone keeps them, and uid 1000 in the
+        // guest must still write it.
+        use std::os::unix::fs::PermissionsExt;
+        for f in [p.join("input.txt"), p.join(".env")] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let work = root.join("work");
+        (t, work, p)
+    }
+
+    /// No container of any state is left behind; the suite runs on one thread.
+    fn no_containers_left() {
+        let out = ctl(
+            &["container", "ls", "--all", "--quiet"].map(str::to_owned),
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        assert_eq!(out.stdout.trim(), "", "containers left running");
+    }
+
+    #[test]
+    fn container_memory_bomb_is_oom_with_a_hard_ceiling() {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        let before = digest(&p);
+        let run = spec(
+            &["awk", "BEGIN{s=\"x\"; while(1){ s=s s } }"],
+            Some(p.clone()),
+            512,
+            60_000,
+        );
+        let v = go(&work, &run, "bomb", &[]);
+        assert_eq!(v.verdict, VerdictKind::Oom, "{v:?}");
+        assert_eq!(v.enforced.unwrap().memory, Strength::Hard);
+        let peak = v.peak_mib.unwrap();
+        assert!(
+            (480..=512).contains(&peak),
+            "peak {peak} MiB against a 512 ceiling"
+        );
+        assert_eq!(digest(&p), before);
+        no_containers_left();
+    }
+
+    #[test]
+    fn container_infinite_loop_times_out_from_the_host() {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        let before = digest(&p);
+        let run = spec(
+            &["sh", "-c", "while :; do :; done"],
+            Some(p.clone()),
+            512,
+            3_000,
+        );
+        let t0 = Instant::now();
+        let v = go(&work, &run, "loop", &[]);
+        assert_eq!(v.verdict, VerdictKind::Timeout, "{v:?}");
+        assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+        assert!(v.duration_ms >= 3_000, "{v:?}");
+        assert_eq!(digest(&p), before);
+        no_containers_left();
+    }
+
+    #[test]
+    fn container_fork_bomb_is_pid_limit_though_it_exits_zero() {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        let run = spec(&["sh", "-c", "f() { f | f & }; f"], Some(p), 512, 20_000);
+        let v = go(&work, &run, "fork", &[]);
+        assert_eq!(v.verdict, VerdictKind::PidLimit, "{v:?}");
+        assert_eq!(
+            v.exit_code,
+            Some(0),
+            "the bomb's shell exits cleanly: {v:?}"
+        );
+        let e = v.enforced.unwrap();
+        assert_eq!(
+            (e.pids, e.tree),
+            (Strength::Hard, TreeEnforcement::Contained)
+        );
+        no_containers_left();
+    }
+
+    #[test]
+    fn container_offline_reaches_nothing_outside() {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        let script = "wget -T 3 -q -O /dev/null http://1.1.1.1/; w=$?; \
+nc -w 3 1.1.1.1 80 </dev/null; n=$?; echo wget=$w nc=$n; \
+[ $w -ne 0 ] && [ $n -ne 0 ] && exit 7; exit 0";
+        let run = spec(&["sh", "-c", script], Some(p), 512, 30_000);
+        let v = go(&work, &run, "net", &[]);
+        assert_eq!(v.verdict, VerdictKind::ExitNonzero, "{v:?}");
+        assert_eq!(v.exit_code, Some(7), "{v:?}");
+        assert_eq!(v.enforced.unwrap().network, NetworkEnforcement::Blocked);
+        no_containers_left();
+    }
+
+    #[test]
+    fn container_writes_land_in_the_clone_and_the_original_is_untouched() {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        let before = digest(&p);
+        let run = spec(
+            &[
+                "sh",
+                "-c",
+                "echo changed > input.txt; echo new > made.txt; echo done",
+            ],
+            Some(p.clone()),
+            512,
+            30_000,
+        );
+        let v = go(&work, &run, "write", &[]);
+        assert_eq!(v.verdict, VerdictKind::Ok, "{v:?}");
+        assert_eq!(v.stdout.trim(), "done");
+        let paths: Vec<_> = v.changed_files.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["input.txt", "made.txt"], "stderr: {}", v.stderr);
+        assert_eq!(digest(&p), before);
+        no_containers_left();
+    }
+
+    /// The stage's own empty `project/` is created 0700 by the host user.
+    #[test]
+    fn container_writes_in_an_empty_stage_directory() {
+        if !available() {
+            return;
+        }
+        let (_t, work, _p) = rig();
+        let run = spec(&["sh", "-c", "id -u; echo x > out.txt"], None, 512, 30_000);
+        let v = go(&work, &run, "empty", &[]);
+        assert_eq!(v.verdict, VerdictKind::Ok, "{v:?}");
+        assert_eq!(v.stdout.trim(), "1000");
+        let paths: Vec<_> = v.changed_files.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["out.txt"], "stderr: {}", v.stderr);
+        no_containers_left();
+    }
+
+    #[test]
+    fn container_a_masked_file_is_absent_inside() {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        let run = spec(
+            &["sh", "-c", "cat .env; echo rc=$?; ls -A"],
+            Some(p.clone()),
+            512,
+            30_000,
+        );
+        let v = go(&work, &run, "mask", &[".env".to_owned()]);
+        assert_eq!(v.verdict, VerdictKind::Ok, "{v:?}");
+        assert!(v.stdout.contains("rc=1"), "{v:?}");
+        assert!(
+            !v.stdout.contains("hunter2") && !v.stdout.contains(".env"),
+            "{v:?}"
+        );
+        assert!(v.stderr.contains("No such file"), "{v:?}");
+        assert_eq!(
+            std::fs::read_to_string(p.join(".env")).unwrap(),
+            "SECRET=hunter2"
+        );
+        no_containers_left();
+    }
+
+    #[test]
+    fn container_stopper_removes_the_container_when_dropped_by_a_panic() {
+        if !available() {
+            return;
+        }
+        let name = unique("guard");
+        let start: Vec<String> = [
+            "container",
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            &name,
+            "alpine",
+            "sleep",
+            "60",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        assert!(
+            ctl(&start, Duration::from_secs(60))
+                .unwrap()
+                .status
+                .success()
+        );
+        let n = name.clone();
+        let panicked = std::panic::catch_unwind(move || {
+            let _guard = Stopper::new(&n);
+            panic!("the run panics");
+        });
+        assert!(panicked.is_err());
+        no_containers_left();
     }
 }
