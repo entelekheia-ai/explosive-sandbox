@@ -19,6 +19,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
+use super::openfiles::VmProcess;
 use super::{Backend, RunReport};
 use crate::policy::{Refusal, ResolvedRun};
 use crate::spec::{BackendId, NetworkProfile};
@@ -528,11 +529,18 @@ struct Usage {
 /// that vanishes mid-walk is skipped; any other read failure (a directory the workload made
 /// unreadable, for one) or a spent budget makes the result incomplete.
 fn measure(dir: &Path, budget: WalkBudget) -> Usage {
+    measure_files(dir, budget).0
+}
+
+/// As [`measure`], and the `(device, inode)` of every regular file the walk counted or recognised, for
+/// de-duplicating against the files the VM holds open.
+fn measure_files(dir: &Path, budget: WalkBudget) -> (Usage, std::collections::HashSet<(u32, u64)>) {
     let Ok(root) = crate::stage::open_dir(dir) else {
-        return Usage {
+        let none = Usage {
             bytes: 0,
             complete: false,
         };
+        return (none, Default::default());
     };
     let mut walk = Walk {
         bytes: 0,
@@ -540,13 +548,14 @@ fn measure(dir: &Path, budget: WalkBudget) -> Usage {
         entries: 0,
         deadline: Instant::now() + budget.time,
         budget,
-        linked: std::collections::HashSet::new(),
+        files: std::collections::HashSet::new(),
     };
     walk.dir(root, 0);
-    Usage {
+    let usage = Usage {
         bytes: walk.bytes,
         complete: walk.complete,
-    }
+    };
+    (usage, walk.files)
 }
 
 struct Walk {
@@ -555,7 +564,9 @@ struct Walk {
     entries: u64,
     deadline: Instant,
     budget: WalkBudget,
-    linked: std::collections::HashSet<(libc::dev_t, libc::ino_t)>,
+    /// Every regular file seen, by `(st_dev, st_ino)`: hard links count once, and the VM's open
+    /// descriptors are matched against it.
+    files: std::collections::HashSet<(u32, u64)>,
 }
 
 impl Walk {
@@ -613,9 +624,9 @@ impl Walk {
             return;
         }
         let is_dir = st.st_mode & libc::S_IFMT == libc::S_IFDIR;
-        let counted = !(st.st_mode & libc::S_IFMT == libc::S_IFREG
-            && st.st_nlink > 1
-            && !self.linked.insert((st.st_dev, st.st_ino)));
+        let first = st.st_mode & libc::S_IFMT != libc::S_IFREG
+            || self.files.insert((st.st_dev as u32, st.st_ino));
+        let counted = first || st.st_nlink <= 1;
         if counted {
             self.bytes = self
                 .bytes
@@ -666,6 +677,7 @@ struct DiskShared {
 /// host's timeout check, and reports when it passes the ceiling.
 struct DiskWatch {
     shared: std::sync::Arc<DiskShared>,
+    vm: VmProcess,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -680,17 +692,18 @@ impl Drop for DiskWatch {
 
 impl DiskWatch {
     /// Starts polling `dir` every [`DISK_POLL`] against `limit_bytes`, with `baseline` already seen.
-    fn start(dir: &Path, limit_bytes: u64, baseline: Usage) -> DiskWatch {
+    /// Each poll adds what `vm` holds open under `dir` (see [`sample`]).
+    fn start(dir: &Path, limit_bytes: u64, baseline: Usage, vm: VmProcess) -> DiskWatch {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         let shared = std::sync::Arc::new(DiskShared {
             peak: AtomicU64::new(baseline.bytes),
             over: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         });
-        let (s, dir) = (shared.clone(), dir.to_owned());
+        let (s, dir, watched) = (shared.clone(), dir.to_owned(), vm.clone());
         let handle = std::thread::spawn(move || {
             while !s.stop.load(Ordering::Relaxed) {
-                record(&s, measure(&dir, WALK_BUDGET), limit_bytes);
+                record(&s, sample(&dir, &watched), limit_bytes);
                 if s.over.load(Ordering::Relaxed) {
                     return;
                 }
@@ -702,6 +715,7 @@ impl DiskWatch {
         });
         DiskWatch {
             shared,
+            vm,
             handle: Some(handle),
         }
     }
@@ -711,8 +725,21 @@ impl DiskWatch {
         self.shared.over.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Stops the thread, measures once more (a workload that wrote and exited inside one interval
-    /// is still counted) and returns the peak in bytes and whether the ceiling was passed.
+    /// Stops the thread and measures once more, files held open included, while the VM is still
+    /// alive: call it before the container stops, because a VM that is gone fails the sample closed.
+    fn settle(&mut self, dir: &Path, limit_bytes: u64) {
+        self.shared
+            .stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        record(&self.shared, sample(dir, &self.vm), limit_bytes);
+    }
+
+    /// Stops the thread (when [`settle`](Self::settle) has not), measures the tree once more (a
+    /// workload that wrote and exited inside one interval is still counted) and returns the peak in
+    /// bytes and whether the ceiling was passed.
     fn finish(mut self, dir: &Path, limit_bytes: u64) -> (u64, bool) {
         use std::sync::atomic::Ordering;
         self.shared.stop.store(true, Ordering::Relaxed);
@@ -724,6 +751,23 @@ impl DiskWatch {
             self.shared.peak.load(Ordering::Relaxed),
             self.shared.over.load(Ordering::Relaxed),
         )
+    }
+}
+
+/// One poll: the walk of `dir` plus the allocation of the files `vm` holds open under it that the
+/// walk did not see (a file unlinked while open has no name to walk). A VM that vanished or cannot
+/// be listed makes the sample incomplete, so the run fails closed as `disk_limit`.
+fn sample(dir: &Path, vm: &VmProcess) -> Usage {
+    let (walk, seen) = measure_files(dir, WALK_BUDGET);
+    match vm.open_bytes(&seen) {
+        Ok(open) => Usage {
+            bytes: walk.bytes.saturating_add(open),
+            complete: walk.complete,
+        },
+        Err(_) => Usage {
+            bytes: walk.bytes,
+            complete: false,
+        },
     }
 }
 
@@ -861,6 +905,14 @@ impl Backend for ContainerBackend {
         let mut stopper = Stopper::new(&name);
 
         must_succeed("starting the container", ctl(&inv[START], CONTROL_DEADLINE))?;
+        // Before anything runs: the process that holds the share is what counts the files the guest
+        // unlinks while open. Not finding exactly one leaves the ceiling unenforceable: refuse.
+        let vm = VmProcess::find(stage.dir()).map_err(|e| {
+            Refusal::unkeyed(format!(
+                "cannot identify the VM process that serves the run directory, so diskMiB cannot be \
+                 enforced: {e}"
+            ))
+        })?;
         must_succeed("preparing the cgroups", ctl(&inv[SETUP], CONTROL_DEADLINE))?;
 
         let mut child = Command::new(&inv[WORKLOAD][0])
@@ -883,7 +935,7 @@ impl Backend for ContainerBackend {
         }
         // The host's clock starts when the workload may run, not when the VM booted.
         let released = Instant::now();
-        let disk = DiskWatch::start(stage.dir(), disk_limit, baseline);
+        let mut disk = DiskWatch::start(stage.dir(), disk_limit, baseline, vm);
         let timeout = Duration::from_millis(run.limits.timeout_ms);
         let mut timed_out = false;
         let mut killed_at = None;
@@ -920,6 +972,7 @@ impl Backend for ContainerBackend {
             ctl(&inv[COUNTERS], CONTROL_DEADLINE),
         )
         .and_then(|d| parse_counters(&d.stdout).map_err(Refusal::unkeyed))?;
+        disk.settle(stage.dir(), disk_limit);
         stopper.stop();
         let (disk_peak, disk_limit_hit) = disk.finish(stage.dir(), disk_limit);
         let (stdout, out_cut) = collect(&out);
@@ -1815,6 +1868,9 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
     fn go_sampling(work: &Path, run: &ResolvedRun, label: &str) -> (Verdict, u64) {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        // Two sampling runs at once would each see the other's writes as free-space drop.
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let start = free_bytes(work.parent().unwrap());
         let drop_max = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
@@ -1881,6 +1937,79 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
             "the host killed it, not the sleep: {v:?}"
         );
         assert_eq!(digest(&p), before);
+        no_containers_left();
+    }
+
+    /// Round-2 security finding 1: a file opened, unlinked and then written leaves no name for the
+    /// walk, yet the VM process holds it open under the clone path and its blocks stay allocated.
+    #[test]
+    fn container_a_deleted_but_open_file_still_counts_against_the_disk_limit() {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        let before = digest(&p);
+        let idle = with_disk(spec(&["true"], Some(p.clone()), 256, 60_000), 128);
+        let (_, idle_drop) = go_sampling(&work, &idle, "idle2");
+        let run = with_disk(
+            spec(
+                &[
+                    "sh",
+                    "-c",
+                    "exec 3>/work/big; rm /work/big; dd if=/dev/zero bs=1M count=1000 >&3; sleep 20",
+                ],
+                Some(p.clone()),
+                256,
+                60_000,
+            ),
+            128,
+        );
+        let (v, drop) = go_sampling(&work, &run, "deleted");
+        assert_eq!(v.verdict, VerdictKind::DiskLimit, "{v:?}");
+        assert_eq!(v.enforced.unwrap().disk, Strength::Soft);
+        let peak = v.disk_peak_mib.unwrap();
+        eprintln!(
+            "deleted-open file: peak {peak} MiB, free-space drop {drop} MiB, idle drop {idle_drop} MiB"
+        );
+        assert!(peak >= 128, "peak {peak}");
+        assert!(
+            drop.saturating_sub(idle_drop) <= 128 + 512,
+            "free space fell {drop} MiB (idle run: {idle_drop}) against a 128 MiB ceiling"
+        );
+        assert!(
+            v.duration_ms < 20_000,
+            "the host killed it, not the sleep: {v:?}"
+        );
+        assert_eq!(digest(&p), before);
+        no_containers_left();
+    }
+
+    /// A named file that is also held open is one file: counting it through the walk and through the
+    /// VM's descriptor would put 200 MiB against a 150 MiB ceiling.
+    #[test]
+    fn container_a_named_open_file_counts_once() {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        let run = with_disk(
+            spec(
+                &[
+                    "sh",
+                    "-c",
+                    "exec 3>/work/named; dd if=/dev/zero bs=1M count=100 >&3; sleep 3",
+                ],
+                Some(p),
+                256,
+                60_000,
+            ),
+            150,
+        );
+        let v = go(&work, &run, "named", &[]);
+        assert_eq!(v.verdict, VerdictKind::Ok, "{v:?}");
+        assert_eq!(v.enforced.unwrap().disk, Strength::Soft);
+        let peak = v.disk_peak_mib.unwrap();
+        assert!((100..150).contains(&peak), "peak {peak}");
         no_containers_left();
     }
 

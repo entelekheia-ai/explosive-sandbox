@@ -192,8 +192,23 @@ left running.
 - Observation: the container disk ceiling missed a file deleted while still open (`diskMiB` 128, 1000
   MiB written, verdict `ok`); probed in the main loop: the host's
   `com.apple.Virtualization.VirtualMachine` process holds the deleted file open under the clone path,
-  with its size, so the host can count it through `libproc` without trusting the guest. Waits on the
-  maintainer.
+  with its size, so the host can count it through `libproc` without trusting the guest. Maintainer
+  chose that (plan Decision Log).
+- Ruling: `src/backend/openfiles.rs` identifies the run's VM as the user's
+  `com.apple.Virtualization.VirtualMachine` process holding a directory descriptor on the canonicalised
+  clone — `container inspect` names no VM pid; none after 5 s, or more than one, refuses the run
+  unkeyed — cost if wrong: a future VM that does not hold the share directory open refuses every run.
+- Ruling: each poll adds the VM's open regular files under the clone (path compared by components,
+  `vst_blocks` × 512), skipping any `(dev, ino)` the walk saw; `vst_dev` is not used, since the
+  container's `rootfs.ext4` sits on the same device. A VM gone or a `libproc` failure fails closed as
+  `disk_limit`; `enforced.disk` stays `soft`. Measured: 1000 MiB into a deleted-open file under 128 MiB →
+  `disk_limit`, peak 212 MiB, host free-space drop 218 MiB.
+- Ruling: `DiskWatch::settle` samples with open files before `container stop` (the VM is gone after it);
+  the final sample after the stop is walk-only — cost if wrong: a file deleted-while-open after the
+  settle escapes, but the cgroup is already killed then.
+- Ruling: the two free-space-sampling tests serialise on a static mutex — in parallel each saw the other's
+  writes; under that contention the deleted-file peak reached 1001 MiB, so the soft overshoot grows with
+  load.
 - Ruling: native finding 2 — cleanup unfreezes an entry through its parent descriptor
   (`setattrlistat` with `FSOPT_NOFOLLOW`, then `fchmodat` with `AT_SYMLINK_NOFOLLOW`) without opening
   it, and a directory below the depth cap is renamed to `.deep-N` in the cleaned root and drained from

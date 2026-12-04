@@ -4,6 +4,7 @@
 
 pub mod container;
 pub mod native;
+pub mod openfiles;
 
 use crate::policy::{Refusal, ResolvedRun};
 use crate::spec::BackendId;

@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The files the container's VM process holds open under a run's clone.
+//!
+//! A guest can open a file in `/work`, unlink it and keep writing: no name is left for the directory
+//! walk, but the host process that serves the share (`com.apple.Virtualization.VirtualMachine`, run
+//! by the user) keeps the file open under the clone's path with its growing allocation, and the space
+//! returns only when the container stops. This module finds that process and sums those files through
+//! `libproc`, so the ceiling does not rest on anything the guest reports.
+
+use std::collections::HashSet;
+use std::ffi::CStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+/// Basename of the executable that serves a container's share, in the user's session.
+const VM_EXECUTABLE: &str = "com.apple.Virtualization.VirtualMachine";
+
+/// `PROC_PIDFDVNODEPATHINFO` of `<sys/proc_info.h>`.
+const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
+/// `MAXPATHLEN`.
+const PATH_LEN: usize = 1024;
+
+/// `struct proc_fileinfo` of `<sys/proc_info.h>`; the `libc` crate does not declare it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcFileInfo {
+    fi_openflags: u32,
+    fi_status: u32,
+    fi_offset: i64,
+    fi_type: i32,
+    fi_guardflags: u32,
+}
+
+/// `struct vnode_fdinfowithpath` of `<sys/proc_info.h>`; the `libc` crate does not declare it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VnodeFdInfoWithPath {
+    pfi: ProcFileInfo,
+    pvip: libc::vnode_info_path,
+}
+
+/// Why the VM's files could not be listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcError {
+    /// The process is gone (or is no longer the VM process).
+    Gone,
+    /// `libproc` refused or returned something unusable.
+    Failed(String),
+}
+
+/// A vnode descriptor of the VM process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenFile {
+    /// `vst_dev` of the file.
+    pub dev: u32,
+    /// `vst_ino` of the file.
+    pub ino: u64,
+    /// Whether the descriptor is a regular file (directories and devices are not counted).
+    pub regular: bool,
+    /// Allocated 512-byte blocks (`vst_blocks`), never the apparent size.
+    pub blocks: i64,
+    /// The path the kernel reports for the vnode.
+    pub path: PathBuf,
+}
+
+/// The allocated bytes of the regular files in `files` that lie under `clone` and whose
+/// `(dev, ino)` is not in `seen`, each inode once.
+///
+/// `seen` is the walk's inode set: a file both walked and held open is counted by the walk only.
+/// Paths are compared by components, so `<clone>-other/x` is not under `<clone>`.
+pub fn unseen_bytes(files: &[OpenFile], clone: &Path, seen: &HashSet<(u32, u64)>) -> u64 {
+    let mut counted: HashSet<(u32, u64)> = HashSet::new();
+    let mut bytes = 0u64;
+    for f in files {
+        if !f.regular || f.path == clone || !f.path.starts_with(clone) {
+            continue;
+        }
+        let key = (f.dev, f.ino);
+        if seen.contains(&key) || !counted.insert(key) {
+            continue;
+        }
+        bytes = bytes.saturating_add((f.blocks.max(0) as u64).saturating_mul(512));
+    }
+    bytes
+}
+
+/// The run's VM process: the one this user's `com.apple.Virtualization.VirtualMachine` that holds a
+/// descriptor on the clone directory.
+#[derive(Debug, Clone)]
+pub struct VmProcess {
+    pid: libc::c_int,
+    clone: PathBuf,
+}
+
+impl VmProcess {
+    /// Identifies the VM process of the container whose share is `clone`.
+    ///
+    /// The kernel reports canonical paths, so `clone` is canonicalised first. Exactly one process of
+    /// this user may match; none (after a short wait for the VM to open the share) or several is an
+    /// `Err` naming which, and the caller refuses the run.
+    pub fn find(clone: &Path) -> Result<VmProcess, String> {
+        let clone =
+            std::fs::canonicalize(clone).map_err(|e| format!("canonicalising the clone: {e}"))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let mut hits = Vec::new();
+            for pid in list_pids()? {
+                if !is_own_vm(pid) {
+                    continue;
+                }
+                // A VM process that exits while we look, or that this user cannot inspect, cannot be
+                // the one holding our clone.
+                let Ok(files) = vnode_fds(pid) else { continue };
+                if files.iter().any(|f| !f.regular && f.path == clone) {
+                    hits.push(pid);
+                }
+            }
+            match hits[..] {
+                [pid] => return Ok(VmProcess { pid, clone }),
+                [] if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                [] => {
+                    return Err(format!(
+                        "no {VM_EXECUTABLE} process of this user holds {}",
+                        clone.display()
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "{} {VM_EXECUTABLE} processes ({hits:?}) hold {}; refusing to guess which is the run's",
+                        hits.len(),
+                        clone.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    /// The allocated bytes the VM holds open under the clone that `seen` does not already hold.
+    ///
+    /// `Err(ProcError::Gone)` when the process is gone or its pid now belongs to another program;
+    /// `Err(ProcError::Failed)` when `libproc` fails. Both mean the ceiling cannot be checked.
+    pub fn open_bytes(&self, seen: &HashSet<(u32, u64)>) -> Result<u64, ProcError> {
+        if !is_own_vm(self.pid) {
+            return Err(ProcError::Gone);
+        }
+        Ok(unseen_bytes(&vnode_fds(self.pid)?, &self.clone, seen))
+    }
+}
+
+/// Every pid on the machine.
+fn list_pids() -> Result<Vec<libc::c_int>, String> {
+    // SAFETY: a null buffer asks for the count only.
+    let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if n <= 0 {
+        return Err(format!(
+            "proc_listallpids: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // Room for processes that start between the two calls.
+    let mut pids = vec![0 as libc::c_int; n as usize + 64];
+    let bytes = (pids.len() * std::mem::size_of::<libc::c_int>()) as libc::c_int;
+    // SAFETY: the buffer holds `bytes` bytes.
+    let got = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    if got <= 0 {
+        return Err(format!(
+            "proc_listallpids: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    pids.truncate((got as usize).min(pids.len()));
+    pids.retain(|p| *p > 0);
+    Ok(pids)
+}
+
+/// Whether `pid` is a VM process run by this user: executable basename and uid both match.
+fn is_own_vm(pid: libc::c_int) -> bool {
+    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the buffer is `path.len()` bytes.
+    let n = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+    if n <= 0 {
+        return false;
+    }
+    let exe = Path::new(std::ffi::OsStr::new(
+        std::str::from_utf8(&path[..n as usize]).unwrap_or(""),
+    ));
+    if exe.file_name().and_then(|n| n.to_str()) != Some(VM_EXECUTABLE) {
+        return false;
+    }
+    // SAFETY: an all-zero struct is a valid out-parameter.
+    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+    // SAFETY: the buffer is exactly one `proc_bsdshortinfo`.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdshortinfo).cast(),
+            std::mem::size_of::<libc::proc_bsdshortinfo>() as libc::c_int,
+        )
+    };
+    got as usize == std::mem::size_of::<libc::proc_bsdshortinfo>()
+        // SAFETY: `getuid` has no preconditions.
+        && info.pbsi_uid == unsafe { libc::getuid() }
+}
+
+/// Every vnode descriptor of `pid`. A descriptor that closes between the listing and its query is
+/// skipped; a process that is gone is [`ProcError::Gone`].
+pub fn vnode_fds(pid: libc::c_int) -> Result<Vec<OpenFile>, ProcError> {
+    let fail = |what: &str| {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ESRCH) {
+            ProcError::Gone
+        } else {
+            ProcError::Failed(format!("{what} of pid {pid}: {e}"))
+        }
+    };
+    let entry = std::mem::size_of::<libc::proc_fdinfo>();
+    let mut fds: Vec<libc::proc_fdinfo> = Vec::new();
+    // The table can grow between the size query and the read; ask again with more room.
+    for _ in 0..8 {
+        // SAFETY: a null buffer asks for the size only.
+        let need =
+            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if need < 0 {
+            return Err(fail("PROC_PIDLISTFDS size"));
+        }
+        let cap = need as usize / entry + 32;
+        fds = vec![
+            libc::proc_fdinfo {
+                proc_fd: 0,
+                proc_fdtype: 0
+            };
+            cap
+        ];
+        // SAFETY: the buffer holds `cap` entries.
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast(),
+                (cap * entry) as libc::c_int,
+            )
+        };
+        if got < 0 {
+            return Err(fail("PROC_PIDLISTFDS"));
+        }
+        // A listing that filled the buffer may be cut short.
+        if (got as usize) < cap * entry {
+            fds.truncate(got as usize / entry);
+            break;
+        }
+        fds.clear();
+    }
+    if fds.is_empty() {
+        // An empty table is not a process: a live VM holds at least its stdio.
+        return Err(ProcError::Failed(format!("pid {pid} lists no descriptors")));
+    }
+    let mut out = Vec::new();
+    for fd in fds {
+        if fd.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+            continue;
+        }
+        // SAFETY: an all-zero struct is a valid out-parameter.
+        let mut info: VnodeFdInfoWithPath = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<VnodeFdInfoWithPath>() as libc::c_int;
+        // SAFETY: the buffer is exactly one `vnode_fdinfowithpath`.
+        let got = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                fd.proc_fd,
+                PROC_PIDFDVNODEPATHINFO,
+                (&mut info as *mut VnodeFdInfoWithPath).cast(),
+                size,
+            )
+        };
+        if got != size {
+            // Closed since the listing, or the pid went away: the next listing says which.
+            continue;
+        }
+        let st = &info.pvip.vip_vi.vi_stat;
+        // SAFETY: `vip_path` is a NUL-terminated array of `PATH_LEN` bytes inside the live struct.
+        let raw = unsafe {
+            std::slice::from_raw_parts(info.pvip.vip_path.as_ptr().cast::<u8>(), PATH_LEN)
+        };
+        let path = CStr::from_bytes_until_nul(raw)
+            .map(|c| c.to_bytes())
+            .unwrap_or(raw);
+        out.push(OpenFile {
+            dev: st.vst_dev,
+            ino: st.vst_ino,
+            regular: u32::from(st.vst_mode) & libc::S_IFMT as u32 == libc::S_IFREG as u32,
+            blocks: st.vst_blocks,
+            path: PathBuf::from(std::ffi::OsStr::from_bytes(path)),
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(dev: u32, ino: u64, blocks: i64, path: &str) -> OpenFile {
+        OpenFile {
+            dev,
+            ino,
+            regular: true,
+            blocks,
+            path: PathBuf::from(path),
+        }
+    }
+
+    /// Layouts of the structs the `libc` crate lacks, against `<sys/proc_info.h>` of the macOS SDK
+    /// (`sizeof(struct proc_fileinfo)` 24, `sizeof(struct vnode_info_path)` 1176,
+    /// `sizeof(struct vnode_fdinfowithpath)` 1200).
+    #[test]
+    fn struct_layouts_match_the_sdk_headers() {
+        assert_eq!(std::mem::size_of::<ProcFileInfo>(), 24);
+        assert_eq!(std::mem::size_of::<libc::vinfo_stat>(), 136);
+        assert_eq!(std::mem::size_of::<libc::vnode_info_path>(), 1176);
+        assert_eq!(std::mem::size_of::<VnodeFdInfoWithPath>(), 1200);
+        assert_eq!(std::mem::size_of::<libc::proc_fdinfo>(), 8);
+        assert_eq!(
+            std::mem::size_of_val(&unsafe { std::mem::zeroed::<libc::vnode_info_path>() }.vip_path),
+            PATH_LEN
+        );
+    }
+
+    #[test]
+    fn only_files_under_the_clone_count() {
+        let clone = Path::new("/private/runs/r1/project");
+        let files = [
+            file(1, 10, 2048, "/private/runs/r1/project/big"),
+            file(1, 11, 2048, "/private/runs/r1/project/sub/dir/f"),
+            file(1, 12, 9999, "/private/runs/r1/project-other/x"),
+            file(1, 13, 9999, "/Users/u/Library/containers/es/rootfs.ext4"),
+            file(1, 14, 9999, "/private/runs/r1"),
+        ];
+        assert_eq!(unseen_bytes(&files, clone, &HashSet::new()), 2 * 2048 * 512);
+    }
+
+    #[test]
+    fn a_file_the_walk_saw_is_not_counted_again() {
+        let clone = Path::new("/c");
+        let files = [file(1, 10, 100, "/c/named"), file(1, 11, 100, "/c/gone")];
+        let seen = HashSet::from([(1, 10)]);
+        assert_eq!(unseen_bytes(&files, clone, &seen), 100 * 512);
+        // Same inode on another device is another file.
+        let seen = HashSet::from([(2, 10)]);
+        assert_eq!(unseen_bytes(&files, clone, &seen), 200 * 512);
+    }
+
+    #[test]
+    fn two_descriptors_of_one_file_count_once() {
+        let clone = Path::new("/c");
+        let files = [file(1, 10, 100, "/c/big"), file(1, 10, 100, "/c/big")];
+        assert_eq!(unseen_bytes(&files, clone, &HashSet::new()), 100 * 512);
+    }
+
+    #[test]
+    fn directories_and_negative_blocks_add_nothing() {
+        let clone = Path::new("/c");
+        let mut dir = file(1, 5, 8, "/c/sub");
+        dir.regular = false;
+        let files = [dir, file(1, 6, -3, "/c/odd")];
+        assert_eq!(unseen_bytes(&files, clone, &HashSet::new()), 0);
+    }
+
+    /// Real `libproc`: this test process's own descriptor on a file it just wrote is listed with the
+    /// file's allocated size and its canonical path, and survives an unlink.
+    #[test]
+    fn libproc_lists_an_unlinked_open_file_with_its_allocation() {
+        use std::io::Write;
+        let d = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(d.path()).unwrap();
+        let path = dir.join("held");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&vec![1u8; 4 << 20]).unwrap();
+        f.sync_all().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let pid = std::process::id() as libc::c_int;
+        let files = vnode_fds(pid).unwrap();
+        let held = files
+            .iter()
+            .find(|o| o.path == path)
+            .unwrap_or_else(|| panic!("the unlinked file is not listed"));
+        assert!(held.regular);
+        assert!(held.blocks as u64 * 512 >= 4 << 20, "{held:?}");
+        let got = unseen_bytes(&files, &dir, &HashSet::new());
+        assert!(got >= 4 << 20, "{got}");
+        drop(f);
+    }
+
+    #[test]
+    fn a_pid_that_is_not_a_vm_process_is_not_identified() {
+        let d = tempfile::tempdir().unwrap();
+        // This test process holds no VM share, and is not a VM executable.
+        assert!(!is_own_vm(std::process::id() as libc::c_int));
+        let vm = VmProcess {
+            pid: std::process::id() as libc::c_int,
+            clone: d.path().to_owned(),
+        };
+        assert_eq!(vm.open_bytes(&HashSet::new()), Err(ProcError::Gone));
+    }
+}
