@@ -34,9 +34,9 @@ fn hold(dir: &Path, budget: u64, max: u32, ceiling: u64, hold_ms: u64) -> (Child
 #[test]
 fn second_process_waits_for_the_only_slot() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut a, a_queued) = hold(dir.path(), 1000, 1, 100, 1500);
+    let (mut a, a_queued) = hold(&dir.path().join("q"), 1000, 1, 100, 1500);
     assert!(a_queued < 1000, "A had a free slot, queued {a_queued}");
-    let (mut b, b_queued) = hold(dir.path(), 1000, 1, 100, 0);
+    let (mut b, b_queued) = hold(&dir.path().join("q"), 1000, 1, 100, 0);
     assert!(b_queued >= 1000, "B should have waited, queued {b_queued}");
     a.wait().unwrap();
     b.wait().unwrap();
@@ -45,10 +45,10 @@ fn second_process_waits_for_the_only_slot() {
 #[test]
 fn a_killed_holder_releases_its_slot() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut a, _) = hold(dir.path(), 1000, 1, 100, 60_000);
+    let (mut a, _) = hold(&dir.path().join("q"), 1000, 1, 100, 60_000);
     a.kill().expect("SIGKILL the holder");
     a.wait().unwrap();
-    let (mut b, b_queued) = hold(dir.path(), 1000, 1, 100, 0);
+    let (mut b, b_queued) = hold(&dir.path().join("q"), 1000, 1, 100, 0);
     assert!(
         b_queued < 1000,
         "B should not have waited, queued {b_queued}"
@@ -59,13 +59,13 @@ fn a_killed_holder_releases_its_slot() {
 #[test]
 fn a_ceiling_over_the_remaining_budget_waits() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut a, _) = hold(dir.path(), 1000, 2, 700, 1500);
+    let (mut a, _) = hold(&dir.path().join("q"), 1000, 2, 700, 1500);
     // Fits beside A (700 + 200 <= 1000): acquires at once.
-    let (mut c, c_queued) = hold(dir.path(), 1000, 2, 200, 0);
+    let (mut c, c_queued) = hold(&dir.path().join("q"), 1000, 2, 200, 0);
     assert!(c_queued < 1000, "C fits beside A, queued {c_queued}");
     c.wait().unwrap();
     // 700 + 600 > 1000: waits for A.
-    let (mut b, b_queued) = hold(dir.path(), 1000, 2, 600, 0);
+    let (mut b, b_queued) = hold(&dir.path().join("q"), 1000, 2, 600, 0);
     assert!(b_queued >= 1000, "B should have waited, queued {b_queued}");
     a.wait().unwrap();
     b.wait().unwrap();

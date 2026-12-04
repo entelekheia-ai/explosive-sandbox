@@ -5,10 +5,12 @@
 //! global memory budget live on disk: one lock file per slot under a queue directory. There is no
 //! daemon, and a slot held by a process that died is released by the kernel with its descriptor.
 
-use std::fs::{File, OpenOptions, TryLockError};
+use std::ffi::CString;
+use std::fs::{File, TryLockError};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::PathBuf;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -76,15 +78,59 @@ impl std::fmt::Display for QueueError {
 
 impl std::error::Error for QueueError {}
 
-/// Opens (creating, mode 0600) one file of the queue without truncating it.
-fn open(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
+/// Opens the queue directory without following a symlink and requires it to belong to this user
+/// with no group or other access: a directory anyone else can write to would let them swap a slot
+/// file for a link, and one they can read would let them watch the reservations.
+fn open_queue_dir(dir: &std::path::Path) -> Result<OwnedFd, QueueError> {
+    let fd = crate::stage::open_dir(dir)?;
+    // SAFETY: a valid descriptor; `st` is fully written when the call returns 0.
+    let st = unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd.as_raw_fd(), &mut st) != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        st
+    };
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    if st.st_uid != me || st.st_mode & 0o077 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "queue directory {} must be owned by the current user with mode 0700 (it is uid {}, mode {:04o})",
+                dir.display(),
+                st.st_uid,
+                st.st_mode & 0o7777
+            ),
+        )
+        .into());
+    }
+    Ok(fd)
+}
+
+/// Opens one file of the queue through its directory descriptor, following no symlink; with
+/// `create` it is created mode 0600 and not truncated.
+fn open(dir: &OwnedFd, name: &str, create: bool) -> std::io::Result<File> {
+    let c = CString::new(name)?;
+    let flags = if create {
+        libc::O_RDWR | libc::O_CREAT
+    } else {
+        libc::O_RDONLY
+    };
+    // SAFETY: valid descriptor and C string; the new descriptor is owned by the File below.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd is a fresh descriptor; File takes ownership.
+    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 impl Queue {
@@ -103,7 +149,9 @@ impl Queue {
     ///
     /// A ceiling above the whole budget returns `NeverFits` at once; a passed `deadline` returns
     /// `TimedOut`. A held slot whose content does not parse counts as the whole budget. A slot held
-    /// by a process that died is free: the kernel dropped its lock.
+    /// by a process that died is free: the kernel dropped its lock. A queue directory that is a
+    /// symlink, is not owned by the user, or is open to group or others, and a slot file that is a
+    /// symlink, return `Io`.
     pub fn acquire(
         &self,
         ceiling_mib: u64,
@@ -119,10 +167,11 @@ impl Queue {
             .recursive(true)
             .mode(0o700)
             .create(&self.dir)?;
+        let dir = open_queue_dir(&self.dir)?;
         let start = Instant::now();
         let mut pause = FIRST_SLEEP;
         loop {
-            if let Some(slot) = self.attempt(ceiling_mib)? {
+            if let Some(slot) = self.attempt(&dir, ceiling_mib)? {
                 let waited = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                 return Ok((slot, waited));
             }
@@ -140,19 +189,19 @@ impl Queue {
     }
 
     /// One attempt under the selection mutex; `None` when no slot is free or the budget does not fit.
-    fn attempt(&self, ceiling_mib: u64) -> Result<Option<Slot>, QueueError> {
-        let mutex = open(&self.dir.join("queue.lock"))?;
+    fn attempt(&self, dir: &OwnedFd, ceiling_mib: u64) -> Result<Option<Slot>, QueueError> {
+        let mutex = open(dir, "queue.lock", true)?;
         mutex.lock()?;
         let mut chosen: Option<(u32, File)> = None;
         let mut held_mib: u64 = 0;
         for i in 0..self.max_concurrent {
-            let path = self.dir.join(format!("slot-{i}"));
-            let file = open(&path)?;
+            let name = format!("slot-{i}");
+            let file = open(dir, &name, true)?;
             match file.try_lock() {
                 Ok(()) if chosen.is_none() => chosen = Some((i, file)),
                 Ok(()) => drop(file),
                 Err(TryLockError::WouldBlock) => {
-                    held_mib = held_mib.saturating_add(self.held_ceiling(&path));
+                    held_mib = held_mib.saturating_add(self.held_ceiling(dir, &name));
                 }
                 Err(TryLockError::Error(e)) => return Err(e.into()),
             }
@@ -176,9 +225,9 @@ impl Queue {
 
     /// The ceiling recorded in a held slot; the whole budget when it does not parse, which blocks
     /// the budget instead of overcommitting it.
-    fn held_ceiling(&self, path: &Path) -> u64 {
+    fn held_ceiling(&self, dir: &OwnedFd, name: &str) -> u64 {
         let mut text = String::new();
-        File::open(path)
+        open(dir, name, false)
             .and_then(|mut f| f.read_to_string(&mut text))
             .ok()
             .and_then(|_| text.trim().parse().ok())
@@ -194,7 +243,7 @@ mod tests {
     #[test]
     fn never_fits_returns_at_once() {
         let d = tempfile::tempdir().unwrap();
-        let q = Queue::new(d.path().to_path_buf(), 100, 1);
+        let q = Queue::new(d.path().join("q"), 100, 1);
         match q.acquire(101, None) {
             Err(QueueError::NeverFits {
                 ceiling_mib: 101,
@@ -207,7 +256,7 @@ mod tests {
     #[test]
     fn times_out_at_the_deadline_while_a_slot_is_held() {
         let d = tempfile::tempdir().unwrap();
-        let q = Queue::new(d.path().to_path_buf(), 100, 1);
+        let q = Queue::new(d.path().join("q"), 100, 1);
         let (_held, _) = q.acquire(10, None).unwrap();
         let start = Instant::now();
         let r = q.acquire(10, Some(Instant::now() + Duration::from_millis(150)));
@@ -218,10 +267,10 @@ mod tests {
     #[test]
     fn an_unparsable_held_slot_counts_as_the_whole_budget() {
         let d = tempfile::tempdir().unwrap();
-        let q = Queue::new(d.path().to_path_buf(), 100, 2);
+        let q = Queue::new(d.path().join("q"), 100, 2);
         let (held, _) = q.acquire(10, None).unwrap();
         // Corrupt the held slot's content: the other slot must now be blocked by the budget.
-        std::fs::write(d.path().join("slot-0"), "garbage").unwrap();
+        std::fs::write(d.path().join("q/slot-0"), "garbage").unwrap();
         let r = q.acquire(1, Some(Instant::now() + Duration::from_millis(150)));
         assert!(matches!(r, Err(QueueError::TimedOut)));
         drop(held);
@@ -230,9 +279,43 @@ mod tests {
     #[test]
     fn a_free_queue_acquires_without_waiting() {
         let d = tempfile::tempdir().unwrap();
-        let q = Queue::new(d.path().to_path_buf(), 100, 2);
+        let q = Queue::new(d.path().join("q"), 100, 2);
         let (_a, queued) = q.acquire(60, None).unwrap();
         assert!(queued < 100);
         let (_b, _) = q.acquire(40, None).unwrap();
+    }
+
+    /// Class: the host follows a path the workload controls. A slot file swapped for a link, a queue
+    /// directory others can read, and a queue directory that is a link all fail instead of working.
+    #[test]
+    fn a_path_someone_else_controls_is_refused() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let d = tempfile::tempdir().unwrap();
+        let victim = d.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+
+        let q = Queue::new(d.path().join("q"), 100, 1);
+        drop(q.acquire(10, None).unwrap());
+        std::fs::remove_file(d.path().join("q/slot-0")).unwrap();
+        std::os::unix::fs::symlink(&victim, d.path().join("q/slot-0")).unwrap();
+        assert!(matches!(q.acquire(10, None), Err(QueueError::Io(_))));
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "keep",
+            "wrote through the link"
+        );
+
+        std::fs::remove_file(d.path().join("q/slot-0")).unwrap();
+        std::fs::set_permissions(d.path().join("q"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert!(matches!(q.acquire(10, None), Err(QueueError::Io(_))));
+
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(d.path().join("real"))
+            .unwrap();
+        std::os::unix::fs::symlink(d.path().join("real"), d.path().join("link")).unwrap();
+        let q = Queue::new(d.path().join("link"), 100, 1);
+        assert!(matches!(q.acquire(10, None), Err(QueueError::Io(_))));
     }
 }

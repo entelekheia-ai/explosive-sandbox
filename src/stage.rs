@@ -2,83 +2,164 @@
 //! The run directory: an APFS clone of the project plus the inline files, a snapshot taken before the
 //! run, the changed files read after it, and removal when the stage is dropped.
 //!
-//! Every path inside the run directory is opened component by component with `O_NOFOLLOW`, both when
-//! writing the inline files and when reading the changed files back. The workload controls the
-//! directory's contents, so a symlink it planted must never make this process — which runs outside
-//! the sandbox — write or read a host file.
+//! The workload controls the run directory's contents while it runs, and this process works outside
+//! the sandbox. So every host operation here goes through a directory descriptor opened with
+//! `O_NOFOLLOW | O_DIRECTORY`, and every child through `openat`/`fstatat` that follows no symlink: a
+//! link or a rename the workload planted can never make the host read, write or delete a path outside
+//! the run. Every host read of what the workload left is bounded by the output cap.
+//!
+//! Layout: `<work_root>/<run_id>/` holds `project/` (the clone, the only tree diffed), `home/` and
+//! `tmp/` (what `HOME` and `TMPDIR` point at).
 
 use std::collections::BTreeMap;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
 use crate::policy::Refusal;
 use crate::verdict::ChangedFile;
 
+/// `clonefileat` flag: a final symlink is cloned as a link, never followed (`<sys/clonefile.h>`).
+const CLONE_NOFOLLOW: u32 = 0x0001;
+/// Directories nested deeper than this are not walked: each level holds one descriptor.
+const MAX_DEPTH: usize = 64;
+
 /// One run's directory.
 #[derive(Debug)]
 pub struct Stage {
+    root: PathBuf,
     dir: PathBuf,
+    work_fd: OwnedFd,
+    root_fd: OwnedFd,
+    run_id: CString,
     before: BTreeMap<String, Entry>,
 }
 
 /// What a snapshot records about one path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Entry {
-    File([u8; 32]),
+    /// A regular file no larger than the output cap, by content hash.
+    Small([u8; 32]),
+    /// A regular file larger than the output cap: compared by size and mtime only, never read.
+    Large {
+        size: u64,
+        mtime_ns: i128,
+    },
     Link,
 }
 
 impl Stage {
-    /// Creates `<work_root>/<run_id>/`, clones `project` into it, writes `files`, and makes sure
-    /// `cwd` exists as a real directory inside it.
+    /// Creates `<work_root>/<run_id>/` with `project/`, `home/` and `tmp/` inside; clones `project`
+    /// into `project/` (an empty directory when `None`), writes `files` there, and makes sure `cwd`
+    /// exists as a real directory inside it. `output_cap` bounds every later host read of what the
+    /// workload leaves: a file larger than it is compared by size and mtime, not by content.
+    ///
+    /// Refuses, never falling back to a copy, when the project cannot be cloned — a project on another
+    /// volume than `work_root` is refused naming the volume. Refuses an inline file or `cwd` that
+    /// passes through a symlink or lands on a non-regular file (a FIFO never blocks the call). A
+    /// refused stage removes its directory.
     pub fn create(
         work_root: &Path,
         run_id: &str,
         project: Option<&Path>,
         files: &BTreeMap<String, String>,
         cwd: Option<&str>,
+        output_cap: u64,
     ) -> Result<Stage, Refusal> {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(work_root)
             .map_err(|e| io_refusal("create the work root", work_root, &e))?;
-        let dir = work_root.join(run_id);
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .map_err(|e| io_refusal("create the run directory", &dir, &e))?;
+        if run_id.is_empty() || run_id == "." || run_id == ".." || run_id.contains('/') {
+            return Err(Refusal::unkeyed(format!("run id {run_id:?} is not a name")));
+        }
+        let id = CString::new(run_id)
+            .map_err(|_| Refusal::unkeyed(format!("run id {run_id:?} contains a NUL")))?;
+        let root = work_root.join(run_id);
+        let work_fd =
+            open_dir(work_root).map_err(|e| io_refusal("open the work root", work_root, &e))?;
+        mkdir_at(&work_fd, &id).map_err(|e| io_refusal("create the run directory", &root, &e))?;
+        let root_fd = step_dir(&work_fd, &id, false)
+            .map_err(|e| io_refusal("open the run directory", &root, &e))?;
         // From here on the directory exists; dropping the half-built stage removes it.
         let mut stage = Stage {
-            dir,
+            dir: root.join("project"),
+            root,
+            work_fd,
+            root_fd,
+            run_id: id,
             before: BTreeMap::new(),
         };
-        if let Some(project) = project {
-            stage.clone_project(project)?;
-        }
-        for (rel, content) in files {
-            write_nofollow(&stage.dir, rel, content.as_bytes())?;
-        }
-        if let Some(cwd) = cwd {
-            make_dirs_nofollow(&stage.dir, cwd)?;
-        }
-        stage.before = snapshot(&stage.dir);
+        stage.fill(project, files, cwd, output_cap)?;
         Ok(stage)
     }
 
-    /// The run directory.
+    fn fill(
+        &mut self,
+        project: Option<&Path>,
+        files: &BTreeMap<String, String>,
+        cwd: Option<&str>,
+        output_cap: u64,
+    ) -> Result<(), Refusal> {
+        let name = |s: &str| CString::new(s).expect("a literal without NUL");
+        match project {
+            Some(p) => self.clone_project(p)?,
+            None => mkdir_at(&self.root_fd, &name("project"))
+                .map_err(|e| io_refusal("create the project directory", &self.dir, &e))?,
+        }
+        for sub in ["home", "tmp"] {
+            mkdir_at(&self.root_fd, &name(sub))
+                .map_err(|e| io_refusal("create a run subdirectory", &self.root.join(sub), &e))?;
+        }
+        let project_fd = self
+            .project_fd()
+            .map_err(|e| symlink_refusal("project", &e))?;
+        for (rel, content) in files {
+            write_nofollow(&project_fd, rel, content.as_bytes())?;
+        }
+        if let Some(cwd) = cwd {
+            make_dirs_nofollow(&project_fd, cwd)?;
+        }
+        self.before = snapshot(&project_fd, output_cap).0;
+        Ok(())
+    }
+
+    fn project_fd(&self) -> std::io::Result<OwnedFd> {
+        step_dir(
+            &self.root_fd,
+            &CString::new("project").expect("literal"),
+            false,
+        )
+    }
+
+    /// The run directory, holding `project/`, `home/` and `tmp/`.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The clone of the project (or an empty directory): where inline files land, the command's
+    /// default working directory, and the only tree `changed_files` reports.
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
-    /// The working directory for the command: the run directory joined with `cwd`.
+    /// The directory `HOME` points at for the run.
+    pub fn home(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
+    /// The directory `TMPDIR` points at for the run.
+    pub fn tmp(&self) -> PathBuf {
+        self.root.join("tmp")
+    }
+
+    /// The working directory for the command: the clone joined with `cwd`.
     pub fn cwd(&self, cwd: Option<&str>) -> PathBuf {
         match cwd {
             Some(c) => self.dir.join(c),
@@ -86,66 +167,103 @@ impl Stage {
         }
     }
 
-    /// The files created or modified since the snapshot, their content capped at `cap` bytes in
-    /// total. Returns the list and whether the cap cut anything.
+    /// The files created or modified in the clone since the snapshot, sorted by path. Every path's
+    /// bytes and every file's content count against `cap`; the walk stops at the first path that does
+    /// not fit. Returns the list and whether anything was cut (a path, content, a tree nested deeper
+    /// than the walk goes, or a clone the workload replaced).
     pub fn changed_files(&self, cap: u64) -> (Vec<ChangedFile>, bool) {
-        let after = snapshot(&self.dir);
+        let Ok(project_fd) = self.project_fd() else {
+            return (Vec::new(), true);
+        };
         let mut out = Vec::new();
         let mut left = cap;
-        let mut any_truncated = false;
-        for (path, entry) in &after {
-            if self.before.get(path) == Some(entry) {
-                continue;
+        let mut cut = false;
+        let walked = walk(&project_fd, "", cap, &mut |parent, name, rel, entry| {
+            if self.before.get(rel) == Some(&entry) {
+                return true;
             }
-            let (content, truncated) = match entry {
-                Entry::Link => (None, false),
-                Entry::File(_) => match read_nofollow(&self.dir, path, left) {
-                    Some((bytes, cut)) => {
-                        left = left.saturating_sub(bytes.len() as u64);
-                        (String::from_utf8(bytes).ok(), cut)
-                    }
-                    None => (None, false),
-                },
+            let cost = rel.len() as u64;
+            if cost > left {
+                cut = true;
+                return false;
+            }
+            left -= cost;
+            let mut changed = ChangedFile {
+                path: rel.to_owned(),
+                content: None,
+                truncated: false,
             };
-            any_truncated |= truncated;
-            out.push(ChangedFile {
-                path: path.clone(),
-                content,
-                truncated,
-            });
-        }
-        (out, any_truncated)
+            if !matches!(entry, Entry::Link)
+                && let Some((bytes, over)) = read_at(parent, name, left)
+            {
+                left -= bytes.len() as u64;
+                changed.content = String::from_utf8(bytes).ok();
+                changed.truncated = over;
+                cut |= over;
+            }
+            out.push(changed);
+            true
+        });
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        (out, cut || walked.too_deep)
     }
 
     fn clone_project(&self, project: &Path) -> Result<(), Refusal> {
-        // `cp -c` asks for clonefile(2): on APFS the copy is instant and shares blocks; the original
-        // is only read. The trailing `/.` copies the contents, not the folder itself.
-        let mut src = project.as_os_str().to_owned();
-        src.push("/.");
-        let out = Command::new("/bin/cp")
-            .arg("-c")
-            .arg("-R")
-            .arg(&src)
-            .arg(&self.dir)
-            .output()
-            .map_err(|e| io_refusal("run cp", project, &e))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(Refusal::unkeyed(format!(
-                "cloning {} failed: {}",
-                project.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            )))
+        // clonefileat(2) with CLONE_NOFOLLOW into the run directory this process just created and
+        // opened: on APFS the copy is instant and shares blocks, the original is only read, and no
+        // path the workload could touch is resolved. The source is canonicalised first because the
+        // flag would otherwise clone a symlink given as the project instead of what it points to.
+        let src = std::fs::canonicalize(project)
+            .map_err(|e| io_refusal("resolve the project", project, &e))?;
+        if !src.is_dir() {
+            return Err(Refusal::unkeyed(format!(
+                "project {} is not a directory",
+                project.display()
+            )));
         }
+        let c_src = CString::new(src.as_os_str().as_encoded_bytes())
+            .map_err(|_| Refusal::unkeyed("the project path contains a NUL".to_owned()))?;
+        // SAFETY: valid C strings and an open descriptor; the call only reads `src`.
+        let r = unsafe {
+            libc::clonefileat(
+                libc::AT_FDCWD,
+                c_src.as_ptr(),
+                self.root_fd.as_raw_fd(),
+                c"project".as_ptr(),
+                CLONE_NOFOLLOW,
+            )
+        };
+        if r == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EXDEV) {
+            return Err(Refusal::unkeyed(format!(
+                "project {} is on another volume than the run directory {}: a clone cannot cross volumes, so the project is refused, not copied",
+                src.display(),
+                self.root.display()
+            )));
+        }
+        Err(Refusal::unkeyed(format!(
+            "cloning {} failed: {e}",
+            src.display()
+        )))
     }
 }
 
 impl Drop for Stage {
     fn drop(&mut self) {
-        // remove_dir_all does not follow symlinks (it unlinks them), so a planted link cannot point
-        // the removal at a host directory.
-        let _ = std::fs::remove_dir_all(&self.dir);
+        // Removal goes through the descriptors opened at creation, so a run directory the workload
+        // renamed away and replaced by a link is emptied where it really is and the link is left.
+        remove_children(&self.root_fd, 0);
+        // SAFETY: valid descriptor and C string; failure (a replaced entry) leaves it in place.
+        unsafe {
+            libc::unlinkat(
+                self.work_fd.as_raw_fd(),
+                self.run_id.as_ptr(),
+                libc::AT_REMOVEDIR,
+            );
+        }
     }
 }
 
@@ -173,116 +291,107 @@ fn components(rel: &str) -> Result<Vec<CString>, Refusal> {
     Ok(out)
 }
 
-fn open_dir(path: &Path) -> std::io::Result<OwnedFd> {
+fn own(fd: libc::c_int) -> std::io::Result<OwnedFd> {
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd is a fresh descriptor the caller just got from open(2) or openat(2).
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Opens the directory at `path`, refusing a symlink as its last component.
+pub(crate) fn open_dir(path: &Path) -> std::io::Result<OwnedFd> {
     let c = CString::new(path.as_os_str().as_encoded_bytes())?;
-    // SAFETY: a valid C string and flags; the returned fd is owned below.
-    let fd = unsafe {
+    // SAFETY: a valid C string and flags; the returned fd is owned by `own`.
+    own(unsafe {
         libc::open(
             c.as_ptr(),
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
-    };
-    if fd < 0 {
+    })
+}
+
+fn mkdir_at(parent: &OwnedFd, name: &CStr) -> std::io::Result<()> {
+    // SAFETY: valid fd and C string.
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // SAFETY: fd is a fresh descriptor this function owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    Ok(())
 }
 
 /// Opens (creating when `create` is set) the directory `name` under `parent`, refusing a symlink.
-fn step_dir(parent: &OwnedFd, name: &CString, create: bool) -> std::io::Result<OwnedFd> {
-    if create {
-        // SAFETY: valid fd and C string.
-        let r = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o755) };
-        if r < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() != Some(libc::EEXIST) {
-                return Err(e);
-            }
-        }
+fn step_dir(parent: &OwnedFd, name: &CStr, create: bool) -> std::io::Result<OwnedFd> {
+    if create
+        && let Err(e) = mkdir_at(parent, name)
+        && e.raw_os_error() != Some(libc::EEXIST)
+    {
+        return Err(e);
     }
     // SAFETY: valid fd and C string.
-    let fd = unsafe {
+    own(unsafe {
         libc::openat(
             parent.as_raw_fd(),
             name.as_ptr(),
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
+    })
+}
+
+/// Descends `dirs` from `root`, following no symlink; a duplicate of `root` when `dirs` is empty.
+fn descend(root: &OwnedFd, dirs: &[CString], create: bool) -> std::io::Result<OwnedFd> {
+    let mut fd = root.try_clone()?;
+    for d in dirs {
+        fd = step_dir(&fd, d, create)?;
     }
-    // SAFETY: fd is a fresh descriptor this function owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    Ok(fd)
 }
 
 fn symlink_refusal(rel: &str, e: &std::io::Error) -> Refusal {
     Refusal::unkeyed(format!(
-        "path {rel:?} inside the run directory cannot be used ({e}); a symlink on the path is refused"
+        "path {rel:?} inside the run directory cannot be used ({e}); a symlink or special file on the path is refused"
     ))
 }
 
-/// Writes `content` at `rel` under `root`, creating directories, following no symlink.
-fn write_nofollow(root: &Path, rel: &str, content: &[u8]) -> Result<(), Refusal> {
+/// Writes `content` at `rel` under `root`, creating directories, following no symlink. The file is
+/// opened `O_NONBLOCK` and must be a regular file: a FIFO the project holds at that path is refused
+/// instead of blocking the open.
+fn write_nofollow(root: &OwnedFd, rel: &str, content: &[u8]) -> Result<(), Refusal> {
     let parts = components(rel)?;
     let (last, dirs) = parts.split_last().expect("components() is never empty");
-    let mut fd = open_dir(root).map_err(|e| symlink_refusal(rel, &e))?;
-    for d in dirs {
-        fd = step_dir(&fd, d, true).map_err(|e| symlink_refusal(rel, &e))?;
-    }
-    // SAFETY: valid fd and C string.
+    let fd = descend(root, dirs, true).map_err(|e| symlink_refusal(rel, &e))?;
+    // SAFETY: valid fd and C string. No O_TRUNC: it must not run before the type check below.
     let file_fd = unsafe {
         libc::openat(
             fd.as_raw_fd(),
             last.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
             0o644 as libc::c_uint,
         )
     };
-    if file_fd < 0 {
-        return Err(symlink_refusal(rel, &std::io::Error::last_os_error()));
+    let mut f = File::from(own(file_fd).map_err(|e| symlink_refusal(rel, &e))?);
+    let regular = f.metadata().map(|m| m.is_file()).unwrap_or(false);
+    if !regular {
+        return Err(symlink_refusal(
+            rel,
+            &std::io::Error::other("not a regular file"),
+        ));
     }
-    // SAFETY: file_fd is a fresh descriptor; File takes ownership.
-    let mut f = unsafe { File::from_raw_fd(file_fd) };
-    f.write_all(content)
+    f.set_len(0)
+        .and_then(|()| f.write_all(content))
         .map_err(|e| Refusal::unkeyed(format!("writing {rel:?} failed: {e}")))
 }
 
 /// Makes every directory of `rel` under `root`, following no symlink.
-fn make_dirs_nofollow(root: &Path, rel: &str) -> Result<(), Refusal> {
-    let mut fd = open_dir(root).map_err(|e| symlink_refusal(rel, &e))?;
-    for d in components(rel)? {
-        fd = step_dir(&fd, &d, true).map_err(|e| symlink_refusal(rel, &e))?;
-    }
-    Ok(())
+fn make_dirs_nofollow(root: &OwnedFd, rel: &str) -> Result<(), Refusal> {
+    descend(root, &components(rel)?, true)
+        .map(drop)
+        .map_err(|e| symlink_refusal(rel, &e))
 }
 
-/// Reads at most `cap` bytes of the regular file at `rel`, following no symlink. `None` when the
-/// path is not a regular file any more. The flag says the cap cut the content.
-fn read_nofollow(root: &Path, rel: &str, cap: u64) -> Option<(Vec<u8>, bool)> {
-    let parts = components(rel).ok()?;
-    let (last, dirs) = parts.split_last()?;
-    let mut fd = open_dir(root).ok()?;
-    for d in dirs {
-        fd = step_dir(&fd, d, false).ok()?;
-    }
-    // O_NONBLOCK keeps a FIFO the workload left behind from blocking this read.
-    // SAFETY: valid fd and C string.
-    let file_fd = unsafe {
-        libc::openat(
-            fd.as_raw_fd(),
-            last.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if file_fd < 0 {
-        return None;
-    }
-    // SAFETY: file_fd is a fresh descriptor; File takes ownership.
-    let f = unsafe { File::from_raw_fd(file_fd) };
-    if !f.metadata().ok()?.is_file() {
-        return None;
-    }
+/// Reads at most `cap` bytes of the regular file `name` under `parent`, following no symlink. `None`
+/// when it is not a regular file any more. The flag says the cap cut the content.
+fn read_at(parent: &OwnedFd, name: &CStr, cap: u64) -> Option<(Vec<u8>, bool)> {
+    let f = open_regular(parent, name)?;
     let mut buf = Vec::new();
     f.take(cap.saturating_add(1)).read_to_end(&mut buf).ok()?;
     let cut = buf.len() as u64 > cap;
@@ -290,43 +399,250 @@ fn read_nofollow(root: &Path, rel: &str, cap: u64) -> Option<(Vec<u8>, bool)> {
     Some((buf, cut))
 }
 
-/// Every regular file and symlink under `root`, keyed by relative path. Directories are walked
-/// without following links; anything unreadable is skipped.
-fn snapshot(root: &Path) -> BTreeMap<String, Entry> {
-    let mut out = BTreeMap::new();
-    let root_dev = std::fs::symlink_metadata(root).map(|m| m.dev()).ok();
-    let mut stack = vec![PathBuf::new()];
-    while let Some(rel) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(root.join(&rel)) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let rel_child = rel.join(entry.file_name());
-            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-                continue;
-            };
-            let Some(key) = rel_child.to_str().map(str::to_owned) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                out.insert(key, Entry::Link);
-            } else if meta.is_dir() {
-                if root_dev == Some(meta.dev()) {
-                    stack.push(rel_child);
-                }
-            } else if meta.is_file()
-                && let Some(hash) = hash_nofollow(root, &key)
-            {
-                out.insert(key, Entry::File(hash));
-            }
-        }
-    }
-    out
+/// Opens `name` under `parent` read-only, following no symlink and never blocking; `None` unless it
+/// is a regular file.
+fn open_regular(parent: &OwnedFd, name: &CStr) -> Option<File> {
+    // O_NONBLOCK keeps a FIFO the workload left behind from blocking the open.
+    // SAFETY: valid fd and C string.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    let f = File::from(own(fd).ok()?);
+    f.metadata().ok()?.is_file().then_some(f)
 }
 
-fn hash_nofollow(root: &Path, rel: &str) -> Option<[u8; 32]> {
-    let (bytes, _) = read_nofollow(root, rel, u64::MAX - 1)?;
-    Some(Sha256::digest(&bytes).into())
+/// The names in the directory `dir`, without `.` and `..`.
+fn list_names(dir: &OwnedFd) -> std::io::Result<Vec<CString>> {
+    // fdopendir takes ownership of the descriptor it is given, so it gets a duplicate.
+    let dup = dir.try_clone()?;
+    // SAFETY: the duplicate is valid; on success the DIR owns it and closedir releases it.
+    let d = unsafe { libc::fdopendir(std::os::fd::IntoRawFd::into_raw_fd(dup)) };
+    if d.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut names = Vec::new();
+    // SAFETY: `d` is a live DIR; each entry's name is a NUL-terminated array valid until the next
+    // readdir, and is copied out at once.
+    unsafe {
+        libc::rewinddir(d);
+        loop {
+            let e = libc::readdir(d);
+            if e.is_null() {
+                break;
+            }
+            let n = CStr::from_ptr((*e).d_name.as_ptr());
+            if n != c"." && n != c".." {
+                names.push(n.to_owned());
+            }
+        }
+        libc::closedir(d);
+    }
+    Ok(names)
+}
+
+fn stat_at(parent: &OwnedFd, name: &CStr) -> Option<libc::stat> {
+    // SAFETY: valid fd and C string; `st` is fully written when the call returns 0.
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        (libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        ) == 0)
+            .then_some(st)
+    }
+}
+
+fn file_type(st: &libc::stat) -> libc::mode_t {
+    st.st_mode & libc::S_IFMT
+}
+
+/// Removes everything inside `dir`, descending through descriptors and unlinking symlinks as links.
+/// A directory the workload made unreadable is made accessible first. Nesting deeper than
+/// `MAX_DEPTH` is left in place.
+fn remove_children(dir: &OwnedFd, depth: usize) {
+    let Ok(names) = list_names(dir) else { return };
+    for name in names {
+        remove_entry(dir, &name, depth);
+    }
+}
+
+fn remove_entry(parent: &OwnedFd, name: &CStr, depth: usize) {
+    let Some(st) = stat_at(parent, name) else {
+        return;
+    };
+    if file_type(&st) == libc::S_IFDIR {
+        // SAFETY: valid fd and C string; the entry was just seen to be a directory, not a link.
+        unsafe {
+            libc::fchmodat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                0o700,
+                libc::AT_SYMLINK_NOFOLLOW,
+            );
+        }
+        if depth < MAX_DEPTH
+            && let Ok(sub) = step_dir(parent, name, false)
+        {
+            remove_children(&sub, depth + 1);
+        }
+        // SAFETY: valid fd and C string.
+        unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
+    } else {
+        // SAFETY: valid fd and C string.
+        unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) };
+    }
+}
+
+/// Removes the entry `name` of the directory `dir`, whatever it is, following no symlink.
+pub(crate) fn remove_in(dir: &Path, name: &str) -> std::io::Result<()> {
+    let parent = open_dir(dir)?;
+    let name = CString::new(name)?;
+    remove_entry(&parent, &name, 0);
+    Ok(())
+}
+
+/// Removes everything inside the directory `dir`, following no symlink.
+pub(crate) fn empty_dir(dir: &Path) -> std::io::Result<()> {
+    remove_children(&open_dir(dir)?, 0);
+    Ok(())
+}
+
+/// The names in the directory `dir` (no `.`, no `..`), as strings; a name that is not UTF-8 is lossy.
+pub(crate) fn names_in(dir: &Path) -> std::io::Result<Vec<String>> {
+    Ok(list_names(&open_dir(dir)?)?
+        .iter()
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect())
+}
+
+/// What `walk` reports about the directory tree.
+struct Walked {
+    /// The callback asked to stop.
+    stopped: bool,
+    /// A directory below `MAX_DEPTH` was not entered.
+    too_deep: bool,
+}
+
+/// Visits every regular file and symlink under `dir`, with its entry. Directories are entered through
+/// descriptors without following links and never across a device boundary; anything unreadable is
+/// skipped. `visit` gets the parent descriptor, the name, the path relative to the walk's root, and
+/// the entry; returning `false` stops the walk.
+fn walk(
+    dir: &OwnedFd,
+    prefix: &str,
+    cap: u64,
+    visit: &mut dyn FnMut(&OwnedFd, &CStr, &str, Entry) -> bool,
+) -> Walked {
+    let dev = fstat_dev(dir);
+    let mut state = Walked {
+        stopped: false,
+        too_deep: false,
+    };
+    walk_level(dir, prefix, dev, 0, cap, visit, &mut state);
+    state
+}
+
+fn fstat_dev(fd: &OwnedFd) -> Option<libc::dev_t> {
+    // SAFETY: valid fd; `st` is fully written when the call returns 0.
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        (libc::fstat(fd.as_raw_fd(), &mut st) == 0).then_some(st.st_dev)
+    }
+}
+
+fn walk_level(
+    dir: &OwnedFd,
+    prefix: &str,
+    dev: Option<libc::dev_t>,
+    depth: usize,
+    cap: u64,
+    visit: &mut dyn FnMut(&OwnedFd, &CStr, &str, Entry) -> bool,
+    state: &mut Walked,
+) {
+    let Ok(names) = list_names(dir) else { return };
+    for name in names {
+        if state.stopped {
+            return;
+        }
+        let Some(st) = stat_at(dir, &name) else {
+            continue;
+        };
+        let Ok(leaf) = name.to_str() else { continue };
+        let rel = if prefix.is_empty() {
+            leaf.to_owned()
+        } else {
+            format!("{prefix}/{leaf}")
+        };
+        match file_type(&st) {
+            libc::S_IFDIR if dev == Some(st.st_dev) => {
+                if depth >= MAX_DEPTH {
+                    state.too_deep = true;
+                } else if let Ok(sub) = step_dir(dir, &name, false) {
+                    walk_level(&sub, &rel, dev, depth + 1, cap, visit, state);
+                }
+            }
+            libc::S_IFLNK => {
+                if !visit(dir, &name, &rel, Entry::Link) {
+                    state.stopped = true;
+                }
+            }
+            libc::S_IFREG => {
+                if let Some(entry) = file_entry(dir, &name, &st, cap)
+                    && !visit(dir, &name, &rel, entry)
+                {
+                    state.stopped = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The entry of a regular file: its hash when it fits the cap (streamed, never held whole), else its
+/// size and mtime. `None` when the file stopped being a regular file.
+fn file_entry(parent: &OwnedFd, name: &CStr, st: &libc::stat, cap: u64) -> Option<Entry> {
+    let size = st.st_size as u64;
+    let large = Entry::Large {
+        size,
+        mtime_ns: i128::from(st.st_mtime) * 1_000_000_000 + i128::from(st.st_mtime_nsec),
+    };
+    if size > cap {
+        return Some(large);
+    }
+    let mut f = open_regular(parent, name)?.take(cap.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 32 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        hasher.update(&buf[..n]);
+    }
+    // A file that grew past the cap between the stat and the read is a large one.
+    Some(if total > cap {
+        large
+    } else {
+        Entry::Small(hasher.finalize().into())
+    })
+}
+
+/// Every regular file and symlink under `dir`, keyed by relative path, and whether the walk was cut.
+fn snapshot(dir: &OwnedFd, cap: u64) -> (BTreeMap<String, Entry>, bool) {
+    let mut out = BTreeMap::new();
+    let walked = walk(dir, "", cap, &mut |_, _, rel, entry| {
+        out.insert(rel.to_owned(), entry);
+        true
+    });
+    (out, walked.too_deep)
 }
 
 #[cfg(test)]
@@ -340,8 +656,10 @@ mod tests {
             .collect()
     }
 
+    const CAP: u64 = 1 << 20;
+
     fn tree_digest(dir: &Path) -> BTreeMap<String, Entry> {
-        snapshot(dir)
+        snapshot(&open_dir(dir).unwrap(), CAP).0
     }
 
     #[test]
@@ -360,6 +678,7 @@ mod tests {
             Some(&project),
             &files(&[("new/c.txt", "c")]),
             Some("sub"),
+            CAP,
         )
         .unwrap();
         std::fs::write(stage.dir().join("a.txt"), "changed in the clone").unwrap();
@@ -380,8 +699,15 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(project.join("same.txt"), "same").unwrap();
         std::fs::write(project.join("edit.txt"), "old").unwrap();
-        let stage =
-            Stage::create(&t.path().join("w"), "r", Some(&project), &files(&[]), None).unwrap();
+        let stage = Stage::create(
+            &t.path().join("w"),
+            "r",
+            Some(&project),
+            &files(&[]),
+            None,
+            CAP,
+        )
+        .unwrap();
         std::fs::write(stage.dir().join("edit.txt"), "new").unwrap();
         std::fs::write(stage.dir().join("made.txt"), "made").unwrap();
         let (changed, truncated) = stage.changed_files(1024);
@@ -394,10 +720,17 @@ mod tests {
     #[test]
     fn changed_file_content_respects_the_cap() {
         let t = tempfile::tempdir().unwrap();
-        let stage =
-            Stage::create(&t.path().join("w"), "r", None, &files(&[("x", "")]), None).unwrap();
+        let stage = Stage::create(
+            &t.path().join("w"),
+            "r",
+            None,
+            &files(&[("x", "")]),
+            None,
+            CAP,
+        )
+        .unwrap();
         std::fs::write(stage.dir().join("big.txt"), "0123456789").unwrap();
-        let (changed, truncated) = stage.changed_files(4);
+        let (changed, truncated) = stage.changed_files(11);
         assert_eq!(changed[0].content.as_deref(), Some("0123"));
         assert!(changed[0].truncated && truncated);
     }
@@ -407,8 +740,15 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let secret = t.path().join("secret.txt");
         std::fs::write(&secret, "host secret").unwrap();
-        let stage =
-            Stage::create(&t.path().join("w"), "r", None, &files(&[("x", "")]), None).unwrap();
+        let stage = Stage::create(
+            &t.path().join("w"),
+            "r",
+            None,
+            &files(&[("x", "")]),
+            None,
+            CAP,
+        )
+        .unwrap();
         std::os::unix::fs::symlink(&secret, stage.dir().join("leak")).unwrap();
         std::fs::create_dir(stage.dir().join("d")).unwrap();
         std::os::unix::fs::symlink(t.path(), stage.dir().join("d/up")).unwrap();
@@ -437,6 +777,7 @@ mod tests {
             Some(&project),
             &files(&[("out/escaped.txt", "x")]),
             None,
+            CAP,
         )
         .unwrap_err();
         assert!(err.reason.contains("symlink"), "{}", err.reason);
@@ -462,9 +803,107 @@ mod tests {
             Some(&project),
             &files(&[]),
             Some("up/x"),
+            CAP,
         )
         .unwrap_err();
         assert!(err.reason.contains("symlink"), "{}", err.reason);
         assert!(!t.path().join("x").exists());
+    }
+
+    fn maxrss_bytes() -> u64 {
+        // SAFETY: getrusage fills the zeroed struct it is given.
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+        ru.ru_maxrss as u64
+    }
+
+    /// Class: the host follows a path the workload controls. A FIFO where an inline file goes, and a
+    /// run directory renamed away and replaced by a link, must neither hang nor reach the host.
+    #[test]
+    fn a_path_the_workload_controls_never_hangs_or_leaves_the_run() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let project = root.join("p");
+        std::fs::create_dir_all(&project).unwrap();
+        let fifo = CString::new(project.join("pipe").as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (work, p) = (root.join("w"), project.clone());
+        std::thread::spawn(move || {
+            let r = Stage::create(&work, "r", Some(&p), &files(&[("pipe", "x")]), None, CAP);
+            tx.send(r.map(|_| ()).map_err(|e| e.reason)).ok();
+        });
+        let r = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("Stage::create hung on a FIFO at an inline-file path");
+        let reason = r.unwrap_err();
+        assert!(reason.contains("pipe"), "{reason}");
+        assert!(
+            !root.join("w/r").exists(),
+            "a refused stage left its directory"
+        );
+
+        // The run directory swapped for a link to a host directory mid-run.
+        let host = root.join("host");
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(host.join("secret.txt"), "host secret").unwrap();
+        let stage =
+            Stage::create(&root.join("w"), "s", None, &files(&[("a", "1")]), None, CAP).unwrap();
+        std::fs::write(stage.dir().join("made"), "made").unwrap();
+        std::fs::rename(root.join("w/s"), root.join("w/s.moved")).unwrap();
+        std::os::unix::fs::symlink(&host, root.join("w/s")).unwrap();
+        let (changed, _) = stage.changed_files(1024);
+        let paths: Vec<_> = changed.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["made"], "read through the swapped link");
+        drop(stage);
+        assert_eq!(
+            std::fs::read_to_string(host.join("secret.txt")).unwrap(),
+            "host secret",
+            "the removal followed the swapped link"
+        );
+        assert!(
+            !root.join("w/s.moved/project/made").exists(),
+            "the real run directory was not emptied"
+        );
+    }
+
+    /// Class: hostile size makes the host's work unbounded. A 1.5 GB sparse file is never read past the
+    /// cap, and thousands of files cannot grow the list past the cap.
+    #[test]
+    fn hostile_size_is_bounded_by_the_output_cap() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let project = root.join("p");
+        std::fs::create_dir_all(&project).unwrap();
+        let old = File::create(project.join("old-sparse")).unwrap();
+        old.set_len(1536 << 20).unwrap();
+        let cap = 65_536;
+        let rss_before = maxrss_bytes();
+        let started = std::time::Instant::now();
+        let stage =
+            Stage::create(&root.join("w"), "r", Some(&project), &files(&[]), None, cap).unwrap();
+        let sparse = File::create(stage.dir().join("big")).unwrap();
+        sparse.set_len(1536 << 20).unwrap();
+        for i in 0..5000 {
+            std::fs::write(stage.dir().join(format!("f{i}")), "x").unwrap();
+        }
+        let (changed, truncated) = stage.changed_files(100);
+        assert!(truncated, "5000 files fit a cap of 100");
+        let bytes: usize = changed.iter().map(|c| c.path.len()).sum();
+        assert!(
+            bytes <= 100 && changed.len() <= 100,
+            "{} files, {bytes} bytes",
+            changed.len()
+        );
+        let (changed, truncated) = stage.changed_files(cap);
+        assert!(truncated && changed.len() < 5001);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
+        let grown = maxrss_bytes().saturating_sub(rss_before);
+        assert!(grown < 256 << 20, "host memory grew by {} MiB", grown >> 20);
     }
 }
