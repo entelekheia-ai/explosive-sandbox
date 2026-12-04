@@ -185,6 +185,28 @@ left running.
 - Observation: `Stage::changed_files` walks the clone after a kill; whether it has an entry budget
   against millions of tiny files was not checked.
 
+### Second review round (`beafb53..94e68e5`, security lens)
+
+- Reviewed: report `sec-round2.md` in the session scratchpad. Finding 5 (no `diskMiB` test) was false —
+  the tests live in `src/backend/container.rs`, the reviewer grepped `tests/` only.
+- Observation: the container disk ceiling missed a file deleted while still open (`diskMiB` 128, 1000
+  MiB written, verdict `ok`); probed in the main loop: the host's
+  `com.apple.Virtualization.VirtualMachine` process holds the deleted file open under the clone path,
+  with its size, so the host can count it through `libproc` without trusting the guest. Waits on the
+  maintainer.
+- Ruling: native finding 2 — cleanup unfreezes an entry through its parent descriptor
+  (`setattrlistat` with `FSOPT_NOFOLLOW`, then `fchmodat` with `AT_SYMLINK_NOFOLLOW`) without opening
+  it, and a directory below the depth cap is renamed to `.deep-N` in the cleaned root and drained from
+  there; the `Sweep` budget is 2^24 entries — cost if wrong: a future SDK that changes the `attrlist`
+  layout would silently skip the flag clearing.
+- Ruling: native finding 3 — the watcher is double-forked, so it is not the workload's child yet stays
+  in the launcher's sandbox container; a program that reaps every child now ends `ok`.
+- Ruling: native finding 4 — the launcher's argv gained a leading host pid
+  (`launcher <host-pid> cwd home tmp program args…`), and the launcher refuses (exit 126) when
+  `getppid()` differs; an environment variable was rejected because it would reach the workload.
+- Observation: an entry with a deny-write-security ACL and mode 000 cannot be cleared without an open;
+  it still fails closed as a `setup` refusal.
+
 ## Closure
 
 - [ ] Run `/vibe-ops:close-task` — do not just delete this file. Stays unchecked until closure actually

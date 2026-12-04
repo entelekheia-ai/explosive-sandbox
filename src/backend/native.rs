@@ -812,7 +812,10 @@ impl Backend for NativeBackend {
         let mut cmd = Command::new(&launcher);
         // App Sandbox resets the working directory and HOME and TMPDIR to the container's, so the
         // launcher takes the three as arguments and sets them after the sandbox applied.
-        cmd.arg(&cwd)
+        // The host's pid leads: the launcher refuses to start when its parent is another process, which
+        // is how it learns the host died before it could watch it.
+        cmd.arg(std::process::id().to_string())
+            .arg(&cwd)
             .arg(stage.home())
             .arg(stage.tmp())
             .arg(&program)
@@ -1686,6 +1689,7 @@ int main(int argc, char **argv) {
         assert!(st.success(), "codesign failed");
         let mut app = KillOnDrop(
             Command::new(&other)
+                .arg(std::process::id().to_string())
                 .args(["/tmp", "/tmp", "/tmp", "/bin/sleep", "30"])
                 .spawn()
                 .unwrap(),
@@ -1818,7 +1822,7 @@ int main(int argc, char **argv) {
         let launcher = rig.backend.launcher(NetworkProfile::Offline);
         // A pid-hopper too: a child in its own group, which a group kill would miss.
         let script = format!(
-            "'{}' '{d}' '{d}/home' '{d}/tmp' /bin/sh -c 'set -m; /bin/sleep 61 & /bin/sleep 62' & wait",
+            "'{}' $$ '{d}' '{d}/home' '{d}/tmp' /bin/sh -c 'set -m; /bin/sleep 61 & /bin/sleep 62' & wait",
             launcher.display(),
             d = dir.display()
         );
@@ -1849,6 +1853,84 @@ int main(int argc, char **argv) {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// Class: the workload picks what the host's cleanup cannot remove, to refuse every later run. A
+    /// tree deeper than the cleanup's depth cap, and an entry that is both mode 000 and immutable, must
+    /// not make the next runs `refused`.
+    #[test]
+    fn one_hostile_run_does_not_refuse_the_next_runs() {
+        let rig = rig();
+        let w = rig.work.display();
+        for (i, leave) in [
+            "p=.; for i in $(seq 70); do p=$p/d; done; mkdir -p $p; echo x > $p/leaf".to_owned(),
+            format!(
+                "echo x > {w}/f000; chmod 000 {w}/f000; /usr/bin/chflags uchg {w}/f000; \
+                 mkdir {w}/d000; echo x > {w}/d000/in; chmod 000 {w}/d000; /usr/bin/chflags uchg {w}/d000; true"
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let one = go(
+                &rig,
+                &spec(&["/bin/sh", "-c", leave], None, 512, 20_000),
+                &format!("hostile{i}"),
+            );
+            assert_eq!(one.verdict, VerdictKind::Ok, "{i} {one:?}");
+            for again in 0..2 {
+                let next = go(
+                    &rig,
+                    &spec(&["/bin/echo", "alive"], None, 512, 20_000),
+                    &format!("after{i}-{again}"),
+                );
+                assert_eq!(next.verdict, VerdictKind::Ok, "{i} {again} {next:?}");
+                assert_eq!(next.stdout.trim(), "alive", "{i} {again} {next:?}");
+            }
+        }
+    }
+
+    /// Class: the host's watcher is the workload's child. A program that waits for every child until
+    /// none is left must end at once, not wait for the watcher.
+    #[test]
+    fn a_program_that_reaps_every_child_ends_ok() {
+        let rig = rig();
+        let run = spec(
+            &["/usr/bin/perl", "-e", "while (wait() != -1) {}"],
+            None,
+            512,
+            10_000,
+        );
+        let (_stage, report, took) = run_in(&rig, &run, "reaper");
+        let v = Verdict::finished(
+            &report.observations,
+            BackendId::MacosNative,
+            rig.backend.enforced(&run),
+            report.outcome,
+        );
+        assert_eq!(v.verdict, VerdictKind::Ok, "{v:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    /// Class: the host dies before the launcher can watch it. A launcher whose parent is not the pid
+    /// the host named refuses with exit 126 before it forks a watcher or starts the program.
+    #[test]
+    fn the_launcher_refuses_a_parent_that_is_not_the_named_host() {
+        let rig = rig();
+        let _quiet = RunLock::take().unwrap();
+        let launcher = rig.backend.launcher(NetworkProfile::Offline);
+        for host in [(std::process::id() + 1).to_string(), "1".to_owned()] {
+            let out = Command::new(&launcher)
+                .args([&host, "/tmp", "/tmp", "/tmp", "/usr/bin/true"])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(126), "{host}: {out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("not this process's parent"),
+                "{host}: {out:?}"
+            );
+        }
+        assert_eq!(survivors_unlocked(), 0);
     }
 
     /// The `lsregister` tool, for removing the test bundles from the LaunchServices database.

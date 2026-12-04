@@ -279,7 +279,7 @@ impl Drop for Stage {
     fn drop(&mut self) {
         // Removal goes through the descriptors opened at creation, so a run directory the workload
         // renamed away and replaced by a link is emptied where it really is and the link is left.
-        remove_children(&self.root_fd, 0);
+        let _ = empty_fd(&self.root_fd);
         // SAFETY: valid descriptor and C string; failure (a replaced entry) leaves it in place.
         unsafe {
             libc::unlinkat(
@@ -533,43 +533,180 @@ fn unprotect_entry(parent: &OwnedFd, name: &CStr) {
     }
 }
 
-/// Removes everything inside `dir`, descending through descriptors and unlinking symlinks as links.
-/// A directory the workload made unreadable is made accessible first, and flags and ACLs that would
-/// stop a removal are cleared first. Nesting deeper than `MAX_DEPTH` is left in place.
-fn remove_children(dir: &OwnedFd, depth: usize) {
-    unprotect(dir.as_raw_fd());
-    let Ok(names) = list_names(dir) else { return };
-    for name in names {
-        remove_entry(dir, &name, depth);
+/// `struct attrlist` (`<sys/attr.h>`).
+#[repr(C)]
+struct AttrList {
+    bitmapcount: u16,
+    reserved: u16,
+    commonattr: u32,
+    volattr: u32,
+    dirattr: u32,
+    fileattr: u32,
+    forkattr: u32,
+}
+
+unsafe extern "C" {
+    fn setattrlistat(
+        fd: libc::c_int,
+        path: *const libc::c_char,
+        attrlist: *const AttrList,
+        buf: *const libc::c_void,
+        size: libc::size_t,
+        options: libc::c_uint,
+    ) -> libc::c_int;
+}
+
+/// Sets the BSD flags of the entry `name` of `parent` to `flags` without opening it and without
+/// following a final symlink; macOS has no `chflagsat`, and `setattrlistat` with `ATTR_CMN_FLAGS` is
+/// the call that takes a descriptor and a name.
+fn set_flags_at(parent: &OwnedFd, name: &CStr, flags: u32) {
+    const ATTR_BIT_MAP_COUNT: u16 = 5;
+    const ATTR_CMN_FLAGS: u32 = 0x0004_0000;
+    const FSOPT_NOFOLLOW: libc::c_uint = 0x0000_0001;
+    let list = AttrList {
+        bitmapcount: ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: ATTR_CMN_FLAGS,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    // SAFETY: valid fd and C string; the buffer is the one u32 the attribute list asks for.
+    unsafe {
+        setattrlistat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            &list,
+            (&raw const flags).cast(),
+            size_of::<u32>(),
+            FSOPT_NOFOLLOW,
+        );
     }
 }
 
-fn remove_entry(parent: &OwnedFd, name: &CStr, depth: usize) {
-    let Some(st) = stat_at(parent, name) else {
-        return;
-    };
-    if file_type(&st) == libc::S_IFDIR {
-        // SAFETY: valid fd and C string; the entry was just seen to be a directory, not a link.
-        unsafe {
+/// How many entries one cleanup visits before it gives up and leaves the rest; the caller then sees
+/// survivors and refuses. Far above anything a run can create in its time limit.
+const MAX_ENTRIES: u64 = 1 << 24;
+
+/// The state of one cleanup: the directory it empties, what it may still visit, and the too-deep
+/// subtrees it has moved up into that directory and still has to remove.
+struct Sweep {
+    root: OwnedFd,
+    left: u64,
+    moved: Vec<CString>,
+    serial: u64,
+}
+
+impl Sweep {
+    fn new(root: &OwnedFd) -> std::io::Result<Sweep> {
+        Ok(Sweep {
+            root: root.try_clone()?,
+            left: MAX_ENTRIES,
+            moved: Vec::new(),
+            serial: 0,
+        })
+    }
+
+    /// Removes the subtrees moved up to the root, which may move deeper ones up in turn.
+    fn drain(&mut self) {
+        while let Some(name) = self.moved.pop() {
+            let root = self.root.try_clone();
+            if let Ok(root) = root {
+                remove_entry(&root, &name, 0, self);
+            }
+        }
+    }
+
+    /// Moves the directory `name` of `parent` to a fresh name in the root, so that what is inside
+    /// it is only a few levels deep again. A rename follows no link and opens nothing.
+    fn move_up(&mut self, parent: &OwnedFd, name: &CStr) {
+        loop {
+            self.serial += 1;
+            let fresh = CString::new(format!(".deep-{}", self.serial)).expect("no NUL");
+            if stat_at(&self.root, &fresh).is_some() {
+                continue;
+            }
+            // SAFETY: valid descriptors and C strings.
+            let rc = unsafe {
+                libc::renameat(
+                    parent.as_raw_fd(),
+                    name.as_ptr(),
+                    self.root.as_raw_fd(),
+                    fresh.as_ptr(),
+                )
+            };
+            if rc == 0 {
+                self.moved.push(fresh);
+            }
+            return;
+        }
+    }
+}
+
+/// Clears, without opening the entry `name` of `parent`, what stops its removal or its opening: the
+/// user immutable and append-only flags, then a mode that denies the owner. Follows no link. Best
+/// effort: a system flag, or an entry another user owns, stays and the removal fails.
+fn unfreeze_at(parent: &OwnedFd, name: &CStr, st: &libc::stat) {
+    let kind = file_type(st);
+    if st.st_flags & (libc::UF_IMMUTABLE | UF_APPEND) != 0 {
+        set_flags_at(
+            parent,
+            name,
+            st.st_flags & !(libc::UF_IMMUTABLE | UF_APPEND),
+        );
+    }
+    // SAFETY: valid fd and C string; nothing is read back.
+    unsafe {
+        if kind != libc::S_IFLNK {
+            let mode = if kind == libc::S_IFDIR { 0o700 } else { 0o600 };
             libc::fchmodat(
                 parent.as_raw_fd(),
                 name.as_ptr(),
-                0o700,
+                mode,
                 libc::AT_SYMLINK_NOFOLLOW,
             );
         }
-        // A directory frozen or ACL-protected refuses the chmod above, so it is opened, stripped
-        // through its descriptor and made accessible again.
+    }
+}
+
+/// Removes everything inside `dir`, descending through descriptors and unlinking symlinks as links.
+/// A directory the workload made unreadable is made accessible first, and flags and ACLs that would
+/// stop a removal are cleared first. A subtree nested deeper than `MAX_DEPTH` is moved up into the
+/// root of the cleanup and removed from there.
+fn remove_children(dir: &OwnedFd, depth: usize, sweep: &mut Sweep) {
+    unprotect(dir.as_raw_fd());
+    let Ok(names) = list_names(dir) else { return };
+    for name in names {
+        remove_entry(dir, &name, depth, sweep);
+    }
+}
+
+/// Removes the entry `name` of `parent`, a directory at `depth`.
+fn remove_entry(parent: &OwnedFd, name: &CStr, depth: usize, sweep: &mut Sweep) {
+    if sweep.left == 0 {
+        return;
+    }
+    sweep.left -= 1;
+    let Some(st) = stat_at(parent, name) else {
+        return;
+    };
+    unfreeze_at(parent, name, &st);
+    if file_type(&st) == libc::S_IFDIR {
         if let Ok(sub) = step_dir(parent, name, false) {
             unprotect(sub.as_raw_fd());
             // SAFETY: a valid descriptor.
             unsafe { libc::fchmod(sub.as_raw_fd(), 0o700) };
             if depth < MAX_DEPTH {
-                remove_children(&sub, depth + 1);
+                remove_children(&sub, depth + 1, sweep);
             }
         }
         // SAFETY: valid fd and C string.
-        unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
+        let gone =
+            unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } == 0;
+        if !gone && depth >= MAX_DEPTH {
+            sweep.move_up(parent, name);
+        }
     } else {
         unprotect_entry(parent, name);
         // SAFETY: valid fd and C string.
@@ -581,13 +718,23 @@ fn remove_entry(parent: &OwnedFd, name: &CStr, depth: usize) {
 pub(crate) fn remove_in(dir: &Path, name: &str) -> std::io::Result<()> {
     let parent = open_dir(dir)?;
     let name = CString::new(name)?;
-    remove_entry(&parent, &name, 0);
+    let mut sweep = Sweep::new(&parent)?;
+    remove_entry(&parent, &name, 0, &mut sweep);
+    sweep.drain();
     Ok(())
 }
 
-/// Removes everything inside the directory `dir`, following no symlink.
+/// Removes everything inside the directory `dir`, following no symlink. A tree nested deeper than
+/// `MAX_DEPTH`, or an entry the workload made both unreadable and immutable, goes too; only a system
+/// flag, another owner, or more than `MAX_ENTRIES` entries leaves something behind.
 pub(crate) fn empty_dir(dir: &Path) -> std::io::Result<()> {
-    remove_children(&open_dir(dir)?, 0);
+    empty_fd(&open_dir(dir)?)
+}
+
+fn empty_fd(dir: &OwnedFd) -> std::io::Result<()> {
+    let mut sweep = Sweep::new(dir)?;
+    remove_children(dir, 0, &mut sweep);
+    sweep.drain();
     Ok(())
 }
 
@@ -624,18 +771,10 @@ pub(crate) fn reset_dir(dir: &Path) -> Result<(), Refusal> {
     let name = CString::new(name.as_encoded_bytes()).map_err(|e| fix(e.to_string()))?;
     if let Some(st) = stat_at(&parent_fd, &name) {
         if file_type(&st) == libc::S_IFDIR {
-            // An unreadable directory cannot be opened; a frozen one refuses this and is opened as is.
-            // SAFETY: valid fd and C string; the entry was just seen to be a directory, not a link.
-            unsafe {
-                libc::fchmodat(
-                    parent_fd.as_raw_fd(),
-                    name.as_ptr(),
-                    0o700,
-                    libc::AT_SYMLINK_NOFOLLOW,
-                );
-            }
+            // Neither a mode that denies the owner nor a flag may stop the open below.
+            unfreeze_at(&parent_fd, &name, &st);
             let fd = step_dir(&parent_fd, &name, false).map_err(|e| fix(e.to_string()))?;
-            remove_children(&fd, 0);
+            empty_fd(&fd).map_err(|e| fix(e.to_string()))?;
             // SAFETY: a valid descriptor.
             unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) };
             return match list_names(&fd) {
@@ -644,7 +783,9 @@ pub(crate) fn reset_dir(dir: &Path) -> Result<(), Refusal> {
                 Err(e) => Err(fix(e.to_string())),
             };
         }
-        remove_entry(&parent_fd, &name, 0);
+        let mut sweep = Sweep::new(&parent_fd).map_err(|e| fix(e.to_string()))?;
+        remove_entry(&parent_fd, &name, 0, &mut sweep);
+        sweep.drain();
     }
     mkdir_at(&parent_fd, &name).map_err(|e| fix(e.to_string()))
 }
@@ -715,7 +856,10 @@ fn apply_masks(
             format!("{prefix}/{leaf}")
         };
         if masks.iter().any(|m| m.matches_with(&rel, MASK_OPTIONS)) {
-            remove_entry(dir, &name, 0);
+            if let Ok(mut sweep) = Sweep::new(dir) {
+                remove_entry(dir, &name, 0, &mut sweep);
+                sweep.drain();
+            }
             if stat_at(dir, &name).is_some() {
                 return Err(Refusal::unkeyed(format!(
                     "the masked path {rel:?} could not be removed from the clone"
@@ -976,6 +1120,50 @@ mod tests {
             assert!(root.symlink_metadata().unwrap().is_dir(), "{breakage}");
         }
         assert_eq!(std::fs::read(outside.join("keep")).unwrap(), b"k");
+    }
+
+    /// Class: the workload chooses a shape the cleanup cannot finish, to make the native root
+    /// unresettable for every later run. A tree deeper than `MAX_DEPTH`, and an entry that is both
+    /// mode 000 and immutable (the mode blocks the open that would clear the flag), must still go.
+    #[test]
+    fn reset_dir_removes_a_too_deep_tree_and_a_frozen_unreadable_entry() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let root = base.join("work/native");
+        reset_dir(&root).unwrap();
+
+        let mut deep = root.join("run");
+        for _ in 0..(MAX_DEPTH * 2 + 6) {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("leaf"), "l").unwrap();
+        let locked = |p: &Path| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // By path: mode 000 refuses the open that `uchg` uses.
+            let c = CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: a valid C string; a failure is caught by the assertion.
+            assert_eq!(unsafe { libc::chflags(c.as_ptr(), libc::UF_IMMUTABLE) }, 0);
+        };
+        std::fs::write(root.join("file000"), "f").unwrap();
+        locked(&root.join("file000"));
+        std::fs::create_dir_all(root.join("dir000/inner")).unwrap();
+        std::fs::write(root.join("dir000/inner/x"), "x").unwrap();
+        locked(&root.join("dir000/inner"));
+        locked(&root.join("dir000"));
+
+        reset_dir(&root).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(names_in(&root).unwrap(), Vec::<String>::new());
+        // The same input under `remove_in` and `empty_dir`, the cleanup of the launchers' containers.
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(root.join("file000"), "f").unwrap();
+        locked(&root.join("file000"));
+        empty_dir(&root).unwrap();
+        assert_eq!(names_in(&root).unwrap(), Vec::<String>::new());
+        std::fs::create_dir_all(&deep).unwrap();
+        remove_in(&root, "run").unwrap();
+        assert_eq!(names_in(&root).unwrap(), Vec::<String>::new());
     }
 
     #[test]

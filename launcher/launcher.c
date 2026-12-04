@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The App Sandbox launcher: changes into the run's working directory, points HOME and TMPDIR at the
-// run's own directories, then replaces itself with the program named by its fourth argument, so the program and every child it spawns inherit this
+// run's own directories, then replaces itself with the program named by its fifth argument, so the program and every child it spawns inherit this
 // binary's sandbox. Built once per network profile, each copy carrying its own embedded Info.plist
 // (bundle id), and signed with that profile's entitlements by `explosive-sandbox setup` on the
 // user's machine — never at build time.
@@ -13,6 +13,8 @@
 // HOME and TMPDIR are arguments for the same reason: the sandbox rewrites both (and CFFIXED_USER_HOME)
 // to the container's Data directory when the process starts, which persists between runs. Setting them
 // here, after the sandbox applied, sends a tool that honours them to the run's own directories.
+//
+// Its first argument is the host's own pid, which it must find as its parent: see `main`.
 //
 // All paths must be absolute: the launcher does no PATH lookup, so what runs is exactly what the
 // caller resolved.
@@ -33,6 +35,7 @@
 #include <sys/event.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -135,18 +138,26 @@ static void watch_host(pid_t host, int ready) {
   _exit(0);
 }
 
-// Forks the watcher and waits until it is registered; 0 on success.
-static int start_watcher(void) {
-  pid_t host = getppid();
+// Forks the watcher and waits until it is registered; 0 on success. The watcher is forked twice, and
+// the intermediate process exits and is reaped here, so that after the exec the program has no
+// watcher among its children: a program that waits for every child must not wait for it, and cannot
+// move it to another process group.
+static int start_watcher(pid_t host) {
   int fds[2];
   if (pipe(fds) != 0) return -1;
   pid_t pid = fork();
   if (pid < 0) return -1;
   if (pid == 0) {
     close(fds[0]);
-    watch_host(host, fds[1]);
+    pid_t watcher = fork();
+    if (watcher < 0) _exit(1);
+    if (watcher == 0) watch_host(host, fds[1]);
+    _exit(0);
   }
   close(fds[1]);
+  int status;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
   char ok = 0;
   ssize_t got;
   while ((got = read(fds[0], &ok, 1)) < 0 && errno == EINTR) {
@@ -156,12 +167,21 @@ static int start_watcher(void) {
 }
 
 int main(int argc, char **argv) {
-  if (argc < 5 || argv[1][0] != '/' || argv[2][0] != '/' || argv[3][0] != '/' || argv[4][0] != '/') {
+  if (argc < 6 || argv[2][0] != '/' || argv[3][0] != '/' || argv[4][0] != '/' || argv[5][0] != '/') {
     fprintf(stderr,
-            "launcher: usage: launcher /absolute/cwd /absolute/home /absolute/tmp /absolute/program "
-            "[args...]\n");
+            "launcher: usage: launcher host-pid /absolute/cwd /absolute/home /absolute/tmp "
+            "/absolute/program [args...]\n");
     return 126;
   }
+  // The host names itself: a launcher whose parent is not that process was orphaned during its start,
+  // and getppid() would name init, which never exits.
+  char *end = NULL;
+  long host = strtol(argv[1], &end, 10);
+  if (end == argv[1] || *end != '\0' || host <= 1 || getppid() != (pid_t)host) {
+    fprintf(stderr, "launcher: the host process %s is not this process's parent\n", argv[1]);
+    return 126;
+  }
+  argv++;
   if (setenv("HOME", argv[2], 1) != 0 || setenv("CFFIXED_USER_HOME", argv[2], 1) != 0 ||
       setenv("TMPDIR", argv[3], 1) != 0) {
     fprintf(stderr, "launcher: setenv: %s\n", strerror(errno));
@@ -171,7 +191,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "launcher: chdir %s: %s\n", argv[1], strerror(errno));
     return 126;
   }
-  if (start_watcher() != 0) {
+  if (start_watcher((pid_t)host) != 0) {
     fprintf(stderr, "launcher: cannot watch the host process: %s\n", strerror(errno));
     return 126;
   }
