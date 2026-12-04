@@ -136,3 +136,138 @@ fn validate_reads_the_policy_from_the_data_dir() {
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
 }
+
+fn spec_file(text: &[u8]) -> tempfile::NamedTempFile {
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    f.write_all(text).unwrap();
+    f
+}
+
+fn validate_file(spec: &Path, policy: &Path) -> Output {
+    bin()
+        .args(["validate", "--spec"])
+        .arg(spec)
+        .arg("--policy")
+        .arg(policy)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn default_policy_path_refuses_a_bad_environment_with_setup() {
+    let spec = spec_file(br#"{"argv":["true"],"files":{"a":"b"}}"#);
+    // A valid policy planted at every path a relative reading would reach from the cwd.
+    let cwd = tempfile::tempdir().unwrap();
+    let source_dir = tempfile::tempdir().unwrap();
+    let source = write_policy(source_dir.path());
+    for rel in [
+        "policy.json",
+        "relative/dir/policy.json",
+        "Library/Application Support/explosive-sandbox/policy.json",
+        "relative/Library/Application Support/explosive-sandbox/policy.json",
+    ] {
+        let path = cwd.path().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::copy(&source, &path).unwrap();
+    }
+    let cases: [(Option<&str>, Option<&str>); 5] = [
+        (Some(""), Some("/home/x")),
+        (Some("relative/dir"), Some("/home/x")),
+        (None, Some("")),
+        (None, Some("relative")),
+        (None, None),
+    ];
+    for (data, home) in cases {
+        let mut cmd = bin();
+        cmd.args(["validate", "--spec"]).arg(spec.path());
+        cmd.current_dir(cwd.path());
+        cmd.env_remove("EXPLOSIVE_SANDBOX_DATA").env_remove("HOME");
+        if let Some(d) = data {
+            cmd.env("EXPLOSIVE_SANDBOX_DATA", d);
+        }
+        if let Some(h) = home {
+            cmd.env("HOME", h);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{data:?} {home:?}");
+        assert_eq!(json(&out)["refusal"]["key"], "setup", "{data:?} {home:?}");
+    }
+}
+
+#[test]
+fn validate_rejects_duplicate_json_keys() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = write_policy(d.path());
+    for text in [
+        r#"{"argv":["true"],"argv":["false"],"files":{"a":"b"}}"#,
+        r#"{"argv":["true"],"files":{"a":"b","a":"c"}}"#,
+        r#"{"argv":["true"],"files":{"a":"b"},"env":{"K":"1","K":"2"}}"#,
+    ] {
+        let out = validate(text, &policy);
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        let v = json(&out);
+        assert_eq!(v["ok"], false, "{text}");
+        assert!(
+            v["refusal"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("duplicate"),
+            "{text}: {v}"
+        );
+    }
+}
+
+#[test]
+fn schema_errors_are_capped_at_ten_with_a_count() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = write_policy(d.path());
+    let files: Vec<String> = (0..25).map(|i| format!("\"f{i}\":1")).collect();
+    let spec = format!(r#"{{"argv":["true"],"files":{{{}}}}}"#, files.join(","));
+    let out = validate(&spec, &policy);
+    assert_eq!(out.status.code(), Some(1));
+    let reason = json(&out)["refusal"]["reason"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(reason.contains("(+15 more)"), "{reason}");
+    assert_eq!(reason.matches("/files/f").count(), 10, "{reason}");
+}
+
+#[test]
+fn a_closed_stdout_exits_non_zero_without_a_panic() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = write_policy(d.path());
+    let spec = spec_file(br#"{"argv":["true"],"files":{"a":"b"}}"#);
+    // The read end is dropped before the spawn, so the child's first write gets EPIPE.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = bin()
+        .args(["validate", "--spec"])
+        .arg(spec.path())
+        .arg("--policy")
+        .arg(&policy)
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_ne!(out.status.code(), Some(0));
+    assert_ne!(out.status.code(), Some(101), "panicked: {:?}", out.stderr);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
+}
+
+#[test]
+fn a_spec_over_sixteen_mib_is_refused_unkeyed() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = write_policy(d.path());
+    let big = spec_file(&vec![b' '; (16 << 20) + 1]);
+    let out = validate_file(big.path(), &policy);
+    assert_eq!(out.status.code(), Some(1));
+    let v = json(&out);
+    assert_eq!(v["refusal"]["key"], serde_json::Value::Null);
+    assert!(v["refusal"]["reason"].as_str().unwrap().contains("16 MiB"));
+
+    let mut ok = br#"{"argv":["true"],"files":{"a":"b"}}"#.to_vec();
+    ok.resize(16 << 20, b' ');
+    let at_cap = spec_file(&ok);
+    assert_eq!(validate_file(at_cap.path(), &policy).status.code(), Some(0));
+}

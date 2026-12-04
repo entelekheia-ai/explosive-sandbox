@@ -160,6 +160,41 @@ starts with `// SPDX-License-Identifier: Apache-2.0`.
 - [x] P0 — gate: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`,
       `./scripts/check.sh`
 
+## Review triage (security lens, 6914fb3)
+
+Fix in this track (follow-up dispatch):
+
+- [x] R1 — `ResolvedRun.project` stores the canonical path that was checked, for every backend; the
+  symlink test asserts `resolved.project == canonicalize(link)`.
+- [x] R2 — the default policy path refuses with key `setup` when `EXPLOSIVE_SANDBOX_DATA` or `HOME` is
+  set but empty or not absolute, or `HOME` is unset; never a path relative to the working directory.
+- [x] R3 — `Policy::validate()` refuses a `nativePaths` entry that is not absolute (key `policy`), and
+  `queue.maxConcurrent: 0` (key `policy`).
+- [x] R5 — `RunSpec::check()` refuses: an empty or `.` `files` key, a key that is not in normal form
+  (`./a`, `a/`, `a//b`), a key that is a path prefix of another key, a NUL in any argv element,
+  `files` key, `cwd`, `project` or env key/value, and `=` or an empty name in an env key.
+- [x] R6 — `validate` rejects duplicate JSON keys: deserialize the text into `RunSpec` first (serde
+  reports the duplicate), then run the schema pass for its error paths.
+- [x] R7 — a schema-error refusal lists at most the first 10 errors and then `(+N more)`.
+- [x] R8 — `Verdict::refused(refusal, …)` and `Verdict::finished(observations, …)` constructors, the only
+  way the crate builds one, so `refusal` is set exactly when `verdict` is `refused`; a test per side.
+- [x] R10 — a refusal for a defaulted field says so: `network offline (the default) is not allowed by
+  networks`.
+- [x] R11 — writing the result to a closed stdout exits non-zero without a panic.
+- [x] R12 — the spec read is capped at 16 MiB (a constant, not a policy key); past it, a refusal with
+  `key: None`.
+
+Recorded elsewhere, not fixed here:
+
+- R4 — a requirement on the file writer of Tracks 4–5: inline files and `cwd` are written under the
+  workdir with no symlink followed at any component (`openat` with `O_NOFOLLOW` per component), and the
+  clone's own symlinks are never followed by that writer. Goes into those tracks' dossiers.
+- R13 — refusals reveal host paths; trimmed when refusals reach an MCP caller (Track 6).
+- Q1 — whether an `apple-container` `project` must sit under an allowed path list: parked as an open
+  question in the plan for the maintainer.
+- Ruling (Q2): the MCP surface accepts no policy path — the MCP tool's input is `RunSpec`, which has no
+  such field, so the dossier's `--policy` stays a CLI flag only — cost if wrong: none for this track.
+
 ## Surprises & Discoveries
 
 - Ruling: the policy file is JSON, not TOML — the run spec is already JSON under a published schema,
@@ -191,6 +226,14 @@ starts with `// SPDX-License-Identifier: Apache-2.0`.
 - Ruling: `Enforced` sub-enums are named `Strength` (memory and pids), `NetworkEnforcement`,
   `FilesystemEnforcement`, `TreeEnforcement`; the dossier named only the variants — cost if wrong: a
   rename before Tracks 4-5 use them.
+- Ruling: R6 — duplicate map keys in `files` and `env` are rejected by a `deserialize_with = "unique_keys"` visitor in `src/spec.rs`, because serde derive reports a repeated struct field (`argv`) but a `BTreeMap` keeps the last value silently; `validate_text` deserializes first and runs the schema pass only on failure, for its paths — cost if wrong: none observable; a spec with both a duplicate and a type error reports the duplicate only when the schema pass is clean.
+- Ruling: R8 — `Verdict::finished(o, backend, enforced, RunOutcome)` ignores `o.refused` (a started run was not refused; a refusal needs its reason, which only `Verdict::refused` takes), and the fields stay `pub` because serde and schemars need them; a deserialized `Verdict` is not checked — cost if wrong: Track 3+ must call the constructors by discipline; a private-field redesign costs a rename.
+- Ruling: R1 — an `apple-container` `project` is canonicalized too, and one that does not exist is refused with `key: None`, as it already was for `macos-native` — cost if wrong: a run whose project is created later is refused.
+- Ruling: R10 — only `network` can reach the "(the default)" wording; `backend` and `image` defaults are validated into their allowed lists by `Policy::validate`, so no refusal can name them as defaulted — cost if wrong: none.
+- Ruling: R2 — `EXPLOSIVE_SANDBOX_DATA` set to the empty string is refused with `setup` (not treated as unset) — cost if wrong: a user who exports it empty must unset it.
+- Ruling: R5 — `cwd` is checked for NUL and the existing absolute/`..` rules only, not for normal form; the triage listed normal form for `files` keys alone — cost if wrong: `./sub` as `cwd` is accepted.
+- Observation: R2's CLI test passed before the fix when run from an empty directory (the relative path just did not exist); it was strengthened by planting valid policies at every relative path under the test's cwd, and went red.
+- Observation: R8's tests were written with the constructors, so they were shown red against a planted fault (`refusal: None` in `refused`, no `refused: false` in `finished`), restored after.
 - Observation: the work was written implementation-and-tests together, not strictly test-first; each
   test was run green once, and none was shown red against a planted fault.
 

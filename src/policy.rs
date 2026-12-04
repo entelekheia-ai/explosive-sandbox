@@ -174,7 +174,8 @@ impl Policy {
     /// `policy` when it is unreadable, not valid JSON for this schema, or internally inconsistent:
     /// a `Bound` with `default > max` or a zero, `backends.default` outside `backends.allowed`,
     /// `images.default` outside `images.allowed`, empty `networks`, or `memoryMiB.default` above
-    /// `queue.memoryBudgetMiB`. The reason names the field.
+    /// `queue.memoryBudgetMiB`, a non-absolute `nativePaths` entry, or `queue.maxConcurrent` of zero.
+    /// The reason names the field.
     pub fn load(path: &Path) -> Result<Policy, Refusal> {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
@@ -210,6 +211,15 @@ impl Policy {
                 "images.default ({}) is not in images.allowed",
                 self.images.default
             )));
+        }
+        if let Some(p) = self.native_paths.iter().find(|p| !p.is_absolute()) {
+            return Err(bad_policy(format!(
+                "nativePaths entry {} must be an absolute path",
+                p.display()
+            )));
+        }
+        if self.queue.max_concurrent == 0 {
+            return Err(bad_policy("queue.maxConcurrent must be above zero"));
         }
         if self.networks.is_empty() {
             return Err(bad_policy("networks must allow at least one profile"));
@@ -310,8 +320,8 @@ fn list<T: Display>(items: &[T]) -> String {
 /// A `None` takes the policy default. A request above the policy is refused, never clamped, with
 /// the offending policy key: `<limit>.max` (also for a zero), `backends.allowed`, `nativePaths`,
 /// `networks`, `images.allowed`, `image` (an image with `macos-native`) or
-/// `queue.memoryBudgetMiB`. A `macos-native` project that does not exist is refused with
-/// `key: None`. Assumes `spec.check()` passed and the policy was validated by [`Policy::load`].
+/// `queue.memoryBudgetMiB`. A `project` that does not exist is refused with `key: None`. The
+/// resolved `project` is the canonical path, for every backend. Assumes `spec.check()` passed and the policy was validated by [`Policy::load`].
 pub fn resolve(spec: &RunSpec, policy: &Policy) -> Result<ResolvedRun, Refusal> {
     let limits = ResolvedLimits {
         memory_mib: limit("memoryMiB", spec.limits.memory_mib, &policy.memory_mib)?,
@@ -355,11 +365,18 @@ pub fn resolve(spec: &RunSpec, policy: &Policy) -> Result<ResolvedRun, Refusal> 
 
     let network = spec.network.unwrap_or(NetworkProfile::Offline);
     if !policy.networks.contains(&network) {
+        let subject = if spec.network.is_none() {
+            format!(
+                "network {} (the default) is not allowed by networks",
+                network.as_str()
+            )
+        } else {
+            format!("network {} requested", network.as_str())
+        };
         return Err(Refusal::keyed(
             "networks",
             format!(
-                "network {} requested; the policy allows: {}",
-                network.as_str(),
+                "{subject}; the policy allows: {}",
                 list(
                     &policy
                         .networks
@@ -371,9 +388,10 @@ pub fn resolve(spec: &RunSpec, policy: &Policy) -> Result<ResolvedRun, Refusal> 
         ));
     }
 
+    let mut project = spec.project.clone();
     let image = match backend {
         BackendId::MacosNative => {
-            check_native_project(spec, policy)?;
+            project = Some(check_native_project(spec, policy)?);
             if let Some(image) = &spec.image {
                 return Err(Refusal::keyed(
                     "image",
@@ -396,13 +414,16 @@ pub fn resolve(spec: &RunSpec, policy: &Policy) -> Result<ResolvedRun, Refusal> 
                     ),
                 ));
             }
+            if let Some(p) = &spec.project {
+                project = Some(canonical_project(p)?);
+            }
             Some(image)
         }
     };
 
     Ok(ResolvedRun {
         argv: spec.argv.clone(),
-        project: spec.project.clone(),
+        project,
         files: spec.files.clone(),
         cwd: spec.cwd.clone(),
         env: spec.env.clone(),
@@ -413,9 +434,22 @@ pub fn resolve(spec: &RunSpec, policy: &Policy) -> Result<ResolvedRun, Refusal> 
     })
 }
 
+/// Canonicalizes a `project`; refuses with `key: None` when it cannot be resolved.
+fn canonical_project(project: &Path) -> Result<PathBuf, Refusal> {
+    std::fs::canonicalize(project).map_err(|e| {
+        Refusal::unkeyed(format!(
+            "project {} cannot be resolved: {e}",
+            project.display()
+        ))
+    })
+}
+
 /// `macos-native` needs a `project` under a `nativePaths` entry, compared after canonicalizing
 /// both sides and by path component, so a symlink cannot lead out and `/a/bc` is not under `/a/b`.
-fn check_native_project(spec: &RunSpec, policy: &Policy) -> Result<(), Refusal> {
+///
+/// Returns the canonical path it checked, so the backend uses that path and not the symlink the
+/// caller named.
+fn check_native_project(spec: &RunSpec, policy: &Policy) -> Result<PathBuf, Refusal> {
     let outside = |what: String| {
         Refusal::keyed(
             "nativePaths",
@@ -434,12 +468,7 @@ fn check_native_project(spec: &RunSpec, policy: &Policy) -> Result<(), Refusal> 
     let Some(project) = &spec.project else {
         return Err(outside("macos-native requires a `project`".into()));
     };
-    let real = std::fs::canonicalize(project).map_err(|e| {
-        Refusal::unkeyed(format!(
-            "project {} cannot be resolved: {e}",
-            project.display()
-        ))
-    })?;
+    let real = canonical_project(project)?;
     // An allowed path that does not exist cannot contain anything, so it is skipped.
     let under = policy
         .native_paths
@@ -447,7 +476,7 @@ fn check_native_project(spec: &RunSpec, policy: &Policy) -> Result<(), Refusal> 
         .filter_map(|p| std::fs::canonicalize(p).ok())
         .any(|allowed| real.starts_with(allowed));
     if under {
-        Ok(())
+        Ok(real)
     } else {
         Err(outside(format!(
             "project {} is not under an allowed path",
@@ -741,5 +770,62 @@ mod tests {
     fn malformed_json_is_policy_refusal() {
         let r = load_str("{ not json").unwrap_err();
         assert_eq!(r.key.as_deref(), Some("policy"));
+    }
+
+    #[test]
+    fn defaulted_network_refusal_says_it_is_the_default() {
+        let p = Policy {
+            networks: vec![NetworkProfile::NetClient],
+            ..Policy::default()
+        };
+        let r = resolve(&spec(), &p).unwrap_err();
+        assert_eq!(r.key.as_deref(), Some("networks"));
+        assert!(
+            r.reason
+                .contains("network offline (the default) is not allowed by networks"),
+            "{}",
+            r.reason
+        );
+        let mut s = spec();
+        s.network = Some(NetworkProfile::Offline);
+        let r = resolve(&s, &p).unwrap_err();
+        assert!(!r.reason.contains("the default"), "{}", r.reason);
+    }
+
+    #[test]
+    fn resolved_project_is_the_canonical_path_for_every_backend() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let canon = std::fs::canonicalize(&link).unwrap();
+
+        let r = resolve(&native_spec(Some(&link)), &native_policy(d.path())).unwrap();
+        assert_eq!(r.project, Some(canon.clone()));
+
+        let mut s = spec();
+        s.project = Some(link.clone());
+        let r = resolve(&s, &Policy::default()).unwrap();
+        assert_eq!(r.project, Some(canon));
+
+        s.project = Some(d.path().join("missing"));
+        assert_eq!(key(resolve(&s, &Policy::default())), None);
+    }
+
+    #[test]
+    fn non_absolute_native_path_is_a_policy_refusal() {
+        let p = Policy {
+            native_paths: vec!["relative/dir".into()],
+            ..Policy::default()
+        };
+        assert_names(p, "nativePaths");
+    }
+
+    #[test]
+    fn zero_max_concurrent_is_a_policy_refusal() {
+        let mut p = Policy::default();
+        p.queue.max_concurrent = 0;
+        assert_names(p, "queue.maxConcurrent");
     }
 }

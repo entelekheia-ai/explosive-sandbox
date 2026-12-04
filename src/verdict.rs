@@ -128,6 +128,86 @@ pub struct Verdict {
     pub enforced: Option<Enforced>,
 }
 
+/// What a run that started measured, beyond the facts in [`Observations`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RunOutcome {
+    /// Peak memory in MiB, if measured.
+    pub peak_mib: Option<u64>,
+    /// Run time in milliseconds.
+    pub duration_ms: u64,
+    /// Time spent queued, in milliseconds.
+    pub queued_ms: u64,
+    /// Captured standard output.
+    pub stdout: String,
+    /// Captured standard error.
+    pub stderr: String,
+    /// The output cap was hit.
+    pub truncated: bool,
+    /// Files the run changed.
+    pub changed_files: Vec<ChangedFile>,
+}
+
+impl Verdict {
+    /// Builds the verdict of a request that never ran: kind `refused`, with `refusal` set.
+    ///
+    /// `backend` and `enforced` are `None` only for a refusal that happened before a backend was
+    /// chosen. Together with [`Verdict::finished`] this is the only way the crate builds a
+    /// `Verdict`, so `refusal` is set exactly when `verdict` is `refused`.
+    pub fn refused(
+        refusal: Refusal,
+        backend: Option<BackendId>,
+        enforced: Option<Enforced>,
+    ) -> Verdict {
+        Verdict {
+            verdict: VerdictKind::Refused,
+            exit_code: None,
+            signal: None,
+            peak_mib: None,
+            duration_ms: 0,
+            queued_ms: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+            changed_files: Vec::new(),
+            refusal: Some(refusal),
+            backend,
+            enforced,
+        }
+    }
+
+    /// Builds the verdict of a run that started: the kind comes from [`decide`], `refusal` is
+    /// `None`.
+    ///
+    /// `o.refused` is ignored: a run that started was not refused, and a refusal needs the reason
+    /// only [`Verdict::refused`] takes. A backend that observed a refusal calls that instead.
+    pub fn finished(
+        o: &Observations,
+        backend: BackendId,
+        enforced: Enforced,
+        run: RunOutcome,
+    ) -> Verdict {
+        let kind = decide(&Observations {
+            refused: false,
+            ..*o
+        });
+        Verdict {
+            verdict: kind,
+            exit_code: o.exit_code,
+            signal: o.signal,
+            peak_mib: run.peak_mib,
+            duration_ms: run.duration_ms,
+            queued_ms: run.queued_ms,
+            stdout: run.stdout,
+            stderr: run.stderr,
+            truncated: run.truncated,
+            changed_files: run.changed_files,
+            refusal: None,
+            backend: Some(backend),
+            enforced: Some(enforced),
+        }
+    }
+}
+
 /// The facts a backend observed about a run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Observations {
@@ -170,6 +250,53 @@ mod tests {
     use super::*;
 
     type Set = fn(&mut Observations);
+
+    fn enforced() -> Enforced {
+        Enforced {
+            memory: Strength::Hard,
+            network: NetworkEnforcement::Blocked,
+            filesystem: FilesystemEnforcement::Clone,
+            pids: Strength::Hard,
+            tree: TreeEnforcement::Contained,
+        }
+    }
+
+    #[test]
+    fn refused_constructor_sets_refusal_and_kind() {
+        let v = Verdict::refused(Refusal::unkeyed("no"), None, None);
+        assert_eq!(v.verdict, VerdictKind::Refused);
+        assert_eq!(v.refusal.unwrap().reason, "no");
+        assert_eq!(v.enforced, None);
+    }
+
+    #[test]
+    fn finished_constructor_never_sets_refusal_or_refused_kind() {
+        for (kind, set) in conditions() {
+            let mut o = Observations::default();
+            set(&mut o);
+            let v = Verdict::finished(
+                &o,
+                BackendId::AppleContainer,
+                enforced(),
+                RunOutcome::default(),
+            );
+            assert_ne!(v.verdict, VerdictKind::Refused, "{kind:?}");
+            assert_eq!(v.refusal, None, "{kind:?}");
+            assert_eq!(v.enforced, Some(enforced()));
+        }
+        let o = Observations {
+            exit_code: Some(0),
+            ..Default::default()
+        };
+        let v = Verdict::finished(
+            &o,
+            BackendId::MacosNative,
+            enforced(),
+            RunOutcome::default(),
+        );
+        assert_eq!(v.verdict, VerdictKind::Ok);
+        assert_eq!(v.exit_code, Some(0));
+    }
 
     fn conditions() -> [(VerdictKind, Set); 4] {
         [

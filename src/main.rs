@@ -74,58 +74,148 @@ fn schema_errors(schema: &serde_json::Value, instance: &serde_json::Value) -> Ve
         .collect()
 }
 
-/// Where the policy lives when `--policy` is not given.
-fn default_policy_path() -> PathBuf {
-    if let Some(dir) = std::env::var_os("EXPLOSIVE_SANDBOX_DATA") {
-        return Path::new(&dir).join("policy.json");
-    }
-    let home = std::env::var_os("HOME").unwrap_or_default();
-    Path::new(&home)
-        .join("Library/Application Support/explosive-sandbox")
-        .join("policy.json")
-}
+/// The largest spec the CLI reads; a bigger one is refused, never truncated.
+const MAX_SPEC_BYTES: u64 = 16 << 20;
 
-fn read_spec(source: &str) -> Result<String, Refusal> {
-    let mut text = String::new();
-    let read = if source == "-" {
-        std::io::stdin().read_to_string(&mut text).map(|_| ())
-    } else {
-        std::fs::read_to_string(source).map(|t| text = t)
+/// The most schema errors a refusal lists.
+const MAX_SCHEMA_ERRORS: usize = 10;
+
+/// Where the policy lives when `--policy` is not given, from the two environment values.
+///
+/// Refuses with key `setup` when a value that is set is empty or not absolute, or when neither
+/// `EXPLOSIVE_SANDBOX_DATA` nor `HOME` is set, so the path is never relative to the working
+/// directory, where an attacker-planted policy could sit.
+fn policy_path_from(
+    data: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Result<PathBuf, Refusal> {
+    let absolute = |name: &str, v: &std::ffi::OsStr| -> Result<PathBuf, Refusal> {
+        let p = PathBuf::from(v);
+        if p.is_absolute() {
+            Ok(p)
+        } else {
+            Err(Refusal::keyed(
+                "setup",
+                format!("{name} must be an absolute path; pass --policy or fix it"),
+            ))
+        }
     };
-    read.map(|()| text)
-        .map_err(|e| Refusal::unkeyed(format!("cannot read spec {source}: {e}")))
+    if let Some(dir) = data {
+        return Ok(absolute("EXPLOSIVE_SANDBOX_DATA", &dir)?.join("policy.json"));
+    }
+    match home {
+        Some(h) => Ok(absolute("HOME", &h)?
+            .join("Library/Application Support/explosive-sandbox")
+            .join("policy.json")),
+        None => Err(Refusal::keyed(
+            "setup",
+            "neither EXPLOSIVE_SANDBOX_DATA nor HOME is set; pass --policy",
+        )),
+    }
 }
 
-/// Validates spec text against the schema, then `check()`s and `resolve()`s it.
+fn default_policy_path() -> Result<PathBuf, Refusal> {
+    policy_path_from(
+        std::env::var_os("EXPLOSIVE_SANDBOX_DATA"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// Reads the spec text from a file or, for `-`, standard input; refuses past [`MAX_SPEC_BYTES`].
+fn read_spec(source: &str) -> Result<String, Refusal> {
+    let fail = |e: std::io::Error| Refusal::unkeyed(format!("cannot read spec {source}: {e}"));
+    let mut bytes = Vec::new();
+    let read = if source == "-" {
+        std::io::stdin()
+            .take(MAX_SPEC_BYTES + 1)
+            .read_to_end(&mut bytes)
+    } else {
+        std::fs::File::open(source).and_then(|f| f.take(MAX_SPEC_BYTES + 1).read_to_end(&mut bytes))
+    };
+    read.map_err(fail)?;
+    if bytes.len() as u64 > MAX_SPEC_BYTES {
+        return Err(Refusal::unkeyed(format!(
+            "spec {source} is larger than the 16 MiB limit"
+        )));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| Refusal::unkeyed(format!("spec {source} is not valid UTF-8: {e}")))
+}
+
+/// Joins the first [`MAX_SCHEMA_ERRORS`] errors, then `(+N more)`.
+fn cap_errors(errors: &[String]) -> String {
+    let mut text = errors
+        .iter()
+        .take(MAX_SCHEMA_ERRORS)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("; ");
+    if errors.len() > MAX_SCHEMA_ERRORS {
+        text.push_str(&format!(" (+{} more)", errors.len() - MAX_SCHEMA_ERRORS));
+    }
+    text
+}
+
+/// Reads spec text, then `check()`s and `resolve()`s it against the policy.
+///
+/// The text is deserialized first, so serde rejects a repeated key; only when that fails is the
+/// schema pass run, to name the instance paths of what is wrong.
 fn validate_text(text: &str, policy_path: &Path) -> Result<policy::ResolvedRun, Refusal> {
-    let instance: serde_json::Value = serde_json::from_str(text)
-        .map_err(|e| Refusal::unkeyed(format!("spec is not valid JSON: {e}")))?;
+    let spec: RunSpec = match serde_json::from_str(text) {
+        Ok(spec) => spec,
+        Err(read_error) => {
+            let Ok(instance) = serde_json::from_str::<serde_json::Value>(text) else {
+                return Err(Refusal::unkeyed(format!(
+                    "spec is not valid JSON: {read_error}"
+                )));
+            };
+            let errors = schema_errors(&schema_of(Document::RunSpec), &instance);
+            return Err(Refusal::unkeyed(if errors.is_empty() {
+                format!("spec cannot be read: {read_error}")
+            } else {
+                format!("spec does not match the schema: {}", cap_errors(&errors))
+            }));
+        }
+    };
+    let instance: serde_json::Value = serde_json::from_str(text).expect("it just parsed as a spec");
     let errors = schema_errors(&schema_of(Document::RunSpec), &instance);
     if !errors.is_empty() {
         return Err(Refusal::unkeyed(format!(
             "spec does not match the schema: {}",
-            errors.join("; ")
+            cap_errors(&errors)
         )));
     }
-    let spec: RunSpec = serde_json::from_value(instance)
-        .map_err(|e| Refusal::unkeyed(format!("spec cannot be read: {e}")))?;
     spec.check()?;
     let policy = Policy::load(policy_path)?;
     resolve(&spec, &policy)
 }
 
+/// Prints one line to standard output; `false` when it could not be written (a closed pipe).
+fn print_line(line: &str) -> bool {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{line}").and_then(|()| out.flush()).is_ok()
+}
+
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Schema { document } => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&schema_of(document)).expect("schema serializes")
-            );
-            ExitCode::SUCCESS
+            let text =
+                serde_json::to_string_pretty(&schema_of(document)).expect("schema serializes");
+            if print_line(&text) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
         Command::Validate { spec, policy } => {
-            let policy_path = policy.unwrap_or_else(default_policy_path);
-            let result = read_spec(&spec).and_then(|t| validate_text(&t, &policy_path));
+            let result = read_spec(&spec).and_then(|t| {
+                let policy_path = match policy {
+                    Some(p) => p,
+                    None => default_policy_path()?,
+                };
+                validate_text(&t, &policy_path)
+            });
             let (out, code) = match result {
                 Ok(resolved) => (
                     serde_json::json!({ "ok": true, "resolved": resolved }),
@@ -136,8 +226,11 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE,
                 ),
             };
-            println!("{out}");
-            code
+            if print_line(&out.to_string()) {
+                code
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
@@ -220,35 +313,45 @@ mod tests {
 
     #[test]
     fn verdict_round_trips() {
-        let v = Verdict {
-            verdict: VerdictKind::ExitNonzero,
-            exit_code: Some(2),
-            signal: None,
-            peak_mib: Some(12),
-            duration_ms: 5,
-            queued_ms: 1,
-            stdout: "o".into(),
-            stderr: "e".into(),
-            truncated: true,
-            changed_files: vec![ChangedFile {
-                path: "a".into(),
-                content: None,
-                truncated: false,
-            }],
-            refusal: Some(Refusal::keyed("memoryMiB.max", "too much")),
-            backend: Some(BackendId::MacosNative),
-            enforced: Some(Enforced {
+        let v = Verdict::finished(
+            &Observations {
+                exit_code: Some(2),
+                ..Default::default()
+            },
+            BackendId::MacosNative,
+            Enforced {
                 memory: Strength::Soft,
                 network: NetworkEnforcement::Blocked,
                 filesystem: FilesystemEnforcement::Clone,
                 pids: Strength::None,
                 tree: TreeEnforcement::BestEffort,
-            }),
-        };
+            },
+            RunOutcome {
+                peak_mib: Some(12),
+                duration_ms: 5,
+                queued_ms: 1,
+                stdout: "o".into(),
+                stderr: "e".into(),
+                truncated: true,
+                changed_files: vec![ChangedFile {
+                    path: "a".into(),
+                    content: None,
+                    truncated: false,
+                }],
+            },
+        );
         let json = round_trip(Document::Verdict, &v);
         assert_eq!(json["verdict"], "exit_nonzero");
         assert_eq!(json["enforced"]["tree"], "best-effort");
         assert_eq!(json["peakMiB"], 12);
         assert_rejects_unknown_field::<Verdict>(Document::Verdict, json);
+    }
+
+    #[test]
+    fn refused_verdict_round_trips() {
+        let v = Verdict::refused(Refusal::keyed("memoryMiB.max", "too much"), None, None);
+        let json = round_trip(Document::Verdict, &v);
+        assert_eq!(json["verdict"], "refused");
+        assert_eq!(json["refusal"]["key"], "memoryMiB.max");
     }
 }

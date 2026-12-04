@@ -2,9 +2,11 @@
 //! The run spec a caller sends: the command, what to run it on, and the limits it asks for.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use schemars::JsonSchema;
+use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::policy::Refusal;
@@ -79,12 +81,12 @@ pub struct RunSpec {
     /// Absolute host path to clone into the run's workdir.
     pub project: Option<PathBuf>,
     /// Inline files, relative path to content.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unique_keys")]
     pub files: BTreeMap<String, String>,
     /// Working directory relative to the workdir root.
     pub cwd: Option<String>,
     /// Extra environment.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unique_keys")]
     pub env: BTreeMap<String, String>,
     /// Backend to use; `None` is the policy's default.
     pub backend: Option<BackendId>,
@@ -95,6 +97,31 @@ pub struct RunSpec {
     /// Requested limits.
     #[serde(default)]
     pub limits: Limits,
+}
+
+/// Deserializes a string map, failing on a repeated key: `BTreeMap` would keep the last value
+/// silently, and a caller whose duplicate was dropped never knows which file or variable won.
+fn unique_keys<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+    struct Unique;
+    impl<'de> Visitor<'de> for Unique {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a map of strings")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some((k, v)) = m.next_entry::<String, String>()? {
+                if out.contains_key(&k) {
+                    return Err(serde::de::Error::custom(format!("duplicate key `{k}`")));
+                }
+                out.insert(k, v);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_map(Unique)
 }
 
 fn has_parent_component(p: &Path) -> bool {
@@ -111,12 +138,45 @@ fn check_relative(what: &str, p: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
+fn check_no_nul(what: &str, s: &str) -> Result<(), Refusal> {
+    if s.contains('\0') {
+        return Err(Refusal::unkeyed(format!(
+            "{what} must not contain a NUL byte"
+        )));
+    }
+    Ok(())
+}
+
+/// A `files` key must be a non-empty relative path in normal form: only plain components, joined
+/// by single `/`, so two keys name the same file only when they are equal strings.
+fn check_files_key(key: &str) -> Result<(), Refusal> {
+    check_relative("files key", key)?;
+    let normal = !key.is_empty()
+        && Path::new(key)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        && Path::new(key)
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/")
+            == key;
+    if !normal {
+        return Err(Refusal::unkeyed(format!(
+            "files key `{key}` must be a non-empty path in normal form (no `.`, `//` or trailing `/`)"
+        )));
+    }
+    Ok(())
+}
+
 impl RunSpec {
     /// Checks the spec on its own, before any policy is read.
     ///
     /// Refuses (with `key: None`) when `argv` is empty, `project` is relative or has a `..`
     /// component, a `files` key or `cwd` is absolute or has a `..` component, or neither `project`
-    /// nor `files` is given.
+    /// nor `files` is given; also when a `files` key is empty or not in normal form (`.`, `./a`,
+    /// `a/`, `a//b`), a `files` key is a path prefix of another, any argv element, `files` key or
+    /// content, `cwd`, `project` or env name/value holds a NUL, or an env name is empty or has `=`.
     pub fn check(&self) -> Result<(), Refusal> {
         if self.argv.is_empty() {
             return Err(Refusal::unkeyed("argv must have at least one element"));
@@ -130,10 +190,44 @@ impl RunSpec {
             )));
         }
         for key in self.files.keys() {
-            check_relative("files key", key)?;
+            check_files_key(key)?;
+        }
+        // Sorted keys: a prefix of another key is always followed immediately by an extension.
+        let keys: Vec<&String> = self.files.keys().collect();
+        for (i, a) in keys.iter().enumerate() {
+            if keys[i + 1..].iter().any(|b| {
+                b.strip_prefix(a.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+            }) {
+                return Err(Refusal::unkeyed(format!(
+                    "files key `{a}` is a path prefix of another files key"
+                )));
+            }
         }
         if let Some(cwd) = &self.cwd {
             check_relative("cwd", cwd)?;
+        }
+        for a in &self.argv {
+            check_no_nul("argv element", a)?;
+        }
+        for (k, v) in &self.files {
+            check_no_nul("files key", k)?;
+            check_no_nul("files content", v)?;
+        }
+        if let Some(cwd) = &self.cwd {
+            check_no_nul("cwd", cwd)?;
+        }
+        if let Some(p) = &self.project {
+            check_no_nul("project", &p.to_string_lossy())?;
+        }
+        for (k, v) in &self.env {
+            if k.is_empty() || k.contains('=') {
+                return Err(Refusal::unkeyed(format!(
+                    "env name `{k}` must be non-empty and must not contain `=`"
+                )));
+            }
+            check_no_nul("env name", k)?;
+            check_no_nul("env value", v)?;
         }
         if self.project.is_none() && self.files.is_empty() {
             return Err(Refusal::unkeyed(
@@ -201,6 +295,68 @@ mod tests {
         s.project = None;
         assert_eq!(s.check().unwrap_err().key, None);
         s.files.insert("a.txt".into(), "x".into());
+        assert!(s.check().is_ok());
+    }
+
+    #[test]
+    fn non_normal_files_keys_refused() {
+        for k in ["", ".", "./a", "a/", "a//b", "a/./b"] {
+            let mut s = base();
+            s.files.insert(k.into(), "x".into());
+            assert_eq!(s.check().unwrap_err().key, None, "{k:?}");
+        }
+    }
+
+    #[test]
+    fn files_key_that_prefixes_another_refused() {
+        let mut s = base();
+        s.files.insert("a".into(), "x".into());
+        s.files.insert("a/b".into(), "y".into());
+        assert_eq!(s.check().unwrap_err().key, None);
+        let mut s = base();
+        s.files.insert("a".into(), "x".into());
+        s.files.insert("ab".into(), "y".into());
+        assert!(s.check().is_ok());
+    }
+
+    type Mutation = Box<dyn Fn(&mut RunSpec)>;
+
+    #[test]
+    fn nul_refused_everywhere() {
+        let nul = "a\0b";
+        let cases: Vec<Mutation> = vec![
+            Box::new(|s| s.argv.push(nul.into())),
+            Box::new(|s| {
+                s.files.insert(nul.into(), "x".into());
+            }),
+            Box::new(|s| {
+                s.files.insert("ok".into(), nul.into());
+            }),
+            Box::new(|s| s.cwd = Some(nul.into())),
+            Box::new(|s| s.project = Some(nul.into())),
+            Box::new(|s| {
+                s.env.insert(nul.into(), "v".into());
+            }),
+            Box::new(|s| {
+                s.env.insert("K".into(), nul.into());
+            }),
+        ];
+        for (i, f) in cases.iter().enumerate() {
+            let mut s = base();
+            f(&mut s);
+            assert_eq!(s.check().unwrap_err().key, None, "case {i}");
+        }
+    }
+
+    #[test]
+    fn bad_env_names_refused() {
+        for k in ["", "A=B", "=X"] {
+            let mut s = base();
+            s.env.insert(k.into(), "v".into());
+            assert_eq!(s.check().unwrap_err().key, None, "{k:?}");
+        }
+        let mut s = base();
+        s.env.insert("A".into(), "b=c".into());
         assert!(s.check().is_ok());
     }
 }
