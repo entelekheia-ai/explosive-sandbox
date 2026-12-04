@@ -158,15 +158,33 @@ impl Default for Policy {
 }
 
 /// Compiles one `masks` glob; the error says what is wrong with it. A mask is relative to the project
-/// root, so an absolute one or one with a `..` component can never match and is refused.
+/// root, matched against the whole relative path, so a bare name (`.env`) matches only at the root.
+///
+/// The mask is normalised before it is compiled, so what the policy file spells and what the stage
+/// matches are one pattern: leading `./` components, a trailing `/` and doubled `/` are dropped
+/// (`secrets/`, `./id_rsa` and `a//b` mean `secrets`, `id_rsa` and `a/b`). Refused: an empty mask, an
+/// absolute one, one that normalises to nothing, one with a `..` component (it can never match) or
+/// one with a `.` component left after the leading ones (it would match nothing, silently), and an
+/// invalid glob.
 pub(crate) fn compile_mask(mask: &str) -> Result<glob::Pattern, String> {
     if mask.is_empty() || Path::new(mask).is_absolute() {
         return Err("must be a non-empty path relative to the project root".into());
     }
-    if mask.split('/').any(|c| c == "..") {
+    let mut rest = mask;
+    while let Some(r) = rest.strip_prefix("./") {
+        rest = r.trim_start_matches('/');
+    }
+    let parts: Vec<&str> = rest.split('/').filter(|c| !c.is_empty()).collect();
+    if parts.is_empty() {
+        return Err("must name a path below the project root".into());
+    }
+    if parts.contains(&"..") {
         return Err("must not contain a `..` component".into());
     }
-    glob::Pattern::new(mask).map_err(|e| format!("is not a valid glob: {e}"))
+    if parts.contains(&".") {
+        return Err("must not contain a `.` component (only a leading `./` is dropped)".into());
+    }
+    glob::Pattern::new(&parts.join("/")).map_err(|e| format!("is not a valid glob: {e}"))
 }
 
 fn bad_policy(reason: impl Into<String>) -> Refusal {
@@ -353,7 +371,8 @@ fn list<T: Display>(items: &[T]) -> String {
 /// A `None` takes the policy default. A request above the policy is refused, never clamped, with
 /// the offending policy key: `<limit>.max` (also for a zero), `backends.allowed`, `nativePaths`,
 /// `networks`, `images.allowed`, `image` (an image with `macos-native`) or
-/// `queue.memoryBudgetMiB`, or `projectPaths` (a `project` outside every `projectPaths` entry, for
+/// `queue.memoryBudgetMiB`, `pids` or `cpus` (asked of `macos-native`, which enforces neither), or
+/// `projectPaths` (a `project` outside every `projectPaths` entry, for
 /// every backend; the empty default admits none). A `project` that does not exist is refused with
 /// `key: None`. The
 /// resolved `project` is the canonical path, for every backend. Assumes `spec.check()` passed and the policy was validated by [`Policy::load`].
@@ -409,9 +428,7 @@ pub fn resolve(spec: &RunSpec, policy: &Policy) -> Result<ResolvedRun, Refusal> 
             if asked {
                 return Err(Refusal::keyed(
                     key,
-                    format!(
-                        "{key} requested; macos-native cannot enforce it (enforced.{key}: none)"
-                    ),
+                    format!("{key} requested; macos-native cannot enforce it (it reports none)"),
                 ));
             }
         }
@@ -1012,7 +1029,18 @@ mod tests {
 
     #[test]
     fn bad_masks_are_policy_refusals_naming_masks() {
-        for bad in ["", "/etc/passwd", "../x", "a/../b", "[unclosed"] {
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../b",
+            "[unclosed",
+            "a/./b",
+            ".",
+            "./",
+            "./.",
+            "a/.",
+        ] {
             let p = Policy {
                 masks: vec![bad.into()],
                 ..Policy::default()
@@ -1024,6 +1052,22 @@ mod tests {
             ..Policy::default()
         };
         assert_eq!(load_policy(&ok).unwrap(), ok);
+    }
+
+    #[test]
+    fn mask_spellings_are_normalised_to_one_pattern() {
+        for (given, want) in [
+            ("secrets/", "secrets"),
+            ("./id_rsa", "id_rsa"),
+            (".//id_rsa", "id_rsa"),
+            ("a//b", "a/b"),
+            ("./a//b/", "a/b"),
+            (".env", ".env"),
+            ("**/*.pem", "**/*.pem"),
+        ] {
+            assert_eq!(compile_mask(given).unwrap().as_str(), want, "{given:?}");
+        }
+        assert!(compile_mask("secrets/").unwrap().matches("secrets"));
     }
 
     #[test]

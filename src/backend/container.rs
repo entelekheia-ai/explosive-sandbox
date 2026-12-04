@@ -50,6 +50,10 @@ const SUP_PIDS: u32 = 64;
 const SUPERVISOR_SLACK_SECS: u64 = 60;
 /// Seconds the release waits for the workload's uid-1000 process to exist.
 const RELEASE_WAIT_SECS: u32 = 5;
+/// Seconds the counters read waits for `work` to empty after `cgroup.kill`.
+const EMPTY_WAIT_SECS: u32 = 5;
+/// The directory of the gate, a tmpfs because the rootfs is read-only.
+const GATE_DIR: &str = "/run/es";
 /// The FIFO the workload waits on.
 const GATE: &str = "/run/es/gate";
 /// The delimiter of each counters section in the counters invocation's output.
@@ -127,6 +131,15 @@ pub fn invocations(
         s("-d"),
         s("--rm"),
         s("--init"),
+        // probe: rootfs-readonly. The guest's own disk takes no writes (a sparse host file of up to
+        // 504 GB otherwise); `/tmp` is memory, charged to `work`'s memory.max.
+        s("--read-only"),
+        s("--tmpfs"),
+        s("/tmp"),
+        // The gate's directory: root owns it and sets it 755, so uid 1000 can open the FIFO but not
+        // replace it.
+        s("--tmpfs"),
+        s(GATE_DIR),
         s("--name"),
         s(name),
         s("--network"),
@@ -216,7 +229,7 @@ fn setup_script(run: &ResolvedRun) -> String {
 for p in $(cat cgroup.procs); do echo $p > sup/cgroup.procs 2>/dev/null || true; done; \
 echo '+pids +memory' > cgroup.subtree_control; \
 echo {SUP_PIDS} > sup/pids.max; echo {} > work/pids.max; echo {} > work/memory.max; \
-mkdir -p /run/es; mkfifo -m 666 {GATE}",
+chmod 755 {GATE_DIR}; mkfifo -m 666 {GATE}",
         run.limits.pids,
         run.limits.memory_mib * 1024 * 1024,
     )
@@ -226,7 +239,7 @@ mkdir -p /run/es; mkfifo -m 666 {GATE}",
 fn workload_script() -> String {
     format!(
         "read _ < {GATE} || exit 124; \
-[ \"$(cat /proc/self/cgroup)\" = \"0::/work\" ] || exit 125; exec \"$@\""
+[ \"$(cat /proc/self/cgroup)\" = \"0::/work\" ] || exit 125; exec -- \"$@\""
     )
 }
 
@@ -245,10 +258,17 @@ done; [ $n -gt 0 ] && break; i=$((i+1)); sleep 0.1; done; \
     )
 }
 
-/// Root, in `sup`, after the workload ended: each counter file of `work` under a `== <name>` line.
+/// Root, in `sup`, after the workload ended: first every process still in `work` is killed
+/// (`cgroup.kill`) and the script waits, for up to [`EMPTY_WAIT_SECS`], until `cgroup.events` says
+/// `populated 0`; a `work` that never empties fails the script, so no verdict reads a live cgroup.
+/// Then each counter file of `work` under a `== <name>` line.
 fn counters_script() -> String {
     format!(
-        "for f in {}; do echo \"{COUNTER_MARK}$f\"; cat /sys/fs/cgroup/work/$f; done",
+        "cd /sys/fs/cgroup/work; echo 1 > cgroup.kill; i=0; \
+until grep -q 'populated 0' cgroup.events; do i=$((i+1)); \
+[ $i -le {} ] || {{ echo 'work never emptied' >&2; exit 1; }}; sleep 0.1; done; \
+for f in {}; do echo \"{COUNTER_MARK}$f\"; cat /sys/fs/cgroup/work/$f; done",
+        EMPTY_WAIT_SECS * 10,
         COUNTER_FILES.join(" ")
     )
 }
@@ -782,7 +802,7 @@ mod tests {
         let script = &w[script_at];
         assert!(script.starts_with("read _ < /run/es/gate || exit 124;"));
         assert!(script.contains("[ \"$(cat /proc/self/cgroup)\" = \"0::/work\" ] || exit 125;"));
-        assert!(script.ends_with("exec \"$@\""));
+        assert!(script.ends_with("exec -- \"$@\""), "{script}");
         // The command follows as arguments (`sh` is $0), never spliced into the script.
         assert_eq!(w[script_at + 1..], ["sh", "sh", "-c", "echo $A; exit 3"]);
         assert!(!script.contains("echo $A"));
@@ -828,6 +848,30 @@ mod tests {
         }
         assert!(script.contains("/sys/fs/cgroup/work/$f"));
         assert!(script.contains("echo \"== $f\""));
+    }
+
+    /// Track 7 follow-up, finding 1: the kill and the wait for an empty cgroup come before any read.
+    #[test]
+    fn counters_kill_work_and_wait_for_it_to_empty_before_reading() {
+        let c = &build(&run())[COUNTERS];
+        let script = &c[c.len() - 1];
+        let kill = script.find("echo 1 > cgroup.kill").expect("kills");
+        let wait = script.find("populated 0").expect("waits");
+        let read = script.find("cat /sys/fs/cgroup/work/$f").expect("reads");
+        assert!(kill < wait && wait < read, "{script}");
+        assert!(
+            script.contains("exit 1"),
+            "a cgroup that never empties fails the read"
+        );
+    }
+
+    /// Track 7 follow-up, finding 2a (probe: rootfs-readonly).
+    #[test]
+    fn the_guest_rootfs_is_read_only_with_a_tmpfs_tmp() {
+        let start = &build(&run())[START];
+        assert!(start.contains(&"--read-only".to_string()), "{start:?}");
+        assert!(has_pair(start, "--tmpfs", "/tmp"), "{start:?}");
+        assert!(has_pair(start, "--tmpfs", "/run/es"), "{start:?}");
     }
 
     #[test]
@@ -1111,7 +1155,9 @@ mod acceptance {
         let t0 = Instant::now();
         let v = go(&work, &run, "loop", &[]);
         assert_eq!(v.verdict, VerdictKind::Timeout, "{v:?}");
-        assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+        // The wall bound covers VM start and stop as well as the 3 s timeout; a parallel suite boots
+        // a dozen VMs at once and took 10.008 s here, so the bound is loose and the verdict is the proof.
+        assert!(t0.elapsed() < Duration::from_secs(20), "{:?}", t0.elapsed());
         assert!(v.duration_ms >= 3_000, "{v:?}");
         assert_eq!(digest(&p), before);
         no_containers_left();
@@ -1222,6 +1268,100 @@ nc -w 3 1.1.1.1 80 </dev/null; n=$?; echo wget=$w nc=$n; \
             std::fs::read_to_string(p.join(".env")).unwrap(),
             "SECRET=hunter2"
         );
+        no_containers_left();
+    }
+
+    /// Track 7 follow-up, finding 1: a process left behind that waits for the counters read and then
+    /// forks past `pids.max` (the late-fork evasion of `watch.sh`). The kill before the read ends it
+    /// at once; the forks it managed to make count, and none runs after the read.
+    #[test]
+    /// The review's `watch.sh` evasion: a process that waits for the counters read, then writes and
+    /// forks. With `cgroup.kill` at the head of the counters exec it never gets to: the verdict may be
+    /// `ok` or `pid_limit`, but `late` and `late-fork` must never appear in the run's changed files.
+    fn container_a_process_waiting_for_the_counters_read_never_acts_after_it() {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        let watch = "trap '' TERM
+seen=0
+while :; do
+  hit=0
+  for c in /proc/[0-9]*/cmdline; do case \"$(tr '\\0' ' ' < $c 2>/dev/null)\" in *memory.peak*) hit=1;; esac; done
+  if [ $hit = 1 ]; then seen=1; elif [ $seen = 1 ]; then break; fi
+done
+echo after-read > late
+i=0; while [ $i -lt 100 ]; do sleep 100 & i=$((i+1)); done 2> late-fork
+head -c 400m /dev/zero | tail > /dev/null; echo \"tail-exit=$?\" >> late
+";
+        std::fs::write(p.join("watch.sh"), watch).unwrap();
+        let run = spec(
+            &["sh", "-c", "sh ./watch.sh & exit 0"],
+            Some(p),
+            512,
+            20_000,
+        );
+        let v = go(&work, &run, "watch", &[]);
+        assert!(
+            matches!(v.verdict, VerdictKind::Ok | VerdictKind::PidLimit),
+            "{v:?}"
+        );
+        let paths: Vec<_> = v.changed_files.iter().map(|c| c.path.as_str()).collect();
+        assert!(!paths.iter().any(|p| p.starts_with("late")), "{paths:?}");
+        assert_eq!(v.enforced.unwrap().tree, TreeEnforcement::Contained);
+        no_containers_left();
+    }
+
+    /// Track 7 follow-up, finding 2a: only `/work` and `/tmp` take writes, and `/tmp` is memory.
+    #[test]
+    fn container_the_guest_rootfs_is_read_only_and_tmp_counts_against_memory() {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        let script = "touch /etc/x 2>/dev/null && echo etc=written || echo etc=refused; \
+touch /usr/x 2>/dev/null && echo usr=written || echo usr=refused; \
+echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
+        let run = spec(&["sh", "-c", script], Some(p.clone()), 512, 30_000);
+        let v = go(&work, &run, "ro", &[]);
+        assert_eq!(v.verdict, VerdictKind::Ok, "{v:?}");
+        let lines: Vec<_> = v.stdout.lines().collect();
+        assert_eq!(
+            lines,
+            ["etc=refused", "usr=refused", "tmp=written", "work=written"],
+            "{v:?}"
+        );
+        // 300 MiB into /tmp under a 128 MiB ceiling: tmpfs pages are charged to `work`.
+        let run = spec(
+            &["sh", "-c", "head -c 300m /dev/zero > /tmp/big; echo rc=$?"],
+            Some(p),
+            128,
+            30_000,
+        );
+        let v = go(&work, &run, "tmpmem", &[]);
+        assert_eq!(v.verdict, VerdictKind::Oom, "{v:?}");
+        no_containers_left();
+    }
+
+    /// Track 7 follow-up, finding 3: `secrets/`, `./id_rsa` and `a//b` are normalised and effective.
+    #[test]
+    fn container_normalised_masks_remove_what_they_name() {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        std::fs::create_dir_all(p.join("secrets")).unwrap();
+        std::fs::write(p.join("secrets/key"), "k").unwrap();
+        std::fs::write(p.join("id_rsa"), "k").unwrap();
+        std::fs::create_dir_all(p.join("a")).unwrap();
+        std::fs::write(p.join("a/b"), "k").unwrap();
+        std::fs::write(p.join("a/keep"), "k").unwrap();
+        let run = spec(&["sh", "-c", "find . -type f | sort"], Some(p), 512, 30_000);
+        let masks = ["secrets/", "./id_rsa", "a//b"].map(str::to_owned);
+        let v = go(&work, &run, "masks", &masks);
+        assert_eq!(v.verdict, VerdictKind::Ok, "{v:?}");
+        let found: Vec<_> = v.stdout.lines().collect();
+        assert_eq!(found, ["./.env", "./a/keep", "./input.txt"], "{v:?}");
         no_containers_left();
     }
 
