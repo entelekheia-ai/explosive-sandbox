@@ -129,7 +129,8 @@ survives plugin updates.
 ## Requirements
 
 - macOS on Apple silicon.
-- Apple `container` for the default backend, with the `alpine` image pulled.
+- Apple `container` for the default backend, with the `alpine` image and its init image pulled
+  (`setup --pull` pulls both).
 
 ## License
 

@@ -54,15 +54,8 @@ enum Entry {
 }
 
 impl Stage {
-    /// Creates `<work_root>/<run_id>/` with `project/`, `home/` and `tmp/` inside; clones `project`
-    /// into `project/` (an empty directory when `None`), writes `files` there, and makes sure `cwd`
-    /// exists as a real directory inside it. `output_cap` bounds every later host read of what the
-    /// workload leaves: a file larger than it is compared by size and mtime, not by content.
-    ///
-    /// Refuses, never falling back to a copy, when the project cannot be cloned — a project on another
-    /// volume than `work_root` is refused naming the volume. Refuses an inline file or `cwd` that
-    /// passes through a symlink or lands on a non-regular file (a FIFO never blocks the call). A
-    /// refused stage removes its directory.
+    /// [`Stage::create_masked`] with no masks.
+    #[cfg(test)]
     pub fn create(
         work_root: &Path,
         run_id: &str,
@@ -74,15 +67,21 @@ impl Stage {
         Stage::create_masked(work_root, run_id, project, files, cwd, output_cap, &[])
     }
 
-    /// [`Stage::create`] that also removes from the clone, before the inline files are written and the
-    /// snapshot is taken, every file, symlink or directory whose path relative to the project root
-    /// matches one of `masks` (the policy's globs; see [`mask_matcher`]). A masked path is therefore
-    /// absent from the run and never appears in `changed_files`; a matching inline file is the
-    /// caller's own and is written. Matching ignores case, because the project's volume may.
+    /// Creates `<work_root>/<run_id>/` with `project/`, `home/` and `tmp/` inside; clones `project`
+    /// into `project/` (an empty directory when `None`), removes from the clone every file, symlink or
+    /// directory whose path relative to the project root matches one of `masks` (the policy's globs;
+    /// see [`mask_matcher`]), then writes `files` there and makes sure `cwd` exists as a real directory
+    /// inside it. `output_cap` bounds every later host read of what the workload leaves: a file larger
+    /// than it is compared by size and mtime, not by content. A masked path is therefore absent from
+    /// the run and never appears in `changed_files`; a matching inline file is the caller's own and is
+    /// written. Matching ignores case, because the project's volume may.
     ///
-    /// Refuses, removing the run directory, a mask that is not a valid glob, a masked path that could
-    /// not be removed, and a clone nested deeper than the walk goes (an unwalked directory could hide a
-    /// masked file).
+    /// Refuses, never falling back to a copy, when the project cannot be cloned — a project on another
+    /// volume than `work_root` is refused naming the volume. Refuses an inline file or `cwd` that
+    /// passes through a symlink or lands on a non-regular file (a FIFO never blocks the call), a mask
+    /// that is not a valid glob, a masked path that could not be removed, and a clone nested deeper
+    /// than the walk goes (an unwalked directory could hide a masked file). A refused stage removes
+    /// its directory.
     pub fn create_masked(
         work_root: &Path,
         run_id: &str,
@@ -490,6 +489,68 @@ unsafe extern "C" {
     fn acl_init(count: libc::c_int) -> *mut libc::c_void;
     fn acl_set_fd(fd: libc::c_int, acl: *mut libc::c_void) -> libc::c_int;
     fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
+    fn acl_set_link_np(
+        path: *const libc::c_char,
+        kind: libc::c_uint,
+        acl: *mut libc::c_void,
+    ) -> libc::c_int;
+}
+
+/// `ACL_TYPE_EXTENDED` (`<sys/acl.h>`), the only ACL type macOS has.
+const ACL_TYPE_EXTENDED: libc::c_uint = 0x0000_0100;
+
+/// [`clear_acl_at_path`] for the entry `name` of the directory `parent`, whose path the kernel gives
+/// (`F_GETPATH`). The same conditions hold: nothing may be changing the tree meanwhile.
+fn clear_acl_at(parent: &OwnedFd, name: &CStr) {
+    let mut buf = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: a valid descriptor; F_GETPATH writes at most PATH_MAX bytes, NUL-terminated, into `buf`.
+    if unsafe { libc::fcntl(parent.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } < 0 {
+        return;
+    }
+    let Ok(dir) = CStr::from_bytes_until_nul(&buf) else {
+        return;
+    };
+    use std::os::unix::ffi::OsStrExt;
+    let dir = Path::new(std::ffi::OsStr::from_bytes(dir.to_bytes()));
+    clear_acl_at_path(&dir.join(std::ffi::OsStr::from_bytes(name.to_bytes())));
+}
+
+/// Undoes, for `path` itself and following no symlink as its last component, what would stop it from
+/// being opened or emptied: its ACL (by path), its user flags and a mode that denies the owner. A
+/// cleanup between native runs calls it on each directory it empties before opening it; the same
+/// conditions as [`clear_acl_at_path`] hold. Nothing to do for a path that does not exist.
+pub(crate) fn unlock_path(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let Ok(parent) = open_dir(dir) else {
+        return;
+    };
+    let Ok(name) = CString::new(name.as_encoded_bytes()) else {
+        return;
+    };
+    clear_acl_at_path(path);
+    if let Some(st) = stat_at(&parent, &name) {
+        unfreeze_at(&parent, &name, &st);
+    }
+}
+
+/// Replaces the ACL of `path` with an empty one without opening it and without following a symlink as
+/// its last component — the only way to undo an ACL that denies the owner `list` or `search`, which
+/// makes every `open` of the directory fail. Path-based, so its other components must be ones nothing
+/// else is changing meanwhile. Best effort.
+fn clear_acl_at_path(path: &Path) {
+    let Ok(c) = CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return;
+    };
+    // SAFETY: a valid C string; the empty ACL is freed after the call that reads it.
+    unsafe {
+        let empty = acl_init(0);
+        if !empty.is_null() {
+            acl_set_link_np(c.as_ptr(), ACL_TYPE_EXTENDED, empty);
+            acl_free(empty);
+        }
+    }
 }
 
 /// `UF_APPEND` (`<sys/stat.h>`), which the `libc` crate lacks.
@@ -596,6 +657,9 @@ struct Sweep {
     left: u64,
     moved: Vec<CString>,
     serial: u64,
+    /// Whether each entry's ACL is replaced by path before it is touched ([`clear_acl_at`]): only
+    /// where nothing else can change the tree meanwhile.
+    by_path: bool,
 }
 
 impl Sweep {
@@ -605,7 +669,18 @@ impl Sweep {
             left: MAX_ENTRIES,
             moved: Vec::new(),
             serial: 0,
+            by_path: false,
         })
+    }
+
+    /// A [`Sweep`] that also clears every entry's ACL by path, which undoes an ACL denying the owner
+    /// `list`, `search`, `read` or `delete` — what no descriptor-based call can, since such an entry
+    /// cannot be opened. For the cleanups between native runs only: they run under the native lock
+    /// after a sweep found the launchers' containers empty, so no component of a path changes.
+    fn unlocking(root: &OwnedFd) -> std::io::Result<Sweep> {
+        let mut sweep = Sweep::new(root)?;
+        sweep.by_path = true;
+        Ok(sweep)
     }
 
     /// Removes the subtrees moved up to the root, which may move deeper ones up in turn.
@@ -688,6 +763,9 @@ fn remove_entry(parent: &OwnedFd, name: &CStr, depth: usize, sweep: &mut Sweep) 
         return;
     }
     sweep.left -= 1;
+    if sweep.by_path {
+        clear_acl_at(parent, name);
+    }
     let Some(st) = stat_at(parent, name) else {
         return;
     };
@@ -724,9 +802,32 @@ pub(crate) fn remove_in(dir: &Path, name: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// [`remove_in`] for a cleanup between native runs: the entry and everything in it are unlocked first,
+/// ACLs included ([`Sweep::unlocking`]).
+pub(crate) fn remove_in_unlocking(dir: &Path, name: &str) -> std::io::Result<()> {
+    let parent = open_dir(dir)?;
+    let name = CString::new(name)?;
+    let mut sweep = Sweep::unlocking(&parent)?;
+    remove_entry(&parent, &name, 0, &mut sweep);
+    sweep.drain();
+    Ok(())
+}
+
+/// [`empty_dir`] for a cleanup between native runs: `dir` itself ([`unlock_path`]) and everything in it
+/// are unlocked first, ACLs included ([`Sweep::unlocking`]).
+pub(crate) fn empty_dir_unlocking(dir: &Path) -> std::io::Result<()> {
+    unlock_path(dir);
+    let fd = open_dir(dir)?;
+    let mut sweep = Sweep::unlocking(&fd)?;
+    remove_children(&fd, 0, &mut sweep);
+    sweep.drain();
+    Ok(())
+}
+
 /// Removes everything inside the directory `dir`, following no symlink. A tree nested deeper than
 /// `MAX_DEPTH`, or an entry the workload made both unreadable and immutable, goes too; only a system
 /// flag, another owner, or more than `MAX_ENTRIES` entries leaves something behind.
+#[cfg(test)]
 pub(crate) fn empty_dir(dir: &Path) -> std::io::Result<()> {
     empty_fd(&open_dir(dir)?)
 }
@@ -736,6 +837,194 @@ fn empty_fd(dir: &OwnedFd) -> std::io::Result<()> {
     remove_children(dir, 0, &mut sweep);
     sweep.drain();
     Ok(())
+}
+
+/// Brings `<data>/Library`, the `Library` of an App Sandbox container whose `Data` directory is `data`,
+/// back to the skeleton `containermanagerd` makes, following no symlink. Kept: a symlink named in
+/// `links` (paths relative to `Library`, from [`original_mirror_links`]) that still mirrors the user's
+/// own `Library` (at `Library/<rel>`, pointing at `../` repeated once per component of `<rel>` plus
+/// three, then `<rel>`), at the top or one level down, and a real top-level directory named in
+/// `skeleton_dirs` — emptied of everything but those symlinks, and made again when it is missing. Everything else goes, a
+/// link as a link: its target is never touched. `Library` itself, every kept directory and every entry
+/// directly in one of them are first stripped of the flags and ACLs and given back the mode that would
+/// stop the emptying — an ACL by path ([`clear_acl_at_path`]), since one denying `list` or `search`
+/// makes the directory impossible to open — so a workload cannot freeze one to keep what it holds.
+/// The paths are built from `data` down, and nothing runs in the container meanwhile (the caller holds
+/// the native lock after a sweep found it empty), so no component of them changes under the call. A `Library` that is not a directory is removed (the link
+/// or file only); one that does not exist is left so.
+///
+/// A mirror-form symlink a workload plants under a name of its own is not in `links`, so it goes like
+/// any other leftover: nothing a run names reaches the next one, nor piles up.
+///
+/// Returns what is still there that the skeleton does not have (a system flag, another owner), as
+/// paths relative to `data`: empty when the reset worked.
+pub(crate) fn reset_library(
+    data: &Path,
+    skeleton_dirs: &[&str],
+    links: &std::collections::BTreeSet<String>,
+) -> std::io::Result<Vec<String>> {
+    let parent = open_dir(data)?;
+    let name = CString::new("Library").expect("a literal without NUL");
+    let Some(st) = stat_at(&parent, &name) else {
+        return Ok(Vec::new());
+    };
+    let mut sweep = Sweep::unlocking(&parent)?;
+    if file_type(&st) != libc::S_IFDIR {
+        remove_entry(&parent, &name, 0, &mut sweep);
+        sweep.drain();
+        let left = stat_at(&parent, &name).is_some();
+        return Ok(if left {
+            vec!["Library".to_owned()]
+        } else {
+            Vec::new()
+        });
+    }
+    let lib = data.join("Library");
+    clear_acl_at_path(&lib);
+    unfreeze_at(&parent, &name, &st);
+    let fd = step_dir(&parent, &name, false)?;
+    unprotect(fd.as_raw_fd());
+    prune_library(&fd, &lib, skeleton_dirs, links, Some(&mut sweep))?;
+    sweep.drain();
+    for d in skeleton_dirs {
+        let name = CString::new(*d)?;
+        if stat_at(&fd, &name).is_none() {
+            let _ = mkdir_at(&fd, &name);
+        }
+    }
+    Ok(prune_library(&fd, &lib, skeleton_dirs, links, None)?
+        .into_iter()
+        .map(|rel| format!("Library/{rel}"))
+        .collect())
+}
+
+/// The paths, relative to `Library`, that are not part of the skeleton [`reset_library`] keeps;
+/// removed as they are found when `sweep` is given, after each kept directory is made emptiable.
+fn prune_library(
+    fd: &OwnedFd,
+    lib: &Path,
+    skeleton_dirs: &[&str],
+    links: &std::collections::BTreeSet<String>,
+    mut sweep: Option<&mut Sweep>,
+) -> std::io::Result<Vec<String>> {
+    let mut extra = Vec::new();
+    for name in list_names(fd)? {
+        let Some(st) = stat_at(fd, &name) else {
+            continue;
+        };
+        let text = name.to_string_lossy().into_owned();
+        let kind = file_type(&st);
+        if kind == libc::S_IFLNK && links.contains(&text) && is_mirror_link(fd, &name, &text) {
+            continue;
+        }
+        if kind == libc::S_IFDIR && skeleton_dirs.contains(&text.as_str()) {
+            if sweep.is_some() {
+                clear_acl_at_path(&lib.join(&text));
+                unfreeze_at(fd, &name, &st);
+            }
+            if let Ok(sub) = step_dir(fd, &name, false) {
+                if sweep.is_some() {
+                    unprotect(sub.as_raw_fd());
+                }
+                for child in list_names(&sub)? {
+                    let rel = format!("{text}/{}", child.to_string_lossy());
+                    let link =
+                        stat_at(&sub, &child).is_some_and(|c| file_type(&c) == libc::S_IFLNK);
+                    if !(link && links.contains(&rel) && is_mirror_link(&sub, &child, &rel)) {
+                        if let Some(sweep) = sweep.as_deref_mut() {
+                            clear_acl_at_path(&lib.join(&rel));
+                            remove_entry(&sub, &child, 1, sweep);
+                        }
+                        extra.push(rel);
+                    }
+                }
+                continue;
+            }
+        }
+        if let Some(sweep) = sweep.as_deref_mut() {
+            clear_acl_at_path(&lib.join(&text));
+            remove_entry(fd, &name, 0, sweep);
+        }
+        extra.push(text);
+    }
+    Ok(extra)
+}
+
+/// The mirror symlinks of `<data>/Library` (see [`reset_library`]), at the top or directly in a
+/// directory named in `skeleton_dirs`, born no more than `window_secs` after `Library` itself: the
+/// ones `containermanagerd` made with it, and not one a run planted later. Read once per container, the
+/// first time a cleanup sees it, and kept as the only links [`reset_library`] leaves. Empty when there
+/// is no `Library` directory. Follows no symlink; like [`reset_library`], first clears what would stop
+/// `Library` or a skeleton directory from opening, so it must run where that one may.
+pub(crate) fn original_mirror_links(
+    data: &Path,
+    skeleton_dirs: &[&str],
+    window_secs: i64,
+) -> std::io::Result<std::collections::BTreeSet<String>> {
+    let mut found = std::collections::BTreeSet::new();
+    let parent = open_dir(data)?;
+    let name = CString::new("Library").expect("a literal without NUL");
+    let Some(st) = stat_at(&parent, &name) else {
+        return Ok(found);
+    };
+    if file_type(&st) != libc::S_IFDIR {
+        return Ok(found);
+    }
+    let born = st.st_birthtime;
+    // A workload may have made `Library` or a skeleton directory impossible to open; undo that as
+    // [`reset_library`] does, under the same conditions.
+    let lib = data.join("Library");
+    clear_acl_at_path(&lib);
+    unfreeze_at(&parent, &name, &st);
+    let fd = step_dir(&parent, &name, false)?;
+    let original = |dir: &OwnedFd, entry: &CStr, rel: &str| {
+        stat_at(dir, entry).is_some_and(|e| {
+            file_type(&e) == libc::S_IFLNK
+                && e.st_birthtime <= born.saturating_add(window_secs)
+                && is_mirror_link(dir, entry, rel)
+        })
+    };
+    for entry in list_names(&fd)? {
+        let text = entry.to_string_lossy().into_owned();
+        if original(&fd, &entry, &text) {
+            found.insert(text);
+        } else if skeleton_dirs.contains(&text.as_str())
+            && let Some(dst) = stat_at(&fd, &entry)
+            && file_type(&dst) == libc::S_IFDIR
+            && let Ok(sub) = {
+                clear_acl_at_path(&lib.join(&text));
+                unfreeze_at(&fd, &entry, &dst);
+                step_dir(&fd, &entry, false)
+            }
+        {
+            for child in list_names(&sub)? {
+                let rel = format!("{text}/{}", child.to_string_lossy());
+                if original(&sub, &child, &rel) {
+                    found.insert(rel);
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Whether the symlink `name` of `parent`, at `Library/<rel>`, points at the user's own `Library/<rel>`.
+fn is_mirror_link(parent: &OwnedFd, name: &CStr, rel: &str) -> bool {
+    let mut buf = [0u8; 1024];
+    // SAFETY: valid fd and C string; `buf` is writable for the length passed.
+    let n = unsafe {
+        libc::readlinkat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    let Ok(n) = usize::try_from(n) else {
+        return false;
+    };
+    let ups = rel.split('/').count() + 3;
+    buf[..n] == *format!("{}{rel}", "../".repeat(ups)).as_bytes()
 }
 
 /// The names in the directory `dir` (no `.`, no `..`), as strings; a name that is not UTF-8 is lossy.
@@ -748,7 +1037,10 @@ pub(crate) fn names_in(dir: &Path) -> std::io::Result<Vec<String>> {
 
 /// Makes `dir` an empty plain directory at 0700 whatever the workload left there: a regular file or a
 /// symlink in its place is unlinked (the link itself, its target untouched), a directory is stripped of
-/// flags and ACLs, made accessible and emptied. Its parent is created when missing. Follows no symlink.
+/// flags and ACLs, made accessible and emptied, and so is every entry in it — ACLs by path
+/// ([`Sweep::unlocking`]), since one denying `list` or `delete` cannot be undone through a descriptor.
+/// Its parent is created when missing. Follows no symlink. For the native root only, between runs: it
+/// runs under the native lock after a sweep found the launchers' containers empty.
 ///
 /// Errors: `refused` with key `setup` naming the path and the command that repairs it, when the
 /// directory cannot be made, or entries remain after the emptying (a system flag or another owner).
@@ -771,10 +1063,13 @@ pub(crate) fn reset_dir(dir: &Path) -> Result<(), Refusal> {
     let name = CString::new(name.as_encoded_bytes()).map_err(|e| fix(e.to_string()))?;
     if let Some(st) = stat_at(&parent_fd, &name) {
         if file_type(&st) == libc::S_IFDIR {
-            // Neither a mode that denies the owner nor a flag may stop the open below.
+            // Neither an ACL, a mode that denies the owner nor a flag may stop the open below.
+            clear_acl_at_path(dir);
             unfreeze_at(&parent_fd, &name, &st);
             let fd = step_dir(&parent_fd, &name, false).map_err(|e| fix(e.to_string()))?;
-            empty_fd(&fd).map_err(|e| fix(e.to_string()))?;
+            let mut sweep = Sweep::unlocking(&fd).map_err(|e| fix(e.to_string()))?;
+            remove_children(&fd, 0, &mut sweep);
+            sweep.drain();
             // SAFETY: a valid descriptor.
             unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) };
             return match list_names(&fd) {
@@ -783,7 +1078,7 @@ pub(crate) fn reset_dir(dir: &Path) -> Result<(), Refusal> {
                 Err(e) => Err(fix(e.to_string())),
             };
         }
-        let mut sweep = Sweep::new(&parent_fd).map_err(|e| fix(e.to_string()))?;
+        let mut sweep = Sweep::unlocking(&parent_fd).map_err(|e| fix(e.to_string()))?;
         remove_entry(&parent_fd, &name, 0, &mut sweep);
         sweep.drain();
     }

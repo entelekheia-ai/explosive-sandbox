@@ -53,6 +53,10 @@ impl Step {
 ///    step, not a failure: the default policy allows only the container backend.
 /// 4. Checks the container system and the policy's default image; with `pull`, pulls the image first.
 ///    A system that is not running is reported, never started.
+/// 5. Checks that the init image `container` boots every VM from (`vminit.image` of its system
+///    properties) is present; with `pull`, pulls it when it is not. Without it the first container run
+///    fetches it itself, which can outlast the run's timeout. Only with `pull`, like the default image:
+///    a pull is a network fetch the user did not ask for.
 ///
 /// A step that cannot run stops nothing before it; the steps after step 1 are skipped only when the
 /// data directory could not be created, or when it, its `policy.json` or its `launchers/` belongs to
@@ -76,6 +80,7 @@ pub fn setup(data: &Path, launchers: Option<&Path>, pull: bool) -> Vec<Step> {
     steps.push(write_policy(&data));
     steps.push(sign(&data, launchers));
     steps.push(container(&data, pull));
+    steps.push(init_image(pull));
     steps
 }
 
@@ -147,6 +152,72 @@ fn container(data: &Path, pull: bool) -> Step {
     }
 }
 
+/// The init image the container system is configured to boot its VMs from, read from
+/// `container system property list --format json` (`vminit.image`).
+fn parse_init_image(properties: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(properties).ok()?;
+    let image = v.get("vminit")?.get("image")?.as_str()?.trim();
+    (!image.is_empty()).then(|| image.to_owned())
+}
+
+/// Runs `container <args>`; the error says what kept it from running.
+fn container_cli(args: &[&str]) -> Result<std::process::Output, String> {
+    Command::new("container")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("could not run `container {}`: {e}", args.join(" ")))
+}
+
+fn init_image(pull: bool) -> Step {
+    init_image_with(pull, &container_cli)
+}
+
+/// [`init_image`] with `cli` standing for `container <args>`.
+fn init_image_with(
+    pull: bool,
+    cli: &dyn Fn(&[&str]) -> Result<std::process::Output, String>,
+) -> Step {
+    let image = match cli(&["system", "property", "list", "--format", "json"]) {
+        Ok(o) if o.status.success() => {
+            match parse_init_image(&String::from_utf8_lossy(&o.stdout)) {
+                Some(image) => image,
+                None => {
+                    return Step::failed(
+                        "init image: `container system property list` names no vminit.image",
+                    );
+                }
+            }
+        }
+        Ok(o) => {
+            return Step::failed(format!(
+                "init image: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            ));
+        }
+        Err(e) => return Step::failed(format!("init image: {e}")),
+    };
+    // `image inspect` succeeds for an image the store holds (it prints nothing of an infrastructure
+    // image like this one) and fails with "image not found" otherwise.
+    let present = || cli(&["image", "inspect", &image]).is_ok_and(|o| o.status.success());
+    if present() {
+        return Step::ok(format!("init image {image} present"));
+    }
+    if !pull {
+        return Step::failed(format!(
+            "init image {image} is not present, and the first container run would fetch it: run setup --pull"
+        ));
+    }
+    match cli(&["image", "pull", &image]) {
+        Ok(o) if o.status.success() && present() => Step::ok(format!("pulled init image {image}")),
+        Ok(o) => Step::failed(format!(
+            "pulling init image {image}: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => Step::failed(format!("pulling init image {image}: {e}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,6 +241,107 @@ mod tests {
         let data = data::create_layout(&t.path().join("d")).unwrap();
         write_policy(&data);
         Policy::load(&data::policy_path(&data)).unwrap();
+    }
+
+    #[test]
+    fn the_init_image_is_read_from_the_system_properties() {
+        let props = r#"{"kernel":{"url":"k"},"vminit":{"image":"ghcr.io/apple/containerization/vminit:0.54.0"}}"#;
+        assert_eq!(
+            parse_init_image(props).as_deref(),
+            Some("ghcr.io/apple/containerization/vminit:0.54.0")
+        );
+        for bad in [
+            "",
+            "not json",
+            "{}",
+            r#"{"vminit":{}}"#,
+            r#"{"vminit":{"image":""}}"#,
+            r#"{"vminit":{"image":7}}"#,
+        ] {
+            assert_eq!(parse_init_image(bad), None, "{bad}");
+        }
+    }
+
+    /// A fake `container`: the system properties name `vminit:1`, `image inspect` succeeds once the
+    /// image is present, and `image pull` makes it present when `pull_works`. Records every call.
+    struct FakeCli {
+        present: std::cell::Cell<bool>,
+        pull_works: bool,
+        calls: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl FakeCli {
+        fn new(present: bool, pull_works: bool) -> FakeCli {
+            FakeCli {
+                present: std::cell::Cell::new(present),
+                pull_works,
+                calls: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+
+        fn run(&self, args: &[&str]) -> Result<std::process::Output, String> {
+            use std::os::unix::process::ExitStatusExt;
+            self.calls.borrow_mut().push(args.join(" "));
+            let out = |ok: bool, stdout: &str| std::process::Output {
+                status: std::process::ExitStatus::from_raw(if ok { 0 } else { 256 }),
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: if ok {
+                    Vec::new()
+                } else {
+                    b"it failed".to_vec()
+                },
+            };
+            Ok(match args {
+                ["system", "property", "list", ..] => {
+                    out(true, r#"{"vminit":{"image":"vminit:1"}}"#)
+                }
+                ["image", "inspect", _] => out(self.present.get(), "[]"),
+                ["image", "pull", _] => {
+                    self.present.set(self.pull_works);
+                    out(self.pull_works, "")
+                }
+                _ => out(false, ""),
+            })
+        }
+
+        fn pulled(&self) -> bool {
+            self.calls
+                .borrow()
+                .iter()
+                .any(|c| c.starts_with("image pull"))
+        }
+    }
+
+    #[test]
+    fn a_present_init_image_is_never_pulled() {
+        for pull in [false, true] {
+            let cli = FakeCli::new(true, true);
+            let step = init_image_with(pull, &|a| cli.run(a));
+            assert!(
+                step.ok && step.line.contains("vminit:1 present"),
+                "{step:?}"
+            );
+            assert!(!cli.pulled());
+        }
+    }
+
+    #[test]
+    fn a_missing_init_image_is_pulled_only_with_pull() {
+        let cli = FakeCli::new(false, true);
+        let step = init_image_with(false, &|a| cli.run(a));
+        assert!(!step.ok && step.line.contains("setup --pull"), "{step:?}");
+        assert!(!cli.pulled());
+
+        let cli = FakeCli::new(false, true);
+        let step = init_image_with(true, &|a| cli.run(a));
+        assert!(
+            step.ok && step.line.contains("pulled init image vminit:1"),
+            "{step:?}"
+        );
+
+        let cli = FakeCli::new(false, false);
+        let step = init_image_with(true, &|a| cli.run(a));
+        assert!(!step.ok && step.line.contains("it failed"), "{step:?}");
     }
 
     #[test]

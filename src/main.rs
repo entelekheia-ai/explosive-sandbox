@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! explosive-sandbox: run a command in a disposable, memory-capped sandbox and get a typed verdict.
 
-// The contract modules are consumed by tracks 3-6 (queue, backends, run); until they land, part of
-// their API has no caller in this binary.
-#![allow(dead_code)]
-
 mod backend;
 mod data;
 mod mcp;
@@ -59,7 +55,8 @@ enum Command {
         /// Directory of the unsigned launchers (`scripts/build-launchers.sh` output) to sign.
         #[arg(long)]
         launchers: Option<PathBuf>,
-        /// Pull the policy's default image when it is not present.
+        /// Pull the policy's default image, and the init image `container` boots its VMs from when it
+        /// is not present.
         #[arg(long)]
         pull: bool,
     },

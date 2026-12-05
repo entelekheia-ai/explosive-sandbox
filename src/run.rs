@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::backend::Backend;
-use crate::backend::container::ContainerBackend;
+use crate::backend::container::{self, ContainerBackend};
 use crate::backend::native::NativeBackend;
 use crate::data;
 use crate::policy::{Policy, Refusal, ResolvedRun};
@@ -85,19 +85,34 @@ pub fn run_text_unless(text: &str, policy_path: &Path, cancelled: &dyn Fn() -> b
                 .unwrap_or_else(|| policy.images.default.clone());
             let backend = ContainerBackend::new(image);
             drive(&backend, &policy, &run, &data, wait, cancelled, |id| {
-                let stage = Stage::create_masked(
-                    &data::container_root(&data),
-                    id,
-                    run.project.as_deref(),
-                    &run.files,
-                    run.cwd.as_deref(),
-                    run.limits.output_bytes,
-                    &policy.masks,
-                )?;
+                let stage =
+                    container_stage(&data, id, &run, &policy, &container::stop_run_container)?;
                 Ok((Box::new(stage), 0))
             })
         }
     }
+}
+
+/// Builds the stage of a container run under `<data>/work/container/`, after removing the stages that
+/// runs whose host died left there ([`remove_orphan_stages`], with `stop` for their containers).
+fn container_stage(
+    data: &Path,
+    id: &str,
+    run: &ResolvedRun,
+    policy: &Policy,
+    stop: &dyn Fn(&str),
+) -> Result<Stage, Refusal> {
+    let root = data::container_root(data);
+    remove_orphan_stages(&root, stop);
+    Stage::create_masked(
+        &root,
+        id,
+        run.project.as_deref(),
+        &run.files,
+        run.cwd.as_deref(),
+        run.limits.output_bytes,
+        &policy.masks,
+    )
 }
 
 fn elapsed_ms(since: Instant) -> u64 {
@@ -115,6 +130,43 @@ fn run_id() -> String {
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+/// Whether the host that made the run directory `name` (a [`run_id`]) may still run: its pid names a
+/// live process. A pid reused since by another process keeps the stage until that process ends too —
+/// a stage kept too long is a leak, and one removed under a live run breaks it. Neither the process's
+/// start time nor the id's timestamp is compared: both are wall-clock, and a clock stepped back would
+/// make a live host look like a reused pid. `None` for a name that is not a run id: such a directory
+/// is never touched.
+fn owner_alive(name: &str) -> Option<bool> {
+    let mut parts = name.strip_prefix('r')?.split('-');
+    let pid: libc::pid_t = parts.next()?.parse().ok()?;
+    u128::from_str_radix(parts.next()?, 16).ok()?;
+    parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() || pid <= 0 {
+        return None;
+    }
+    // SAFETY: signal 0 checks existence and permission only.
+    let alive = unsafe { libc::kill(pid, 0) } == 0
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    Some(alive)
+}
+
+/// Removes every run directory under `root` whose host is gone ([`owner_alive`] is `Some(false)`):
+/// a CLI or MCP process killed in the middle of a run leaves its stage behind. `stop` is called with
+/// the run id first, so a container the dead host started does not run on unwatched. A directory
+/// whose host still runs, or whose name is not a run id, is left alone. Best effort: a directory that
+/// cannot be removed now is tried again by the next run.
+fn remove_orphan_stages(root: &Path, stop: &dyn Fn(&str)) {
+    let Ok(names) = crate::stage::names_in(root) else {
+        return;
+    };
+    for name in names {
+        if owner_alive(&name) == Some(false) {
+            stop(&name);
+            let _ = crate::stage::remove_in(root, &name);
+        }
+    }
 }
 
 /// Probes, queues, stages and runs; every failure is a refused verdict. `make_stage` returns the stage
@@ -186,6 +238,93 @@ mod tests {
     use crate::verdict::{
         Enforced, FilesystemEnforcement, NetworkEnforcement, Strength, TreeEnforcement, VerdictKind,
     };
+
+    /// A run id for `pid`, made at the time `nanos`, shaped as [`run_id`] makes it.
+    fn id_of(pid: u32, nanos: u128) -> String {
+        format!("r{pid}-{nanos:x}-0")
+    }
+
+    fn now_nanos() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    }
+
+    /// A process killed in the middle of a container run leaves its stage, and its container, behind.
+    /// The next run removes the stage of a host that is gone, and stops its container first; it never
+    /// touches the stage of a pid still running — whatever its timestamp says, so a clock stepped back
+    /// never makes a live run's stage an orphan — nor a directory that is not a run's.
+    #[test]
+    fn orphan_stages_go_and_live_ones_stay() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let orphan = id_of(dead, now_nanos());
+        let live = run_id();
+        let old_clock = id_of(std::process::id(), 0);
+        let foreign = "not-a-run".to_owned();
+        for name in [&orphan, &live, &old_clock, &foreign] {
+            std::fs::create_dir_all(root.join(name).join("project/deep")).unwrap();
+            std::fs::write(root.join(name).join("project/deep/f"), "x").unwrap();
+        }
+
+        let stopped = std::cell::RefCell::new(Vec::new());
+        remove_orphan_stages(root, &|id| stopped.borrow_mut().push(id.to_owned()));
+
+        let mut left = crate::stage::names_in(root).unwrap();
+        left.sort();
+        let mut want = vec![live.clone(), old_clock, foreign];
+        want.sort();
+        assert_eq!(left, want);
+        assert_eq!(stopped.into_inner(), vec![orphan]);
+    }
+
+    /// The orphan sweep is part of building every container stage: the stage a dead host left is gone
+    /// once the next container run has its own, and the dead run's container was stopped first.
+    #[test]
+    fn the_next_container_stage_sweeps_the_orphans() {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path();
+        let root = data::container_root(data);
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let orphan = id_of(dead, now_nanos());
+        std::fs::create_dir_all(root.join(&orphan).join("project")).unwrap();
+
+        let stopped = std::cell::RefCell::new(Vec::new());
+        let id = run_id();
+        let stage = container_stage(data, &id, &resolved(), &Policy::default(), &|id| {
+            stopped.borrow_mut().push(id.to_owned())
+        })
+        .unwrap();
+
+        assert_eq!(crate::stage::names_in(&root).unwrap(), [id]);
+        assert_eq!(stage.root(), root.join(stage.root().file_name().unwrap()));
+        assert_eq!(stopped.into_inner(), vec![orphan]);
+    }
+
+    #[test]
+    fn only_a_run_id_has_an_owner() {
+        assert_eq!(owner_alive(&run_id()), Some(true));
+        // A pid this user may not signal (launchd, root's) is alive all the same: EPERM is not ESRCH.
+        assert_eq!(owner_alive(&id_of(1, now_nanos())), Some(true));
+        for name in [
+            "",
+            "r",
+            "r12",
+            "rx-1-0",
+            "r12-zz-0",
+            "r12-1-0-extra",
+            "r0-1-0",
+            "q12-1-0",
+        ] {
+            assert_eq!(owner_alive(name), None, "{name}");
+        }
+    }
 
     /// A backend whose probe fails; its `run` must never be reached.
     struct Unprobed;

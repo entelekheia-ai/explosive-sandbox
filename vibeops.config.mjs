@@ -6,6 +6,13 @@
 // `.mjs` because this repository has no package.json to declare a module type: it is a Rust crate.
 
 export default {
+  // This repository's own detectors. A local ops is composed by the CLI itself, so a bare
+  // `vibe-ops check` runs it too; a gate nothing names here never runs, and the run stays green while
+  // saying nothing.
+  ops: {
+    "explosive-sandbox": "./.vibe-ops/ops.json",
+  },
+
   settings: {
     // The config cascade runs from this repository up to the home directory, so a parent directory may
     // switch exposure checks off for reasons true of itself and false here. This repository is meant to

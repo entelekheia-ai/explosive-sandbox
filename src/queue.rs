@@ -24,23 +24,9 @@ pub struct Queue {
     max_concurrent: u32,
 }
 
-/// A held slot, carrying the ceiling it reserved. Dropping it releases the lock.
+/// A held slot; its lock file records the ceiling it reserved. Dropping it releases the lock.
 pub struct Slot {
     _file: File,
-    index: u32,
-    ceiling_mib: u64,
-}
-
-impl Slot {
-    /// The slot's index, `0..max_concurrent`.
-    pub fn index(&self) -> u32 {
-        self.index
-    }
-
-    /// The memory ceiling, in MiB, this slot reserves against the budget.
-    pub fn ceiling_mib(&self) -> u64 {
-        self.ceiling_mib
-    }
 }
 
 /// Why `Queue::acquire` failed.
@@ -209,13 +195,13 @@ impl Queue {
     fn attempt(&self, dir: &OwnedFd, ceiling_mib: u64) -> Result<Option<Slot>, QueueError> {
         let mutex = open(dir, "queue.lock", true)?;
         mutex.lock()?;
-        let mut chosen: Option<(u32, File)> = None;
+        let mut chosen: Option<File> = None;
         let mut held_mib: u64 = 0;
         for i in 0..self.max_concurrent {
             let name = format!("slot-{i}");
             let file = open(dir, &name, true)?;
             match file.try_lock() {
-                Ok(()) if chosen.is_none() => chosen = Some((i, file)),
+                Ok(()) if chosen.is_none() => chosen = Some(file),
                 Ok(()) => drop(file),
                 Err(TryLockError::WouldBlock) => {
                     held_mib = held_mib.saturating_add(self.held_ceiling(dir, &name));
@@ -223,7 +209,7 @@ impl Queue {
                 Err(TryLockError::Error(e)) => return Err(e.into()),
             }
         }
-        let Some((index, mut file)) = chosen else {
+        let Some(mut file) = chosen else {
             return Ok(None);
         };
         if held_mib.saturating_add(ceiling_mib) > self.budget_mib {
@@ -233,11 +219,7 @@ impl Queue {
         file.write_all(ceiling_mib.to_string().as_bytes())?;
         file.flush()?;
         // `mutex` is released on drop, after the ceiling is on disk, so a peer never reads it stale.
-        Ok(Some(Slot {
-            _file: file,
-            index,
-            ceiling_mib,
-        }))
+        Ok(Some(Slot { _file: file }))
     }
 
     /// The ceiling recorded in a held slot; the whole budget when it does not parse, which blocks

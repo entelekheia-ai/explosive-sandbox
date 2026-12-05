@@ -7,22 +7,24 @@
 //! No process in the launchers' containers ever runs unwatched. Every process whose sandbox container
 //! is one of the launchers' belongs to the run, whatever group or parent it has. The containers are per
 //! user, so one lock per user serialises native runs, whatever data directory they use: it is taken
-//! before the stage exists ([`NativeBackend::stage`]) and released only when the containers are empty.
+//! before the stage exists ([`NativeBackend::stage_until`]) and released when the run ends. A run ends only
+//! after a bounded sweep and drain; a process that outlives both makes it `refused` naming the pid, and
+//! every later native stage sweeps first and is refused while such a survivor runs, so no run starts
+//! beside one.
 //! Native runs work under their own root, `<data>/work/native/`, which is emptied under that lock
 //! before each stage is built, so nothing one run leaves there reaches the next.
 
 use std::ffi::CStr;
-use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use libproc::pid_rusage::{RUsageInfoV4, pidrusage};
 use libproc::processes::{ProcFilter, pids_by_type};
 
+use super::capture::{capped_reader, collect};
 use super::{Backend, RunReport};
 use crate::policy::{Refusal, ResolvedRun};
 use crate::spec::{BackendId, NetworkProfile};
@@ -39,16 +41,23 @@ const SAMPLE: Duration = Duration::from_millis(50);
 /// How long the sweep before a stage, and at least the sweep after a run, keep killing before the
 /// run is refused naming the survivors.
 const SWEEP_BUDGET: Duration = Duration::from_secs(10);
+/// How long a sweep that found survivors goes on before the run is refused anyway. Bounded, so a chain
+/// that outlives every pass never keeps the call (and the per-user lock) forever; the next native run
+/// sweeps again before its stage and is refused while any survivor remains.
+const DRAIN_BUDGET: Duration = Duration::from_secs(10);
 /// How long, and over how many passes in a row, a sweep must find nobody before the containers count
 /// as empty.
 const QUIET: Duration = Duration::from_millis(50);
 const QUIET_PASSES: u32 = 3;
 /// The per-user lock, relative to the user's home (from `getpwuid`, never `$HOME`).
 const LOCK_PATH: &str = "Library/Caches/local.explosive-sandbox.native.lock";
+/// The record of each launcher container's original `Library` links, relative to the user's home:
+/// beside the lock, outside every container, so no run can write it.
+const LINKS_RECORD_PATH: &str = "Library/Caches/local.explosive-sandbox.native.links.json";
+/// How long after its `Library` a link may be born and still count as one `containermanagerd` made.
+const ORIGINAL_LINK_WINDOW_SECS: i64 = 120;
 /// How often a wait for the per-user lock tries again.
 const LOCK_POLL: Duration = Duration::from_millis(20);
-/// How long the output readers get to finish after the sweep.
-const READER_DEADLINE: Duration = Duration::from_secs(2);
 /// The entries of a container's `Data` that `containermanagerd` creates and the host leaves alone.
 const CONTAINER_OWN: [&str; 10] = [
     "Desktop",
@@ -64,6 +73,18 @@ const CONTAINER_OWN: [&str; 10] = [
 ];
 /// Entries of a container's `Data` that are kept but emptied before every run.
 const CONTAINER_EMPTIED: [&str; 2] = ["tmp", "Documents"];
+/// The real directories `containermanagerd` creates in a container's `Data/Library` (seen on macOS 27);
+/// everything else in it is a symlink into the user's own `Library`. Kept, emptied of all but those
+/// symlinks, before every run. One missing here is removed, which costs the next run nothing.
+const LIBRARY_SKELETON: [&str; 7] = [
+    "Application Scripts",
+    "Application Support",
+    "Caches",
+    "Images",
+    "Logs",
+    "Preferences",
+    "Saved Application State",
+];
 /// The `PATH` a sandboxed command sees, and the one `argv[0]` is resolved against.
 const SANDBOX_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin";
 
@@ -192,20 +213,9 @@ impl NativeBackend {
         native_root(&self.data_dir)
     }
 
-    /// Builds the stage of a native run — the only way to get one [`Backend::run`] accepts. It waits
-    /// for the per-user native lock, sweeps the launchers' containers, empties them and the native root,
-    /// and only then builds the stage under [`NativeBackend::work_root`] with
-    /// [`Stage::create_masked`] (same arguments). The lock stays held until `run` on this stage ends,
-    /// or until the returned [`NativeStage`] is dropped unrun.
-    ///
-    /// Blocks while another native run of this user, in any process and any data directory, holds the
-    /// lock — including one still sweeping a survivor. Asking for a second stage while holding an unrun
-    /// one blocks forever.
-    ///
-    /// Errors: `refused` with key `setup` when the SPI is missing, the home or the lock cannot be
-    /// resolved or opened, a process in the containers survived the sweep (returned once it is gone),
-    /// the native root cannot be reset or a container keeps what a run left; whatever
-    /// [`Stage::create_masked`] refuses.
+    /// [`NativeBackend::stage_until`] with no deadline and no cancellation: waits for the lock for as
+    /// long as it takes.
+    #[cfg(all(test, feature = "integration"))]
     pub fn stage(
         &self,
         run_id: &str,
@@ -227,12 +237,22 @@ impl NativeBackend {
         )
     }
 
-    /// [`NativeBackend::stage`] that gives up waiting for the native lock at `deadline` or when
-    /// `cancelled()` is true, checked before every attempt; a lock taken is never given up for either.
+    /// Builds the stage of a native run — the only way to get one [`Backend::run`] accepts. It waits
+    /// for the per-user native lock, sweeps the launchers' containers, empties them and the native root,
+    /// and only then builds the stage under [`NativeBackend::work_root`] with
+    /// [`Stage::create_masked`] (same arguments). The lock stays held until `run` on this stage ends,
+    /// or until the returned [`NativeStage`] is dropped unrun.
     ///
-    /// Errors: those of [`NativeBackend::stage`], plus `refused` (no key) naming the wait when the
-    /// deadline passed or the caller cancelled. A native root that cannot be made an empty plain
-    /// directory, or a container that keeps what a run left in it, is `refused` with key `setup`.
+    /// Waits while another native run of this user, in any process and any data directory, holds the
+    /// lock — including one still sweeping a survivor — and gives up at `deadline` or when
+    /// `cancelled()` is true, checked before every attempt; a lock taken is never given up for either.
+    /// Asking for a second stage with no deadline while holding an unrun one blocks forever.
+    ///
+    /// Errors: `refused` with key `setup` when the SPI is missing, the home or the lock cannot be
+    /// resolved or opened, a process in the containers survived the sweep (named, and said to be gone
+    /// or still running when the bounded drain ended), the native root cannot be made an empty plain
+    /// directory, or a container keeps what a run left in it; `refused` (no key) naming the wait when
+    /// the deadline passed or the caller cancelled; whatever [`Stage::create_masked`] refuses.
     #[allow(clippy::too_many_arguments)]
     pub fn stage_until(
         &self,
@@ -249,12 +269,8 @@ impl NativeBackend {
         let path_of = container_path_fn().ok_or_else(missing_spi)?;
         let ours = our_containers()?;
         let lock = RunLock::take_until(deadline, cancelled)?;
-        let left = sweep(path_of, &ours, SWEEP_BUDGET);
-        if !left.is_empty() {
-            drain(path_of, &ours);
-            return Err(survivors_refusal("before the run", &left));
-        }
-        clean_containers(&ours)?;
+        clear_before_stage(|| sweep_pass(path_of, &ours), SWEEP_BUDGET)?;
+        clean_containers(&ours, &links_record()?)?;
         let root = self.work_root();
         // Under the lock, so nothing else is in the root: whatever the workload made of it (a file, a
         // link, a frozen directory) is replaced by an empty one, or the run is refused naming the fix.
@@ -363,43 +379,6 @@ fn lexical(p: &Path) -> PathBuf {
         }
     }
     out
-}
-
-/// A finished reader's bytes and whether the cap cut any.
-type Captured = (Vec<u8>, bool);
-
-/// Reads a stream to its end on a thread, keeping at most `cap` bytes; the receiver gets the bytes and
-/// a flag saying bytes were dropped.
-fn capped_reader<R: Read + Send + 'static>(mut r: R, cap: u64) -> Receiver<Captured> {
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let mut kept = Vec::new();
-        let mut cut = false;
-        let mut buf = [0u8; 8192];
-        loop {
-            match r.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let room = cap.saturating_sub(kept.len() as u64) as usize;
-                    if n > room {
-                        cut = true;
-                    }
-                    kept.extend_from_slice(&buf[..n.min(room)]);
-                }
-            }
-        }
-        tx.send((kept, cut)).ok();
-    });
-    rx
-}
-
-/// Waits for a reader up to `READER_DEADLINE`; a reader that does not finish (something still holds
-/// the pipe) yields what is known, nothing, flagged as cut.
-fn collect(rx: &Receiver<Captured>) -> Captured {
-    match rx.recv_timeout(READER_DEADLINE) {
-        Ok(c) => c,
-        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => (Vec::new(), true),
-    }
 }
 
 /// `sandbox_container_path_for_pid(pid_t, char *buf, size_t len)`: returns 0 and fills `buf` with the
@@ -523,15 +502,15 @@ fn sweep_pass(path_of: ContainerPathFn, ours: &[Vec<u8>]) -> Vec<libc::pid_t> {
     found
 }
 
-/// Sweeps pass after pass, with no pause between them, until the containers are seen empty or
-/// `budget` has passed with processes still found. Empty means [`QUIET_PASSES`] passes in a row over
-/// at least [`QUIET`] found nobody. Returns the pids the last pass found: empty when the containers are
-/// empty.
-fn sweep(path_of: ContainerPathFn, ours: &[Vec<u8>], budget: Duration) -> Vec<libc::pid_t> {
+/// Runs `pass` (which kills what it finds and returns the pids it found) again and again, with no
+/// pause between passes, until the containers are seen empty or `budget` has passed with processes
+/// still found. Empty means [`QUIET_PASSES`] passes in a row over at least [`QUIET`] found nobody.
+/// Returns the pids the last pass found: empty when the containers are empty.
+fn sweep_with(mut pass: impl FnMut() -> Vec<libc::pid_t>, budget: Duration) -> Vec<libc::pid_t> {
     let start = Instant::now();
     let mut quiet: Option<(Instant, u32)> = None;
     loop {
-        let found = sweep_pass(path_of, ours);
+        let found = pass();
         if !found.is_empty() {
             quiet = None;
             if start.elapsed() >= budget {
@@ -549,10 +528,77 @@ fn sweep(path_of: ContainerPathFn, ours: &[Vec<u8>], budget: Duration) -> Vec<li
     }
 }
 
-/// Sweeps until the containers are empty, however long that takes: the lock is held meanwhile, so no
-/// later run starts beside a survivor.
-fn drain(path_of: ContainerPathFn, ours: &[Vec<u8>]) {
-    sweep(path_of, ours, Duration::MAX);
+/// What sweeping the launchers' containers left.
+#[derive(Debug, PartialEq, Eq)]
+enum Cleared {
+    /// Nobody was there after the sweep.
+    Empty,
+    /// These pids outlived the sweep, and the drain after it ended them.
+    Gone(Vec<libc::pid_t>),
+    /// These pids outlived the sweep, and the drain still found them when its budget ran out.
+    Survived(Vec<libc::pid_t>),
+}
+
+impl Cleared {
+    /// `None` when the containers are empty; otherwise the refusal naming the survivors, `when` saying
+    /// at which point of the run they were found.
+    fn refusal(&self, when: &str) -> Option<Refusal> {
+        match self {
+            Cleared::Empty => None,
+            Cleared::Gone(pids) => Some(survivors_refusal(
+                when,
+                pids,
+                "a bounded drain ended them before the run was returned",
+            )),
+            Cleared::Survived(pids) => Some(survivors_refusal(
+                when,
+                pids,
+                "they were still running when the bounded drain gave up, so the next native run sweeps them again before its stage and is refused while any remains",
+            )),
+        }
+    }
+}
+
+/// Sweeps for `budget`, then — when processes are still found — drains for at most [`DRAIN_BUDGET`].
+fn clear(path_of: ContainerPathFn, ours: &[Vec<u8>], budget: Duration) -> Cleared {
+    clear_by(|| sweep_pass(path_of, ours), budget)
+}
+
+/// The sweep before every native stage, over `pass`, for `budget` before the drain. A survivor here is what an earlier run left: no
+/// stage is built beside it, whether the drain ends it or not.
+///
+/// Errors: `refused` with key `setup` naming the survivors, unless the containers were empty.
+fn clear_before_stage(
+    pass: impl FnMut() -> Vec<libc::pid_t>,
+    budget: Duration,
+) -> Result<(), Refusal> {
+    match clear_by(pass, budget).refusal("before the run") {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
+/// [`clear`] over any pass: what every run uses, [`DRAIN_BUDGET`] included.
+fn clear_by(pass: impl FnMut() -> Vec<libc::pid_t>, budget: Duration) -> Cleared {
+    clear_with(pass, budget, DRAIN_BUDGET)
+}
+
+/// [`clear`] over any pass, with the drain's budget given.
+fn clear_with(
+    mut pass: impl FnMut() -> Vec<libc::pid_t>,
+    budget: Duration,
+    drain_budget: Duration,
+) -> Cleared {
+    let left = sweep_with(&mut pass, budget);
+    if left.is_empty() {
+        return Cleared::Empty;
+    }
+    let still = sweep_with(&mut pass, drain_budget);
+    if still.is_empty() {
+        Cleared::Gone(left)
+    } else {
+        Cleared::Survived(still)
+    }
 }
 
 /// The summed physical footprint of `pids`, in bytes.
@@ -564,32 +610,66 @@ fn footprint(pids: &[libc::pid_t]) -> u64 {
 }
 
 /// Removes what a previous run left in the launchers' containers (`ours`): every top-level entry of
-/// `Data` that `containermanagerd` did not create, and the contents of `tmp/` and `Documents/`. A tool
-/// that ignores `HOME` writes there, and it must not reach the next run. A container that does not
-/// exist yet has nothing to clean.
+/// `Data` that `containermanagerd` did not create, the contents of `tmp/` and `Documents/`, and all of
+/// `Library/` but its skeleton ([`crate::stage::reset_library`] with [`LIBRARY_SKELETON`] and the
+/// links `record` holds for the container). The first time a container is seen, its original links
+/// ([`crate::stage::original_mirror_links`]) are added to `record`, which only this function writes. A tool
+/// that ignores `HOME` writes there, and it must not reach the next run. Follows no symlink: most of
+/// `Library/` links into the user's own `Library`, and only the links go. A container that does not
+/// exist yet has nothing to clean. Runs under the native lock, after the sweep found the containers
+/// empty, so nothing writes there meanwhile — which is what lets every entry be unlocked by path, ACLs
+/// included, before it is opened or removed. Whatever is still there afterwards, or cannot be listed
+/// to tell, is a refusal naming it, never a leftover passed on in silence.
 ///
 /// Errors: `refused` with key `setup` naming the entries that are still there afterwards (a system
 /// flag, or an entry another user owns): a run must never read what an earlier one left.
-fn clean_containers(ours: &[Vec<u8>]) -> Result<(), Refusal> {
+fn clean_containers(ours: &[Vec<u8>], record: &Path) -> Result<(), Refusal> {
     use std::os::unix::ffi::OsStrExt;
     let mut left = Vec::new();
+    let mut links = read_links_record(record)?;
     for data in ours
         .iter()
         .map(|o| Path::new(std::ffi::OsStr::from_bytes(o)))
     {
+        if data.symlink_metadata().is_err() {
+            // The container does not exist yet: nothing to clean.
+            continue;
+        }
+        // A workload can lock its own home too; unlock it before listing it.
+        crate::stage::unlock_path(data);
         let Ok(names) = crate::stage::names_in(data) else {
+            left.push(data.to_owned());
             continue;
         };
         for name in names {
-            if CONTAINER_EMPTIED.contains(&name.as_str()) {
+            if name == "Library" {
+                let key = data.to_string_lossy().into_owned();
+                if !links.contains_key(&key) {
+                    let first = crate::stage::original_mirror_links(
+                        data,
+                        &LIBRARY_SKELETON,
+                        ORIGINAL_LINK_WINDOW_SECS,
+                    )
+                    .map_err(|e| {
+                        setup_refusal(format!("read the links of {}: {e}", data.display()))
+                    })?;
+                    links.insert(key.clone(), first);
+                    write_links_record(record, &links)?;
+                }
+                match crate::stage::reset_library(data, &LIBRARY_SKELETON, &links[&key]) {
+                    Ok(extra) => left.extend(extra.iter().map(|e| data.join(e))),
+                    Err(_) => left.push(data.join(&name)),
+                }
+            } else if CONTAINER_EMPTIED.contains(&name.as_str()) {
                 let dir = data.join(&name);
-                let _ = crate::stage::empty_dir(&dir);
-                if crate::stage::names_in(&dir).is_ok_and(|n| !n.is_empty()) {
+                let _ = crate::stage::empty_dir_unlocking(&dir);
+                // One that cannot be listed afterwards counts as kept: never a silent leftover.
+                if !crate::stage::names_in(&dir).is_ok_and(|n| n.is_empty()) {
                     left.push(dir);
                 }
             } else if !CONTAINER_OWN.contains(&name.as_str()) {
-                let _ = crate::stage::remove_in(data, &name);
-                if crate::stage::names_in(data).is_ok_and(|n| n.contains(&name)) {
+                let _ = crate::stage::remove_in_unlocking(data, &name);
+                if !crate::stage::names_in(data).is_ok_and(|n| !n.contains(&name)) {
                     left.push(data.join(&name));
                 }
             }
@@ -605,6 +685,65 @@ fn clean_containers(ours: &[Vec<u8>]) -> Result<(), Refusal> {
             .collect::<Vec<_>>()
             .join(", ")
     )))
+}
+
+/// Where the record of the containers' original `Library` links lives: [`LINKS_RECORD_PATH`] under the
+/// user's home.
+fn links_record() -> Result<PathBuf, Refusal> {
+    user_home()
+        .map(|h| h.join(LINKS_RECORD_PATH))
+        .ok_or_else(|| setup_refusal("the user's home directory cannot be resolved".to_owned()))
+}
+
+type LinksRecord = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
+
+/// The record at `path`: per container `Data` path, the `Library` links it started with. A record
+/// that does not exist yet is empty.
+///
+/// Errors: `refused` with key `setup` naming the path when it cannot be read or parsed: without it, a
+/// link a run planted cannot be told from one the container came with.
+fn read_links_record(path: &Path) -> Result<LinksRecord, Refusal> {
+    let fix = |why: String| {
+        setup_refusal(format!(
+            "the record of the launchers' container links {} {why}; remove it and the next native run records them again",
+            path.display()
+        ))
+    };
+    let text = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(mut f) => {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut f, &mut text)
+                .map_err(|e| fix(format!("cannot be read ({e})")))?;
+            text
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LinksRecord::new()),
+        Err(e) => return Err(fix(format!("cannot be opened ({e})"))),
+    };
+    serde_json::from_str(&text).map_err(|e| fix(format!("is not valid ({e})")))
+}
+
+/// Writes `record` to `path`, mode 0600, replacing it in one rename. Runs under the native lock.
+fn write_links_record(path: &Path, record: &LinksRecord) -> Result<(), Refusal> {
+    let fail = |e: std::io::Error| setup_refusal(format!("write {}: {e}", path.display()));
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(fail)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+        .map_err(fail)?;
+    let text = serde_json::to_string_pretty(record).expect("a record serializes");
+    std::io::Write::write_all(&mut f, text.as_bytes()).map_err(fail)?;
+    std::fs::rename(&tmp, path).map_err(fail)
 }
 
 /// The result of watching a run: how the leader ended, and what the watcher saw.
@@ -655,16 +794,20 @@ fn wait_watching(
 }
 
 /// Holds the per-user lock that serialises native runs, for as long as it lives.
-struct RunLock(std::fs::File);
+struct RunLock {
+    _file: std::fs::File,
+}
 
 impl RunLock {
     /// Waits until no other native run of this user holds the lock at [`LOCK_PATH`] under the user's
     /// home, then holds it.
+    #[cfg(all(test, feature = "integration"))]
     fn take() -> Result<RunLock, Refusal> {
         RunLock::take_until(None, &|| false)
     }
 
-    /// [`RunLock::take`] that gives up when `deadline` passes or `cancelled()` is true, checked before
+    /// Waits until no other native run of this user holds the lock at [`LOCK_PATH`] under the user's
+    /// home, then holds it; gives up when `deadline` passes or `cancelled()` is true, checked before
     /// every attempt, mirroring `Queue::acquire_unless`. A lock another process died holding is free:
     /// the kernel dropped it.
     ///
@@ -698,7 +841,7 @@ impl RunLock {
                 ));
             }
             match f.try_lock() {
-                Ok(()) => return Ok(RunLock(f)),
+                Ok(()) => return Ok(RunLock { _file: f }),
                 Err(std::fs::TryLockError::WouldBlock) => {}
                 Err(std::fs::TryLockError::Error(e)) => {
                     return Err(setup_refusal(format!("lock {}: {e}", path.display())));
@@ -714,7 +857,7 @@ impl RunLock {
     }
 }
 
-/// The lock a native stage holds between [`NativeBackend::stage`] and [`Backend::run`], and the run
+/// The lock a native stage holds between [`NativeBackend::stage_until`] and [`Backend::run`], and the run
 /// directory it was taken for. At most one exists per process: the lock is exclusive per user.
 struct Held {
     _lock: RunLock,
@@ -723,7 +866,7 @@ struct Held {
     token: u64,
 }
 
-/// A stage built by [`NativeBackend::stage`]. It derefs to its [`Stage`], so `&native_stage` is what
+/// A stage built by [`NativeBackend::stage_until`]. It derefs to its [`Stage`], so `&native_stage` is what
 /// [`Backend::run`] takes; dropped before its run, it releases the native lock it holds.
 #[derive(Debug)]
 pub struct NativeStage {
@@ -781,11 +924,11 @@ impl Backend for NativeBackend {
         }
     }
 
-    /// Runs `run` in `stage`, which must come from [`NativeBackend::stage`] on this backend and not have
-    /// run yet; otherwise `refused`. Returns only when the launchers' containers are empty: after the
-    /// leader ends, the sweep goes on for the run's timeout again (at least [`SWEEP_BUDGET`]), and a
-    /// process still there by then makes the run `refused` naming it — returned once it is gone, with
-    /// the lock held until then.
+    /// Runs `run` in `stage`, which must come from [`NativeBackend::stage_until`] on this backend and not have
+    /// run yet; otherwise `refused`. After the leader ends, the sweep goes on for the run's timeout
+    /// again (at least [`SWEEP_BUDGET`]); a process still there by then makes the run `refused` naming
+    /// it, after a drain of at most [`DRAIN_BUDGET`] with the lock held. The refusal says whether the
+    /// drain ended it; one it did not end keeps every later native stage refused while it runs.
     fn run(&self, run: &ResolvedRun, stage: &Stage) -> Result<RunReport, Refusal> {
         // The lock this stage was built under; every return below releases it.
         let _held = {
@@ -794,7 +937,7 @@ impl Backend for NativeBackend {
                 || stage.root().parent() != Some(self.work_root().as_path())
             {
                 return Err(Refusal::unkeyed(
-                    "a native run needs a stage from NativeBackend::stage on the same backend, not yet run: only that one was built under the native lock".to_owned(),
+                    "a native run needs a stage from NativeBackend::stage_until on the same backend, not yet run: only that one was built under the native lock".to_owned(),
                 ));
             }
             h.take()
@@ -840,14 +983,19 @@ impl Backend for NativeBackend {
         let timeout = Duration::from_millis(run.limits.timeout_ms);
         let watched = wait_watching(&mut child, path_of, &ours, ceiling, timeout).map_err(|e| {
             let _ = child.kill();
-            drain(path_of, &ours);
-            Refusal::unkeyed(format!("waiting for the command failed: {e}"))
+            let left = clear(path_of, &ours, SWEEP_BUDGET);
+            Refusal::unkeyed(format!(
+                "waiting for the command failed: {e}{}",
+                left.refusal("after the failed wait")
+                    .map(|r| format!("; {}", r.reason))
+                    .unwrap_or_default()
+            ))
         })?;
         // The leader is reaped; whatever it started and left running is still in a container.
-        let left = sweep(path_of, &ours, timeout.max(SWEEP_BUDGET));
-        if !left.is_empty() {
-            drain(path_of, &ours);
-            return Err(survivors_refusal("after the run", &left));
+        if let Some(refusal) =
+            clear(path_of, &ours, timeout.max(SWEEP_BUDGET)).refusal("after the run")
+        {
+            return Err(refusal);
         }
         let (stdout, out_cut) = collect(&out);
         let (stderr, err_cut) = collect(&err);
@@ -883,9 +1031,9 @@ fn missing_spi() -> Refusal {
     )
 }
 
-fn survivors_refusal(when: &str, pids: &[libc::pid_t]) -> Refusal {
+fn survivors_refusal(when: &str, pids: &[libc::pid_t], fate: &str) -> Refusal {
     setup_refusal(format!(
-        "{} process(es) in the launchers' sandbox containers kept running {when} past the sweep (pids {pids:?}); the run is refused, and was returned only once they were gone",
+        "{} process(es) in the launchers' sandbox containers kept running {when} past the sweep (pids {pids:?}); the run is refused: {fate}",
         pids.len()
     ))
 }
@@ -963,6 +1111,393 @@ mod tests {
         assert!(resolve_program("/bin/sh", &cwd, &root).is_ok());
     }
 
+    /// A chain that every pass still finds — the pass kills it, and it is back — must not keep the run
+    /// (and the per-user lock) forever: the drain is bounded, and the refusal names the survivor and
+    /// says it was still running. Before the bound, the drain swept for `Duration::MAX`.
+    #[test]
+    fn a_chain_that_never_ends_is_refused_within_the_drain_budget() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let cleared = clear_with(
+                || vec![4242],
+                Duration::from_millis(50),
+                Duration::from_millis(100),
+            );
+            tx.send(cleared).ok();
+        });
+        let cleared = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the drain returned within its budget");
+        assert_eq!(cleared, Cleared::Survived(vec![4242]));
+        let refusal = cleared.refusal("after the run").unwrap();
+        assert_eq!(refusal.key.as_deref(), Some("setup"));
+        assert!(refusal.reason.contains("4242"), "{}", refusal.reason);
+        assert!(
+            refusal.reason.contains("still running"),
+            "{}",
+            refusal.reason
+        );
+    }
+
+    /// No native stage is built beside a process an earlier run left, even one the drain then ends;
+    /// empty containers let it be built.
+    #[test]
+    fn a_stage_is_refused_beside_what_an_earlier_run_left() {
+        assert!(clear_before_stage(Vec::new, Duration::ZERO).is_ok());
+        // Found when the sweep's budget is spent, then ended by the drain.
+        let mut passes = 0;
+        let err = clear_before_stage(
+            || {
+                passes += 1;
+                if passes <= 3 { vec![7] } else { Vec::new() }
+            },
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert_eq!(err.key.as_deref(), Some("setup"));
+        assert!(err.reason.contains("before the run"), "{err:?}");
+        assert!(err.reason.contains("[7]"), "{err:?}");
+    }
+
+    /// The bound every run actually uses: through [`clear_by`], with [`DRAIN_BUDGET`] as it is, a
+    /// chain no pass ends is refused within the sweep's budget plus the drain's.
+    #[test]
+    fn the_drain_every_run_uses_ends_within_its_budget() {
+        assert!(
+            DRAIN_BUDGET <= Duration::from_secs(60),
+            "the drain must be bounded: {DRAIN_BUDGET:?}"
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let cleared = clear_by(
+                || {
+                    // As a real pass takes time; keeps the test from spinning a core.
+                    std::thread::sleep(Duration::from_millis(20));
+                    vec![4242]
+                },
+                Duration::ZERO,
+            );
+            tx.send(cleared).ok();
+        });
+        let cleared = rx
+            .recv_timeout(DRAIN_BUDGET + Duration::from_secs(5))
+            .expect("the drain every run uses returned within DRAIN_BUDGET");
+        assert_eq!(cleared, Cleared::Survived(vec![4242]));
+    }
+
+    /// The decision that keeps a stage from being built beside a survivor: only containers the sweep
+    /// left empty clear the way; a survivor the drain ended still refuses the run that found it.
+    #[test]
+    fn only_empty_containers_let_a_stage_be_built() {
+        assert_eq!(
+            clear_with(Vec::new, Duration::ZERO, Duration::ZERO),
+            Cleared::Empty
+        );
+        assert!(Cleared::Empty.refusal("before the run").is_none());
+
+        let mut passes = 0;
+        let cleared = clear_with(
+            || {
+                passes += 1;
+                if passes <= 3 { vec![7] } else { Vec::new() }
+            },
+            Duration::ZERO,
+            Duration::from_secs(5),
+        );
+        assert_eq!(cleared, Cleared::Gone(vec![7]));
+        let refusal = cleared.refusal("before the run").unwrap();
+        assert!(refusal.reason.contains("ended them"), "{}", refusal.reason);
+    }
+
+    /// What a run leaves in `Data/Library` — a cache, a preference, a new directory, a link of its own,
+    /// a skeleton link swapped for one to elsewhere — never reaches the next run, while the links
+    /// `containermanagerd` made into the user's `Library`, and whatever any link points at, are kept.
+    #[test]
+    fn a_container_library_is_reset_to_its_skeleton_following_no_link() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let outside = t.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("canary"), "keep").unwrap();
+        let data = t.path().join("Data");
+        let lib = data.join("Library");
+        for d in LIBRARY_SKELETON {
+            std::fs::create_dir_all(lib.join(d)).unwrap();
+        }
+        symlink("../../../../Keychains", lib.join("Keychains")).unwrap();
+        symlink(
+            "../../../../../Preferences/com.apple.security.plist",
+            lib.join("Preferences/com.apple.security.plist"),
+        )
+        .unwrap();
+        // What a run left.
+        std::fs::write(lib.join("Caches/cache.db"), "x").unwrap();
+        std::fs::create_dir_all(lib.join("Caches/tool/deep")).unwrap();
+        std::fs::write(lib.join("Preferences/tool.plist"), "x").unwrap();
+        std::fs::write(lib.join("note"), "x").unwrap();
+        std::fs::create_dir(lib.join("WebKit")).unwrap();
+        symlink(&outside, lib.join("Fonts")).unwrap();
+        symlink(&outside, lib.join("Logs/out")).unwrap();
+        symlink("../../../../../Caches/elsewhere", lib.join("Caches/odd")).unwrap();
+        std::fs::write(lib.join("Images/kept.png"), "x").unwrap();
+        // Frozen so that what is inside could not be removed: a flag on `Library` and on a skeleton
+        // directory, an ACL denying deletion on another, a mode that denies the owner on a third.
+        let sh = |cmd: &str| {
+            let st = Command::new("/bin/sh").arg("-c").arg(cmd).status().unwrap();
+            assert!(st.success(), "{cmd}");
+        };
+        let q = |p: &Path| format!("'{}'", p.display());
+        sh(&format!("/usr/bin/chflags uchg {}", q(&lib.join("Caches"))));
+        sh(&format!(
+            "/bin/chmod +a 'everyone deny delete_child' {}",
+            q(&lib.join("Logs"))
+        ));
+        sh(&format!("/bin/chmod 000 {}", q(&lib.join("Images"))));
+        sh(&format!("/usr/bin/chflags uchg {}", q(&lib)));
+
+        clean_containers(
+            &[data.as_os_str().as_bytes().to_vec()],
+            &t.path().join("links.json"),
+        )
+        .unwrap();
+
+        let mut names = crate::stage::names_in(&lib).unwrap();
+        names.sort();
+        let mut want: Vec<String> = LIBRARY_SKELETON.iter().map(|s| s.to_string()).collect();
+        want.push("Keychains".to_owned());
+        want.sort();
+        assert_eq!(names, want);
+        for d in LIBRARY_SKELETON.iter().filter(|d| **d != "Preferences") {
+            assert!(
+                crate::stage::names_in(&lib.join(d)).unwrap().is_empty(),
+                "{d}"
+            );
+        }
+        assert_eq!(
+            crate::stage::names_in(&lib.join("Preferences")).unwrap(),
+            ["com.apple.security.plist"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("canary")).unwrap(),
+            "keep"
+        );
+    }
+
+    /// A `Data` with a skeleton `Library` (two mirror links, the skeleton directories) and leftovers in
+    /// `Library/` and `Library/Caches/`.
+    fn library_with_leftovers(root: &Path) -> PathBuf {
+        use std::os::unix::fs::symlink;
+        let lib = root.join("Data/Library");
+        for d in LIBRARY_SKELETON {
+            std::fs::create_dir_all(lib.join(d)).unwrap();
+        }
+        symlink("../../../../Keychains", lib.join("Keychains")).unwrap();
+        std::fs::write(lib.join("Caches/cache.db"), "x").unwrap();
+        std::fs::create_dir(lib.join("Caches/locked")).unwrap();
+        std::fs::write(lib.join("Caches/locked/f"), "x").unwrap();
+        std::fs::write(lib.join("note"), "x").unwrap();
+        root.join("Data")
+    }
+
+    fn sh(cmd: &str) {
+        let st = Command::new("/bin/sh").arg("-c").arg(cmd).status().unwrap();
+        assert!(st.success(), "{cmd}");
+    }
+
+    /// Asserts `Library` under `data` is back to the skeleton `library_with_leftovers` made.
+    fn assert_skeleton(data: &Path) {
+        let lib = data.join("Library");
+        let mut names = crate::stage::names_in(&lib).unwrap();
+        names.sort();
+        let mut want: Vec<String> = LIBRARY_SKELETON.iter().map(|s| s.to_string()).collect();
+        want.push("Keychains".to_owned());
+        want.sort();
+        assert_eq!(names, want);
+        for d in LIBRARY_SKELETON {
+            assert!(
+                crate::stage::names_in(&lib.join(d)).unwrap().is_empty(),
+                "{d}"
+            );
+        }
+    }
+
+    /// An ACL denying the owner `list` and `search` makes a directory impossible to open, whatever its
+    /// mode and flags; on `Library`, on a skeleton directory or on a leftover directory in one, it must
+    /// not keep what a run left — nor refuse every later run until someone removes it by hand. Nor may
+    /// a mode that denies the owner everything, on `Library` itself.
+    #[test]
+    fn a_library_that_cannot_be_listed_is_reset_all_the_same() {
+        use std::os::unix::ffi::OsStrExt;
+        let deny = "/bin/chmod +a 'everyone deny list,search,delete,delete_child'";
+        for (case, freeze) in [
+            ("Library", format!("{deny} '{{lib}}'")),
+            ("Caches", format!("{deny} '{{lib}}/Caches'")),
+            ("a leftover", format!("{deny} '{{lib}}/Caches/locked'")),
+            (
+                "every one",
+                format!("{deny} '{{lib}}/Caches/locked' '{{lib}}/Caches' '{{lib}}'"),
+            ),
+            ("mode 000", "/bin/chmod 000 '{lib}'".to_owned()),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let data = library_with_leftovers(t.path());
+            let lib = data.join("Library").display().to_string();
+            sh(&freeze.replace("{lib}", &lib));
+            let cleaned = clean_containers(
+                &[data.as_os_str().as_bytes().to_vec()],
+                &t.path().join("links.json"),
+            );
+            // Whatever happened, the tempdir must be removable.
+            sh(&format!(
+                "/bin/chmod -R -N '{lib}' 2>/dev/null; /bin/chmod -R u+rwx '{lib}'"
+            ));
+            cleaned.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert_skeleton(&data);
+        }
+    }
+
+    /// A symlink a run plants in the form of the container's own — a mirror of the user's `Library` —
+    /// still carries its name to the next run, and enough of them pile up without bound: only the
+    /// links recorded the first time the container was seen survive, and a skeleton directory swapped
+    /// for such a link is a directory again.
+    #[test]
+    fn a_planted_mirror_link_does_not_survive_the_reset() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let data = library_with_leftovers(t.path());
+        let lib = data.join("Library");
+        let record = t.path().join("links.json");
+        let ours = [data.as_os_str().as_bytes().to_vec()];
+        clean_containers(&ours, &record).unwrap();
+        assert_skeleton(&data);
+
+        symlink("../../../../payload-1", lib.join("payload-1")).unwrap();
+        for i in 0..50 {
+            symlink(
+                format!("../../../../../Preferences/p{i}"),
+                lib.join(format!("Preferences/p{i}")),
+            )
+            .unwrap();
+        }
+        std::fs::remove_dir(lib.join("Caches")).unwrap();
+        symlink("../../../../Caches", lib.join("Caches")).unwrap();
+        clean_containers(&ours, &record).unwrap();
+        assert_skeleton(&data);
+        assert!(
+            lib.join("Caches").symlink_metadata().unwrap().is_dir(),
+            "Caches is a directory again"
+        );
+    }
+
+    /// The first record of a container a run already used keeps only the links born with its
+    /// `Library`: one planted later is not mistaken for the container's own.
+    #[test]
+    fn the_first_record_keeps_only_links_born_with_the_library() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let data = library_with_leftovers(t.path());
+        let lib = data.join("Library");
+        // A whole second later, so the birth times differ.
+        std::thread::sleep(Duration::from_millis(1100));
+        symlink("../../../../payload", lib.join("payload")).unwrap();
+        let links = crate::stage::original_mirror_links(&data, &LIBRARY_SKELETON, 0).unwrap();
+        assert_eq!(links.into_iter().collect::<Vec<_>>(), ["Keychains"]);
+    }
+
+    #[test]
+    fn a_links_record_that_cannot_be_parsed_refuses_naming_it() {
+        let t = tempfile::tempdir().unwrap();
+        let record = t.path().join("links.json");
+        std::fs::write(&record, "not json").unwrap();
+        let err = read_links_record(&record).unwrap_err();
+        assert_eq!(err.key.as_deref(), Some("setup"));
+        assert!(err.reason.contains("links.json"), "{err:?}");
+        assert!(
+            read_links_record(&t.path().join("none.json"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// Class: an ACL the workload sets denies the owner what a cleanup needs — `list` and `search` on a
+    /// directory, `read` and `delete` on a file — so no descriptor-based call can open or undo it.
+    /// Wherever it is in what the host empties between native runs — the container's home, `tmp/`,
+    /// `Documents/`, a leftover at the top or nested deep in one, a file, the native root — nothing it
+    /// guards reaches the next run, and the cleanup does not refuse because of it.
+    #[test]
+    fn an_acl_the_workload_sets_never_keeps_a_leftover_between_native_runs() {
+        use std::os::unix::ffi::OsStrExt;
+        let deny_dir = "everyone deny list,search,add_file,add_subdirectory,delete,delete_child";
+        let deny_file = "everyone deny read,write,delete";
+        for target in [
+            "Data",
+            "Data/tmp",
+            "Data/Documents",
+            "Data/stash",
+            "Data/tmp/a",
+            "Data/tmp/a/b",
+            "Data/Documents/f",
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let data = library_with_leftovers(t.path());
+            for d in ["tmp/a/b", "Documents", "stash/deep"] {
+                std::fs::create_dir_all(data.join(d)).unwrap();
+            }
+            for f in [
+                "tmp/a/b/f",
+                "tmp/x",
+                "Documents/f",
+                "stash/deep/f",
+                "left.txt",
+            ] {
+                std::fs::write(data.join(f), "x").unwrap();
+            }
+            let path = t.path().join(target);
+            let deny = if path.is_dir() { deny_dir } else { deny_file };
+            sh(&format!("/bin/chmod +a '{deny}' '{}'", path.display()));
+
+            let cleaned = clean_containers(
+                &[data.as_os_str().as_bytes().to_vec()],
+                &t.path().join("links.json"),
+            );
+            sh(&format!(
+                "/bin/chmod -R -N '{0}' 2>/dev/null; /bin/chmod -R u+rwx '{0}'",
+                data.display()
+            ));
+            cleaned.unwrap_or_else(|e| panic!("{target}: {e:?}"));
+            let mut top = crate::stage::names_in(&data).unwrap();
+            top.sort();
+            assert_eq!(top, ["Documents", "Library", "tmp"], "{target}");
+            for d in ["tmp", "Documents"] {
+                assert!(
+                    crate::stage::names_in(&data.join(d)).unwrap().is_empty(),
+                    "{target}: {d} kept something"
+                );
+            }
+        }
+
+        // The native root, which every native stage resets the same way.
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("work/native");
+        std::fs::create_dir_all(root.join("r1/project/deep")).unwrap();
+        std::fs::write(root.join("r1/project/deep/f"), "x").unwrap();
+        for p in ["r1/project/deep", "r1", ""] {
+            sh(&format!(
+                "/bin/chmod +a '{deny_dir}' '{}'",
+                root.join(p).display()
+            ));
+        }
+        let reset = crate::stage::reset_dir(&root);
+        sh(&format!(
+            "/bin/chmod -R -N '{0}' 2>/dev/null; /bin/chmod -R u+rwx '{0}'",
+            root.display()
+        ));
+        reset.unwrap();
+        assert!(crate::stage::names_in(&root).unwrap().is_empty());
+    }
+
     #[test]
     fn probe_without_setup_refuses_naming_setup() {
         let t = tempfile::tempdir().unwrap();
@@ -978,6 +1513,7 @@ mod tests {
 #[cfg(all(test, feature = "integration"))]
 mod acceptance {
     use std::collections::BTreeMap;
+    use std::sync::mpsc::channel;
 
     use super::*;
     use crate::policy::ResolvedLimits;
@@ -1466,6 +2002,9 @@ int main(int argc, char **argv) {
             ));
         let _rm = RemoveOnDrop(hb.clone());
         let _ = std::fs::remove_file(&hb);
+        // The next run's stage empties `Library`, the heartbeat's name included: the test reads the
+        // file through a hard link of its own, outside the container.
+        let seen = t.path().join("heartbeat-seen");
         // Twenty seconds outlives the post-run sweep budget, so only killing it ends it in time.
         let run = spec(
             &["./hopper", "2", "20", &hb.display().to_string()],
@@ -1491,6 +2030,14 @@ int main(int argc, char **argv) {
             (r, stage)
         });
         staged_rx.recv().unwrap();
+        // After the first stage (which cleans `Library`) and before any later one: whether the chain or
+        // this open made the file, both write the one the link names.
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&hb)
+            .unwrap();
+        std::fs::hard_link(&hb, &seen).unwrap();
         // The next run asks for the lock while the chain hops; it must get it only once the chain is gone.
         std::thread::sleep(Duration::from_millis(300));
         let backend = rig.backend.clone();
@@ -1526,7 +2073,7 @@ int main(int argc, char **argv) {
             }
         }
         let program = stage.dir().join("hopper").display().to_string();
-        let size = heartbeat(&hb).1;
+        let size = heartbeat(&seen).1;
         // Under the lock no run is active: whatever is in our containers outlived its run.
         let quiet = RunLock::take().unwrap();
         for _ in 0..20 {
@@ -1537,7 +2084,7 @@ int main(int argc, char **argv) {
             );
             assert_eq!(pgrep(&program), "", "the chain outlived run(): {r:?}");
             assert_eq!(
-                heartbeat(&hb).1,
+                heartbeat(&seen).1,
                 size,
                 "the heartbeat grew after run(): {r:?}"
             );
@@ -1548,7 +2095,7 @@ int main(int argc, char **argv) {
         let next = next.join().unwrap();
         assert_eq!(next.verdict, VerdictKind::Ok, "{next:?}");
         let started: u64 = next.stdout.trim().parse().expect("a timestamp");
-        let (last_beat, _) = heartbeat(&hb);
+        let (last_beat, _) = heartbeat(&seen);
         assert!(
             last_beat < started,
             "the next run started at {started}, before the chain's last heartbeat at {last_beat}"
@@ -1739,7 +2286,8 @@ int main(int argc, char **argv) {
     }
 
     /// Class: the workload picks what survives cleanup. Flags and ACLs it sets on its own files, in the
-    /// native root and in the launchers' containers, must not reach the next run.
+    /// native root and in the launchers' containers (their `Library` included), must not reach the next
+    /// run.
     #[test]
     fn frozen_leftovers_do_not_reach_the_next_run() {
         let rig = rig();
@@ -1753,6 +2301,8 @@ int main(int argc, char **argv) {
              mkdir {w}/d4; echo x > {w}/d4/f; /usr/bin/chflags uchg {w}/d4/f {w}/d4; \
              echo FROZEN-3 > {c}/tmp/stash3; /usr/bin/chflags uchg {c}/tmp/stash3; \
              echo FROZEN-5 > {c}/stash5; /usr/bin/chflags uchg {c}/stash5; \
+             echo FROZEN-6 > {c}/Library/Caches/stash6; /usr/bin/chflags uchg {c}/Library/Caches/stash6; \
+             echo FROZEN-7 > {c}/Library/stash7; /usr/bin/chflags uchg {c}/Library/Caches; \
              ln -s /nonexistent {w}/lnk; /usr/bin/chflags -h uchg {w}/lnk; true"
         );
         let one = go(
@@ -1762,7 +2312,7 @@ int main(int argc, char **argv) {
         );
         assert_eq!(one.verdict, VerdictKind::Ok, "{one:?}");
         let look = format!(
-            "/bin/cat {w}/stash1 {w}/stash2 {c}/tmp/stash3 {c}/stash5 2>/dev/null; /bin/ls -A {w} {c}/tmp {c}"
+            "/bin/cat {w}/stash1 {w}/stash2 {c}/tmp/stash3 {c}/stash5 {c}/Library/Caches/stash6 {c}/Library/stash7 2>/dev/null; /bin/ls -A {w} {c}/tmp {c} {c}/Library {c}/Library/Caches"
         );
         let two = go(
             &rig,
