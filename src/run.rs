@@ -85,21 +85,34 @@ pub fn run_text_unless(text: &str, policy_path: &Path, cancelled: &dyn Fn() -> b
                 .unwrap_or_else(|| policy.images.default.clone());
             let backend = ContainerBackend::new(image);
             drive(&backend, &policy, &run, &data, wait, cancelled, |id| {
-                let root = data::container_root(&data);
-                remove_orphan_stages(&root, &container::stop_run_container);
-                let stage = Stage::create_masked(
-                    &root,
-                    id,
-                    run.project.as_deref(),
-                    &run.files,
-                    run.cwd.as_deref(),
-                    run.limits.output_bytes,
-                    &policy.masks,
-                )?;
+                let stage =
+                    container_stage(&data, id, &run, &policy, &container::stop_run_container)?;
                 Ok((Box::new(stage), 0))
             })
         }
     }
+}
+
+/// Builds the stage of a container run under `<data>/work/container/`, after removing the stages that
+/// runs whose host died left there ([`remove_orphan_stages`], with `stop` for their containers).
+fn container_stage(
+    data: &Path,
+    id: &str,
+    run: &ResolvedRun,
+    policy: &Policy,
+    stop: &dyn Fn(&str),
+) -> Result<Stage, Refusal> {
+    let root = data::container_root(data);
+    remove_orphan_stages(&root, stop);
+    Stage::create_masked(
+        &root,
+        id,
+        run.project.as_deref(),
+        &run.files,
+        run.cwd.as_deref(),
+        run.limits.output_bytes,
+        &policy.masks,
+    )
 }
 
 fn elapsed_ms(since: Instant) -> u64 {
@@ -266,6 +279,31 @@ mod tests {
         let mut want = vec![live.clone(), old_clock, foreign];
         want.sort();
         assert_eq!(left, want);
+        assert_eq!(stopped.into_inner(), vec![orphan]);
+    }
+
+    /// The orphan sweep is part of building every container stage: the stage a dead host left is gone
+    /// once the next container run has its own, and the dead run's container was stopped first.
+    #[test]
+    fn the_next_container_stage_sweeps_the_orphans() {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path();
+        let root = data::container_root(data);
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let orphan = id_of(dead, now_nanos());
+        std::fs::create_dir_all(root.join(&orphan).join("project")).unwrap();
+
+        let stopped = std::cell::RefCell::new(Vec::new());
+        let id = run_id();
+        let stage = container_stage(data, &id, &resolved(), &Policy::default(), &|id| {
+            stopped.borrow_mut().push(id.to_owned())
+        })
+        .unwrap();
+
+        assert_eq!(crate::stage::names_in(&root).unwrap(), [id]);
+        assert_eq!(stage.root(), root.join(stage.root().file_name().unwrap()));
         assert_eq!(stopped.into_inner(), vec![orphan]);
     }
 
