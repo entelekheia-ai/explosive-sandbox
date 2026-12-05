@@ -764,10 +764,11 @@ fn empty_fd(dir: &OwnedFd) -> std::io::Result<()> {
 }
 
 /// Brings `<data>/Library`, the `Library` of an App Sandbox container whose `Data` directory is `data`,
-/// back to the skeleton `containermanagerd` makes, following no symlink. Kept: a symlink that mirrors
-/// the user's own `Library` (at `Library/<rel>`, pointing at `../` repeated once per component of
-/// `<rel>` plus three, then `<rel>`), at the top or one level down, and a real top-level directory
-/// named in `skeleton_dirs` — emptied of everything but its mirror symlinks. Everything else goes, a
+/// back to the skeleton `containermanagerd` makes, following no symlink. Kept: a symlink named in
+/// `links` (paths relative to `Library`, from [`original_mirror_links`]) that still mirrors the user's
+/// own `Library` (at `Library/<rel>`, pointing at `../` repeated once per component of `<rel>` plus
+/// three, then `<rel>`), at the top or one level down, and a real top-level directory named in
+/// `skeleton_dirs` — emptied of everything but those symlinks, and made again when it is missing. Everything else goes, a
 /// link as a link: its target is never touched. `Library` itself, every kept directory and every entry
 /// directly in one of them are first stripped of the flags and ACLs and given back the mode that would
 /// stop the emptying — an ACL by path ([`clear_acl_at_path`]), since one denying `list` or `search`
@@ -776,12 +777,16 @@ fn empty_fd(dir: &OwnedFd) -> std::io::Result<()> {
 /// the native lock after a sweep found it empty), so no component of them changes under the call. A `Library` that is not a directory is removed (the link
 /// or file only); one that does not exist is left so.
 ///
-/// A workload can still plant a mirror-form symlink of its own; its target is a path into the user's
-/// `Library`, which the sandbox decides on, and it carries nothing but its name.
+/// A mirror-form symlink a workload plants under a name of its own is not in `links`, so it goes like
+/// any other leftover: nothing a run names reaches the next one, nor piles up.
 ///
 /// Returns what is still there that the skeleton does not have (a system flag, another owner), as
 /// paths relative to `data`: empty when the reset worked.
-pub(crate) fn reset_library(data: &Path, skeleton_dirs: &[&str]) -> std::io::Result<Vec<String>> {
+pub(crate) fn reset_library(
+    data: &Path,
+    skeleton_dirs: &[&str],
+    links: &std::collections::BTreeSet<String>,
+) -> std::io::Result<Vec<String>> {
     let parent = open_dir(data)?;
     let name = CString::new("Library").expect("a literal without NUL");
     let Some(st) = stat_at(&parent, &name) else {
@@ -803,9 +808,15 @@ pub(crate) fn reset_library(data: &Path, skeleton_dirs: &[&str]) -> std::io::Res
     unfreeze_at(&parent, &name, &st);
     let fd = step_dir(&parent, &name, false)?;
     unprotect(fd.as_raw_fd());
-    prune_library(&fd, &lib, skeleton_dirs, Some(&mut sweep))?;
+    prune_library(&fd, &lib, skeleton_dirs, links, Some(&mut sweep))?;
     sweep.drain();
-    Ok(prune_library(&fd, &lib, skeleton_dirs, None)?
+    for d in skeleton_dirs {
+        let name = CString::new(*d)?;
+        if stat_at(&fd, &name).is_none() {
+            let _ = mkdir_at(&fd, &name);
+        }
+    }
+    Ok(prune_library(&fd, &lib, skeleton_dirs, links, None)?
         .into_iter()
         .map(|rel| format!("Library/{rel}"))
         .collect())
@@ -817,6 +828,7 @@ fn prune_library(
     fd: &OwnedFd,
     lib: &Path,
     skeleton_dirs: &[&str],
+    links: &std::collections::BTreeSet<String>,
     mut sweep: Option<&mut Sweep>,
 ) -> std::io::Result<Vec<String>> {
     let mut extra = Vec::new();
@@ -826,7 +838,7 @@ fn prune_library(
         };
         let text = name.to_string_lossy().into_owned();
         let kind = file_type(&st);
-        if kind == libc::S_IFLNK && is_mirror_link(fd, &name, &text) {
+        if kind == libc::S_IFLNK && links.contains(&text) && is_mirror_link(fd, &name, &text) {
             continue;
         }
         if kind == libc::S_IFDIR && skeleton_dirs.contains(&text.as_str()) {
@@ -842,7 +854,7 @@ fn prune_library(
                     let rel = format!("{text}/{}", child.to_string_lossy());
                     let link =
                         stat_at(&sub, &child).is_some_and(|c| file_type(&c) == libc::S_IFLNK);
-                    if !(link && is_mirror_link(&sub, &child, &rel)) {
+                    if !(link && links.contains(&rel) && is_mirror_link(&sub, &child, &rel)) {
                         if let Some(sweep) = sweep.as_deref_mut() {
                             clear_acl_at_path(&lib.join(&rel));
                             remove_entry(&sub, &child, 1, sweep);
@@ -860,6 +872,64 @@ fn prune_library(
         extra.push(text);
     }
     Ok(extra)
+}
+
+/// The mirror symlinks of `<data>/Library` (see [`reset_library`]), at the top or directly in a
+/// directory named in `skeleton_dirs`, born no more than `window_secs` after `Library` itself: the
+/// ones `containermanagerd` made with it, and not one a run planted later. Read once per container, the
+/// first time a cleanup sees it, and kept as the only links [`reset_library`] leaves. Empty when there
+/// is no `Library` directory. Follows no symlink; like [`reset_library`], first clears what would stop
+/// `Library` or a skeleton directory from opening, so it must run where that one may.
+pub(crate) fn original_mirror_links(
+    data: &Path,
+    skeleton_dirs: &[&str],
+    window_secs: i64,
+) -> std::io::Result<std::collections::BTreeSet<String>> {
+    let mut found = std::collections::BTreeSet::new();
+    let parent = open_dir(data)?;
+    let name = CString::new("Library").expect("a literal without NUL");
+    let Some(st) = stat_at(&parent, &name) else {
+        return Ok(found);
+    };
+    if file_type(&st) != libc::S_IFDIR {
+        return Ok(found);
+    }
+    let born = st.st_birthtime;
+    // A workload may have made `Library` or a skeleton directory impossible to open; undo that as
+    // [`reset_library`] does, under the same conditions.
+    let lib = data.join("Library");
+    clear_acl_at_path(&lib);
+    unfreeze_at(&parent, &name, &st);
+    let fd = step_dir(&parent, &name, false)?;
+    let original = |dir: &OwnedFd, entry: &CStr, rel: &str| {
+        stat_at(dir, entry).is_some_and(|e| {
+            file_type(&e) == libc::S_IFLNK
+                && e.st_birthtime <= born.saturating_add(window_secs)
+                && is_mirror_link(dir, entry, rel)
+        })
+    };
+    for entry in list_names(&fd)? {
+        let text = entry.to_string_lossy().into_owned();
+        if original(&fd, &entry, &text) {
+            found.insert(text);
+        } else if skeleton_dirs.contains(&text.as_str())
+            && let Some(dst) = stat_at(&fd, &entry)
+            && file_type(&dst) == libc::S_IFDIR
+            && let Ok(sub) = {
+                clear_acl_at_path(&lib.join(&text));
+                unfreeze_at(&fd, &entry, &dst);
+                step_dir(&fd, &entry, false)
+            }
+        {
+            for child in list_names(&sub)? {
+                let rel = format!("{text}/{}", child.to_string_lossy());
+                if original(&sub, &child, &rel) {
+                    found.insert(rel);
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Whether the symlink `name` of `parent`, at `Library/<rel>`, points at the user's own `Library/<rel>`.

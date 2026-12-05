@@ -51,6 +51,11 @@ const QUIET: Duration = Duration::from_millis(50);
 const QUIET_PASSES: u32 = 3;
 /// The per-user lock, relative to the user's home (from `getpwuid`, never `$HOME`).
 const LOCK_PATH: &str = "Library/Caches/local.explosive-sandbox.native.lock";
+/// The record of each launcher container's original `Library` links, relative to the user's home:
+/// beside the lock, outside every container, so no run can write it.
+const LINKS_RECORD_PATH: &str = "Library/Caches/local.explosive-sandbox.native.links.json";
+/// How long after its `Library` a link may be born and still count as one `containermanagerd` made.
+const ORIGINAL_LINK_WINDOW_SECS: i64 = 120;
 /// How often a wait for the per-user lock tries again.
 const LOCK_POLL: Duration = Duration::from_millis(20);
 /// The entries of a container's `Data` that `containermanagerd` creates and the host leaves alone.
@@ -269,7 +274,7 @@ impl NativeBackend {
         if let Some(refusal) = clear(path_of, &ours, SWEEP_BUDGET).refusal("before the run") {
             return Err(refusal);
         }
-        clean_containers(&ours)?;
+        clean_containers(&ours, &links_record()?)?;
         let root = self.work_root();
         // Under the lock, so nothing else is in the root: whatever the workload made of it (a file, a
         // link, a frozen directory) is replaced by an empty one, or the run is refused naming the fix.
@@ -591,7 +596,9 @@ fn footprint(pids: &[libc::pid_t]) -> u64 {
 
 /// Removes what a previous run left in the launchers' containers (`ours`): every top-level entry of
 /// `Data` that `containermanagerd` did not create, the contents of `tmp/` and `Documents/`, and all of
-/// `Library/` but its skeleton ([`crate::stage::reset_library`] with [`LIBRARY_SKELETON`]). A tool
+/// `Library/` but its skeleton ([`crate::stage::reset_library`] with [`LIBRARY_SKELETON`] and the
+/// links `record` holds for the container). The first time a container is seen, its original links
+/// ([`crate::stage::original_mirror_links`]) are added to `record`, which only this function writes. A tool
 /// that ignores `HOME` writes there, and it must not reach the next run. Follows no symlink: most of
 /// `Library/` links into the user's own `Library`, and only the links go. A container that does not
 /// exist yet has nothing to clean. Runs under the native lock, after the sweep found the containers
@@ -599,9 +606,10 @@ fn footprint(pids: &[libc::pid_t]) -> u64 {
 ///
 /// Errors: `refused` with key `setup` naming the entries that are still there afterwards (a system
 /// flag, or an entry another user owns): a run must never read what an earlier one left.
-fn clean_containers(ours: &[Vec<u8>]) -> Result<(), Refusal> {
+fn clean_containers(ours: &[Vec<u8>], record: &Path) -> Result<(), Refusal> {
     use std::os::unix::ffi::OsStrExt;
     let mut left = Vec::new();
+    let mut links = read_links_record(record)?;
     for data in ours
         .iter()
         .map(|o| Path::new(std::ffi::OsStr::from_bytes(o)))
@@ -611,7 +619,20 @@ fn clean_containers(ours: &[Vec<u8>]) -> Result<(), Refusal> {
         };
         for name in names {
             if name == "Library" {
-                match crate::stage::reset_library(data, &LIBRARY_SKELETON) {
+                let key = data.to_string_lossy().into_owned();
+                if !links.contains_key(&key) {
+                    let first = crate::stage::original_mirror_links(
+                        data,
+                        &LIBRARY_SKELETON,
+                        ORIGINAL_LINK_WINDOW_SECS,
+                    )
+                    .map_err(|e| {
+                        setup_refusal(format!("read the links of {}: {e}", data.display()))
+                    })?;
+                    links.insert(key.clone(), first);
+                    write_links_record(record, &links)?;
+                }
+                match crate::stage::reset_library(data, &LIBRARY_SKELETON, &links[&key]) {
                     Ok(extra) => left.extend(extra.iter().map(|e| data.join(e))),
                     Err(_) => left.push(data.join(&name)),
                 }
@@ -639,6 +660,65 @@ fn clean_containers(ours: &[Vec<u8>]) -> Result<(), Refusal> {
             .collect::<Vec<_>>()
             .join(", ")
     )))
+}
+
+/// Where the record of the containers' original `Library` links lives: [`LINKS_RECORD_PATH`] under the
+/// user's home.
+fn links_record() -> Result<PathBuf, Refusal> {
+    user_home()
+        .map(|h| h.join(LINKS_RECORD_PATH))
+        .ok_or_else(|| setup_refusal("the user's home directory cannot be resolved".to_owned()))
+}
+
+type LinksRecord = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
+
+/// The record at `path`: per container `Data` path, the `Library` links it started with. A record
+/// that does not exist yet is empty.
+///
+/// Errors: `refused` with key `setup` naming the path when it cannot be read or parsed: without it, a
+/// link a run planted cannot be told from one the container came with.
+fn read_links_record(path: &Path) -> Result<LinksRecord, Refusal> {
+    let fix = |why: String| {
+        setup_refusal(format!(
+            "the record of the launchers' container links {} {why}; remove it and the next native run records them again",
+            path.display()
+        ))
+    };
+    let text = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(mut f) => {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut f, &mut text)
+                .map_err(|e| fix(format!("cannot be read ({e})")))?;
+            text
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LinksRecord::new()),
+        Err(e) => return Err(fix(format!("cannot be opened ({e})"))),
+    };
+    serde_json::from_str(&text).map_err(|e| fix(format!("is not valid ({e})")))
+}
+
+/// Writes `record` to `path`, mode 0600, replacing it in one rename. Runs under the native lock.
+fn write_links_record(path: &Path, record: &LinksRecord) -> Result<(), Refusal> {
+    let fail = |e: std::io::Error| setup_refusal(format!("write {}: {e}", path.display()));
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(fail)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+        .map_err(fail)?;
+    let text = serde_json::to_string_pretty(record).expect("a record serializes");
+    std::io::Write::write_all(&mut f, text.as_bytes()).map_err(fail)?;
+    std::fs::rename(&tmp, path).map_err(fail)
 }
 
 /// The result of watching a run: how the leader ended, and what the watcher saw.
@@ -1105,7 +1185,11 @@ mod tests {
         sh(&format!("/bin/chmod 000 {}", q(&lib.join("Images"))));
         sh(&format!("/usr/bin/chflags uchg {}", q(&lib)));
 
-        clean_containers(&[data.as_os_str().as_bytes().to_vec()]).unwrap();
+        clean_containers(
+            &[data.as_os_str().as_bytes().to_vec()],
+            &t.path().join("links.json"),
+        )
+        .unwrap();
 
         let mut names = crate::stage::names_in(&lib).unwrap();
         names.sort();
@@ -1189,7 +1273,10 @@ mod tests {
             let data = library_with_leftovers(t.path());
             let lib = data.join("Library").display().to_string();
             sh(&freeze.replace("{lib}", &lib));
-            let cleaned = clean_containers(&[data.as_os_str().as_bytes().to_vec()]);
+            let cleaned = clean_containers(
+                &[data.as_os_str().as_bytes().to_vec()],
+                &t.path().join("links.json"),
+            );
             // Whatever happened, the tempdir must be removable.
             sh(&format!(
                 "/bin/chmod -R -N '{lib}' 2>/dev/null; /bin/chmod -R u+rwx '{lib}'"
@@ -1197,6 +1284,70 @@ mod tests {
             cleaned.unwrap_or_else(|e| panic!("{case}: {e:?}"));
             assert_skeleton(&data);
         }
+    }
+
+    /// A symlink a run plants in the form of the container's own — a mirror of the user's `Library` —
+    /// still carries its name to the next run, and enough of them pile up without bound: only the
+    /// links recorded the first time the container was seen survive, and a skeleton directory swapped
+    /// for such a link is a directory again.
+    #[test]
+    fn a_planted_mirror_link_does_not_survive_the_reset() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let data = library_with_leftovers(t.path());
+        let lib = data.join("Library");
+        let record = t.path().join("links.json");
+        let ours = [data.as_os_str().as_bytes().to_vec()];
+        clean_containers(&ours, &record).unwrap();
+        assert_skeleton(&data);
+
+        symlink("../../../../payload-1", lib.join("payload-1")).unwrap();
+        for i in 0..50 {
+            symlink(
+                format!("../../../../../Preferences/p{i}"),
+                lib.join(format!("Preferences/p{i}")),
+            )
+            .unwrap();
+        }
+        std::fs::remove_dir(lib.join("Caches")).unwrap();
+        symlink("../../../../Caches", lib.join("Caches")).unwrap();
+        clean_containers(&ours, &record).unwrap();
+        assert_skeleton(&data);
+        assert!(
+            lib.join("Caches").symlink_metadata().unwrap().is_dir(),
+            "Caches is a directory again"
+        );
+    }
+
+    /// The first record of a container a run already used keeps only the links born with its
+    /// `Library`: one planted later is not mistaken for the container's own.
+    #[test]
+    fn the_first_record_keeps_only_links_born_with_the_library() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let data = library_with_leftovers(t.path());
+        let lib = data.join("Library");
+        // A whole second later, so the birth times differ.
+        std::thread::sleep(Duration::from_millis(1100));
+        symlink("../../../../payload", lib.join("payload")).unwrap();
+        let links = crate::stage::original_mirror_links(&data, &LIBRARY_SKELETON, 0).unwrap();
+        assert_eq!(links.into_iter().collect::<Vec<_>>(), ["Keychains"]);
+    }
+
+    #[test]
+    fn a_links_record_that_cannot_be_parsed_refuses_naming_it() {
+        let t = tempfile::tempdir().unwrap();
+        let record = t.path().join("links.json");
+        std::fs::write(&record, "not json").unwrap();
+        let err = read_links_record(&record).unwrap_err();
+        assert_eq!(err.key.as_deref(), Some("setup"));
+        assert!(err.reason.contains("links.json"), "{err:?}");
+        assert!(
+            read_links_record(&t.path().join("none.json"))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
