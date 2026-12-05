@@ -170,7 +170,15 @@ fn container_cli(args: &[&str]) -> Result<std::process::Output, String> {
 }
 
 fn init_image(pull: bool) -> Step {
-    let image = match container_cli(&["system", "property", "list", "--format", "json"]) {
+    init_image_with(pull, &container_cli)
+}
+
+/// [`init_image`] with `cli` standing for `container <args>`.
+fn init_image_with(
+    pull: bool,
+    cli: &dyn Fn(&[&str]) -> Result<std::process::Output, String>,
+) -> Step {
+    let image = match cli(&["system", "property", "list", "--format", "json"]) {
         Ok(o) if o.status.success() => {
             match parse_init_image(&String::from_utf8_lossy(&o.stdout)) {
                 Some(image) => image,
@@ -191,7 +199,7 @@ fn init_image(pull: bool) -> Step {
     };
     // `image inspect` succeeds for an image the store holds (it prints nothing of an infrastructure
     // image like this one) and fails with "image not found" otherwise.
-    let present = || container_cli(&["image", "inspect", &image]).is_ok_and(|o| o.status.success());
+    let present = || cli(&["image", "inspect", &image]).is_ok_and(|o| o.status.success());
     if present() {
         return Step::ok(format!("init image {image} present"));
     }
@@ -200,7 +208,7 @@ fn init_image(pull: bool) -> Step {
             "init image {image} is not present, and the first container run would fetch it: run setup --pull"
         ));
     }
-    match container_cli(&["image", "pull", &image]) {
+    match cli(&["image", "pull", &image]) {
         Ok(o) if o.status.success() && present() => Step::ok(format!("pulled init image {image}")),
         Ok(o) => Step::failed(format!(
             "pulling init image {image}: {}",
@@ -252,6 +260,88 @@ mod tests {
         ] {
             assert_eq!(parse_init_image(bad), None, "{bad}");
         }
+    }
+
+    /// A fake `container`: the system properties name `vminit:1`, `image inspect` succeeds once the
+    /// image is present, and `image pull` makes it present when `pull_works`. Records every call.
+    struct FakeCli {
+        present: std::cell::Cell<bool>,
+        pull_works: bool,
+        calls: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl FakeCli {
+        fn new(present: bool, pull_works: bool) -> FakeCli {
+            FakeCli {
+                present: std::cell::Cell::new(present),
+                pull_works,
+                calls: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+
+        fn run(&self, args: &[&str]) -> Result<std::process::Output, String> {
+            use std::os::unix::process::ExitStatusExt;
+            self.calls.borrow_mut().push(args.join(" "));
+            let out = |ok: bool, stdout: &str| std::process::Output {
+                status: std::process::ExitStatus::from_raw(if ok { 0 } else { 256 }),
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: if ok {
+                    Vec::new()
+                } else {
+                    b"it failed".to_vec()
+                },
+            };
+            Ok(match args {
+                ["system", "property", "list", ..] => {
+                    out(true, r#"{"vminit":{"image":"vminit:1"}}"#)
+                }
+                ["image", "inspect", _] => out(self.present.get(), "[]"),
+                ["image", "pull", _] => {
+                    self.present.set(self.pull_works);
+                    out(self.pull_works, "")
+                }
+                _ => out(false, ""),
+            })
+        }
+
+        fn pulled(&self) -> bool {
+            self.calls
+                .borrow()
+                .iter()
+                .any(|c| c.starts_with("image pull"))
+        }
+    }
+
+    #[test]
+    fn a_present_init_image_is_never_pulled() {
+        for pull in [false, true] {
+            let cli = FakeCli::new(true, true);
+            let step = init_image_with(pull, &|a| cli.run(a));
+            assert!(
+                step.ok && step.line.contains("vminit:1 present"),
+                "{step:?}"
+            );
+            assert!(!cli.pulled());
+        }
+    }
+
+    #[test]
+    fn a_missing_init_image_is_pulled_only_with_pull() {
+        let cli = FakeCli::new(false, true);
+        let step = init_image_with(false, &|a| cli.run(a));
+        assert!(!step.ok && step.line.contains("setup --pull"), "{step:?}");
+        assert!(!cli.pulled());
+
+        let cli = FakeCli::new(false, true);
+        let step = init_image_with(true, &|a| cli.run(a));
+        assert!(
+            step.ok && step.line.contains("pulled init image vminit:1"),
+            "{step:?}"
+        );
+
+        let cli = FakeCli::new(false, false);
+        let step = init_image_with(true, &|a| cli.run(a));
+        assert!(!step.ok && step.line.contains("it failed"), "{step:?}");
     }
 
     #[test]

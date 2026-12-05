@@ -310,6 +310,8 @@ mod tests {
     #[test]
     fn only_a_run_id_has_an_owner() {
         assert_eq!(owner_alive(&run_id()), Some(true));
+        // A pid this user may not signal (launchd, root's) is alive all the same: EPERM is not ESRCH.
+        assert_eq!(owner_alive(&id_of(1, now_nanos())), Some(true));
         for name in [
             "",
             "r",
