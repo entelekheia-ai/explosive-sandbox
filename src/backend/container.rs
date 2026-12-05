@@ -11,14 +11,13 @@
 //! `scripts/probe-container.sh` that proves it, as `probe: <id>`.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::os::fd::FromRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
+use super::capture::{capped_reader, collect};
 use super::openfiles::VmProcess;
 use super::{Backend, RunReport};
 use crate::policy::{Refusal, ResolvedRun};
@@ -349,45 +348,10 @@ fn setup_refusal(reason: impl Into<String>) -> Refusal {
 const CONTROL_DEADLINE: Duration = Duration::from_secs(60);
 /// How long the workload exec gets to end after `cgroup.kill` before the host abandons it.
 const KILL_GRACE: Duration = Duration::from_secs(2);
-/// How long the output readers get to finish once the container is stopped.
-const READER_DEADLINE: Duration = Duration::from_secs(2);
 /// How often the host looks at the workload and the clock.
 const POLL: Duration = Duration::from_millis(10);
 /// The most a control command's output is kept, to bound the host's memory.
 const CONTROL_OUTPUT_CAP: u64 = 64 * 1024;
-
-type Captured = (Vec<u8>, bool);
-
-/// Reads a stream to its end on a thread, keeping at most `cap` bytes; the receiver gets the bytes and
-/// whether bytes were dropped.
-fn capped_reader<R: Read + Send + 'static>(mut r: R, cap: u64) -> Receiver<Captured> {
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let mut kept = Vec::new();
-        let mut cut = false;
-        let mut buf = [0u8; 8192];
-        loop {
-            match r.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let room = cap.saturating_sub(kept.len() as u64) as usize;
-                    cut |= n > room;
-                    kept.extend_from_slice(&buf[..n.min(room)]);
-                }
-            }
-        }
-        tx.send((kept, cut)).ok();
-    });
-    rx
-}
-
-/// A reader's bytes, or nothing flagged as cut when it outlives `READER_DEADLINE`.
-fn collect(rx: &Receiver<Captured>) -> Captured {
-    match rx.recv_timeout(READER_DEADLINE) {
-        Ok(c) => c,
-        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => (Vec::new(), true),
-    }
-}
 
 /// A finished control command.
 struct Done {

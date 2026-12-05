@@ -2,6 +2,7 @@
 //! The contract every backend implements. A backend runs one resolved spec inside a stage and
 //! reports what it observed; the verdict is built from that report by the caller.
 
+mod capture;
 pub mod container;
 pub mod native;
 pub mod openfiles;

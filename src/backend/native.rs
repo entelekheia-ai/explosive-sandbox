@@ -12,17 +12,16 @@
 //! before each stage is built, so nothing one run leaves there reaches the next.
 
 use std::ffi::CStr;
-use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use libproc::pid_rusage::{RUsageInfoV4, pidrusage};
 use libproc::processes::{ProcFilter, pids_by_type};
 
+use super::capture::{capped_reader, collect};
 use super::{Backend, RunReport};
 use crate::policy::{Refusal, ResolvedRun};
 use crate::spec::{BackendId, NetworkProfile};
@@ -47,8 +46,6 @@ const QUIET_PASSES: u32 = 3;
 const LOCK_PATH: &str = "Library/Caches/local.explosive-sandbox.native.lock";
 /// How often a wait for the per-user lock tries again.
 const LOCK_POLL: Duration = Duration::from_millis(20);
-/// How long the output readers get to finish after the sweep.
-const READER_DEADLINE: Duration = Duration::from_secs(2);
 /// The entries of a container's `Data` that `containermanagerd` creates and the host leaves alone.
 const CONTAINER_OWN: [&str; 10] = [
     "Desktop",
@@ -363,43 +360,6 @@ fn lexical(p: &Path) -> PathBuf {
         }
     }
     out
-}
-
-/// A finished reader's bytes and whether the cap cut any.
-type Captured = (Vec<u8>, bool);
-
-/// Reads a stream to its end on a thread, keeping at most `cap` bytes; the receiver gets the bytes and
-/// a flag saying bytes were dropped.
-fn capped_reader<R: Read + Send + 'static>(mut r: R, cap: u64) -> Receiver<Captured> {
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let mut kept = Vec::new();
-        let mut cut = false;
-        let mut buf = [0u8; 8192];
-        loop {
-            match r.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let room = cap.saturating_sub(kept.len() as u64) as usize;
-                    if n > room {
-                        cut = true;
-                    }
-                    kept.extend_from_slice(&buf[..n.min(room)]);
-                }
-            }
-        }
-        tx.send((kept, cut)).ok();
-    });
-    rx
-}
-
-/// Waits for a reader up to `READER_DEADLINE`; a reader that does not finish (something still holds
-/// the pipe) yields what is known, nothing, flagged as cut.
-fn collect(rx: &Receiver<Captured>) -> Captured {
-    match rx.recv_timeout(READER_DEADLINE) {
-        Ok(c) => c,
-        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => (Vec::new(), true),
-    }
 }
 
 /// `sandbox_container_path_for_pid(pid_t, char *buf, size_t len)`: returns 0 and fills `buf` with the
@@ -978,6 +938,7 @@ mod tests {
 #[cfg(all(test, feature = "integration"))]
 mod acceptance {
     use std::collections::BTreeMap;
+    use std::sync::mpsc::channel;
 
     use super::*;
     use crate::policy::ResolvedLimits;
