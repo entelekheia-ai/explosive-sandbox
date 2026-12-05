@@ -1129,6 +1129,76 @@ mod tests {
         );
     }
 
+    /// A `Data` with a skeleton `Library` (two mirror links, the skeleton directories) and leftovers in
+    /// `Library/` and `Library/Caches/`.
+    fn library_with_leftovers(root: &Path) -> PathBuf {
+        use std::os::unix::fs::symlink;
+        let lib = root.join("Data/Library");
+        for d in LIBRARY_SKELETON {
+            std::fs::create_dir_all(lib.join(d)).unwrap();
+        }
+        symlink("../../../../Keychains", lib.join("Keychains")).unwrap();
+        std::fs::write(lib.join("Caches/cache.db"), "x").unwrap();
+        std::fs::create_dir(lib.join("Caches/locked")).unwrap();
+        std::fs::write(lib.join("Caches/locked/f"), "x").unwrap();
+        std::fs::write(lib.join("note"), "x").unwrap();
+        root.join("Data")
+    }
+
+    fn sh(cmd: &str) {
+        let st = Command::new("/bin/sh").arg("-c").arg(cmd).status().unwrap();
+        assert!(st.success(), "{cmd}");
+    }
+
+    /// Asserts `Library` under `data` is back to the skeleton `library_with_leftovers` made.
+    fn assert_skeleton(data: &Path) {
+        let lib = data.join("Library");
+        let mut names = crate::stage::names_in(&lib).unwrap();
+        names.sort();
+        let mut want: Vec<String> = LIBRARY_SKELETON.iter().map(|s| s.to_string()).collect();
+        want.push("Keychains".to_owned());
+        want.sort();
+        assert_eq!(names, want);
+        for d in LIBRARY_SKELETON {
+            assert!(
+                crate::stage::names_in(&lib.join(d)).unwrap().is_empty(),
+                "{d}"
+            );
+        }
+    }
+
+    /// An ACL denying the owner `list` and `search` makes a directory impossible to open, whatever its
+    /// mode and flags; on `Library`, on a skeleton directory or on a leftover directory in one, it must
+    /// not keep what a run left — nor refuse every later run until someone removes it by hand. Nor may
+    /// a mode that denies the owner everything, on `Library` itself.
+    #[test]
+    fn a_library_that_cannot_be_listed_is_reset_all_the_same() {
+        use std::os::unix::ffi::OsStrExt;
+        let deny = "/bin/chmod +a 'everyone deny list,search,delete,delete_child'";
+        for (case, freeze) in [
+            ("Library", format!("{deny} '{{lib}}'")),
+            ("Caches", format!("{deny} '{{lib}}/Caches'")),
+            ("a leftover", format!("{deny} '{{lib}}/Caches/locked'")),
+            (
+                "every one",
+                format!("{deny} '{{lib}}/Caches/locked' '{{lib}}/Caches' '{{lib}}'"),
+            ),
+            ("mode 000", "/bin/chmod 000 '{lib}'".to_owned()),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let data = library_with_leftovers(t.path());
+            let lib = data.join("Library").display().to_string();
+            sh(&freeze.replace("{lib}", &lib));
+            let cleaned = clean_containers(&[data.as_os_str().as_bytes().to_vec()]);
+            // Whatever happened, the tempdir must be removable.
+            sh(&format!(
+                "/bin/chmod -R -N '{lib}' 2>/dev/null; /bin/chmod -R u+rwx '{lib}'"
+            ));
+            cleaned.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert_skeleton(&data);
+        }
+    }
+
     #[test]
     fn probe_without_setup_refuses_naming_setup() {
         let t = tempfile::tempdir().unwrap();

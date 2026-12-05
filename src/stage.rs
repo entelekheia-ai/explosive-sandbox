@@ -489,6 +489,32 @@ unsafe extern "C" {
     fn acl_init(count: libc::c_int) -> *mut libc::c_void;
     fn acl_set_fd(fd: libc::c_int, acl: *mut libc::c_void) -> libc::c_int;
     fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
+    fn acl_set_link_np(
+        path: *const libc::c_char,
+        kind: libc::c_uint,
+        acl: *mut libc::c_void,
+    ) -> libc::c_int;
+}
+
+/// `ACL_TYPE_EXTENDED` (`<sys/acl.h>`), the only ACL type macOS has.
+const ACL_TYPE_EXTENDED: libc::c_uint = 0x0000_0100;
+
+/// Replaces the ACL of `path` with an empty one without opening it and without following a symlink as
+/// its last component — the only way to undo an ACL that denies the owner `list` or `search`, which
+/// makes every `open` of the directory fail. Path-based, so its other components must be ones nothing
+/// else is changing meanwhile. Best effort.
+fn clear_acl_at_path(path: &Path) {
+    let Ok(c) = CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return;
+    };
+    // SAFETY: a valid C string; the empty ACL is freed after the call that reads it.
+    unsafe {
+        let empty = acl_init(0);
+        if !empty.is_null() {
+            acl_set_link_np(c.as_ptr(), ACL_TYPE_EXTENDED, empty);
+            acl_free(empty);
+        }
+    }
 }
 
 /// `UF_APPEND` (`<sys/stat.h>`), which the `libc` crate lacks.
@@ -742,9 +768,12 @@ fn empty_fd(dir: &OwnedFd) -> std::io::Result<()> {
 /// the user's own `Library` (at `Library/<rel>`, pointing at `../` repeated once per component of
 /// `<rel>` plus three, then `<rel>`), at the top or one level down, and a real top-level directory
 /// named in `skeleton_dirs` — emptied of everything but its mirror symlinks. Everything else goes, a
-/// link as a link: its target is never touched. `Library` itself and every kept directory are first
-/// stripped of the flags and ACLs and given back the mode that would stop the emptying, so a workload
-/// cannot freeze one to keep what it holds. A `Library` that is not a directory is removed (the link
+/// link as a link: its target is never touched. `Library` itself, every kept directory and every entry
+/// directly in one of them are first stripped of the flags and ACLs and given back the mode that would
+/// stop the emptying — an ACL by path ([`clear_acl_at_path`]), since one denying `list` or `search`
+/// makes the directory impossible to open — so a workload cannot freeze one to keep what it holds.
+/// The paths are built from `data` down, and nothing runs in the container meanwhile (the caller holds
+/// the native lock after a sweep found it empty), so no component of them changes under the call. A `Library` that is not a directory is removed (the link
 /// or file only); one that does not exist is left so.
 ///
 /// A workload can still plant a mirror-form symlink of its own; its target is a path into the user's
@@ -769,12 +798,14 @@ pub(crate) fn reset_library(data: &Path, skeleton_dirs: &[&str]) -> std::io::Res
             Vec::new()
         });
     }
+    let lib = data.join("Library");
+    clear_acl_at_path(&lib);
     unfreeze_at(&parent, &name, &st);
     let fd = step_dir(&parent, &name, false)?;
     unprotect(fd.as_raw_fd());
-    prune_library(&fd, skeleton_dirs, Some(&mut sweep))?;
+    prune_library(&fd, &lib, skeleton_dirs, Some(&mut sweep))?;
     sweep.drain();
-    Ok(prune_library(&fd, skeleton_dirs, None)?
+    Ok(prune_library(&fd, &lib, skeleton_dirs, None)?
         .into_iter()
         .map(|rel| format!("Library/{rel}"))
         .collect())
@@ -784,6 +815,7 @@ pub(crate) fn reset_library(data: &Path, skeleton_dirs: &[&str]) -> std::io::Res
 /// removed as they are found when `sweep` is given, after each kept directory is made emptiable.
 fn prune_library(
     fd: &OwnedFd,
+    lib: &Path,
     skeleton_dirs: &[&str],
     mut sweep: Option<&mut Sweep>,
 ) -> std::io::Result<Vec<String>> {
@@ -799,6 +831,7 @@ fn prune_library(
         }
         if kind == libc::S_IFDIR && skeleton_dirs.contains(&text.as_str()) {
             if sweep.is_some() {
+                clear_acl_at_path(&lib.join(&text));
                 unfreeze_at(fd, &name, &st);
             }
             if let Ok(sub) = step_dir(fd, &name, false) {
@@ -811,6 +844,7 @@ fn prune_library(
                         stat_at(&sub, &child).is_some_and(|c| file_type(&c) == libc::S_IFLNK);
                     if !(link && is_mirror_link(&sub, &child, &rel)) {
                         if let Some(sweep) = sweep.as_deref_mut() {
+                            clear_acl_at_path(&lib.join(&rel));
                             remove_entry(&sub, &child, 1, sweep);
                         }
                         extra.push(rel);
@@ -820,6 +854,7 @@ fn prune_library(
             }
         }
         if let Some(sweep) = sweep.as_deref_mut() {
+            clear_acl_at_path(&lib.join(&text));
             remove_entry(fd, &name, 0, sweep);
         }
         extra.push(text);
