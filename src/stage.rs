@@ -738,6 +738,85 @@ fn empty_fd(dir: &OwnedFd) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Brings the `Library` of an App Sandbox container back to the skeleton `containermanagerd` makes,
+/// following no symlink. Kept: a symlink that mirrors the user's own `Library` (at `Library/<rel>`,
+/// pointing at `../` repeated once per component of `<rel>` plus three, then `<rel>`), at the top or
+/// one level down, and a real top-level directory named in `skeleton_dirs` — emptied of everything
+/// but its mirror symlinks. Everything else goes, a link as a link: its target is never touched.
+///
+/// A workload can still plant a mirror-form symlink of its own; its target is a path into the user's
+/// `Library`, which the sandbox decides on, and it carries nothing but its name.
+///
+/// Returns what is still there that the skeleton does not have (a system flag, another owner), as
+/// paths relative to `dir`: empty when the reset worked.
+pub(crate) fn reset_library(dir: &Path, skeleton_dirs: &[&str]) -> std::io::Result<Vec<String>> {
+    let fd = open_dir(dir)?;
+    let mut sweep = Sweep::new(&fd)?;
+    prune_library(&fd, skeleton_dirs, Some(&mut sweep))?;
+    sweep.drain();
+    prune_library(&fd, skeleton_dirs, None)
+}
+
+/// The paths, relative to `Library`, that are not part of the skeleton [`reset_library`] keeps;
+/// removed as they are found when `sweep` is given.
+fn prune_library(
+    fd: &OwnedFd,
+    skeleton_dirs: &[&str],
+    mut sweep: Option<&mut Sweep>,
+) -> std::io::Result<Vec<String>> {
+    let mut extra = Vec::new();
+    for name in list_names(fd)? {
+        let Some(st) = stat_at(fd, &name) else {
+            continue;
+        };
+        let text = name.to_string_lossy().into_owned();
+        let kind = file_type(&st);
+        if kind == libc::S_IFLNK && is_mirror_link(fd, &name, &text) {
+            continue;
+        }
+        if kind == libc::S_IFDIR
+            && skeleton_dirs.contains(&text.as_str())
+            && let Ok(sub) = step_dir(fd, &name, false)
+        {
+            for child in list_names(&sub)? {
+                let rel = format!("{text}/{}", child.to_string_lossy());
+                let link = stat_at(&sub, &child).is_some_and(|c| file_type(&c) == libc::S_IFLNK);
+                if !(link && is_mirror_link(&sub, &child, &rel)) {
+                    if let Some(sweep) = sweep.as_deref_mut() {
+                        remove_entry(&sub, &child, 1, sweep);
+                    }
+                    extra.push(rel);
+                }
+            }
+            continue;
+        }
+        if let Some(sweep) = sweep.as_deref_mut() {
+            remove_entry(fd, &name, 0, sweep);
+        }
+        extra.push(text);
+    }
+    Ok(extra)
+}
+
+/// Whether the symlink `name` of `parent`, at `Library/<rel>`, points at the user's own `Library/<rel>`.
+fn is_mirror_link(parent: &OwnedFd, name: &CStr, rel: &str) -> bool {
+    let mut buf = [0u8; 1024];
+    // SAFETY: valid fd and C string; `buf` is writable for the length passed.
+    let n = unsafe {
+        libc::readlinkat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    let Ok(n) = usize::try_from(n) else {
+        return false;
+    };
+    let ups = rel.split('/').count() + 3;
+    buf[..n] == *format!("{}{rel}", "../".repeat(ups)).as_bytes()
+}
+
 /// The names in the directory `dir` (no `.`, no `..`), as strings; a name that is not UTF-8 is lossy.
 pub(crate) fn names_in(dir: &Path) -> std::io::Result<Vec<String>> {
     Ok(list_names(&open_dir(dir)?)?

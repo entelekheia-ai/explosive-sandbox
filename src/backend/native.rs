@@ -68,6 +68,18 @@ const CONTAINER_OWN: [&str; 10] = [
 ];
 /// Entries of a container's `Data` that are kept but emptied before every run.
 const CONTAINER_EMPTIED: [&str; 2] = ["tmp", "Documents"];
+/// The real directories `containermanagerd` creates in a container's `Data/Library` (seen on macOS 27);
+/// everything else in it is a symlink into the user's own `Library`. Kept, emptied of all but those
+/// symlinks, before every run. One missing here is removed, which costs the next run nothing.
+const LIBRARY_SKELETON: [&str; 7] = [
+    "Application Scripts",
+    "Application Support",
+    "Caches",
+    "Images",
+    "Logs",
+    "Preferences",
+    "Saved Application State",
+];
 /// The `PATH` a sandboxed command sees, and the one `argv[0]` is resolved against.
 const SANDBOX_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin";
 
@@ -580,9 +592,12 @@ fn footprint(pids: &[libc::pid_t]) -> u64 {
 }
 
 /// Removes what a previous run left in the launchers' containers (`ours`): every top-level entry of
-/// `Data` that `containermanagerd` did not create, and the contents of `tmp/` and `Documents/`. A tool
-/// that ignores `HOME` writes there, and it must not reach the next run. A container that does not
-/// exist yet has nothing to clean.
+/// `Data` that `containermanagerd` did not create, the contents of `tmp/` and `Documents/`, and all of
+/// `Library/` but its skeleton ([`crate::stage::reset_library`] with [`LIBRARY_SKELETON`]). A tool
+/// that ignores `HOME` writes there, and it must not reach the next run. Follows no symlink: most of
+/// `Library/` links into the user's own `Library`, and only the links go. A container that does not
+/// exist yet has nothing to clean. Runs under the native lock, after the sweep found the containers
+/// empty, so nothing writes there meanwhile.
 ///
 /// Errors: `refused` with key `setup` naming the entries that are still there afterwards (a system
 /// flag, or an entry another user owns): a run must never read what an earlier one left.
@@ -597,7 +612,20 @@ fn clean_containers(ours: &[Vec<u8>]) -> Result<(), Refusal> {
             continue;
         };
         for name in names {
-            if CONTAINER_EMPTIED.contains(&name.as_str()) {
+            if name == "Library" {
+                let dir = data.join(&name);
+                match crate::stage::reset_library(&dir, &LIBRARY_SKELETON) {
+                    Ok(extra) => left.extend(extra.iter().map(|e| dir.join(e))),
+                    // Not a directory (the workload replaced it): the link or file goes, never its
+                    // target.
+                    Err(_) => {
+                        let _ = crate::stage::remove_in(data, &name);
+                        if crate::stage::names_in(data).is_ok_and(|n| n.contains(&name)) {
+                            left.push(dir);
+                        }
+                    }
+                }
+            } else if CONTAINER_EMPTIED.contains(&name.as_str()) {
                 let dir = data.join(&name);
                 let _ = crate::stage::empty_dir(&dir);
                 if crate::stage::names_in(&dir).is_ok_and(|n| !n.is_empty()) {
@@ -1034,6 +1062,62 @@ mod tests {
         assert_eq!(cleared, Cleared::Gone(vec![7]));
         let refusal = cleared.refusal("before the run").unwrap();
         assert!(refusal.reason.contains("ended them"), "{}", refusal.reason);
+    }
+
+    /// What a run leaves in `Data/Library` — a cache, a preference, a new directory, a link of its own,
+    /// a skeleton link swapped for one to elsewhere — never reaches the next run, while the links
+    /// `containermanagerd` made into the user's `Library`, and whatever any link points at, are kept.
+    #[test]
+    fn a_container_library_is_reset_to_its_skeleton_following_no_link() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let outside = t.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("canary"), "keep").unwrap();
+        let data = t.path().join("Data");
+        let lib = data.join("Library");
+        for d in LIBRARY_SKELETON {
+            std::fs::create_dir_all(lib.join(d)).unwrap();
+        }
+        symlink("../../../../Keychains", lib.join("Keychains")).unwrap();
+        symlink(
+            "../../../../../Preferences/com.apple.security.plist",
+            lib.join("Preferences/com.apple.security.plist"),
+        )
+        .unwrap();
+        // What a run left.
+        std::fs::write(lib.join("Caches/cache.db"), "x").unwrap();
+        std::fs::create_dir_all(lib.join("Caches/tool/deep")).unwrap();
+        std::fs::write(lib.join("Preferences/tool.plist"), "x").unwrap();
+        std::fs::write(lib.join("note"), "x").unwrap();
+        std::fs::create_dir(lib.join("WebKit")).unwrap();
+        symlink(&outside, lib.join("Fonts")).unwrap();
+        symlink(&outside, lib.join("Logs/out")).unwrap();
+        symlink("../../../../../Caches/elsewhere", lib.join("Caches/odd")).unwrap();
+
+        clean_containers(&[data.as_os_str().as_bytes().to_vec()]).unwrap();
+
+        let mut names = crate::stage::names_in(&lib).unwrap();
+        names.sort();
+        let mut want: Vec<String> = LIBRARY_SKELETON.iter().map(|s| s.to_string()).collect();
+        want.push("Keychains".to_owned());
+        want.sort();
+        assert_eq!(names, want);
+        for d in LIBRARY_SKELETON.iter().filter(|d| **d != "Preferences") {
+            assert!(
+                crate::stage::names_in(&lib.join(d)).unwrap().is_empty(),
+                "{d}"
+            );
+        }
+        assert_eq!(
+            crate::stage::names_in(&lib.join("Preferences")).unwrap(),
+            ["com.apple.security.plist"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("canary")).unwrap(),
+            "keep"
+        );
     }
 
     #[test]
@@ -1540,6 +1624,9 @@ int main(int argc, char **argv) {
             ));
         let _rm = RemoveOnDrop(hb.clone());
         let _ = std::fs::remove_file(&hb);
+        // The next run's stage empties `Library`, the heartbeat's name included: the test reads the
+        // file through a hard link of its own, outside the container.
+        let seen = t.path().join("heartbeat-seen");
         // Twenty seconds outlives the post-run sweep budget, so only killing it ends it in time.
         let run = spec(
             &["./hopper", "2", "20", &hb.display().to_string()],
@@ -1565,6 +1652,14 @@ int main(int argc, char **argv) {
             (r, stage)
         });
         staged_rx.recv().unwrap();
+        // After the first stage (which cleans `Library`) and before any later one: whether the chain or
+        // this open made the file, both write the one the link names.
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&hb)
+            .unwrap();
+        std::fs::hard_link(&hb, &seen).unwrap();
         // The next run asks for the lock while the chain hops; it must get it only once the chain is gone.
         std::thread::sleep(Duration::from_millis(300));
         let backend = rig.backend.clone();
@@ -1600,7 +1695,7 @@ int main(int argc, char **argv) {
             }
         }
         let program = stage.dir().join("hopper").display().to_string();
-        let size = heartbeat(&hb).1;
+        let size = heartbeat(&seen).1;
         // Under the lock no run is active: whatever is in our containers outlived its run.
         let quiet = RunLock::take().unwrap();
         for _ in 0..20 {
@@ -1611,7 +1706,7 @@ int main(int argc, char **argv) {
             );
             assert_eq!(pgrep(&program), "", "the chain outlived run(): {r:?}");
             assert_eq!(
-                heartbeat(&hb).1,
+                heartbeat(&seen).1,
                 size,
                 "the heartbeat grew after run(): {r:?}"
             );
@@ -1622,7 +1717,7 @@ int main(int argc, char **argv) {
         let next = next.join().unwrap();
         assert_eq!(next.verdict, VerdictKind::Ok, "{next:?}");
         let started: u64 = next.stdout.trim().parse().expect("a timestamp");
-        let (last_beat, _) = heartbeat(&hb);
+        let (last_beat, _) = heartbeat(&seen);
         assert!(
             last_beat < started,
             "the next run started at {started}, before the chain's last heartbeat at {last_beat}"
@@ -1813,7 +1908,8 @@ int main(int argc, char **argv) {
     }
 
     /// Class: the workload picks what survives cleanup. Flags and ACLs it sets on its own files, in the
-    /// native root and in the launchers' containers, must not reach the next run.
+    /// native root and in the launchers' containers (their `Library` included), must not reach the next
+    /// run.
     #[test]
     fn frozen_leftovers_do_not_reach_the_next_run() {
         let rig = rig();
@@ -1827,6 +1923,8 @@ int main(int argc, char **argv) {
              mkdir {w}/d4; echo x > {w}/d4/f; /usr/bin/chflags uchg {w}/d4/f {w}/d4; \
              echo FROZEN-3 > {c}/tmp/stash3; /usr/bin/chflags uchg {c}/tmp/stash3; \
              echo FROZEN-5 > {c}/stash5; /usr/bin/chflags uchg {c}/stash5; \
+             echo FROZEN-6 > {c}/Library/Caches/stash6; /usr/bin/chflags uchg {c}/Library/Caches/stash6; \
+             echo FROZEN-7 > {c}/Library/stash7; \
              ln -s /nonexistent {w}/lnk; /usr/bin/chflags -h uchg {w}/lnk; true"
         );
         let one = go(
@@ -1836,7 +1934,7 @@ int main(int argc, char **argv) {
         );
         assert_eq!(one.verdict, VerdictKind::Ok, "{one:?}");
         let look = format!(
-            "/bin/cat {w}/stash1 {w}/stash2 {c}/tmp/stash3 {c}/stash5 2>/dev/null; /bin/ls -A {w} {c}/tmp {c}"
+            "/bin/cat {w}/stash1 {w}/stash2 {c}/tmp/stash3 {c}/stash5 {c}/Library/Caches/stash6 {c}/Library/stash7 2>/dev/null; /bin/ls -A {w} {c}/tmp {c} {c}/Library {c}/Library/Caches"
         );
         let two = go(
             &rig,
