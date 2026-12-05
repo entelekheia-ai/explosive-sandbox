@@ -1550,6 +1550,50 @@ mod acceptance {
         }
     }
 
+    /// Class: a launcher that would run its command with no sandbox at all. One whose signature is
+    /// valid but carries no `com.apple.security.app-sandbox` entitlement — re-signed by hand, or by a
+    /// `setup` that wrote the wrong entitlements — must make `probe` refuse naming `setup`, before any
+    /// run can start it.
+    #[test]
+    fn a_launcher_signed_without_the_sandbox_entitlement_is_refused() {
+        let rig = rig();
+        rig.backend
+            .probe()
+            .expect("a launcher signed by setup passes");
+        let bin = rig.backend.launcher(NetworkProfile::Offline);
+        let ent = rig._tmp.path().join("no-sandbox.entitlements");
+        std::fs::write(
+            &ent,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>com.apple.security.network.client</key><true/>\n</dict></plist>\n",
+        )
+        .unwrap();
+        let st = Command::new("/usr/bin/codesign")
+            .args(["-s", "-", "-f", "--entitlements"])
+            .arg(&ent)
+            .arg("-i")
+            .arg(format!("{BUNDLE_PREFIX}.offline"))
+            .arg(&bin)
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(st.success(), "re-signing the launcher failed");
+        // The signature itself is valid: only the entitlement check can refuse it.
+        let verified = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict"])
+            .arg(&bin)
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(
+            verified.success(),
+            "the re-signed launcher fails codesign --verify"
+        );
+
+        let err = rig.backend.probe().unwrap_err();
+        assert_eq!(err.key.as_deref(), Some("setup"), "{err:?}");
+        assert!(err.reason.contains("app-sandbox"), "{err:?}");
+    }
+
     fn spec(
         argv: &[&str],
         project: Option<PathBuf>,
