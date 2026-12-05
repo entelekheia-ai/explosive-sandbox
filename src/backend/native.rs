@@ -7,7 +7,10 @@
 //! No process in the launchers' containers ever runs unwatched. Every process whose sandbox container
 //! is one of the launchers' belongs to the run, whatever group or parent it has. The containers are per
 //! user, so one lock per user serialises native runs, whatever data directory they use: it is taken
-//! before the stage exists ([`NativeBackend::stage`]) and released only when the containers are empty.
+//! before the stage exists ([`NativeBackend::stage`]) and released when the run ends. A run ends only
+//! after a bounded sweep and drain; a process that outlives both makes it `refused` naming the pid, and
+//! every later native stage sweeps first and is refused while such a survivor runs, so no run starts
+//! beside one.
 //! Native runs work under their own root, `<data>/work/native/`, which is emptied under that lock
 //! before each stage is built, so nothing one run leaves there reaches the next.
 
@@ -38,6 +41,10 @@ const SAMPLE: Duration = Duration::from_millis(50);
 /// How long the sweep before a stage, and at least the sweep after a run, keep killing before the
 /// run is refused naming the survivors.
 const SWEEP_BUDGET: Duration = Duration::from_secs(10);
+/// How long a sweep that found survivors goes on before the run is refused anyway. Bounded, so a chain
+/// that outlives every pass never keeps the call (and the per-user lock) forever; the next native run
+/// sweeps again before its stage and is refused while any survivor remains.
+const DRAIN_BUDGET: Duration = Duration::from_secs(30);
 /// How long, and over how many passes in a row, a sweep must find nobody before the containers count
 /// as empty.
 const QUIET: Duration = Duration::from_millis(50);
@@ -200,7 +207,8 @@ impl NativeBackend {
     /// one blocks forever.
     ///
     /// Errors: `refused` with key `setup` when the SPI is missing, the home or the lock cannot be
-    /// resolved or opened, a process in the containers survived the sweep (returned once it is gone),
+    /// resolved or opened, a process in the containers survived the sweep (named, and said to be gone
+    /// or still running when the bounded drain ended),
     /// the native root cannot be reset or a container keeps what a run left; whatever
     /// [`Stage::create_masked`] refuses.
     pub fn stage(
@@ -246,10 +254,10 @@ impl NativeBackend {
         let path_of = container_path_fn().ok_or_else(missing_spi)?;
         let ours = our_containers()?;
         let lock = RunLock::take_until(deadline, cancelled)?;
-        let left = sweep(path_of, &ours, SWEEP_BUDGET);
-        if !left.is_empty() {
-            drain(path_of, &ours);
-            return Err(survivors_refusal("before the run", &left));
+        // A survivor here is what an earlier run left: no stage is built beside it, whether the drain
+        // ends it or not.
+        if let Some(refusal) = clear(path_of, &ours, SWEEP_BUDGET).refusal("before the run") {
+            return Err(refusal);
         }
         clean_containers(&ours)?;
         let root = self.work_root();
@@ -483,15 +491,15 @@ fn sweep_pass(path_of: ContainerPathFn, ours: &[Vec<u8>]) -> Vec<libc::pid_t> {
     found
 }
 
-/// Sweeps pass after pass, with no pause between them, until the containers are seen empty or
-/// `budget` has passed with processes still found. Empty means [`QUIET_PASSES`] passes in a row over
-/// at least [`QUIET`] found nobody. Returns the pids the last pass found: empty when the containers are
-/// empty.
-fn sweep(path_of: ContainerPathFn, ours: &[Vec<u8>], budget: Duration) -> Vec<libc::pid_t> {
+/// Runs `pass` (which kills what it finds and returns the pids it found) again and again, with no
+/// pause between passes, until the containers are seen empty or `budget` has passed with processes
+/// still found. Empty means [`QUIET_PASSES`] passes in a row over at least [`QUIET`] found nobody.
+/// Returns the pids the last pass found: empty when the containers are empty.
+fn sweep_with(mut pass: impl FnMut() -> Vec<libc::pid_t>, budget: Duration) -> Vec<libc::pid_t> {
     let start = Instant::now();
     let mut quiet: Option<(Instant, u32)> = None;
     loop {
-        let found = sweep_pass(path_of, ours);
+        let found = pass();
         if !found.is_empty() {
             quiet = None;
             if start.elapsed() >= budget {
@@ -509,10 +517,58 @@ fn sweep(path_of: ContainerPathFn, ours: &[Vec<u8>], budget: Duration) -> Vec<li
     }
 }
 
-/// Sweeps until the containers are empty, however long that takes: the lock is held meanwhile, so no
-/// later run starts beside a survivor.
-fn drain(path_of: ContainerPathFn, ours: &[Vec<u8>]) {
-    sweep(path_of, ours, Duration::MAX);
+/// What sweeping the launchers' containers left.
+#[derive(Debug, PartialEq, Eq)]
+enum Cleared {
+    /// Nobody was there after the sweep.
+    Empty,
+    /// These pids outlived the sweep, and the drain after it ended them.
+    Gone(Vec<libc::pid_t>),
+    /// These pids outlived the sweep, and the drain still found them when its budget ran out.
+    Survived(Vec<libc::pid_t>),
+}
+
+impl Cleared {
+    /// `None` when the containers are empty; otherwise the refusal naming the survivors, `when` saying
+    /// at which point of the run they were found.
+    fn refusal(&self, when: &str) -> Option<Refusal> {
+        match self {
+            Cleared::Empty => None,
+            Cleared::Gone(pids) => Some(survivors_refusal(
+                when,
+                pids,
+                "a bounded drain ended them before the run was returned",
+            )),
+            Cleared::Survived(pids) => Some(survivors_refusal(
+                when,
+                pids,
+                "they were still running when the bounded drain gave up, so the next native run sweeps them again before its stage and is refused while any remains",
+            )),
+        }
+    }
+}
+
+/// Sweeps for `budget`, then — when processes are still found — drains for at most [`DRAIN_BUDGET`].
+fn clear(path_of: ContainerPathFn, ours: &[Vec<u8>], budget: Duration) -> Cleared {
+    clear_with(|| sweep_pass(path_of, ours), budget, DRAIN_BUDGET)
+}
+
+/// [`clear`] over any pass, with the drain's budget given.
+fn clear_with(
+    mut pass: impl FnMut() -> Vec<libc::pid_t>,
+    budget: Duration,
+    drain_budget: Duration,
+) -> Cleared {
+    let left = sweep_with(&mut pass, budget);
+    if left.is_empty() {
+        return Cleared::Empty;
+    }
+    let still = sweep_with(&mut pass, drain_budget);
+    if still.is_empty() {
+        Cleared::Gone(left)
+    } else {
+        Cleared::Survived(still)
+    }
 }
 
 /// The summed physical footprint of `pids`, in bytes.
@@ -742,10 +798,10 @@ impl Backend for NativeBackend {
     }
 
     /// Runs `run` in `stage`, which must come from [`NativeBackend::stage`] on this backend and not have
-    /// run yet; otherwise `refused`. Returns only when the launchers' containers are empty: after the
-    /// leader ends, the sweep goes on for the run's timeout again (at least [`SWEEP_BUDGET`]), and a
-    /// process still there by then makes the run `refused` naming it — returned once it is gone, with
-    /// the lock held until then.
+    /// run yet; otherwise `refused`. After the leader ends, the sweep goes on for the run's timeout
+    /// again (at least [`SWEEP_BUDGET`]); a process still there by then makes the run `refused` naming
+    /// it, after a drain of at most [`DRAIN_BUDGET`] with the lock held. The refusal says whether the
+    /// drain ended it; one it did not end keeps every later native stage refused while it runs.
     fn run(&self, run: &ResolvedRun, stage: &Stage) -> Result<RunReport, Refusal> {
         // The lock this stage was built under; every return below releases it.
         let _held = {
@@ -800,14 +856,19 @@ impl Backend for NativeBackend {
         let timeout = Duration::from_millis(run.limits.timeout_ms);
         let watched = wait_watching(&mut child, path_of, &ours, ceiling, timeout).map_err(|e| {
             let _ = child.kill();
-            drain(path_of, &ours);
-            Refusal::unkeyed(format!("waiting for the command failed: {e}"))
+            let left = clear(path_of, &ours, SWEEP_BUDGET);
+            Refusal::unkeyed(format!(
+                "waiting for the command failed: {e}{}",
+                left.refusal("after the failed wait")
+                    .map(|r| format!("; {}", r.reason))
+                    .unwrap_or_default()
+            ))
         })?;
         // The leader is reaped; whatever it started and left running is still in a container.
-        let left = sweep(path_of, &ours, timeout.max(SWEEP_BUDGET));
-        if !left.is_empty() {
-            drain(path_of, &ours);
-            return Err(survivors_refusal("after the run", &left));
+        if let Some(refusal) =
+            clear(path_of, &ours, timeout.max(SWEEP_BUDGET)).refusal("after the run")
+        {
+            return Err(refusal);
         }
         let (stdout, out_cut) = collect(&out);
         let (stderr, err_cut) = collect(&err);
@@ -843,9 +904,9 @@ fn missing_spi() -> Refusal {
     )
 }
 
-fn survivors_refusal(when: &str, pids: &[libc::pid_t]) -> Refusal {
+fn survivors_refusal(when: &str, pids: &[libc::pid_t], fate: &str) -> Refusal {
     setup_refusal(format!(
-        "{} process(es) in the launchers' sandbox containers kept running {when} past the sweep (pids {pids:?}); the run is refused, and was returned only once they were gone",
+        "{} process(es) in the launchers' sandbox containers kept running {when} past the sweep (pids {pids:?}); the run is refused: {fate}",
         pids.len()
     ))
 }
@@ -921,6 +982,58 @@ mod tests {
         );
         // Outside the run directory the host's own links are fine: /bin/sh, a Homebrew shim.
         assert!(resolve_program("/bin/sh", &cwd, &root).is_ok());
+    }
+
+    /// A chain that every pass still finds — the pass kills it, and it is back — must not keep the run
+    /// (and the per-user lock) forever: the drain is bounded, and the refusal names the survivor and
+    /// says it was still running. Before the bound, the drain swept for `Duration::MAX`.
+    #[test]
+    fn a_chain_that_never_ends_is_refused_within_the_drain_budget() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let cleared = clear_with(
+                || vec![4242],
+                Duration::from_millis(50),
+                Duration::from_millis(100),
+            );
+            tx.send(cleared).ok();
+        });
+        let cleared = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the drain returned within its budget");
+        assert_eq!(cleared, Cleared::Survived(vec![4242]));
+        let refusal = cleared.refusal("after the run").unwrap();
+        assert_eq!(refusal.key.as_deref(), Some("setup"));
+        assert!(refusal.reason.contains("4242"), "{}", refusal.reason);
+        assert!(
+            refusal.reason.contains("still running"),
+            "{}",
+            refusal.reason
+        );
+    }
+
+    /// The decision that keeps a stage from being built beside a survivor: only containers the sweep
+    /// left empty clear the way; a survivor the drain ended still refuses the run that found it.
+    #[test]
+    fn only_empty_containers_let_a_stage_be_built() {
+        assert_eq!(
+            clear_with(Vec::new, Duration::ZERO, Duration::ZERO),
+            Cleared::Empty
+        );
+        assert!(Cleared::Empty.refusal("before the run").is_none());
+
+        let mut passes = 0;
+        let cleared = clear_with(
+            || {
+                passes += 1;
+                if passes <= 3 { vec![7] } else { Vec::new() }
+            },
+            Duration::ZERO,
+            Duration::from_secs(5),
+        );
+        assert_eq!(cleared, Cleared::Gone(vec![7]));
+        let refusal = cleared.refusal("before the run").unwrap();
+        assert!(refusal.reason.contains("ended them"), "{}", refusal.reason);
     }
 
     #[test]
