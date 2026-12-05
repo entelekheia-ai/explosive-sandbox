@@ -357,7 +357,10 @@ a read-write exception for the workdir. Re-signing happens only when the runtime
   downloaded it, accepted it (`TeamIdentifier=WKLPC7FNAD`, `source=Notarized Developer ID`), ran `setup`
   and returned `oom`, `memory: hard` for the memory bomb through MCP; `curl … install.sh | sh` installs
   and sets up the same way. The plugin is listed in the `entelekheia` marketplace (`entelekheia-ai/skills`,
-  pull request #20, 2026-12-04). Left: the install from that marketplace on a clean macOS account, and a
+  pull request #20, 2026-12-04), and installs from it: on the maintainer's own account,
+  `claude plugin install explosive-sandbox@entelekheia`, the plugin's `setup` command line against
+  `${CLAUDE_PLUGIN_DATA}`, and the memory bomb through its MCP server as inline `files` returned `oom`,
+  exit 137, `memory: hard`. Left: the same on a clean macOS account (deferred by the maintainer), and a
   512–2048 px icon.
 
 ## Outcomes & Retrospective
