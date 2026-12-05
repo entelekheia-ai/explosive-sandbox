@@ -1,18 +1,62 @@
 # explosive-sandbox
 
-Run untrusted code in a disposable, memory-capped sandbox and get back a typed verdict of how it ended.
+<p align="center">
+  <strong>Run untrusted code in a disposable, memory-capped sandbox and get back a typed verdict of how it ended.</strong><br>
+  One binary, a CLI and an MCP server, for security tests, fuzzers and code a model just wrote.
+</p>
 
-Security tests, fuzzers and code a model just wrote can exhaust memory or reach the network. This tool
-runs them in a throwaway environment — an Apple `container` VM with a hard memory ceiling, or a native
-App Sandbox for code that needs macOS binaries — and answers with a verdict a caller can branch on:
-`ok`, `exit_nonzero`, `oom`, `timeout`, `disk_limit`, `pid_limit` or `refused`, together with what the sandbox actually
-enforced.
+<p align="center">
+  <a href="https://github.com/entelekheia-ai/explosive-sandbox/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/entelekheia-ai/explosive-sandbox"></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+  <img alt="Platform: macOS on Apple silicon" src="https://img.shields.io/badge/platform-macOS%20arm64-lightgrey">
+</p>
 
-## Requirements
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#data-directory">Data directory</a> ·
+  <a href="https://github.com/entelekheia-ai/explosive-sandbox/releases">Releases</a> ·
+  <a href="GOVERNANCE.md">Governance</a>
+</p>
 
-- macOS on Apple silicon.
-- Apple `container` for the default backend, with the `alpine` image pulled.
-- To build from source: Rust 1.89 or newer and a C compiler.
+A shell loop that doubles a string until memory runs out, run under a 256 MiB ceiling:
+
+```console
+$ cat bomb.json
+{
+  "argv": ["sh", "bomb.sh"],
+  "files": { "bomb.sh": "s=x; while :; do s=\"$s$s\"; done\n" },
+  "limits": { "memoryMiB": 256, "timeoutMs": 30000 }
+}
+$ explosive-sandbox run --spec bomb.json
+{
+  "verdict": "oom",
+  "exitCode": 137,
+  "peakMiB": 256,
+  "durationMs": 1256,
+  "changedFiles": [],
+  "backend": "apple-container",
+  "enforced": {
+    "memory": "hard",
+    "network": "blocked",
+    "filesystem": "clone",
+    "pids": "hard",
+    "disk": "soft",
+    "tree": "contained"
+  },
+  ...
+}
+```
+
+## Why
+
+Security tests, fuzzers and code a model just wrote can exhaust memory, fill the disk or reach the
+network, and a crashed host tells you nothing about which one happened. This tool runs them in a
+throwaway environment — an Apple `container` VM with a hard memory ceiling, or a native App Sandbox for
+code that needs macOS binaries — and answers with a verdict a caller can branch on: `ok`,
+`exit_nonzero`, `oom`, `timeout`, `disk_limit`, `pid_limit` or `refused`. Every verdict carries
+`enforced`, what the sandbox actually guaranteed for that run, so a `soft` ceiling is never mistaken for a
+hard one.
 
 ## Install
 
@@ -22,48 +66,35 @@ The CLI, from the latest signed and notarized release:
 curl -fsSL https://raw.githubusercontent.com/entelekheia-ai/explosive-sandbox/main/install.sh | sh
 ```
 
-It installs the shim described below into `~/.local/bin` and runs `setup`, which creates the data
-directory and a default policy, signs the native launchers for this machine and checks that Apple
-`container` and the `alpine` image are present, printing one line per step.
+It installs a small shim into `~/.local/bin` and runs `setup`, which creates the data directory and a
+default policy, signs the native launchers for this machine and checks that Apple `container` and the
+`alpine` image are present, printing one line per step. On first run the shim downloads the release
+binary and refuses it unless its sha256 is pinned in the repository and macOS accepts its Developer ID
+signature and notarization; that first check needs a network.
 
-The Claude Code plugin, from the `entelekheia` marketplace:
+The Claude Code plugin, from the `entelekheia` marketplace — it serves the MCP tools `sandbox_run` and
+`sandbox_validate` and adds a `/explosive-sandbox:setup` command:
 
 ```text
 claude plugin marketplace add entelekheia-ai/skills
 claude plugin install explosive-sandbox@entelekheia
 ```
 
-Then run `/explosive-sandbox:setup` once, before the first sandbox call.
+Then run `/explosive-sandbox:setup` once, before the first sandbox call: a first download inside the MCP
+server's startup can outlast the client's timeout.
 
 The default policy admits no project directory: until you list one under `projectPaths` in the data
 directory's `policy.json` (see [Data directory](#data-directory)), a run whose spec names a `project` is
 `refused`, and only code passed inline in the spec's `files` runs. For the plugin that file is
 `~/.claude/plugins/data/explosive-sandbox-entelekheia/policy.json`.
 
-To build from source instead:
+To build from source instead (Rust 1.89 or newer and a C compiler):
 
 ```bash
 cargo build --release
 scripts/build-launchers.sh                      # unsigned launchers into target/launchers
 target/release/explosive-sandbox --data "$HOME/sandbox-data" setup --launchers target/launchers
 ```
-
-The repository's `bin/explosive-sandbox` is not a built binary but a shell shim. On first run it downloads
-the release tarball for its `VERSION`, refuses it unless the tarball's sha256 is pinned in
-`bin/release.sha256` and macOS accepts the binary's Developer ID signature and notarization (the first
-check needs a network), then runs it. It refuses a version whose checksum and signing team are not
-pinned. It serves two entry points:
-
-- **Claude Code plugin** (`.claude-plugin/plugin.json`): starts the MCP server (`sandbox_run`,
-  `sandbox_validate`) through the shim and adds a `/explosive-sandbox:setup` command that runs `setup`
-  with the plugin's data directory. Run it before the first sandbox call: a first download inside the
-  MCP server's startup can outlast the client's timeout.
-- **CLI outside Claude Code**: `sh install.sh` from a checkout copies the shim and its checksums to
-  `~/.local/share/explosive-sandbox`, links it into `~/.local/bin` and runs `setup`.
-
-`scripts/package-plugin.sh [out-dir]` builds the release tree the shim downloads (default `dist/plugin`,
-with the real binary and the unsigned launchers under `bin/`). Validate it with
-`claude plugin validate <out-dir>`.
 
 ## Usage
 
@@ -94,6 +125,11 @@ survives plugin updates.
 | `launchers/` | The launchers signed by `setup` for this machine. |
 | `work/native/`, `work/container/` | Per-run working directories. |
 | `queue/` | Runs waiting for the memory budget. |
+
+## Requirements
+
+- macOS on Apple silicon.
+- Apple `container` for the default backend, with the `alpine` image pulled.
 
 ## License
 
