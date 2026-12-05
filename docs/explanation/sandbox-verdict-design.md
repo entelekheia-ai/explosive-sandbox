@@ -20,7 +20,7 @@ usable from any MCP client (a local model's host included), not only Claude.
 
 - One call runs a command in an isolated, disposable environment and returns
   `{ verdict, exitCode, signal, peakMiB, durationMs, stdout, stderr, enforced }`.
-- `verdict` is a closed set: `ok | exit_nonzero | oom | timeout | pid_limit | refused`; hitting
+- `verdict` is a closed set: `ok | exit_nonzero | oom | timeout | disk_limit | pid_limit | refused`; hitting
   the output cap sets `truncated: true` beside it. A caller reacts to the field, never to parsed text.
 - `enforced` says what was actually guaranteed on this run (memory ceiling hard or soft, network
   blocked or open, filesystem by clone or by mount) — guarantees differ per platform, and the verdict
@@ -75,6 +75,10 @@ already cached in `~/Library/Application Support/com.apple.container/kernels/`):
   the `/opt/homebrew/` exception `execv` of node fails with 127.
 - `sandbox-exec` still works but its man page marks it DEPRECATED; App Sandbox is the documented
   route to the same kernel mechanism.
+- `xcrun` refuses to run inside App Sandbox (`cannot be used within an App Sandbox`), so no compiler
+  is available to a `macos-native` workload: `tree-sitter fuzz`, which always recompiles the parser,
+  fails there, while `tree-sitter parse --lib-path` with a prebuilt grammar runs. A fuzz harness is
+  built on the host and run as a binary.
 - Apple `container`: one VM per container, `--memory`, `--cpus`, `--ulimit`, `--rm`, `--network`,
   `-v src:dst:ro`; freed guest memory is not returned to the host while the VM lives (documented;
   issue #1867 open) — irrelevant here because each VM dies at the end of its call.
@@ -120,18 +124,25 @@ A Linux VM cannot run them unchanged; this is why a native macOS backend is in t
   - Network profiles are **fixed launchers, signed once at install**, not per call:
     `offline` (sandbox, no network), `net-client` (+ `network.client`), `net-server`
     (+ `network.server`). Each has its own bundle id, so its own `~/Library/Containers/<id>/`.
-  - Fixed exceptions in every launcher: runtime prefixes read-only (`/opt/homebrew/` by default,
-    plus any detected at install, e.g. `~/.nvm`), and the tool's workdir read-write. Adding a runtime
-    prefix is the only thing that re-signs.
+  - Fixed exceptions in every launcher: the runtime prefix `/opt/homebrew/` read-only, and the
+    tool's workdir read-write. Adding a runtime prefix is the only thing that re-signs.
   - The project enters by **APFS clone** into `<workdir>/<run-id>/` — instant, no extra disk — not
     by a path exception. The original is never in any exception.
   - Install signs the shipped (unsigned) launcher binary with the machine's `codesign`; no Xcode or
     compiler required.
   - Memory ceiling is **soft**: a watcher samples the process tree's footprint and SIGKILLs the tree
     past the ceiling; the verdict says `memory: soft`.
+  - `filesystem` and `network` are reported **best-effort**: an app the project ships can be started
+    through LaunchServices outside App Sandbox and reach the original files and the network. Hostile
+    code goes to `apple-container`.
 - **apple-container backend**: `container run --rm --memory --cpus --ulimit nproc=…
-  --mount type=bind,source=<clone>,target=/src,readonly`, command wrapped in a child cgroup to read
-  `memory.peak` and `oom_kill`. Hard ceiling. The network is removed with `--network none`, which leaves the guest with loopback only; this and every other flag the backend uses is proved on 1.7.1 by a line of the repository's `scripts/probe-container.sh`, recorded in Plan-001's Decision Log.
+  --mount type=bind,source=<clone>,target=/src`, the clone mounted read-write (the original is never
+  mounted), command wrapped in a child cgroup to read `memory.peak` and `oom_kill`. Hard ceiling.
+  The disk ceiling is soft and bounds the clone's total allocated size (`st_blocks` × 512, hard links
+  once), never its growth: APFS reports a clone's shared blocks in full, and a growth measure could be
+  evaded by deleting cloned files. A project already over `diskMiB` is refused before a container
+  starts. Measured on `container` 1.7.1: 1 GiB written under `diskMiB` 128 ended `disk_limit` at a
+  peak of 196 MiB; 1000 MiB written into a file deleted while open ended `disk_limit` at 212 MiB. The network is removed with `--network none`, which leaves the guest with loopback only; this and every other flag the backend uses is proved on 1.7.1 by a line of the repository's `scripts/probe-container.sh`, recorded in Plan-001's Decision Log.
 - **Timeouts are enforced by the host**, never by the guest.
 - **Refusal over fallback**: a backend whose `probe` fails (no `container`, no signed launchers,
   App Sandbox unavailable) returns `refused` with the reason.
@@ -153,8 +164,8 @@ A Linux VM cannot run them unchanged; this is why a native macOS backend is in t
 
 ## Calls made in writing (open to correction)
 
-- **Verdict precedence**, one value per run: `refused > timeout > oom > pid_limit > exit_nonzero >
-  ok`. Output truncation is not a verdict: hitting the output cap stops capture, never kills, and
+- **Verdict precedence**, one value per run: `refused > timeout > oom > disk_limit > pid_limit >
+  exit_nonzero > ok`. Output truncation is not a verdict: hitting the output cap stops capture, never kills, and
   sets `truncated: true` beside the verdict.
 - **Input**: the command is an argv array, never a shell string (a caller wanting a shell passes
   `["sh","-c",…]` explicitly). A call gives a project path to clone, inline files
@@ -189,5 +200,6 @@ A Linux VM cannot run them unchanged; this is why a native macOS backend is in t
 - Output caps (`maxBuffer`) defaults and truncation marking.
 - Workdir location and cleanup policy of `<workdir>/<run-id>/` and the launchers' containers.
 - Acceptance suite: the three hostile workloads already proven in the unkernel test
-  (gradual memory bomb `awk 'BEGIN{s="x"; while(1){ s=s s } }'`, infinite loop, fork bomb) plus the
-  tree-sitter fuzz workload, each with the verdict it must produce on each backend.
+  (gradual memory bomb `awk 'BEGIN{s="x"; while(1){ s=s s } }'`, infinite loop, fork bomb) plus a
+  tree-sitter workload — `parse` with a prebuilt grammar, since `fuzz` needs a compiler App Sandbox
+  refuses — each with the verdict it must produce on each backend.

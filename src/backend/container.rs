@@ -125,7 +125,7 @@ pub fn invocations(
 
     // probe: net-none (--network none), cgroup-root (--memory becomes the guest root's memory.max),
     // mount-dir-only (the source is the clone directory; no `readonly`, the clone is the run's own).
-    // Plan-001 Track 4 notes: -d --rm --init (without --init the fork bomb's zombies stay counted).
+    // -d --rm --init (without --init the fork bomb's zombies stay counted).
     let start = vec![
         s("container"),
         s("run"),
@@ -1029,7 +1029,7 @@ mod tests {
         assert_eq!(v[COUNTERS][1], "exec");
     }
 
-    /// probe: net-none, cgroup-root; Track 4 notes: `run -d --rm --init … sleep`.
+    /// probe: net-none, cgroup-root; `run -d --rm --init … sleep`.
     #[test]
     fn start_is_a_detached_removable_init_container_with_no_network_and_headroom() {
         let start = &build(&run())[START];
@@ -1046,7 +1046,7 @@ mod tests {
         assert_eq!(start[start.len() - 3..], ["alpine", "sleep", "63"]);
     }
 
-    /// probe: mount-dir-only (a directory source), and the dossier's ruling: the clone, read-write.
+    /// probe: mount-dir-only (a directory source), and the clone mounted read-write (Plan-001 Track 4).
     #[test]
     fn the_clone_is_mounted_read_write_at_work_and_nothing_else_is() {
         let start = &build(&run())[START];
@@ -1099,7 +1099,7 @@ mod tests {
         assert!(has_pair(start, "--memory", "228M"));
     }
 
-    /// Track 4 discovery 1 and 3: uid 1000, gated on the FIFO, refusing to run outside `work`.
+    /// uid 1000, gated on the FIFO, refusing to run outside `work`.
     #[test]
     fn workload_runs_as_uid_1000_behind_a_gate_that_fails_closed() {
         let w = &build(&run())[WORKLOAD];
@@ -1131,7 +1131,7 @@ mod tests {
         );
     }
 
-    /// Track 4 discovery 3: every uid-1000 pid into `work`, then the gate opens, in that order.
+    /// Every uid-1000 pid into `work`, then the gate opens, in that order.
     #[test]
     fn release_moves_every_uid_1000_process_into_work_then_opens_the_gate() {
         let rel = &build(&run())[RELEASE];
