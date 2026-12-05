@@ -7,7 +7,7 @@
 //! No process in the launchers' containers ever runs unwatched. Every process whose sandbox container
 //! is one of the launchers' belongs to the run, whatever group or parent it has. The containers are per
 //! user, so one lock per user serialises native runs, whatever data directory they use: it is taken
-//! before the stage exists ([`NativeBackend::stage`]) and released when the run ends. A run ends only
+//! before the stage exists ([`NativeBackend::stage_until`]) and released when the run ends. A run ends only
 //! after a bounded sweep and drain; a process that outlives both makes it `refused` naming the pid, and
 //! every later native stage sweeps first and is refused while such a survivor runs, so no run starts
 //! beside one.
@@ -208,21 +208,9 @@ impl NativeBackend {
         native_root(&self.data_dir)
     }
 
-    /// Builds the stage of a native run — the only way to get one [`Backend::run`] accepts. It waits
-    /// for the per-user native lock, sweeps the launchers' containers, empties them and the native root,
-    /// and only then builds the stage under [`NativeBackend::work_root`] with
-    /// [`Stage::create_masked`] (same arguments). The lock stays held until `run` on this stage ends,
-    /// or until the returned [`NativeStage`] is dropped unrun.
-    ///
-    /// Blocks while another native run of this user, in any process and any data directory, holds the
-    /// lock — including one still sweeping a survivor. Asking for a second stage while holding an unrun
-    /// one blocks forever.
-    ///
-    /// Errors: `refused` with key `setup` when the SPI is missing, the home or the lock cannot be
-    /// resolved or opened, a process in the containers survived the sweep (named, and said to be gone
-    /// or still running when the bounded drain ended),
-    /// the native root cannot be reset or a container keeps what a run left; whatever
-    /// [`Stage::create_masked`] refuses.
+    /// [`NativeBackend::stage_until`] with no deadline and no cancellation: waits for the lock for as
+    /// long as it takes.
+    #[cfg(test)]
     pub fn stage(
         &self,
         run_id: &str,
@@ -244,12 +232,22 @@ impl NativeBackend {
         )
     }
 
-    /// [`NativeBackend::stage`] that gives up waiting for the native lock at `deadline` or when
-    /// `cancelled()` is true, checked before every attempt; a lock taken is never given up for either.
+    /// Builds the stage of a native run — the only way to get one [`Backend::run`] accepts. It waits
+    /// for the per-user native lock, sweeps the launchers' containers, empties them and the native root,
+    /// and only then builds the stage under [`NativeBackend::work_root`] with
+    /// [`Stage::create_masked`] (same arguments). The lock stays held until `run` on this stage ends,
+    /// or until the returned [`NativeStage`] is dropped unrun.
     ///
-    /// Errors: those of [`NativeBackend::stage`], plus `refused` (no key) naming the wait when the
-    /// deadline passed or the caller cancelled. A native root that cannot be made an empty plain
-    /// directory, or a container that keeps what a run left in it, is `refused` with key `setup`.
+    /// Waits while another native run of this user, in any process and any data directory, holds the
+    /// lock — including one still sweeping a survivor — and gives up at `deadline` or when
+    /// `cancelled()` is true, checked before every attempt; a lock taken is never given up for either.
+    /// Asking for a second stage with no deadline while holding an unrun one blocks forever.
+    ///
+    /// Errors: `refused` with key `setup` when the SPI is missing, the home or the lock cannot be
+    /// resolved or opened, a process in the containers survived the sweep (named, and said to be gone
+    /// or still running when the bounded drain ended), the native root cannot be made an empty plain
+    /// directory, or a container keeps what a run left in it; `refused` (no key) naming the wait when
+    /// the deadline passed or the caller cancelled; whatever [`Stage::create_masked`] refuses.
     #[allow(clippy::too_many_arguments)]
     pub fn stage_until(
         &self,
@@ -699,16 +697,20 @@ fn wait_watching(
 }
 
 /// Holds the per-user lock that serialises native runs, for as long as it lives.
-struct RunLock(std::fs::File);
+struct RunLock {
+    _file: std::fs::File,
+}
 
 impl RunLock {
     /// Waits until no other native run of this user holds the lock at [`LOCK_PATH`] under the user's
     /// home, then holds it.
+    #[cfg(test)]
     fn take() -> Result<RunLock, Refusal> {
         RunLock::take_until(None, &|| false)
     }
 
-    /// [`RunLock::take`] that gives up when `deadline` passes or `cancelled()` is true, checked before
+    /// Waits until no other native run of this user holds the lock at [`LOCK_PATH`] under the user's
+    /// home, then holds it; gives up when `deadline` passes or `cancelled()` is true, checked before
     /// every attempt, mirroring `Queue::acquire_unless`. A lock another process died holding is free:
     /// the kernel dropped it.
     ///
@@ -742,7 +744,7 @@ impl RunLock {
                 ));
             }
             match f.try_lock() {
-                Ok(()) => return Ok(RunLock(f)),
+                Ok(()) => return Ok(RunLock { _file: f }),
                 Err(std::fs::TryLockError::WouldBlock) => {}
                 Err(std::fs::TryLockError::Error(e)) => {
                     return Err(setup_refusal(format!("lock {}: {e}", path.display())));
@@ -758,7 +760,7 @@ impl RunLock {
     }
 }
 
-/// The lock a native stage holds between [`NativeBackend::stage`] and [`Backend::run`], and the run
+/// The lock a native stage holds between [`NativeBackend::stage_until`] and [`Backend::run`], and the run
 /// directory it was taken for. At most one exists per process: the lock is exclusive per user.
 struct Held {
     _lock: RunLock,
@@ -767,7 +769,7 @@ struct Held {
     token: u64,
 }
 
-/// A stage built by [`NativeBackend::stage`]. It derefs to its [`Stage`], so `&native_stage` is what
+/// A stage built by [`NativeBackend::stage_until`]. It derefs to its [`Stage`], so `&native_stage` is what
 /// [`Backend::run`] takes; dropped before its run, it releases the native lock it holds.
 #[derive(Debug)]
 pub struct NativeStage {
@@ -825,7 +827,7 @@ impl Backend for NativeBackend {
         }
     }
 
-    /// Runs `run` in `stage`, which must come from [`NativeBackend::stage`] on this backend and not have
+    /// Runs `run` in `stage`, which must come from [`NativeBackend::stage_until`] on this backend and not have
     /// run yet; otherwise `refused`. After the leader ends, the sweep goes on for the run's timeout
     /// again (at least [`SWEEP_BUDGET`]); a process still there by then makes the run `refused` naming
     /// it, after a drain of at most [`DRAIN_BUDGET`] with the lock held. The refusal says whether the
@@ -838,7 +840,7 @@ impl Backend for NativeBackend {
                 || stage.root().parent() != Some(self.work_root().as_path())
             {
                 return Err(Refusal::unkeyed(
-                    "a native run needs a stage from NativeBackend::stage on the same backend, not yet run: only that one was built under the native lock".to_owned(),
+                    "a native run needs a stage from NativeBackend::stage_until on the same backend, not yet run: only that one was built under the native lock".to_owned(),
                 ));
             }
             h.take()

@@ -54,15 +54,8 @@ enum Entry {
 }
 
 impl Stage {
-    /// Creates `<work_root>/<run_id>/` with `project/`, `home/` and `tmp/` inside; clones `project`
-    /// into `project/` (an empty directory when `None`), writes `files` there, and makes sure `cwd`
-    /// exists as a real directory inside it. `output_cap` bounds every later host read of what the
-    /// workload leaves: a file larger than it is compared by size and mtime, not by content.
-    ///
-    /// Refuses, never falling back to a copy, when the project cannot be cloned — a project on another
-    /// volume than `work_root` is refused naming the volume. Refuses an inline file or `cwd` that
-    /// passes through a symlink or lands on a non-regular file (a FIFO never blocks the call). A
-    /// refused stage removes its directory.
+    /// [`Stage::create_masked`] with no masks.
+    #[cfg(test)]
     pub fn create(
         work_root: &Path,
         run_id: &str,
@@ -74,15 +67,21 @@ impl Stage {
         Stage::create_masked(work_root, run_id, project, files, cwd, output_cap, &[])
     }
 
-    /// [`Stage::create`] that also removes from the clone, before the inline files are written and the
-    /// snapshot is taken, every file, symlink or directory whose path relative to the project root
-    /// matches one of `masks` (the policy's globs; see [`mask_matcher`]). A masked path is therefore
-    /// absent from the run and never appears in `changed_files`; a matching inline file is the
-    /// caller's own and is written. Matching ignores case, because the project's volume may.
+    /// Creates `<work_root>/<run_id>/` with `project/`, `home/` and `tmp/` inside; clones `project`
+    /// into `project/` (an empty directory when `None`), removes from the clone every file, symlink or
+    /// directory whose path relative to the project root matches one of `masks` (the policy's globs;
+    /// see [`mask_matcher`]), then writes `files` there and makes sure `cwd` exists as a real directory
+    /// inside it. `output_cap` bounds every later host read of what the workload leaves: a file larger
+    /// than it is compared by size and mtime, not by content. A masked path is therefore absent from
+    /// the run and never appears in `changed_files`; a matching inline file is the caller's own and is
+    /// written. Matching ignores case, because the project's volume may.
     ///
-    /// Refuses, removing the run directory, a mask that is not a valid glob, a masked path that could
-    /// not be removed, and a clone nested deeper than the walk goes (an unwalked directory could hide a
-    /// masked file).
+    /// Refuses, never falling back to a copy, when the project cannot be cloned — a project on another
+    /// volume than `work_root` is refused naming the volume. Refuses an inline file or `cwd` that
+    /// passes through a symlink or lands on a non-regular file (a FIFO never blocks the call), a mask
+    /// that is not a valid glob, a masked path that could not be removed, and a clone nested deeper
+    /// than the walk goes (an unwalked directory could hide a masked file). A refused stage removes
+    /// its directory.
     pub fn create_masked(
         work_root: &Path,
         run_id: &str,

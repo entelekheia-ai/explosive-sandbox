@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! explosive-sandbox: run a command in a disposable, memory-capped sandbox and get a typed verdict.
 
-// The contract modules are consumed by tracks 3-6 (queue, backends, run); until they land, part of
-// their API has no caller in this binary.
-#![allow(dead_code)]
-
 mod backend;
 mod data;
 mod mcp;
