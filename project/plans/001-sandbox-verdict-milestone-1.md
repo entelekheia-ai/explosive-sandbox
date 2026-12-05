@@ -176,14 +176,17 @@ a read-write exception for the workdir. Re-signing happens only when the runtime
       Dossier: `008-track-7-hostile-acceptance` (closed dossier — `git show 678ee611197a83405b0df2e799f01a22fd84dcfb:project/tasks/008-track-7-hostile-acceptance.md`).
       Two review rounds; the LaunchServices escape on `macos-native` stays open and is reported as
       `best-effort` (Decision Log).
-- [ ] **Track 8 — Release.** Plugin manifest (`mcpServers` pointing at
+- [x] **Track 8 — Release.** Plugin manifest (`mcpServers` pointing at
       `${CLAUDE_PLUGIN_ROOT}/bin/explosive-sandbox`, state under `${CLAUDE_PLUGIN_DATA}`), a `setup`
       slash command, the small committed shim at `bin/explosive-sandbox`, `install.sh`, Developer ID
       signing and notarization in the release workflow, and the marketplace listing, as the Decision Log
       entry on how the plugin is released fixes. Acceptance: install from the marketplace on a clean
       macOS account, `setup`, and a verdict for the memory bomb.
+      Shipped as `v0.1.0`; the install was accepted on the maintainer's own account.
+      ~~The clean-account install and a 512–2048 px icon~~ — cut from this milestone, deferred by the
+      maintainer; both are open below and pass to the next plan.
       Dossier: `009-track-8-release` (closed dossier — `git show 678ee611197a83405b0df2e799f01a22fd84dcfb:project/tasks/009-track-8-release.md`).
-- [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check, the tracking
+- [x] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check, the tracking
       issue closed. The plan file itself is kept. Stays unchecked until the plan is actually closed; a
       track list that is otherwise complete but has this box open is not finished.
 
@@ -352,7 +355,7 @@ a read-write exception for the workdir. Re-signing happens only when the runtime
 
 ## Open questions
 
-- **Track 8 — what is left of the outward half.** `v0.1.0` is released (2026-12-04): the run signed,
+- **Track 8 — what is left of the outward half** (carried to the next plan). `v0.1.0` is released (2026-12-04): the run signed,
   notarized, published and pinned `bin/release.sha256` on `main` by itself, and the committed shim then
   downloaded it, accepted it (`TeamIdentifier=WKLPC7FNAD`, `source=Notarized Developer ID`), ran `setup`
   and returned `oom`, `memory: hard` for the memory bomb through MCP; `curl … install.sh | sh` installs
@@ -365,7 +368,33 @@ a read-write exception for the workdir. Re-signing happens only when the runtime
 
 ## Outcomes & Retrospective
 
-_Not started._
+Milestone 1 shipped as `v0.1.0` on 2026-12-04, released by its own signed and notarized workflow and
+listed in a public Claude Code marketplace. Against the goals:
+
+- **Same verdict from the CLI and the MCP tool** — met: one `run` path behind both surfaces, and the
+  memory bomb returned `oom`, exit 137, `memory: hard` through each.
+- **The hostile workloads end with the acceptance table's verdict on each backend, the Mac responsive**
+  — met for the table as amended: the native memory-bomb row left it (Decision Log), because the native
+  ceiling is soft and the bomb peaked at 777 MiB against 512. The success criterion asking for `oom` "on
+  both backends" was wrong in that direction: it assumed a soft ceiling would hold a bomb. Every row
+  that remains passes on this Mac.
+- **A caller cannot loosen the policy** — met: a looser spec is `refused` naming the policy key, from
+  every surface.
+- **The original project is never written** — met on `apple-container`; on `macos-native` an app the
+  project ships can still reach it through LaunchServices, so that backend reports `filesystem` and
+  `network` as `best-effort` instead of claiming isolation it does not have.
+- **Someone who is not the maintainer installs it on a clean Mac** — not met. The install, `setup` and a
+  verdict were accepted on the maintainer's own account; the clean-account run was deferred by the
+  maintainer, as was a 512–2048 px icon. Both pass to the next plan (Open questions).
+
+Closure work after the release: the review of the task records found seven known limitations (an
+unbounded drain after a surviving process chain, container stages orphaned by a killed host, no SPDX
+check in the gate, launcher `Library` state kept between native runs, the init image fetched on the
+first run, a stale crate-wide lint allowance, a duplicated output reader). All seven were fixed rather
+than carried, and an adversarial security review of the fixes found a workload-set ACL that could block
+the next native run and links that carried data across runs; both were fixed, with tests for each fix
+proved to fail without it. What the work taught went to `project/log/`, ADR-0001, `AGENTS.md` and the
+design document.
 
 ---
 
