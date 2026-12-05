@@ -59,7 +59,8 @@ enum Command {
         /// Directory of the unsigned launchers (`scripts/build-launchers.sh` output) to sign.
         #[arg(long)]
         launchers: Option<PathBuf>,
-        /// Pull the policy's default image when it is not present.
+        /// Pull the policy's default image, and the init image `container` boots its VMs from when it
+        /// is not present.
         #[arg(long)]
         pull: bool,
     },
