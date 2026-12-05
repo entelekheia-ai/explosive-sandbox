@@ -140,40 +140,40 @@ a read-write exception for the workdir. Re-signing happens only when the runtime
 - [x] **Track 0 — Repository.** This repository brought to the baseline before any code landed: the
       governance skeleton, a licence, the agent map and the commit gate, with the npm package baseline
       declared skipped because the crate is Rust. Acceptance: `./scripts/check.sh; echo $?` prints `0`.
-      Dossier: [`001-track-0-repository`](../tasks/001-track-0-repository.md).
+      Dossier: `001-track-0-repository` (closed dossier — `git show 678ee611197a83405b0df2e799f01a22fd84dcfb:project/tasks/001-track-0-repository.md`).
 - [x] **Track 1 — Prove the platform.** Apple `container` updated to 1.7.1. A probe script records,
       as facts in this plan's Decision Log: which network form blocks egress (`--network` with an
       `--internal` network, or a `none` value if 1.7.1 has one); that `--mount …,readonly` refuses
       writes; which `--ulimit` types are accepted; that the default image exposes cgroup v2
       `memory.peak` and `memory.events` to a child cgroup; container boot time per run. Acceptance:
       every later track's container assumption names the probe line that proves it.
-      Dossier: [`002-track-1-prove-the-platform`](../tasks/002-track-1-prove-the-platform.md).
+      Dossier: `002-track-1-prove-the-platform` (closed dossier — `git show 678ee611197a83405b0df2e799f01a22fd84dcfb:project/tasks/002-track-1-prove-the-platform.md`).
 - [x] **Track 2 — Contract.** `spec`, `policy`, `verdict` modules; `schema` and `validate`
       subcommands. Acceptance: `cargo test` covers tighten-only merge (every loosening refused with
       its key), verdict precedence for each pair of simultaneous conditions, and schema round-trip.
-      Dossier: [`003-track-2-contract`](../tasks/003-track-2-contract.md).
+      Dossier: `003-track-2-contract` (closed dossier — `git show 678ee611197a83405b0df2e799f01a22fd84dcfb:project/tasks/003-track-2-contract.md`).
 - [x] **Track 3 — Queue.** `queue` module. Acceptance: tests with two processes show the second
       waits while the first holds the only slot, a slot held by a killed process is released, and a
       run whose ceiling exceeds the remaining budget waits with `queuedMs > 0`.
-      Dossier: [`004-track-3-queue`](../tasks/004-track-3-queue.md).
+      Dossier: `004-track-3-queue` (closed dossier — `git show 678ee611197a83405b0df2e799f01a22fd84dcfb:project/tasks/004-track-3-queue.md`).
 - [x] **Track 4 — apple-container backend.** Argument builder (pure, unit-tested against the Track 1
       facts), runner, guest cgroup wrapper, OOM mapping. Acceptance: the container column of the
       acceptance table passes in an integration suite gated on `container` being present.
-      Dossier: [`006-track-4-container-backend`](../tasks/006-track-4-container-backend.md).
+      Dossier: `006-track-4-container-backend` (closed dossier — `git show 678ee611197a83405b0df2e799f01a22fd84dcfb:project/tasks/006-track-4-container-backend.md`).
 - [x] **Track 5 — macos-native backend.** Launchers, `stage`, watcher, host timeout, and a kill of
       every process in the launchers' sandbox containers (the process group alone let a child escape;
       two security reviews). Acceptance: the native column of the acceptance table passes; the
       original folder's checksum is unchanged after every run.
-      Dossier: [`005-track-5-native-backend`](../tasks/005-track-5-native-backend.md).
+      Dossier: `005-track-5-native-backend` (closed dossier — `git show 678ee611197a83405b0df2e799f01a22fd84dcfb:project/tasks/005-track-5-native-backend.md`).
 - [x] **Track 6 — Setup, CLI and MCP.** `setup`, `run`, the `rmcp` server exposing `sandbox_run` and
       `sandbox_validate`. Acceptance: one spec run through the CLI and through the MCP server returns
       identical verdicts (ignoring durations); every backend returns `refused` naming `setup` before
       it ran.
-      Dossier: [`007-track-6-setup-cli-mcp`](../tasks/007-track-6-setup-cli-mcp.md).
+      Dossier: `007-track-6-setup-cli-mcp` (closed dossier — `git show 678ee611197a83405b0df2e799f01a22fd84dcfb:project/tasks/007-track-6-setup-cli-mcp.md`).
 - [x] **Track 7 — Hostile acceptance and security review.** The full acceptance table on this Mac,
       with Activity Monitor's memory pressure staying out of red; then a security review of the whole
       branch. Acceptance: the table, plus every review finding fixed or recorded here with its reason.
-      Dossier: [`008-track-7-hostile-acceptance`](../tasks/008-track-7-hostile-acceptance.md).
+      Dossier: `008-track-7-hostile-acceptance` (closed dossier — `git show 678ee611197a83405b0df2e799f01a22fd84dcfb:project/tasks/008-track-7-hostile-acceptance.md`).
       Two review rounds; the LaunchServices escape on `macos-native` stays open and is reported as
       `best-effort` (Decision Log).
 - [ ] **Track 8 — Release.** Plugin manifest (`mcpServers` pointing at
@@ -182,7 +182,7 @@ a read-write exception for the workdir. Re-signing happens only when the runtime
       signing and notarization in the release workflow, and the marketplace listing, as the Decision Log
       entry on how the plugin is released fixes. Acceptance: install from the marketplace on a clean
       macOS account, `setup`, and a verdict for the memory bomb.
-      Dossier: [`009-track-8-release`](../tasks/009-track-8-release.md).
+      Dossier: `009-track-8-release` (closed dossier — `git show 678ee611197a83405b0df2e799f01a22fd84dcfb:project/tasks/009-track-8-release.md`).
 - [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check, the tracking
       issue closed. The plan file itself is kept. Stays unchecked until the plan is actually closed; a
       track list that is otherwise complete but has this box open is not finished.
@@ -372,3 +372,14 @@ _Not started._
 ## Related
 
 - [Design document](../../docs/explanation/sandbox-verdict-design.md)
+
+- Task dossiers closed and removed per the task lifecycle (`Planned → In Progress → Done → file removed, git history is the archive`):
+  - `git show 678ee611197a83405b0df2e799f01a22fd84dcfb:project/tasks/001-track-0-repository.md`
+  - `git show 678ee611197a83405b0df2e799f01a22fd84dcfb:project/tasks/002-track-1-prove-the-platform.md`
+  - `git show 678ee611197a83405b0df2e799f01a22fd84dcfb:project/tasks/003-track-2-contract.md`
+  - `git show 678ee611197a83405b0df2e799f01a22fd84dcfb:project/tasks/004-track-3-queue.md`
+  - `git show 678ee611197a83405b0df2e799f01a22fd84dcfb:project/tasks/005-track-5-native-backend.md`
+  - `git show 678ee611197a83405b0df2e799f01a22fd84dcfb:project/tasks/006-track-4-container-backend.md`
+  - `git show 678ee611197a83405b0df2e799f01a22fd84dcfb:project/tasks/007-track-6-setup-cli-mcp.md`
+  - `git show 678ee611197a83405b0df2e799f01a22fd84dcfb:project/tasks/008-track-7-hostile-acceptance.md`
+  - `git show 678ee611197a83405b0df2e799f01a22fd84dcfb:project/tasks/009-track-8-release.md`
