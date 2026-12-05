@@ -611,17 +611,9 @@ fn clean_containers(ours: &[Vec<u8>]) -> Result<(), Refusal> {
         };
         for name in names {
             if name == "Library" {
-                let dir = data.join(&name);
-                match crate::stage::reset_library(&dir, &LIBRARY_SKELETON) {
-                    Ok(extra) => left.extend(extra.iter().map(|e| dir.join(e))),
-                    // Not a directory (the workload replaced it): the link or file goes, never its
-                    // target.
-                    Err(_) => {
-                        let _ = crate::stage::remove_in(data, &name);
-                        if crate::stage::names_in(data).is_ok_and(|n| n.contains(&name)) {
-                            left.push(dir);
-                        }
-                    }
+                match crate::stage::reset_library(data, &LIBRARY_SKELETON) {
+                    Ok(extra) => left.extend(extra.iter().map(|e| data.join(e))),
+                    Err(_) => left.push(data.join(&name)),
                 }
             } else if CONTAINER_EMPTIED.contains(&name.as_str()) {
                 let dir = data.join(&name);
@@ -1097,6 +1089,21 @@ mod tests {
         symlink(&outside, lib.join("Fonts")).unwrap();
         symlink(&outside, lib.join("Logs/out")).unwrap();
         symlink("../../../../../Caches/elsewhere", lib.join("Caches/odd")).unwrap();
+        std::fs::write(lib.join("Images/kept.png"), "x").unwrap();
+        // Frozen so that what is inside could not be removed: a flag on `Library` and on a skeleton
+        // directory, an ACL denying deletion on another, a mode that denies the owner on a third.
+        let sh = |cmd: &str| {
+            let st = Command::new("/bin/sh").arg("-c").arg(cmd).status().unwrap();
+            assert!(st.success(), "{cmd}");
+        };
+        let q = |p: &Path| format!("'{}'", p.display());
+        sh(&format!("/usr/bin/chflags uchg {}", q(&lib.join("Caches"))));
+        sh(&format!(
+            "/bin/chmod +a 'everyone deny delete_child' {}",
+            q(&lib.join("Logs"))
+        ));
+        sh(&format!("/bin/chmod 000 {}", q(&lib.join("Images"))));
+        sh(&format!("/usr/bin/chflags uchg {}", q(&lib)));
 
         clean_containers(&[data.as_os_str().as_bytes().to_vec()]).unwrap();
 
@@ -1926,7 +1933,7 @@ int main(int argc, char **argv) {
              echo FROZEN-3 > {c}/tmp/stash3; /usr/bin/chflags uchg {c}/tmp/stash3; \
              echo FROZEN-5 > {c}/stash5; /usr/bin/chflags uchg {c}/stash5; \
              echo FROZEN-6 > {c}/Library/Caches/stash6; /usr/bin/chflags uchg {c}/Library/Caches/stash6; \
-             echo FROZEN-7 > {c}/Library/stash7; \
+             echo FROZEN-7 > {c}/Library/stash7; /usr/bin/chflags uchg {c}/Library/Caches; \
              ln -s /nonexistent {w}/lnk; /usr/bin/chflags -h uchg {w}/lnk; true"
         );
         let one = go(

@@ -737,27 +737,51 @@ fn empty_fd(dir: &OwnedFd) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Brings the `Library` of an App Sandbox container back to the skeleton `containermanagerd` makes,
-/// following no symlink. Kept: a symlink that mirrors the user's own `Library` (at `Library/<rel>`,
-/// pointing at `../` repeated once per component of `<rel>` plus three, then `<rel>`), at the top or
-/// one level down, and a real top-level directory named in `skeleton_dirs` — emptied of everything
-/// but its mirror symlinks. Everything else goes, a link as a link: its target is never touched.
+/// Brings `<data>/Library`, the `Library` of an App Sandbox container whose `Data` directory is `data`,
+/// back to the skeleton `containermanagerd` makes, following no symlink. Kept: a symlink that mirrors
+/// the user's own `Library` (at `Library/<rel>`, pointing at `../` repeated once per component of
+/// `<rel>` plus three, then `<rel>`), at the top or one level down, and a real top-level directory
+/// named in `skeleton_dirs` — emptied of everything but its mirror symlinks. Everything else goes, a
+/// link as a link: its target is never touched. `Library` itself and every kept directory are first
+/// stripped of the flags and ACLs and given back the mode that would stop the emptying, so a workload
+/// cannot freeze one to keep what it holds. A `Library` that is not a directory is removed (the link
+/// or file only); one that does not exist is left so.
 ///
 /// A workload can still plant a mirror-form symlink of its own; its target is a path into the user's
 /// `Library`, which the sandbox decides on, and it carries nothing but its name.
 ///
 /// Returns what is still there that the skeleton does not have (a system flag, another owner), as
-/// paths relative to `dir`: empty when the reset worked.
-pub(crate) fn reset_library(dir: &Path, skeleton_dirs: &[&str]) -> std::io::Result<Vec<String>> {
-    let fd = open_dir(dir)?;
-    let mut sweep = Sweep::new(&fd)?;
+/// paths relative to `data`: empty when the reset worked.
+pub(crate) fn reset_library(data: &Path, skeleton_dirs: &[&str]) -> std::io::Result<Vec<String>> {
+    let parent = open_dir(data)?;
+    let name = CString::new("Library").expect("a literal without NUL");
+    let Some(st) = stat_at(&parent, &name) else {
+        return Ok(Vec::new());
+    };
+    let mut sweep = Sweep::new(&parent)?;
+    if file_type(&st) != libc::S_IFDIR {
+        remove_entry(&parent, &name, 0, &mut sweep);
+        sweep.drain();
+        let left = stat_at(&parent, &name).is_some();
+        return Ok(if left {
+            vec!["Library".to_owned()]
+        } else {
+            Vec::new()
+        });
+    }
+    unfreeze_at(&parent, &name, &st);
+    let fd = step_dir(&parent, &name, false)?;
+    unprotect(fd.as_raw_fd());
     prune_library(&fd, skeleton_dirs, Some(&mut sweep))?;
     sweep.drain();
-    prune_library(&fd, skeleton_dirs, None)
+    Ok(prune_library(&fd, skeleton_dirs, None)?
+        .into_iter()
+        .map(|rel| format!("Library/{rel}"))
+        .collect())
 }
 
 /// The paths, relative to `Library`, that are not part of the skeleton [`reset_library`] keeps;
-/// removed as they are found when `sweep` is given.
+/// removed as they are found when `sweep` is given, after each kept directory is made emptiable.
 fn prune_library(
     fd: &OwnedFd,
     skeleton_dirs: &[&str],
@@ -773,21 +797,27 @@ fn prune_library(
         if kind == libc::S_IFLNK && is_mirror_link(fd, &name, &text) {
             continue;
         }
-        if kind == libc::S_IFDIR
-            && skeleton_dirs.contains(&text.as_str())
-            && let Ok(sub) = step_dir(fd, &name, false)
-        {
-            for child in list_names(&sub)? {
-                let rel = format!("{text}/{}", child.to_string_lossy());
-                let link = stat_at(&sub, &child).is_some_and(|c| file_type(&c) == libc::S_IFLNK);
-                if !(link && is_mirror_link(&sub, &child, &rel)) {
-                    if let Some(sweep) = sweep.as_deref_mut() {
-                        remove_entry(&sub, &child, 1, sweep);
-                    }
-                    extra.push(rel);
-                }
+        if kind == libc::S_IFDIR && skeleton_dirs.contains(&text.as_str()) {
+            if sweep.is_some() {
+                unfreeze_at(fd, &name, &st);
             }
-            continue;
+            if let Ok(sub) = step_dir(fd, &name, false) {
+                if sweep.is_some() {
+                    unprotect(sub.as_raw_fd());
+                }
+                for child in list_names(&sub)? {
+                    let rel = format!("{text}/{}", child.to_string_lossy());
+                    let link =
+                        stat_at(&sub, &child).is_some_and(|c| file_type(&c) == libc::S_IFLNK);
+                    if !(link && is_mirror_link(&sub, &child, &rel)) {
+                        if let Some(sweep) = sweep.as_deref_mut() {
+                            remove_entry(&sub, &child, 1, sweep);
+                        }
+                        extra.push(rel);
+                    }
+                }
+                continue;
+            }
         }
         if let Some(sweep) = sweep.as_deref_mut() {
             remove_entry(fd, &name, 0, sweep);
