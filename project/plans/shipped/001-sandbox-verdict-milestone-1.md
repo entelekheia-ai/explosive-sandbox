@@ -16,10 +16,10 @@ vibe-ops-template: plan@3
 
 | Field | Value |
 |---|---|
-| Status | In Progress |
+| Status | Shipped |
 | Created | 2026-12-04 |
 | Author | Danilo Borges |
-| Related | [design](../../docs/explanation/sandbox-verdict-design.md) |
+| Related | [design](../../../docs/explanation/sandbox-verdict-design.md) |
 
 ---
 
@@ -32,7 +32,7 @@ MCP server, runs a command in a disposable sandbox under a memory ceiling, and r
 verdict of how it ended. Milestone 1 is macOS only, with two backends — Apple `container` (hard
 ceiling, the default) and a native App Sandbox launcher (soft ceiling, for code that needs macOS
 binaries) — and ships as a Claude Code plugin anyone can install. The design, its alternatives and
-every measured fact it rests on are in the [design document](../../docs/explanation/sandbox-verdict-design.md);
+every measured fact it rests on are in the [design document](../../../docs/explanation/sandbox-verdict-design.md);
 this plan does not repeat them.
 
 ## Goals
@@ -400,7 +400,7 @@ design document.
 
 ## Related
 
-- [Design document](../../docs/explanation/sandbox-verdict-design.md)
+- [Design document](../../../docs/explanation/sandbox-verdict-design.md)
 
 - Task dossiers closed and removed per the task lifecycle (`Planned → In Progress → Done → file removed, git history is the archive`):
   - `git show 678ee611197a83405b0df2e799f01a22fd84dcfb:project/tasks/001-track-0-repository.md`

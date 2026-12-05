@@ -1,7 +1,7 @@
 # explosive-sandbox — design
 
 Status: design, approved approach. Written 2026-12-04, named `explosive-sandbox` the same day; built by
-[Plan-001](../../project/plans/001-sandbox-verdict-milestone-1.md), which records the decisions taken since.
+[Plan-001](../../project/plans/shipped/001-sandbox-verdict-milestone-1.md), which records the decisions taken since.
 
 ## Intent
 
