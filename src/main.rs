@@ -10,6 +10,8 @@ mod run;
 mod setup;
 mod spec;
 mod stage;
+#[cfg(all(test, feature = "integration"))]
+mod testkit;
 mod verdict;
 
 use std::io::Read;

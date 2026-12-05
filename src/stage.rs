@@ -1833,4 +1833,31 @@ mod tests {
         assert!(std::fs::symlink_metadata(stage.dir().join("link")).is_err());
         assert!(outside.join("secret.pem").exists(), "a link was followed");
     }
+
+    /// Class: a project the host cannot clone. On another volume than the run directory, a clone
+    /// cannot cross: the stage is refused naming the project and saying so, never filled by a copy,
+    /// and the run directory it began is gone.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_project_on_another_volume_is_refused_not_copied() {
+        let volume = crate::testkit::SparseVolume::attach();
+        let project = volume.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("f"), "x").unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let work = t.path().join("w");
+
+        let err =
+            Stage::create(&work, "r", Some(&project), &BTreeMap::new(), None, CAP).unwrap_err();
+
+        assert!(err.reason.contains("another volume"), "{err:?}");
+        assert!(
+            err.reason.contains(&project.display().to_string()),
+            "{err:?}"
+        );
+        assert!(
+            names_in(&work).unwrap().is_empty(),
+            "the run directory was left"
+        );
+    }
 }
