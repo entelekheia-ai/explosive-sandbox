@@ -215,7 +215,7 @@ impl NativeBackend {
 
     /// [`NativeBackend::stage_until`] with no deadline and no cancellation: waits for the lock for as
     /// long as it takes.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "integration"))]
     pub fn stage(
         &self,
         run_id: &str,
@@ -617,7 +617,9 @@ fn footprint(pids: &[libc::pid_t]) -> u64 {
 /// that ignores `HOME` writes there, and it must not reach the next run. Follows no symlink: most of
 /// `Library/` links into the user's own `Library`, and only the links go. A container that does not
 /// exist yet has nothing to clean. Runs under the native lock, after the sweep found the containers
-/// empty, so nothing writes there meanwhile.
+/// empty, so nothing writes there meanwhile — which is what lets every entry be unlocked by path, ACLs
+/// included, before it is opened or removed. Whatever is still there afterwards, or cannot be listed
+/// to tell, is a refusal naming it, never a leftover passed on in silence.
 ///
 /// Errors: `refused` with key `setup` naming the entries that are still there afterwards (a system
 /// flag, or an entry another user owns): a run must never read what an earlier one left.
@@ -629,7 +631,14 @@ fn clean_containers(ours: &[Vec<u8>], record: &Path) -> Result<(), Refusal> {
         .iter()
         .map(|o| Path::new(std::ffi::OsStr::from_bytes(o)))
     {
+        if data.symlink_metadata().is_err() {
+            // The container does not exist yet: nothing to clean.
+            continue;
+        }
+        // A workload can lock its own home too; unlock it before listing it.
+        crate::stage::unlock_path(data);
         let Ok(names) = crate::stage::names_in(data) else {
+            left.push(data.to_owned());
             continue;
         };
         for name in names {
@@ -653,13 +662,14 @@ fn clean_containers(ours: &[Vec<u8>], record: &Path) -> Result<(), Refusal> {
                 }
             } else if CONTAINER_EMPTIED.contains(&name.as_str()) {
                 let dir = data.join(&name);
-                let _ = crate::stage::empty_dir(&dir);
-                if crate::stage::names_in(&dir).is_ok_and(|n| !n.is_empty()) {
+                let _ = crate::stage::empty_dir_unlocking(&dir);
+                // One that cannot be listed afterwards counts as kept: never a silent leftover.
+                if !crate::stage::names_in(&dir).is_ok_and(|n| n.is_empty()) {
                     left.push(dir);
                 }
             } else if !CONTAINER_OWN.contains(&name.as_str()) {
-                let _ = crate::stage::remove_in(data, &name);
-                if crate::stage::names_in(data).is_ok_and(|n| n.contains(&name)) {
+                let _ = crate::stage::remove_in_unlocking(data, &name);
+                if !crate::stage::names_in(data).is_ok_and(|n| !n.contains(&name)) {
                     left.push(data.join(&name));
                 }
             }
@@ -791,7 +801,7 @@ struct RunLock {
 impl RunLock {
     /// Waits until no other native run of this user holds the lock at [`LOCK_PATH`] under the user's
     /// home, then holds it.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "integration"))]
     fn take() -> Result<RunLock, Refusal> {
         RunLock::take_until(None, &|| false)
     }
@@ -1409,6 +1419,83 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// Class: an ACL the workload sets denies the owner what a cleanup needs — `list` and `search` on a
+    /// directory, `read` and `delete` on a file — so no descriptor-based call can open or undo it.
+    /// Wherever it is in what the host empties between native runs — the container's home, `tmp/`,
+    /// `Documents/`, a leftover at the top or nested deep in one, a file, the native root — nothing it
+    /// guards reaches the next run, and the cleanup does not refuse because of it.
+    #[test]
+    fn an_acl_the_workload_sets_never_keeps_a_leftover_between_native_runs() {
+        use std::os::unix::ffi::OsStrExt;
+        let deny_dir = "everyone deny list,search,add_file,add_subdirectory,delete,delete_child";
+        let deny_file = "everyone deny read,write,delete";
+        for target in [
+            "Data",
+            "Data/tmp",
+            "Data/Documents",
+            "Data/stash",
+            "Data/tmp/a",
+            "Data/tmp/a/b",
+            "Data/Documents/f",
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let data = library_with_leftovers(t.path());
+            for d in ["tmp/a/b", "Documents", "stash/deep"] {
+                std::fs::create_dir_all(data.join(d)).unwrap();
+            }
+            for f in [
+                "tmp/a/b/f",
+                "tmp/x",
+                "Documents/f",
+                "stash/deep/f",
+                "left.txt",
+            ] {
+                std::fs::write(data.join(f), "x").unwrap();
+            }
+            let path = t.path().join(target);
+            let deny = if path.is_dir() { deny_dir } else { deny_file };
+            sh(&format!("/bin/chmod +a '{deny}' '{}'", path.display()));
+
+            let cleaned = clean_containers(
+                &[data.as_os_str().as_bytes().to_vec()],
+                &t.path().join("links.json"),
+            );
+            sh(&format!(
+                "/bin/chmod -R -N '{0}' 2>/dev/null; /bin/chmod -R u+rwx '{0}'",
+                data.display()
+            ));
+            cleaned.unwrap_or_else(|e| panic!("{target}: {e:?}"));
+            let mut top = crate::stage::names_in(&data).unwrap();
+            top.sort();
+            assert_eq!(top, ["Documents", "Library", "tmp"], "{target}");
+            for d in ["tmp", "Documents"] {
+                assert!(
+                    crate::stage::names_in(&data.join(d)).unwrap().is_empty(),
+                    "{target}: {d} kept something"
+                );
+            }
+        }
+
+        // The native root, which every native stage resets the same way.
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("work/native");
+        std::fs::create_dir_all(root.join("r1/project/deep")).unwrap();
+        std::fs::write(root.join("r1/project/deep/f"), "x").unwrap();
+        for p in ["r1/project/deep", "r1", ""] {
+            sh(&format!(
+                "/bin/chmod +a '{deny_dir}' '{}'",
+                root.join(p).display()
+            ));
+        }
+        let reset = crate::stage::reset_dir(&root);
+        sh(&format!(
+            "/bin/chmod -R -N '{0}' 2>/dev/null; /bin/chmod -R u+rwx '{0}'",
+            root.display()
+        ));
+        reset.unwrap();
+        assert!(crate::stage::names_in(&root).unwrap().is_empty());
     }
 
     #[test]

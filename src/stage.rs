@@ -499,6 +499,42 @@ unsafe extern "C" {
 /// `ACL_TYPE_EXTENDED` (`<sys/acl.h>`), the only ACL type macOS has.
 const ACL_TYPE_EXTENDED: libc::c_uint = 0x0000_0100;
 
+/// [`clear_acl_at_path`] for the entry `name` of the directory `parent`, whose path the kernel gives
+/// (`F_GETPATH`). The same conditions hold: nothing may be changing the tree meanwhile.
+fn clear_acl_at(parent: &OwnedFd, name: &CStr) {
+    let mut buf = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: a valid descriptor; F_GETPATH writes at most PATH_MAX bytes, NUL-terminated, into `buf`.
+    if unsafe { libc::fcntl(parent.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } < 0 {
+        return;
+    }
+    let Ok(dir) = CStr::from_bytes_until_nul(&buf) else {
+        return;
+    };
+    use std::os::unix::ffi::OsStrExt;
+    let dir = Path::new(std::ffi::OsStr::from_bytes(dir.to_bytes()));
+    clear_acl_at_path(&dir.join(std::ffi::OsStr::from_bytes(name.to_bytes())));
+}
+
+/// Undoes, for `path` itself and following no symlink as its last component, what would stop it from
+/// being opened or emptied: its ACL (by path), its user flags and a mode that denies the owner. A
+/// cleanup between native runs calls it on each directory it empties before opening it; the same
+/// conditions as [`clear_acl_at_path`] hold. Nothing to do for a path that does not exist.
+pub(crate) fn unlock_path(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let Ok(parent) = open_dir(dir) else {
+        return;
+    };
+    let Ok(name) = CString::new(name.as_encoded_bytes()) else {
+        return;
+    };
+    clear_acl_at_path(path);
+    if let Some(st) = stat_at(&parent, &name) {
+        unfreeze_at(&parent, &name, &st);
+    }
+}
+
 /// Replaces the ACL of `path` with an empty one without opening it and without following a symlink as
 /// its last component — the only way to undo an ACL that denies the owner `list` or `search`, which
 /// makes every `open` of the directory fail. Path-based, so its other components must be ones nothing
@@ -621,6 +657,9 @@ struct Sweep {
     left: u64,
     moved: Vec<CString>,
     serial: u64,
+    /// Whether each entry's ACL is replaced by path before it is touched ([`clear_acl_at`]): only
+    /// where nothing else can change the tree meanwhile.
+    by_path: bool,
 }
 
 impl Sweep {
@@ -630,7 +669,18 @@ impl Sweep {
             left: MAX_ENTRIES,
             moved: Vec::new(),
             serial: 0,
+            by_path: false,
         })
+    }
+
+    /// A [`Sweep`] that also clears every entry's ACL by path, which undoes an ACL denying the owner
+    /// `list`, `search`, `read` or `delete` — what no descriptor-based call can, since such an entry
+    /// cannot be opened. For the cleanups between native runs only: they run under the native lock
+    /// after a sweep found the launchers' containers empty, so no component of a path changes.
+    fn unlocking(root: &OwnedFd) -> std::io::Result<Sweep> {
+        let mut sweep = Sweep::new(root)?;
+        sweep.by_path = true;
+        Ok(sweep)
     }
 
     /// Removes the subtrees moved up to the root, which may move deeper ones up in turn.
@@ -713,6 +763,9 @@ fn remove_entry(parent: &OwnedFd, name: &CStr, depth: usize, sweep: &mut Sweep) 
         return;
     }
     sweep.left -= 1;
+    if sweep.by_path {
+        clear_acl_at(parent, name);
+    }
     let Some(st) = stat_at(parent, name) else {
         return;
     };
@@ -749,9 +802,32 @@ pub(crate) fn remove_in(dir: &Path, name: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// [`remove_in`] for a cleanup between native runs: the entry and everything in it are unlocked first,
+/// ACLs included ([`Sweep::unlocking`]).
+pub(crate) fn remove_in_unlocking(dir: &Path, name: &str) -> std::io::Result<()> {
+    let parent = open_dir(dir)?;
+    let name = CString::new(name)?;
+    let mut sweep = Sweep::unlocking(&parent)?;
+    remove_entry(&parent, &name, 0, &mut sweep);
+    sweep.drain();
+    Ok(())
+}
+
+/// [`empty_dir`] for a cleanup between native runs: `dir` itself ([`unlock_path`]) and everything in it
+/// are unlocked first, ACLs included ([`Sweep::unlocking`]).
+pub(crate) fn empty_dir_unlocking(dir: &Path) -> std::io::Result<()> {
+    unlock_path(dir);
+    let fd = open_dir(dir)?;
+    let mut sweep = Sweep::unlocking(&fd)?;
+    remove_children(&fd, 0, &mut sweep);
+    sweep.drain();
+    Ok(())
+}
+
 /// Removes everything inside the directory `dir`, following no symlink. A tree nested deeper than
 /// `MAX_DEPTH`, or an entry the workload made both unreadable and immutable, goes too; only a system
 /// flag, another owner, or more than `MAX_ENTRIES` entries leaves something behind.
+#[cfg(test)]
 pub(crate) fn empty_dir(dir: &Path) -> std::io::Result<()> {
     empty_fd(&open_dir(dir)?)
 }
@@ -792,7 +868,7 @@ pub(crate) fn reset_library(
     let Some(st) = stat_at(&parent, &name) else {
         return Ok(Vec::new());
     };
-    let mut sweep = Sweep::new(&parent)?;
+    let mut sweep = Sweep::unlocking(&parent)?;
     if file_type(&st) != libc::S_IFDIR {
         remove_entry(&parent, &name, 0, &mut sweep);
         sweep.drain();
@@ -961,7 +1037,10 @@ pub(crate) fn names_in(dir: &Path) -> std::io::Result<Vec<String>> {
 
 /// Makes `dir` an empty plain directory at 0700 whatever the workload left there: a regular file or a
 /// symlink in its place is unlinked (the link itself, its target untouched), a directory is stripped of
-/// flags and ACLs, made accessible and emptied. Its parent is created when missing. Follows no symlink.
+/// flags and ACLs, made accessible and emptied, and so is every entry in it — ACLs by path
+/// ([`Sweep::unlocking`]), since one denying `list` or `delete` cannot be undone through a descriptor.
+/// Its parent is created when missing. Follows no symlink. For the native root only, between runs: it
+/// runs under the native lock after a sweep found the launchers' containers empty.
 ///
 /// Errors: `refused` with key `setup` naming the path and the command that repairs it, when the
 /// directory cannot be made, or entries remain after the emptying (a system flag or another owner).
@@ -984,10 +1063,13 @@ pub(crate) fn reset_dir(dir: &Path) -> Result<(), Refusal> {
     let name = CString::new(name.as_encoded_bytes()).map_err(|e| fix(e.to_string()))?;
     if let Some(st) = stat_at(&parent_fd, &name) {
         if file_type(&st) == libc::S_IFDIR {
-            // Neither a mode that denies the owner nor a flag may stop the open below.
+            // Neither an ACL, a mode that denies the owner nor a flag may stop the open below.
+            clear_acl_at_path(dir);
             unfreeze_at(&parent_fd, &name, &st);
             let fd = step_dir(&parent_fd, &name, false).map_err(|e| fix(e.to_string()))?;
-            empty_fd(&fd).map_err(|e| fix(e.to_string()))?;
+            let mut sweep = Sweep::unlocking(&fd).map_err(|e| fix(e.to_string()))?;
+            remove_children(&fd, 0, &mut sweep);
+            sweep.drain();
             // SAFETY: a valid descriptor.
             unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) };
             return match list_names(&fd) {
@@ -996,7 +1078,7 @@ pub(crate) fn reset_dir(dir: &Path) -> Result<(), Refusal> {
                 Err(e) => Err(fix(e.to_string())),
             };
         }
-        let mut sweep = Sweep::new(&parent_fd).map_err(|e| fix(e.to_string()))?;
+        let mut sweep = Sweep::unlocking(&parent_fd).map_err(|e| fix(e.to_string()))?;
         remove_entry(&parent_fd, &name, 0, &mut sweep);
         sweep.drain();
     }
