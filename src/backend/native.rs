@@ -44,7 +44,7 @@ const SWEEP_BUDGET: Duration = Duration::from_secs(10);
 /// How long a sweep that found survivors goes on before the run is refused anyway. Bounded, so a chain
 /// that outlives every pass never keeps the call (and the per-user lock) forever; the next native run
 /// sweeps again before its stage and is refused while any survivor remains.
-const DRAIN_BUDGET: Duration = Duration::from_secs(30);
+const DRAIN_BUDGET: Duration = Duration::from_secs(10);
 /// How long, and over how many passes in a row, a sweep must find nobody before the containers count
 /// as empty.
 const QUIET: Duration = Duration::from_millis(50);
@@ -565,7 +565,12 @@ impl Cleared {
 
 /// Sweeps for `budget`, then — when processes are still found — drains for at most [`DRAIN_BUDGET`].
 fn clear(path_of: ContainerPathFn, ours: &[Vec<u8>], budget: Duration) -> Cleared {
-    clear_with(|| sweep_pass(path_of, ours), budget, DRAIN_BUDGET)
+    clear_by(|| sweep_pass(path_of, ours), budget)
+}
+
+/// [`clear`] over any pass: what every run uses, [`DRAIN_BUDGET`] included.
+fn clear_by(pass: impl FnMut() -> Vec<libc::pid_t>, budget: Duration) -> Cleared {
+    clear_with(pass, budget, DRAIN_BUDGET)
 }
 
 /// [`clear`] over any pass, with the drain's budget given.
@@ -1112,6 +1117,32 @@ mod tests {
             "{}",
             refusal.reason
         );
+    }
+
+    /// The bound every run actually uses: through [`clear_by`], with [`DRAIN_BUDGET`] as it is, a
+    /// chain no pass ends is refused within the sweep's budget plus the drain's.
+    #[test]
+    fn the_drain_every_run_uses_ends_within_its_budget() {
+        assert!(
+            DRAIN_BUDGET <= Duration::from_secs(60),
+            "the drain must be bounded: {DRAIN_BUDGET:?}"
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let cleared = clear_by(
+                || {
+                    // As a real pass takes time; keeps the test from spinning a core.
+                    std::thread::sleep(Duration::from_millis(20));
+                    vec![4242]
+                },
+                Duration::ZERO,
+            );
+            tx.send(cleared).ok();
+        });
+        let cleared = rx
+            .recv_timeout(DRAIN_BUDGET + Duration::from_secs(5))
+            .expect("the drain every run uses returned within DRAIN_BUDGET");
+        assert_eq!(cleared, Cleared::Survived(vec![4242]));
     }
 
     /// The decision that keeps a stage from being built beside a survivor: only containers the sweep
