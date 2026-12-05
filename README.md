@@ -35,6 +35,11 @@ claude plugin install explosive-sandbox@entelekheia
 
 Then run `/explosive-sandbox:setup` once, before the first sandbox call.
 
+The default policy admits no project directory: until you list one under `projectPaths` in the data
+directory's `policy.json` (see [Data directory](#data-directory)), a run whose spec names a `project` is
+`refused`, and only code passed inline in the spec's `files` runs. For the plugin that file is
+`~/.claude/plugins/data/explosive-sandbox-entelekheia/policy.json`.
+
 To build from source instead:
 
 ```bash
