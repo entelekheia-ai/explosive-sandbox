@@ -400,6 +400,15 @@ fn ctl(args: &[String], deadline: Duration) -> Result<Done, String> {
     })
 }
 
+/// Stops the container of the run `run_id`, `es-<run_id>`, whatever state it is in; one that does not
+/// exist is no error. For a run whose host died: nothing else enforces its timeout any more.
+pub fn stop_run_container(run_id: &str) {
+    let _ = ctl(
+        &stop_invocation(&format!("es-{run_id}")),
+        Duration::from_secs(20),
+    );
+}
+
 /// Stops the run's container when it goes out of scope, on every path out of the run, a panic
 /// included. Stopping a container that is already gone is harmless.
 struct Stopper {
