@@ -119,32 +119,24 @@ fn run_id() -> String {
     )
 }
 
-/// Whether the host that made the run directory `name` (a [`run_id`]) still runs: its pid is alive
-/// and started no later than the directory's timestamp, so a pid reused since is not taken for it.
-/// `None` for a name that is not a run id: such a directory is never touched.
+/// Whether the host that made the run directory `name` (a [`run_id`]) may still run: its pid names a
+/// live process. A pid reused since by another process keeps the stage until that process ends too —
+/// a stage kept too long is a leak, and one removed under a live run breaks it. Neither the process's
+/// start time nor the id's timestamp is compared: both are wall-clock, and a clock stepped back would
+/// make a live host look like a reused pid. `None` for a name that is not a run id: such a directory
+/// is never touched.
 fn owner_alive(name: &str) -> Option<bool> {
     let mut parts = name.strip_prefix('r')?.split('-');
     let pid: libc::pid_t = parts.next()?.parse().ok()?;
-    let nanos = u128::from_str_radix(parts.next()?, 16).ok()?;
+    u128::from_str_radix(parts.next()?, 16).ok()?;
     parts.next()?.parse::<u64>().ok()?;
     if parts.next().is_some() || pid <= 0 {
         return None;
     }
     // SAFETY: signal 0 checks existence and permission only.
-    let exists = unsafe { libc::kill(pid, 0) } == 0
+    let alive = unsafe { libc::kill(pid, 0) } == 0
         || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-    if !exists {
-        return Some(false);
-    }
-    let created_secs = u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX);
-    Some(
-        match libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid, 0) {
-            // A second of slack: the start time is whole seconds.
-            Ok(info) => info.pbi_start_tvsec <= created_secs.saturating_add(1),
-            // Alive but unreadable: assume it is the owner, and keep its stage.
-            Err(_) => true,
-        },
-    )
+    Some(alive)
 }
 
 /// Removes every run directory under `root` whose host is gone ([`owner_alive`] is `Some(false)`):
@@ -247,9 +239,9 @@ mod tests {
     }
 
     /// A process killed in the middle of a container run leaves its stage, and its container, behind.
-    /// The next run removes the stage of a host that is gone, or whose pid now names a process started
-    /// after the stage was made, and stops its container first; it never touches the stage of a host
-    /// still running, nor a directory that is not a run's.
+    /// The next run removes the stage of a host that is gone, and stops its container first; it never
+    /// touches the stage of a pid still running — whatever its timestamp says, so a clock stepped back
+    /// never makes a live run's stage an orphan — nor a directory that is not a run's.
     #[test]
     fn orphan_stages_go_and_live_ones_stay() {
         let t = tempfile::tempdir().unwrap();
@@ -259,9 +251,9 @@ mod tests {
         child.wait().unwrap();
         let orphan = id_of(dead, now_nanos());
         let live = run_id();
-        let reused = id_of(std::process::id(), 0);
+        let old_clock = id_of(std::process::id(), 0);
         let foreign = "not-a-run".to_owned();
-        for name in [&orphan, &live, &reused, &foreign] {
+        for name in [&orphan, &live, &old_clock, &foreign] {
             std::fs::create_dir_all(root.join(name).join("project/deep")).unwrap();
             std::fs::write(root.join(name).join("project/deep/f"), "x").unwrap();
         }
@@ -271,14 +263,10 @@ mod tests {
 
         let mut left = crate::stage::names_in(root).unwrap();
         left.sort();
-        let mut want = vec![live.clone(), foreign];
+        let mut want = vec![live.clone(), old_clock, foreign];
         want.sort();
         assert_eq!(left, want);
-        let mut stopped = stopped.into_inner();
-        stopped.sort();
-        let mut want = vec![orphan, reused];
-        want.sort();
-        assert_eq!(stopped, want);
+        assert_eq!(stopped.into_inner(), vec![orphan]);
     }
 
     #[test]
