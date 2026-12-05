@@ -1,0 +1,22 @@
+{
+  "id": "explosive-sandbox",
+  "version": "0.0.1",
+  "summary": "This repository's own invariants — for now one: every Rust and C source opens with the SPDX header AGENTS.md requires",
+  "gates": [
+    {
+      "gate": "./.vibe-ops/gates/license-header/index.mjs",
+      "label": "license-header",
+      "paths": ["**/*.rs", "**/*.c"],
+      "fixture": {
+        "expect": ["license-header"],
+        "files": {
+          "src/unstamped.rs": "//! A module with a doc comment and no header.\npub fn f() {}\n",
+          "src/late.rs": "//! The header is here, but not at the top.\n// SPDX-License-Identifier: Apache-2.0\n",
+          "launcher/other.c": "// SPDX-License-Identifier: MIT\nint main(void) { return 0; }\n",
+          "src/stamped.rs": "// SPDX-License-Identifier: Apache-2.0\n//! A decoy: stamped, must not fire.\n// It mentions SPDX-License-Identifier: MIT further down, which is prose.\n",
+          "notes.md": "A decoy outside the population: no header, and not a source.\n"
+        }
+      }
+    }
+  ]
+}
