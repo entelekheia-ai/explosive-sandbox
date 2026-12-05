@@ -26,7 +26,14 @@ It installs the shim described below into `~/.local/bin` and runs `setup`, which
 directory and a default policy, signs the native launchers for this machine and checks that Apple
 `container` and the `alpine` image are present, printing one line per step.
 
-The plugin is not in a Claude Code marketplace yet.
+The Claude Code plugin, from the `entelekheia` marketplace:
+
+```text
+claude plugin marketplace add entelekheia-ai/skills
+claude plugin install explosive-sandbox@entelekheia
+```
+
+Then run `/explosive-sandbox:setup` once, before the first sandbox call.
 
 To build from source instead:
 

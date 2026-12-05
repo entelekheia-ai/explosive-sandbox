@@ -356,7 +356,8 @@ a read-write exception for the workdir. Re-signing happens only when the runtime
   notarized, published and pinned `bin/release.sha256` on `main` by itself, and the committed shim then
   downloaded it, accepted it (`TeamIdentifier=WKLPC7FNAD`, `source=Notarized Developer ID`), ran `setup`
   and returned `oom`, `memory: hard` for the memory bomb through MCP; `curl … install.sh | sh` installs
-  and sets up the same way. Left: the marketplace entry, the install on a clean macOS account, and a
+  and sets up the same way. The plugin is listed in the `entelekheia` marketplace (`entelekheia-ai/skills`,
+  pull request #20, 2026-12-04). Left: the install from that marketplace on a clean macOS account, and a
   512–2048 px icon.
 
 ## Outcomes & Retrospective
