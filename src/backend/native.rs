@@ -269,11 +269,7 @@ impl NativeBackend {
         let path_of = container_path_fn().ok_or_else(missing_spi)?;
         let ours = our_containers()?;
         let lock = RunLock::take_until(deadline, cancelled)?;
-        // A survivor here is what an earlier run left: no stage is built beside it, whether the drain
-        // ends it or not.
-        if let Some(refusal) = clear(path_of, &ours, SWEEP_BUDGET).refusal("before the run") {
-            return Err(refusal);
-        }
+        clear_before_stage(|| sweep_pass(path_of, &ours), SWEEP_BUDGET)?;
         clean_containers(&ours, &links_record()?)?;
         let root = self.work_root();
         // Under the lock, so nothing else is in the root: whatever the workload made of it (a file, a
@@ -566,6 +562,20 @@ impl Cleared {
 /// Sweeps for `budget`, then — when processes are still found — drains for at most [`DRAIN_BUDGET`].
 fn clear(path_of: ContainerPathFn, ours: &[Vec<u8>], budget: Duration) -> Cleared {
     clear_by(|| sweep_pass(path_of, ours), budget)
+}
+
+/// The sweep before every native stage, over `pass`, for `budget` before the drain. A survivor here is what an earlier run left: no
+/// stage is built beside it, whether the drain ends it or not.
+///
+/// Errors: `refused` with key `setup` naming the survivors, unless the containers were empty.
+fn clear_before_stage(
+    pass: impl FnMut() -> Vec<libc::pid_t>,
+    budget: Duration,
+) -> Result<(), Refusal> {
+    match clear_by(pass, budget).refusal("before the run") {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
 }
 
 /// [`clear`] over any pass: what every run uses, [`DRAIN_BUDGET`] included.
@@ -1117,6 +1127,26 @@ mod tests {
             "{}",
             refusal.reason
         );
+    }
+
+    /// No native stage is built beside a process an earlier run left, even one the drain then ends;
+    /// empty containers let it be built.
+    #[test]
+    fn a_stage_is_refused_beside_what_an_earlier_run_left() {
+        assert!(clear_before_stage(Vec::new, Duration::ZERO).is_ok());
+        // Found when the sweep's budget is spent, then ended by the drain.
+        let mut passes = 0;
+        let err = clear_before_stage(
+            || {
+                passes += 1;
+                if passes <= 3 { vec![7] } else { Vec::new() }
+            },
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert_eq!(err.key.as_deref(), Some("setup"));
+        assert!(err.reason.contains("before the run"), "{err:?}");
+        assert!(err.reason.contains("[7]"), "{err:?}");
     }
 
     /// The bound every run actually uses: through [`clear_by`], with [`DRAIN_BUDGET`] as it is, a
