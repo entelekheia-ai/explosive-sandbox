@@ -18,7 +18,7 @@
 # Apple ID pins its own team, and the shim accepts only a binary signed by that team.
 set -eu
 
-VERSION=0.1.1
+VERSION=0.1.2
 REPO=${EXPLOSIVE_SANDBOX_RELEASE_REPO:-entelekheia-ai/explosive-sandbox}
 ASSET=explosive-sandbox-plugin-v$VERSION.tar.gz
 URL=${EXPLOSIVE_SANDBOX_RELEASE_URL:-https://github.com/$REPO/releases/download/v$VERSION/$ASSET}

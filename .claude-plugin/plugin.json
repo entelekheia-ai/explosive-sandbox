@@ -1,6 +1,6 @@
 {
   "name": "explosive-sandbox",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Run untrusted code in a disposable, memory-capped sandbox and get back a typed verdict of how it ended.",
   "author": { "name": "Danilo Borges" },
   "license": "Apache-2.0",

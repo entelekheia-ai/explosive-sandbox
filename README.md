@@ -88,6 +88,22 @@ directory's `policy.json` (see [Data directory](#data-directory)), a run whose s
 `refused`, and only code passed inline in the spec's `files` runs. For the plugin that file is
 `~/.claude/plugins/data/explosive-sandbox-entelekheia/policy.json`.
 
+The default backend needs Apple's container system running, and it stops at every logout and restart.
+Start it once per login session:
+
+```bash
+container system start
+```
+
+The first start on an account asks to install a Linux kernel: the download is about 680 MB, of which
+about 15 MB stays in `~/Library/Application Support/com.apple.container/kernels/`. Then run
+`explosive-sandbox setup --pull` to fetch the `alpine` image and the init image the VMs boot from. Until
+the system runs, every run on that backend is `refused`, naming `setup`.
+
+`macos-native`, the backend for code that needs macOS binaries, runs only on a `project` that is listed
+in both `projectPaths` and `nativePaths` of `policy.json`; the default policy lists none. Add the folder
+to both lists, and add `"macos-native"` to `backends.allowed`.
+
 To build from source instead (Rust 1.89 or newer and a C compiler):
 
 ```bash
@@ -129,8 +145,8 @@ survives plugin updates.
 ## Requirements
 
 - macOS on Apple silicon.
-- Apple `container` for the default backend, with the `alpine` image and its init image pulled
-  (`setup --pull` pulls both).
+- Apple `container` for the default backend, with its system started in the current login session and
+  the `alpine` image and its init image pulled (`setup --pull` pulls both).
 
 ## License
 

@@ -49,4 +49,9 @@ case ":$PATH:" in
   *) echo "add $BIN_DIR to PATH to run explosive-sandbox by name" ;;
 esac
 
-"$BIN_DIR/explosive-sandbox" setup
+# The command is installed whatever setup says; a step setup could not finish (a stopped container
+# system, an image not pulled yet) is the normal state of a new account, not a failed install.
+if ! "$BIN_DIR/explosive-sandbox" setup; then
+  echo
+  echo "installed, but setup is not complete: fix the FAILED lines above, then run: explosive-sandbox setup"
+fi

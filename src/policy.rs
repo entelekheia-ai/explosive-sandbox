@@ -582,13 +582,17 @@ fn check_native_project(spec: &RunSpec, policy: &Policy) -> Result<PathBuf, Refu
             "nativePaths",
             format!(
                 "{what}; macos-native is allowed only under: {}",
-                list(
-                    &policy
-                        .native_paths
-                        .iter()
-                        .map(|p| p.display())
-                        .collect::<Vec<_>>()
-                )
+                if policy.native_paths.is_empty() {
+                    "(none: nativePaths is empty)".to_string()
+                } else {
+                    list(
+                        &policy
+                            .native_paths
+                            .iter()
+                            .map(|p| p.display())
+                            .collect::<Vec<_>>(),
+                    )
+                }
             ),
         )
     };
@@ -770,6 +774,20 @@ mod tests {
         assert_eq!(
             key(resolve(&native_spec(None), &native_policy(d.path()))),
             Some("nativePaths".into())
+        );
+    }
+
+    #[test]
+    fn an_empty_native_paths_is_named_not_left_blank() {
+        let d = tempfile::tempdir().unwrap();
+        let mut p = native_policy(d.path());
+        p.native_paths.clear();
+        let r = resolve(&native_spec(Some(d.path())), &p).unwrap_err();
+        assert_eq!(r.key.as_deref(), Some("nativePaths"));
+        assert!(
+            r.reason.ends_with("(none: nativePaths is empty)"),
+            "{}",
+            r.reason
         );
     }
 

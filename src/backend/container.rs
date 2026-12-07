@@ -798,7 +798,8 @@ impl ContainerBackend {
                 .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["status", "running"]);
         if !running {
             return Err(setup_refusal(
-                "the container system is not running: start it with `container system start`",
+                "the container system is not running (it stops at every logout and restart): start \
+                 it with `container system start`",
             ));
         }
         let images = ctl(

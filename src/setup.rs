@@ -147,8 +147,18 @@ fn container(data: &Path, pull: bool) -> Step {
         Err(r) => Step::failed(format!(
             "container: {}{}",
             r.reason,
-            if pull { "" } else { " (or run setup --pull)" }
+            pull_hint(pull, &r.reason)
         )),
+    }
+}
+
+/// `--pull` fetches images; it cannot start a stopped container system, so it is offered only when
+/// an image is what the probe found missing.
+fn pull_hint(pull: bool, reason: &str) -> &'static str {
+    if pull || !reason.starts_with("image ") {
+        ""
+    } else {
+        " (or run setup --pull)"
     }
 }
 
@@ -221,6 +231,16 @@ fn init_image_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pull_is_offered_only_for_a_missing_image() {
+        let missing =
+            "image alpine is not present locally: pull it with `container image pull alpine`";
+        let stopped = "the container system is not running (it stops at every logout and restart)";
+        assert_eq!(pull_hint(false, missing), " (or run setup --pull)");
+        assert_eq!(pull_hint(true, missing), "");
+        assert_eq!(pull_hint(false, stopped), "");
+    }
 
     #[test]
     fn the_policy_is_written_once_and_never_overwritten() {
