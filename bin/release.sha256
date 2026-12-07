@@ -2,3 +2,4 @@
 # Developer ID team that signed its binary, one line per version: "<version> <sha256> <team id>". The release workflow commits the line to the default branch once the
 # tarball is built, and the shim refuses any version without one.
 0.1.0 b1c15d9f844a66a3f4fe9fd3dd1bb4eb32d56d6c6662e3992098608098931582 WKLPC7FNAD
+0.1.1 c43c0131112402d714164ff6fdfe30131d6b9bd55b068639c6c45dd5db85a9b3 WKLPC7FNAD
