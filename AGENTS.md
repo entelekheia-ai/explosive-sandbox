@@ -51,6 +51,8 @@ shaped for Linux and Windows later.
 - `cargo test --features integration` adds the tests that build and sign real launchers (needs a C
   compiler and `codesign`) or start containers (needs Apple `container` running with `alpine` pulled);
   plain `cargo test` skips them. Native runs share one lock per user, so two native suites serialise.
+- `claude plugin test .` — the tests of the hooks module under `hooks/` (the mod that offers to start
+  the container system); `cargo test` does not run them.
 - `scripts/package-plugin.sh [out-dir]` builds the release tree (real binary under `bin/`), not the
   plugin tree the repository holds; `.github/workflows/release.yml` runs it on a `v*` tag.
 - `./scripts/check.sh` — the governance gate; needs the `vibe-ops` CLI on `PATH`.

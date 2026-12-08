@@ -49,7 +49,8 @@ export const register: Register = on => {
 
     const started = await $.process.run(START_ARGV, { timeoutMs: 600_000 })
     if (started.exitCode !== 0) {
-      $.ui.toast(`container system start failed: ${(started.stderr || started.stdout).trim().slice(0, 200)}`)
+      const said = (started.stderr || started.stdout).trim().slice(0, 200)
+      $.ui.toast(`container system start failed (exit ${started.exitCode})${said ? `: ${said}` : ''}`)
       return first
     }
     return next(e)

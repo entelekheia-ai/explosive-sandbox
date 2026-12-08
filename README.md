@@ -83,8 +83,8 @@ claude plugin install explosive-sandbox@entelekheia
 Then run `/explosive-sandbox:setup` once, before the first sandbox call: a first download inside the MCP
 server's startup can outlast the client's timeout.
 
-When a run is refused because the container system is stopped and the plugin's `container_service`
-setting is `refuse`, the plugin asks in the session whether to start it; on yes it runs
+When a run is refused with a refusal naming `containerService` — the container system is stopped and
+the policy or the plugin's `container_service` setting does not allow starting it — the plugin asks in the session whether to start it; on yes it runs
 `container system start` (which installs a missing kernel, about 680 MB) and repeats the run once. In a
 session that cannot ask — `claude -p`, or a client that does not load plugin modules — the refusal
 arrives as it is, naming the command.
