@@ -1,0 +1,124 @@
+---
+vibe-ops-template: task@3
+---
+
+<!--
+ Copyright (c) 2026 Danilo Borges (https://github.com/daniloborges)
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+ https://www.apache.org/licenses/LICENSE-2.0
+-->
+
+# Task: Track 1 — the `containerService` key and its plugin mirror
+
+| Field | Value |
+|---|---|
+| Status | In Progress |
+| Created | 2026-12-08 |
+| Author | Danilo Borges |
+| Issue | pending |
+| Plan | [Plan-002](../plans/002-milestone-2.md), Track 1 |
+
+---
+
+## Context
+
+Apple's container system stops at every logout and restart, so the first `apple-container` run of a new
+login session is `refused` until the user runs `container system start` by hand. Plan-002 makes starting
+it a decision the user takes once. The design, quoted from the plan's "Starting the container system":
+
+- `containerService` is a new top-level key of the policy in `src/policy.rs`, an enum `refuse` | `start`,
+  default `refuse`, so an existing `policy.json` behaves as today. It appears in
+  `explosive-sandbox schema policy` because that schema is generated from the Rust types.
+- `ContainerBackend::check` in `src/backend/container.rs` already tells a stopped system apart from a
+  missing image. On a stopped system, with the resolved value `refuse`, it returns today's refusal and
+  that refusal names `containerService` as the key that would allow it. With `start` it runs
+  `container system start --disable-kernel-install`, waits for it, and checks again. A missing kernel
+  makes that command fail: the run is `refused` naming `setup`. Any other failed start, or a start that
+  leaves the system unready, is a refusal carrying the command's own message. Nothing falls back to
+  another backend.
+- The plugin mirrors the key as a `userConfig` entry in `.claude-plugin/plugin.json`: a string
+  `container_service`, options `refuse` and `start`, default `refuse`, passed to the server as
+  `EXPLOSIVE_SANDBOX_CONTAINER_SERVICE=${user_config.container_service}` in the `env` block.
+- The resolved value is the stricter source: `start` only when the policy and the variable both say
+  `start`; `refuse` when either says `refuse`. An unset or empty variable counts as absent, so the CLI
+  outside the plugin reads the policy alone. A present value other than `refuse`/`start` is refused at
+  startup naming `EXPLOSIVE_SANDBOX_CONTAINER_SERVICE`, the way a malformed policy is refused.
+
+The repository invariants in `AGENTS.md` hold: policy is the user's and input only tightens; refuse,
+never fall back; `data::data_dir` stays the one resolver for the data directory.
+
+## Work items
+
+| # | Priority | Item | Effort |
+|---|---|---|---|
+| 1 | P0 | The policy key, its default and schema | S |
+| 2 | P0 | The environment variable and the stricter-source combination | S |
+| 3 | P0 | The start path in the container backend's check, with its three refusals | M |
+| 4 | P0 | The `userConfig` entry and `env` line in the plugin manifest | S |
+| 5 | P1 | README: the key, the plugin setting, and what `start` does on a first login | S |
+
+### 1. The policy key — P0
+
+**What:** `containerService: "refuse" | "start"` on `Policy`, serde default `refuse`.
+**Why:** the choice is the user's, so it lives in the user's policy file.
+**Change:** an enum in `src/policy.rs` with a `schemars`/serde shape like the other keys; validation
+needs nothing beyond the enum.
+
+### 2. Combination — P0
+
+**What:** one function that resolves the effective value from the policy and the variable.
+**Why:** the plugin setting must never loosen the policy, and the policy must never be loosened by the
+setting.
+**Change:** a pure function with a unit test over the whole table (policy × variable absent/refuse/start
+/unknown). The unknown value fails at startup of `run`, `validate` and `mcp`.
+
+### 3. Start path — P0
+
+**What:** the stopped-system branch of `ContainerBackend::check` honours the resolved value.
+**Why:** goal 1 of the plan.
+**Change:** the backend receives the resolved value (through the resolved run or the backend's
+constructor — implementer's choice, recorded as a ruling). Unit tests cover the refusal texts: names
+`containerService` on `refuse`; names `setup` when the start fails for a missing kernel; carries the
+command's message otherwise. An integration test under `--features integration` stops the system and
+runs once per value, restarting it afterwards whatever the outcome.
+
+### 4. Plugin manifest — P0
+
+**What:** `userConfig.container_service` and the `env` line.
+**Why:** goal 2 of the plan.
+**Change:** `.claude-plugin/plugin.json`; check `scripts/package-plugin.sh` still copies it unchanged.
+
+### 5. README — P1
+
+**What:** the key in the policy paragraph of `README.md`, the plugin setting, and that `start` never
+downloads the kernel.
+**Why:** a key nobody can find is a key nobody sets.
+
+## Implementation order
+
+Delegable as a whole to the implementer, under this contract: it may touch `src/policy.rs`,
+`src/backend/container.rs`, `src/backend/mod.rs`, `src/run.rs`, `src/main.rs`, `src/mcp.rs`,
+`src/testkit.rs`, `.claude-plugin/plugin.json` and `README.md`; it must not touch the stage, the native
+backend, `bin/`, `scripts/` or any other plan track's files; it returns the gate's counts and one
+`Ruling:` line per choice this dossier leaves open.
+
+- [ ] P0 — items 1 and 2, with their unit tests
+- [ ] P0 — item 3, with its unit and integration tests
+- [ ] P0 — item 4
+- [ ] P1 — item 5
+- [ ] Gate: `cargo test`, `cargo test --features integration` (container running, `alpine` pulled),
+      `cargo clippy --all-targets -- -D warnings` if the repository runs it, `./scripts/check.sh`
+
+## Surprises & Discoveries
+
+- Observation: …
+  Evidence: …
+
+## Closure
+
+- [ ] Run `/vibe-ops:close-task` — do not just delete this file. Stays unchecked until closure actually
+      runs; a dossier that looks otherwise finished but has this box open is not done.
