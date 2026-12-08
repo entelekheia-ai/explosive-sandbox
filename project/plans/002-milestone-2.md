@@ -248,8 +248,18 @@ installed.
 
 ## Open questions
 
-*None open.* Track 2's question — whether the module repeats the call itself — was answered by its probe:
+Track 2's question — whether the module repeats the call itself — was answered by its probe:
 `next(e)` may run twice, so it does ([013](../tasks/013-track-2-the-mod-that-asks.md)).
+
+**Track 3 — an explicit `limits.disk: "soft"` on `macos-native`.** The final review found that native
+accepts a spec asking `disk: soft` although it enforces no disk ceiling at all (`enforced.disk: none`),
+while it refuses an explicit `diskMiB`. The verdict stays honest; the accepted request and `validate`'s
+`resolved.limits.disk: "soft"` do not. Options:
+
+1. Refuse any explicit `limits.disk` on native, keyed `disk`, as `diskMiB` is (recommended — the same
+   rule as `diskMiB`, one line in `policy.rs`).
+2. Keep accepting `soft`, and document that `disk` is ignored on native.
+
 
 ## Related
 
