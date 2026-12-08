@@ -103,3 +103,194 @@ fn a_dead_runs_mount_point_is_enough() {
     });
     assert_eq!(detached.into_inner(), vec!["/dev/disk40"]);
 }
+
+/// Integration: real images, attached with `hdiutil` under a temporary data directory.
+#[cfg(feature = "integration")]
+mod attached {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+
+    use super::*;
+    use crate::policy::{Policy, ResolvedLimits, ResolvedRun};
+    use crate::spec::{BackendId, DiskMode, NetworkProfile};
+
+    fn hdiutil(args: &[&str]) -> bool {
+        Command::new("/usr/bin/hdiutil")
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn hdiutil_info() -> String {
+        let out = Command::new("/usr/bin/hdiutil")
+            .arg("info")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Detaches whatever is still mounted under `dir`; returns how many.
+    fn detach_all_under(dir: &Path) -> usize {
+        let out = Command::new("/sbin/mount").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let mut n = 0;
+        for line in text.lines() {
+            if let Some((dev, rest)) = line.split_once(" on ")
+                && rest.starts_with(&format!("{}/", dir.display()))
+            {
+                hdiutil(&["detach", "-force", "-quiet", dev]);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Attaches an image laid out as a hard stage lays it out, under `<root>/<id>/`, as a host
+    /// that died mid-run leaves it.
+    fn leave_attached(root: &Path, id: &str) {
+        let run = root.join(id);
+        std::fs::create_dir_all(run.join(MOUNT_DIR)).unwrap();
+        let image = run.join(IMAGE_FILE);
+        assert!(hdiutil(&[
+            "create",
+            "-quiet",
+            "-size",
+            "8m",
+            "-type",
+            "SPARSE",
+            "-fs",
+            "APFS",
+            "-volname",
+            "es-test",
+            image.to_str().unwrap(),
+        ]));
+        assert!(hdiutil(&[
+            "attach",
+            "-quiet",
+            "-nobrowse",
+            "-mountpoint",
+            run.join(MOUNT_DIR).to_str().unwrap(),
+            image.to_str().unwrap(),
+        ]));
+        std::fs::create_dir(run.join(MOUNT_DIR).join("project")).unwrap();
+        std::fs::write(run.join(MOUNT_DIR).join("project/f"), "left").unwrap();
+    }
+
+    fn run_with(disk: DiskMode) -> ResolvedRun {
+        ResolvedRun {
+            argv: vec!["true".into()],
+            project: None,
+            files: BTreeMap::from([("a".into(), "b".into())]),
+            cwd: None,
+            env: BTreeMap::new(),
+            backend: BackendId::AppleContainer,
+            network: NetworkProfile::Offline,
+            image: Some("alpine".into()),
+            limits: ResolvedLimits {
+                memory_mib: 64,
+                timeout_ms: 1000,
+                output_bytes: 1024,
+                pids: 8,
+                cpus: 1,
+                disk_mib: 16,
+                disk,
+            },
+        }
+    }
+
+    /// A host killed between attach and detach leaves its image attached under its run directory.
+    /// The next container stage detaches it (after stopping the dead run's container) and removes
+    /// the directory; a live run's image stays attached and its directory stays.
+    #[test]
+    fn the_next_container_stage_detaches_a_dead_runs_image() {
+        let t = tempfile::tempdir().unwrap();
+        let data = data::canonical(t.path());
+        let root = data::container_root(&data);
+        let dead = format!("r{}-1-0", dead_pid());
+        let live = format!("r{}-ffff-99", std::process::id());
+        leave_attached(&root, &dead);
+        leave_attached(&root, &live);
+
+        let stopped = RefCell::new(Vec::new());
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let id = run_id();
+            let stage = container_stage(
+                &data,
+                &id,
+                &run_with(DiskMode::Soft),
+                &Policy::default(),
+                &|id| stopped.borrow_mut().push(id.to_owned()),
+            )
+            .unwrap();
+            drop(stage);
+        }));
+        let info = hdiutil_info();
+        let mut names = crate::stage::names_in(&root).unwrap();
+        names.sort();
+        let leaked = detach_all_under(&data);
+        if let Err(e) = got {
+            std::panic::resume_unwind(e);
+        }
+        assert!(
+            !info.contains(&root.join(&dead).display().to_string()),
+            "the dead run's image is still attached: {info}"
+        );
+        assert!(
+            info.contains(&root.join(&live).join(IMAGE_FILE).display().to_string()),
+            "the live run's image was detached: {info}"
+        );
+        assert_eq!(
+            names,
+            vec![live.clone()],
+            "only the live run's directory stays"
+        );
+        assert_eq!(stopped.into_inner(), vec![dead]);
+        assert_eq!(
+            leaked, 1,
+            "only the live run's image was left to the test to detach"
+        );
+    }
+
+    /// A hard run's container stage is built on a disk image of `diskMiB`: its project is on another
+    /// volume than its run directory, and the stage's drop leaves nothing attached.
+    #[test]
+    fn a_hard_runs_container_stage_is_on_its_own_image() {
+        let t = tempfile::tempdir().unwrap();
+        let data = data::canonical(t.path());
+        let root = data::container_root(&data);
+        let id = run_id();
+        let got = std::panic::catch_unwind(|| {
+            let stage = container_stage(
+                &data,
+                &id,
+                &run_with(DiskMode::Hard),
+                &Policy::default(),
+                &|_| {},
+            )
+            .unwrap();
+            let dev = |q: &Path| std::fs::metadata(q).unwrap().dev();
+            assert_eq!(stage.dir(), root.join(&id).join(MOUNT_DIR).join("project"));
+            assert_ne!(dev(stage.dir()), dev(stage.root()));
+            assert_eq!(std::fs::read_to_string(stage.dir().join("a")).unwrap(), "b");
+            // statfs of the image volume: at most diskMiB.
+            let c = std::ffi::CString::new(stage.dir().as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: a valid C string and a zeroed out-parameter.
+            let mut s: libc::statfs = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::statfs(c.as_ptr(), &mut s) }, 0);
+            let total = s.f_blocks * u64::from(s.f_bsize);
+            assert!(
+                total <= 16 << 20,
+                "the image holds {total} bytes, above diskMiB 16"
+            );
+            drop(stage);
+        });
+        let leaked = detach_all_under(&data);
+        if let Err(e) = got {
+            std::panic::resume_unwind(e);
+        }
+        assert_eq!(leaked, 0, "the dropped stage left its image attached");
+        assert!(crate::stage::names_in(&root).unwrap().is_empty());
+    }
+}

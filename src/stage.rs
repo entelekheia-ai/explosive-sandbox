@@ -146,7 +146,9 @@ impl Stage {
         masks: &[String],
         disk_mib: u64,
     ) -> Result<Stage, Refusal> {
-        let _ = (work_root, run_id, project, files, cwd, output_cap, masks, disk_mib);
+        let _ = (
+            work_root, run_id, project, files, cwd, output_cap, masks, disk_mib,
+        );
         unimplemented!("RED stub: create_masked_on_image")
     }
 
@@ -1890,3 +1892,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, feature = "integration"))]
+mod hard_disk_tests;

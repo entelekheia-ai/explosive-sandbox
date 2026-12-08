@@ -63,3 +63,137 @@ fn enforced_disk_follows_the_runs_mode() {
         soft
     );
 }
+
+/// Integration: a real hard run on Apple `container` with a local `alpine`. A machine without them
+/// fails these tests rather than skipping them: the hard mode's claim rests on them.
+#[cfg(feature = "integration")]
+mod on_container {
+    use std::process::Command;
+
+    use super::*;
+    use crate::verdict::{Verdict, VerdictKind};
+
+    fn require_container() {
+        assert!(
+            ContainerBackend::check("alpine", ContainerService::Refuse).is_ok(),
+            "`container` is not running or has no local alpine image"
+        );
+    }
+
+    fn mounted_under(dir: &Path) -> usize {
+        let out = Command::new("/sbin/mount").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.lines()
+            .filter(|l| {
+                l.split_once(" on ")
+                    .is_some_and(|(_, rest)| rest.starts_with(&format!("{}/", dir.display())))
+            })
+            .count()
+    }
+
+    fn detach_all_under(dir: &Path) {
+        let out = Command::new("/sbin/mount").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        for line in text.lines() {
+            if let Some((dev, rest)) = line.split_once(" on ")
+                && rest.starts_with(&format!("{}/", dir.display()))
+            {
+                let _ = Command::new("/usr/bin/hdiutil")
+                    .args(["detach", "-force", "-quiet", dev])
+                    .status();
+            }
+        }
+    }
+
+    fn container_listed(name: &str) -> bool {
+        let out = Command::new("container")
+            .args(["ls", "-a"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).contains(name)
+    }
+
+    /// The plan's acceptance run: `diskMiB` 64, `hard`, a workload that writes 200 MiB. The kernel
+    /// stops the write inside the image, so the disk peak stays at or under 64 MiB; the verdict claims
+    /// `enforced.disk: hard`; the file uid 1000 wrote before the flood is in `changedFiles`; the
+    /// original project is untouched; and when the stage is dropped no image is left attached under
+    /// the work root and no container is left.
+    #[test]
+    fn a_hard_run_cannot_write_past_disk_mib_and_says_hard() {
+        require_container();
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let p = base.join("project");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("input.txt"), "do not touch").unwrap();
+        let work = base.join("work");
+        let mut r = run(DiskMode::Hard);
+        r.project = Some(p.clone());
+        r.limits.timeout_ms = 60_000;
+        r.argv = vec![
+            "sh".into(),
+            "-c".into(),
+            "echo hi > /work/out.txt; dd if=/dev/zero of=/work/big bs=1M count=200; echo dd=$? >&2"
+                .into(),
+        ];
+        let id = format!("t{}-hard", std::process::id());
+        let name = format!("es-{id}");
+
+        let got = std::panic::catch_unwind(|| {
+            let stage = Stage::create_masked_on_image(
+                &work,
+                &id,
+                r.project.as_deref(),
+                &r.files,
+                None,
+                r.limits.output_bytes,
+                &[],
+                r.limits.disk_mib,
+            )
+            .unwrap();
+            let backend = ContainerBackend::new("alpine");
+            let report = backend.run(&r, &stage).unwrap();
+            let v = Verdict::finished(
+                &report.observations,
+                BackendId::AppleContainer,
+                backend.enforced(&r),
+                report.outcome,
+            );
+            drop(stage);
+            v
+        });
+        let leaked = mounted_under(&base);
+        detach_all_under(&base);
+        let v = match got {
+            Ok(v) => v,
+            Err(e) => std::panic::resume_unwind(e),
+        };
+        eprintln!("hard run: {v:?}");
+        assert_ne!(v.verdict, VerdictKind::Refused, "{v:?}");
+        assert_eq!(v.enforced.unwrap().disk, Strength::Hard, "{v:?}");
+        let peak = v.disk_peak_mib.unwrap();
+        assert!(
+            peak <= 64,
+            "the run wrote {peak} MiB past a 64 MiB hard ceiling"
+        );
+        assert!(
+            v.stderr.contains("dd=1") || v.stderr.contains("No space"),
+            "{v:?}"
+        );
+        let out: Vec<_> = v
+            .changed_files
+            .iter()
+            .filter(|c| c.path == "out.txt")
+            .collect();
+        assert_eq!(out.len(), 1, "{:?}", v.changed_files);
+        assert_eq!(out[0].content.as_deref(), Some("hi\n"));
+        assert_eq!(
+            std::fs::read_to_string(p.join("input.txt")).unwrap(),
+            "do not touch"
+        );
+        assert!(!p.join("out.txt").exists() && !p.join("big").exists());
+        assert_eq!(leaked, 0, "the run left its image attached");
+        assert!(crate::stage::names_in(&work).unwrap().is_empty());
+        assert!(!container_listed(&name), "{name} was left");
+    }
+}
