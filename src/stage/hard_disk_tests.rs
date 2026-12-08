@@ -347,3 +347,55 @@ fn a_masked_file_larger_than_the_image_never_reaches_it() {
     assert!(absent, "the masked file is in the image");
     assert_eq!(leaked, 0);
 }
+
+/// Inline files count against the image too: an inline file larger than the image is refused keyed
+/// `diskMiB`, like a project that does not fit, and leaves nothing attached and no run directory.
+#[test]
+fn inline_files_larger_than_the_image_are_refused_keyed_disk_mib() {
+    let _serial = serial();
+    let (_t, base) = tmp();
+    let work = base.join("work");
+    // Text, as inline files are; varied so no filesystem stores it in less than its size.
+    let mut text = String::with_capacity(12 << 20);
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    while text.len() < 12 << 20 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        text.push_str(&format!("{x:016x}"));
+    }
+    let inline = BTreeMap::from([("big.txt".to_owned(), text)]);
+
+    let got = Stage::create_masked_on_image(&work, "r6", None, &inline, None, CAP, &[], 8);
+
+    let leaked = detach_all_under(&base);
+    let err = got.expect_err("a 12 MiB inline file ran in an 8 MiB image");
+    assert_eq!(err.key.as_deref(), Some("diskMiB"), "{err:?}");
+    assert_eq!(leaked, 0, "the refused stage left its image attached");
+    assert!(
+        names_in(&work).unwrap().is_empty(),
+        "the run directory was left"
+    );
+}
+
+/// A stage detaches its own image and nothing else: an image attached before it (another
+/// program's) is still attached after the stage is dropped.
+#[test]
+fn dropping_a_hard_stage_leaves_other_images_attached() {
+    let _serial = serial();
+    let decoy = crate::testkit::SparseVolume::attach();
+    let decoy_mount = decoy.path().display().to_string();
+    let (_t, base) = tmp();
+    let work = base.join("work");
+    let stage =
+        Stage::create_masked_on_image(&work, "r7", None, &files(&[("f", "x")]), None, CAP, &[], 16);
+    drop(stage);
+    let leaked = detach_all_under(&base);
+    let info = hdiutil_info();
+    assert!(
+        info.contains(&decoy_mount),
+        "the stage detached an image that is not its own: {info}"
+    );
+    assert_eq!(leaked, 0, "the dropped stage left its own image attached");
+    drop(decoy);
+}

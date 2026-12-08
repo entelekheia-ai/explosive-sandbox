@@ -22,7 +22,8 @@ fn image(path: PathBuf, device: &str, mounts: Vec<PathBuf>) -> Attached {
     }
 }
 
-/// The sweep detaches an image only when it is a dead run's own: its backing file is exactly
+/// The sweep detaches (by the target `detach` is given: a mounted image's mount point, an unmounted
+/// one's device) an image only when it is a dead run's own: its backing file is exactly
 /// `<root>/<id>/disk.sparseimage` or one of its mount points is exactly `<root>/<id>/disk`, and the
 /// run id's host is gone. A live run's image, a path that only shares a prefix, a nested path, a path
 /// outside the container root and a directory that is not a run id are never touched — the paths are
@@ -83,7 +84,14 @@ fn only_the_images_of_dead_runs_under_the_root_are_detached() {
         detached.borrow_mut().push(dev.to_owned())
     });
 
-    assert_eq!(detached.into_inner(), vec!["/dev/disk10", "/dev/disk12"]);
+    // A mounted image is detached by its mount point, which `hdiutil` refuses unless something is
+    // mounted there; only an image attached but not mounted goes by its device, a number the next
+    // attach may already have reused.
+    let mounted = root.join(&dead).join(MOUNT_DIR).display().to_string();
+    assert_eq!(
+        detached.into_inner(),
+        vec![mounted, "/dev/disk12".to_owned()]
+    );
 }
 
 /// An image mounted at a dead run's mount point is detached even when its backing file lies
@@ -101,7 +109,10 @@ fn a_dead_runs_mount_point_is_enough() {
     detach_orphan_images(root, &attached, &|dev| {
         detached.borrow_mut().push(dev.to_owned())
     });
-    assert_eq!(detached.into_inner(), vec!["/dev/disk40"]);
+    assert_eq!(
+        detached.into_inner(),
+        vec![root.join(&dead).join(MOUNT_DIR).display().to_string()]
+    );
 }
 
 /// Integration: real images, attached with `hdiutil` under a temporary data directory.
