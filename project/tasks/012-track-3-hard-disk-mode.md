@@ -44,7 +44,7 @@ only on mount points under the data directory and never follows a path from insi
 
 ### The contract commit (already on the branch — do not change it)
 
-The contract commit `<CONTRACT>` froze what other surfaces consume:
+The contract commit `bb4bb50` froze what other surfaces consume:
 
 - `crate::spec::DiskMode` (`Soft` < `Hard`, serde lowercase) and `Limits::disk: Option<DiskMode>`.
 - `Policy::disk: DiskMode` (the floor, default `Soft`) and `ResolvedLimits::disk: DiskMode`.
