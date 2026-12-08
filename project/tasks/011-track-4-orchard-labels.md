@@ -44,7 +44,7 @@ like any other container. Plan-002 Track 4 adds the three labels to the start in
 Main loop, per the plan's Decision Log.
 
 - [x] P0 — labels and unit test (`start_is_a_detached_removable_init_container_with_no_network_and_headroom`)
-- [ ] P0 — visual check in Orchard by the maintainer
+- [x] P0 — visual check in Orchard by the maintainer (2026-12-08: listed under Sandboxes, managed by `explosive-sandbox`)
 
 ## Surprises & Discoveries
 
@@ -54,6 +54,13 @@ Main loop, per the plan's Decision Log.
   Orchard shows the network as unknown; the label is changed in one line.
 - Ruling: the owner label is `explosive-sandbox`, the product's name, the same in the CLI and the plugin.
   Cost if wrong: one line.
+
+- Observation: Orchard shows the backend's VM as "Egress open", network "NAT", although the VM has no
+  network. It appears to derive egress from the container's network list and to read an empty list as
+  the default NAT network; the `com.orchard.sandbox.network=none` label does not change that display.
+  Evidence: on the run `es-r36000-…` (2026-12-08), `container inspect` reported `networks: []`, `ip addr`
+  inside the guest listed only `lo`, and `wget -T 3 http://1.1.1.1` failed; Orchard 2.7.1 showed the same
+  VM as "Egress open". The verdict's `enforced.network: blocked` is right; Orchard's display is not.
 
 ## Closure
 
