@@ -205,6 +205,7 @@ mod attached {
     /// the directory; a live run's image stays attached and its directory stays.
     #[test]
     fn the_next_container_stage_detaches_a_dead_runs_image() {
+        let _serial = crate::stage::hard_disk_tests::serial();
         let t = tempfile::tempdir().unwrap();
         let data = data::canonical(t.path());
         let root = data::container_root(&data);
@@ -226,7 +227,17 @@ mod attached {
             .unwrap();
             drop(stage);
         }));
-        let info = hdiutil_info();
+        // `hdiutil detach` returns before every listing has caught up: give `hdiutil info` up to
+        // 5 s to stop listing the detached image.
+        let gone = root.join(&dead).display().to_string();
+        let mut info = hdiutil_info();
+        for _ in 0..50 {
+            if !info.contains(&gone) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            info = hdiutil_info();
+        }
         let mut names = crate::stage::names_in(&root).unwrap();
         names.sort();
         let leaked = detach_all_under(&data);
@@ -257,6 +268,7 @@ mod attached {
     /// volume than its run directory, and the stage's drop leaves nothing attached.
     #[test]
     fn a_hard_runs_container_stage_is_on_its_own_image() {
+        let _serial = crate::stage::hard_disk_tests::serial();
         let t = tempfile::tempdir().unwrap();
         let data = data::canonical(t.path());
         let root = data::container_root(&data);

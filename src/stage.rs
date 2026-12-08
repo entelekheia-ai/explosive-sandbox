@@ -2084,4 +2084,4 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "integration"))]
-mod hard_disk_tests;
+pub(crate) mod hard_disk_tests;

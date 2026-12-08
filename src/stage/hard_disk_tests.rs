@@ -13,6 +13,15 @@ use super::*;
 
 const CAP: u64 = 1 << 20;
 
+/// Held by every test that attaches images: `hdiutil` fails now and then, with no message, when
+/// several threads of one process create, attach, list or detach at once (1 run in 8 of these tests
+/// in parallel). The image module holds its own lock around its own calls; these tests also call
+/// `hdiutil` directly, so they take this lock for their whole body.
+pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static HDIUTIL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    HDIUTIL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// `hdiutil info` as text: every image path and mount point attached now.
 fn hdiutil_info() -> String {
     let out = Command::new("/usr/bin/hdiutil")
@@ -91,6 +100,7 @@ fn project(base: &Path) -> (PathBuf, PathBuf) {
 /// and a masked directory are absent; inline files and `cwd` are written as `create_masked` writes them.
 #[test]
 fn a_hard_stage_copies_the_masked_project_onto_the_attached_image() {
+    let _serial = crate::stage::hard_disk_tests::serial();
     let (_t, base) = tmp();
     let (p, outside) = project(&base);
     let work = base.join("work");
@@ -186,6 +196,7 @@ fn a_hard_stage_copies_the_masked_project_onto_the_attached_image() {
 /// reported, and the copied files are not.
 #[test]
 fn changed_files_reads_the_image() {
+    let _serial = crate::stage::hard_disk_tests::serial();
     let (_t, base) = tmp();
     let (p, _) = project(&base);
     let work = base.join("work");
@@ -221,6 +232,7 @@ fn changed_files_reads_the_image() {
 /// `hdiutil info` no longer lists it and nothing is mounted under the work root.
 #[test]
 fn dropping_a_hard_stage_detaches_its_image_and_removes_the_run() {
+    let _serial = crate::stage::hard_disk_tests::serial();
     let (_t, base) = tmp();
     let work = base.join("work");
     let stage = match Stage::create_masked_on_image(
@@ -258,6 +270,7 @@ fn dropping_a_hard_stage_detaches_its_image_and_removes_the_run() {
 /// refused stage leaves no image attached and no run directory.
 #[test]
 fn a_project_larger_than_the_image_is_refused_keyed_disk_mib() {
+    let _serial = crate::stage::hard_disk_tests::serial();
     let (_t, base) = tmp();
     let p = base.join("project");
     std::fs::create_dir_all(&p).unwrap();
@@ -284,4 +297,53 @@ fn a_project_larger_than_the_image_is_refused_keyed_disk_mib() {
         names_in(&work).unwrap().is_empty(),
         "the run directory was left"
     );
+}
+
+/// A masked file is never written into the image, not copied and then deleted: a masked file larger
+/// than the whole image leaves the stage built, because its bytes never count against `diskMiB`.
+#[test]
+fn a_masked_file_larger_than_the_image_never_reaches_it() {
+    let _serial = serial();
+    let (_t, base) = tmp();
+    let p = base.join("project");
+    std::fs::create_dir_all(p.join("data")).unwrap();
+    std::fs::write(p.join("keep.txt"), "kept").unwrap();
+    // Incompressible, so its size is what a copy would cost.
+    let mut bytes = vec![0u8; 24 << 20];
+    let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+    for b in bytes.iter_mut() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *b = x as u8;
+    }
+    std::fs::write(p.join("data/dump.secret"), &bytes).unwrap();
+    let work = base.join("work");
+
+    let got = Stage::create_masked_on_image(
+        &work,
+        "r5",
+        Some(&p),
+        &BTreeMap::new(),
+        None,
+        CAP,
+        &["**/*.secret".to_owned()],
+        16,
+    );
+    let checked = got
+        .as_ref()
+        .map(|s| {
+            (
+                std::fs::read_to_string(s.dir().join("keep.txt")).ok(),
+                std::fs::symlink_metadata(s.dir().join("data/dump.secret")).is_err(),
+            )
+        })
+        .map_err(|r| format!("{r:?}"));
+    drop(got);
+    let leaked = detach_all_under(&base);
+    let (keep, absent) = checked
+        .unwrap_or_else(|r| panic!("a masked 24 MiB file was copied into the 16 MiB image: {r:?}"));
+    assert_eq!(keep.as_deref(), Some("kept"));
+    assert!(absent, "the masked file is in the image");
+    assert_eq!(leaked, 0);
 }

@@ -120,6 +120,7 @@ mod on_container {
     /// the work root and no container is left.
     #[test]
     fn a_hard_run_cannot_write_past_disk_mib_and_says_hard() {
+        let _serial = crate::stage::hard_disk_tests::serial();
         require_container();
         let t = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(t.path()).unwrap();
