@@ -188,24 +188,31 @@ pub(crate) fn attached() -> Result<Vec<Attached>, String> {
     parse_info_json(&String::from_utf8_lossy(&json.stdout))
 }
 
-/// Detaches the image whose whole disk is `device`, forcing it when a plain detach fails.
-pub(crate) fn detach_device(device: &str) -> Result<(), String> {
+/// Detaches the image `target` names, forcing it when a plain detach fails. `target` is a mount
+/// point or a device. Prefer a mount point: device numbers are reused at once, so a device read
+/// earlier may now be another run's image, while `hdiutil` refuses a path that is not a mount point,
+/// even with `-force`. Returns `hdiutil`'s message when both tries fail.
+pub(crate) fn detach(target: &str) -> Result<(), String> {
     let _one_at_a_time = MUTATING.lock().unwrap_or_else(|e| e.into_inner());
-    detach_unlocked(device)
+    detach_unlocked(target)
 }
 
-/// [`detach_device`] for a caller that already holds [`MUTATING`].
-fn detach_unlocked(device: &str) -> Result<(), String> {
-    match hdiutil(&["detach", "-quiet", device], QUICK_DEADLINE) {
+/// [`detach`] for a caller that already holds [`MUTATING`].
+fn detach_unlocked(target: &str) -> Result<(), String> {
+    match hdiutil(&["detach", "-quiet", target], QUICK_DEADLINE) {
         Ok(_) => Ok(()),
-        Err(_) => hdiutil(&["detach", "-quiet", "-force", device], QUICK_DEADLINE).map(drop),
+        Err(_) => hdiutil(&["detach", "-quiet", "-force", target], QUICK_DEADLINE).map(drop),
     }
 }
 
 /// An image this process created and attached; dropping it detaches it.
 #[derive(Debug)]
 pub(crate) struct DiskImage {
-    device: String,
+    /// The mount point the image attached at; what drop detaches by.
+    mount_point: String,
+    /// The image's device, kept only when the attach succeeded but `mount_point` is not mounted:
+    /// then no mount point can name the image.
+    unmounted_device: Option<String>,
 }
 
 impl DiskImage {
@@ -281,13 +288,14 @@ impl DiskImage {
             let _ = detach_unlocked(mount_s);
             Refusal::unkeyed(format!("could not attach the disk image: {e}"))
         })?;
-        // The kernel's list can lag the attach while other images come and go.
+        // The kernel's list can lag the attach while other images come and go. The entry matching
+        // `image` exactly (never the first listed) says whether the volume is mounted.
         let mut device = Err(String::new());
         for _ in 0..=TRIES {
             device = attached().and_then(|all| {
                 all.into_iter()
                     .find(|a| a.image_path == image)
-                    .map(|a| a.device)
+                    .map(|a| (a.device, a.mount_points))
                     .ok_or_else(|| format!("{} is not listed as attached", image.display()))
             });
             if device.is_ok() {
@@ -296,7 +304,13 @@ impl DiskImage {
             std::thread::sleep(RETRY_PAUSE);
         }
         match device {
-            Ok(device) => Ok(DiskImage { device }),
+            Ok((device, mounts)) => {
+                let mounted = mounts.iter().any(|m| m == mount_point);
+                Ok(DiskImage {
+                    mount_point: mount_s.to_owned(),
+                    unmounted_device: (!mounted).then_some(device),
+                })
+            }
             Err(e) => {
                 let _ = detach_unlocked(mount_s);
                 Err(Refusal::unkeyed(format!(
@@ -309,7 +323,11 @@ impl DiskImage {
 
 impl Drop for DiskImage {
     fn drop(&mut self) {
-        let _ = detach_device(&self.device);
+        let target = self
+            .unmounted_device
+            .as_deref()
+            .unwrap_or(&self.mount_point);
+        let _ = detach(target);
     }
 }
 

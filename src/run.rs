@@ -188,8 +188,8 @@ fn remove_orphan_stages(root: &Path, stop: &dyn Fn(&str)) {
     if !dead.is_empty()
         && let Ok(attached) = image::attached()
     {
-        detach_orphan_images(root, &attached, &|dev| {
-            let _ = image::detach_device(dev);
+        detach_orphan_images(root, &attached, &|target| {
+            let _ = image::detach(target);
         });
     }
     for name in &dead {
@@ -197,11 +197,17 @@ fn remove_orphan_stages(root: &Path, stop: &dyn Fn(&str)) {
     }
 }
 
-/// Detaches, by calling `detach` with its device, every image in `attached` (what `hdiutil info`
+/// Detaches, by calling `detach` once with a target, every image in `attached` (what `hdiutil info`
 /// lists) that a dead run left under `root`: its backing file is exactly
 /// `<root>/<id>/`[`IMAGE_FILE`](crate::stage::image::IMAGE_FILE) or one of its mount points is exactly
 /// `<root>/<id>/`[`MOUNT_DIR`](crate::stage::image::MOUNT_DIR), and [`owner_alive`] of `<id>` is
 /// `Some(false)`. Paths are compared, never resolved.
+///
+/// The target is the dead run's mount point when the image is mounted there; else the image's first
+/// mount point when it is mounted elsewhere; else, for an image attached but not mounted, its device.
+/// A mount point is preferred because device numbers are reused at once: a device read from an
+/// earlier listing may by now belong to a live run's image (possibly of another host), whereas
+/// `hdiutil detach <path>` refuses a path that is not a mount point, even with `-force`.
 fn detach_orphan_images(root: &Path, attached: &[image::Attached], detach: &dyn Fn(&str)) {
     let dead_run = |path: &Path, leaf: &str| {
         let Some(run) = path.parent() else {
@@ -215,10 +221,21 @@ fn detach_orphan_images(root: &Path, attached: &[image::Attached], detach: &dyn 
                 .is_some_and(|id| owner_alive(id) == Some(false))
     };
     for a in attached {
-        if dead_run(&a.image_path, image::IMAGE_FILE)
-            || a.mount_points.iter().any(|m| dead_run(m, image::MOUNT_DIR))
-        {
-            detach(&a.device);
+        let dead_mount = a
+            .mount_points
+            .iter()
+            .find(|m| dead_run(m, image::MOUNT_DIR));
+        let target = if let Some(m) = dead_mount {
+            m.to_str()
+        } else if dead_run(&a.image_path, image::IMAGE_FILE) {
+            a.mount_points
+                .first()
+                .map_or(Some(a.device.as_str()), |m| m.to_str())
+        } else {
+            continue;
+        };
+        if let Some(target) = target {
+            detach(target);
         }
     }
 }
