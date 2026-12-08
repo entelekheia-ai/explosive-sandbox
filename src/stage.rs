@@ -24,6 +24,8 @@ use sha2::{Digest, Sha256};
 use crate::policy::Refusal;
 use crate::verdict::ChangedFile;
 
+pub(crate) mod image;
+
 /// `clonefileat` flag: a final symlink is cloned as a link, never followed (`<sys/clonefile.h>`).
 const CLONE_NOFOLLOW: u32 = 0x0001;
 /// Directories nested deeper than this are not walked: each level holds one descriptor.
@@ -119,6 +121,33 @@ impl Stage {
         };
         stage.fill(project, files, cwd, output_cap, &masks)?;
         Ok(stage)
+    }
+
+    /// [`Stage::create_masked`] on a disk image, for a run whose disk ceiling is `hard`: creates
+    /// `<work_root>/<run_id>/` with `home/` and `tmp/`, a sparse APFS image of `disk_mib` there
+    /// ([`image::IMAGE_FILE`]) attached at [`image::MOUNT_DIR`], and `project/` inside the mounted
+    /// volume, which [`Stage::dir`] returns. `project` is copied into it, not cloned (a clone cannot
+    /// cross volumes): directories, regular files with their permission bits, and symlinks as links,
+    /// never followed; any other file type is skipped and never opened; a path matching one of
+    /// `masks` is never written to the image. `files` and `cwd` are written as `create_masked` writes
+    /// them, and `changed_files` reads the mounted copy.
+    ///
+    /// Refuses as `create_masked` does, and refuses keyed `diskMiB` a project that does not fit in the
+    /// image. Dropping the stage detaches the image before it removes the directory; a refused stage
+    /// leaves no image attached and no directory.
+    #[allow(clippy::too_many_arguments, dead_code)] // RED stub: wired by the implementer.
+    pub fn create_masked_on_image(
+        work_root: &Path,
+        run_id: &str,
+        project: Option<&Path>,
+        files: &BTreeMap<String, String>,
+        cwd: Option<&str>,
+        output_cap: u64,
+        masks: &[String],
+        disk_mib: u64,
+    ) -> Result<Stage, Refusal> {
+        let _ = (work_root, run_id, project, files, cwd, output_cap, masks, disk_mib);
+        unimplemented!("RED stub: create_masked_on_image")
     }
 
     fn fill(

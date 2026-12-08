@@ -2252,3 +2252,6 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
         no_containers_left();
     }
 }
+
+#[cfg(test)]
+mod hard_disk_tests;

@@ -171,6 +171,21 @@ fn remove_orphan_stages(root: &Path, stop: &dyn Fn(&str)) {
     }
 }
 
+/// Detaches, by calling `detach` with its device, every image in `attached` (what `hdiutil info`
+/// lists) that a dead run left under `root`: its backing file is exactly
+/// `<root>/<id>/`[`IMAGE_FILE`](crate::stage::image::IMAGE_FILE) or one of its mount points is exactly
+/// `<root>/<id>/`[`MOUNT_DIR`](crate::stage::image::MOUNT_DIR), and [`owner_alive`] of `<id>` is
+/// `Some(false)`. Paths are compared, never resolved.
+#[allow(dead_code)] // RED stub: the implementer wires it into `container_stage`.
+fn detach_orphan_images(
+    root: &Path,
+    attached: &[crate::stage::image::Attached],
+    detach: &dyn Fn(&str),
+) {
+    let _ = (root, attached, detach);
+    unimplemented!("RED stub: detach_orphan_images")
+}
+
 /// Probes, queues, stages and runs; every failure is a refused verdict. `make_stage` returns the stage
 /// and the milliseconds it spent waiting for a lock, which count as queue time.
 fn drive<B, S>(
@@ -491,3 +506,6 @@ mod tests {
         assert_eq!(slot.trim(), "1", "the cancelled run wrote its ceiling");
     }
 }
+
+#[cfg(test)]
+mod hard_disk_tests;
