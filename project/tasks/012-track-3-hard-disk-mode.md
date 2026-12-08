@@ -89,8 +89,15 @@ Not owned: `hooks/`, `scripts/package-plugin.sh` (Track 2), the contract's froze
 
 ## Surprises & Discoveries
 
-- Observation: …
-  Evidence: …
+- Ruling: `hdiutil create` gets the full `<run>/disk.sparseimage` path, not one without the extension — it appends the extension only when missing, and the run's `disk/` mount-point directory sits beside it — a probe made exactly that file — none, create verifies the file exists.
+- Ruling: a failed `hdiutil create` is refused keyed `diskMiB` with hdiutil's stderr; attach and lookup failures are unkeyed — a create fails on size — a mis-keyed refusal on a non-size create failure.
+- Ruling: `hdiutil create` is retried up to 4 more times and the post-attach `attached()` lookup up to 4 more times, 300 ms apart — runs of the hard tests in parallel showed an empty-stderr create failure and an attach not yet listed — a few hundred ms more on a failing host.
+- Ruling: ENOSPC/EDQUOT on the inline writes is recognised by the error text ("No space left on device", "Disc quota exceeded") inside the refusal, because `write_nofollow` returns a `Refusal` — a smaller change than threading errno through shared code — a reworded libc message would lose the `diskMiB` key.
+- Ruling: copied directories keep their permission bits plus owner rwx — so the host's mask pass and cleanup can still walk them — a directory copied without owner access is more accessible than in the source.
+- Ruling: the mount is verified (`disk/` has another device than the run directory) before `project/` is made — a missing mount would put the project on the host's disk, unbounded — none.
+- Ruling: one process-wide mutex serialises this process's `hdiutil` create/attach/detach — concurrent hdiutil calls failed intermittently — none beyond serialising within one process.
+- Observation: under the parallel integration suite `hdiutil` itself is flaky for the frozen tests' own raw calls (1 in 5-10 runs of the `hard` filter): `hdiutil create` failing at src/run/hard_disk_tests.rs:156, and `hdiutil info` text missing a just-attached image at src/stage/hard_disk_tests.rs:243. Also `container_infinite_loop_times_out_from_the_host` (wall bound 20 s) took 22.5 s once under load. Evidence: runs captured in the track's session.
+- Ruling: `remove_orphan_stages` keeps its two-argument form and calls `image::attached()` once for all dead runs; order is stop, detach, remove — existing tests unchanged — the unit test of it spawns `hdiutil info` when a dead directory exists.
 
 ## Closure
 

@@ -66,7 +66,8 @@ pub const COUNTER_FILES: [&str; 4] = ["memory.peak", "memory.events", "pids.peak
 /// [`START`], [`SETUP`], [`WORKLOAD`], [`RELEASE`] and [`COUNTERS`].
 ///
 /// `name` is the container's id, `clone` the host directory the run works in (`Stage::dir()`),
-/// mounted read-write at [`GUEST_ROOT`]. The workload invocation must be started before
+/// mounted read-write at [`GUEST_ROOT`]; for a `hard` disk run it is the project directory inside the
+/// mounted disk image, bound exactly as a clone is. The workload invocation must be started before
 /// [`RELEASE`] runs, and the supervisor is stopped by the host, never by the guest.
 ///
 /// Refuses, with `key: None`, a run this backend cannot enforce: another backend, a network profile
@@ -89,14 +90,6 @@ pub fn invocations(
             "the apple-container backend runs only the offline profile; {} requested",
             run.network.as_str()
         )));
-    }
-    // Stub owned by the hard-disk-mode work: until the run directory can be a disk image, a `hard`
-    // run is refused rather than run soft (AGENTS.md: refuse, never fall back).
-    if run.limits.disk == DiskMode::Hard {
-        return Err(Refusal::keyed(
-            "disk",
-            "disk hard requested; this build of the apple-container backend enforces only soft",
-        ));
     }
     let image = run
         .image
@@ -931,7 +924,10 @@ impl Backend for ContainerBackend {
             },
             filesystem: FilesystemEnforcement::Clone,
             pids: Strength::Hard,
-            disk: Strength::Soft,
+            disk: match run.limits.disk {
+                DiskMode::Hard => Strength::Hard,
+                DiskMode::Soft => Strength::Soft,
+            },
             tree: TreeEnforcement::Contained,
         }
     }
