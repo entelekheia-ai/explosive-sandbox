@@ -176,7 +176,7 @@ installed.
       refusal naming the key; a missing kernel gives a refusal naming `setup`. Unit tests cover the
       combination table and the refusal texts; an integration test stops the system and runs once per
       value.
-- [ ] **Track 2 — The mod that asks.** Adds `hooks/hooks.json` and the hooks module, and teaches
+- [ ] **Track 2 — The mod that asks.** Task: [013](../tasks/013-track-2-the-mod-that-asks.md). Adds `hooks/hooks.json` and the hooks module, and teaches
       `scripts/package-plugin.sh` to ship them. At the end, in a desktop or CLI session with the plugin
       at `refuse`, a `sandbox_run` against a stopped system asks, starts it on yes and returns the
       retried run's verdict, and returns the refusal unchanged on no. Its first act is to print the
@@ -248,9 +248,8 @@ installed.
 
 ## Open questions
 
-- Track 2: whether the mod repeats the call itself or returns a result asking the model to repeat it.
-  The design says the mod repeats once; this holds only if a module can call `next(e)` a second time,
-  which Track 2's first probe answers.
+*None open.* Track 2's question — whether the module repeats the call itself — was answered by its probe:
+`next(e)` may run twice, so it does ([013](../tasks/013-track-2-the-mod-that-asks.md)).
 
 ## Related
 
