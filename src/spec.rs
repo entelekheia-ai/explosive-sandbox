@@ -73,6 +73,31 @@ pub struct Limits {
     /// backend enforces it, so `macos-native` refuses a spec that asks for it.
     #[serde(rename = "diskMiB")]
     pub disk_mib: Option<u64>,
+    /// How `diskMiB` is enforced: `soft` (the host measures the run's clone and kills past the
+    /// ceiling) or `hard` (the run works inside a disk image of that size, so the kernel refuses the
+    /// write). Only `apple-container` offers `hard`. `None` means the policy's floor.
+    pub disk: Option<DiskMode>,
+}
+
+/// How a disk ceiling is enforced. Ordered: `Hard` is stricter than `Soft`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DiskMode {
+    /// The host polls the run's APFS clone and kills the run past `diskMiB`.
+    #[default]
+    Soft,
+    /// The run's directory is a per-run sparse APFS disk image of `diskMiB`; writes past it fail.
+    Hard,
+}
+
+impl DiskMode {
+    /// The value as it appears in JSON.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DiskMode::Soft => "soft",
+            DiskMode::Hard => "hard",
+        }
+    }
 }
 
 /// One command to run in a disposable sandbox.

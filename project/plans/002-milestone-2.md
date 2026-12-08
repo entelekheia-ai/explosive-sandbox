@@ -181,7 +181,7 @@ installed.
       at `refuse`, a `sandbox_run` against a stopped system asks, starts it on yes and returns the
       retried run's verdict, and returns the refusal unchanged on no. Its first act is to print the
       result `next(e)` returns for a refused call, since the shape the module reads is unverified.
-- [ ] **Track 3 — The hard disk mode.** Adds `limits.disk` to the spec and its policy floor, the
+- [ ] **Track 3 — The hard disk mode.** Task: [012](../tasks/012-track-3-hard-disk-mode.md). Adds `limits.disk` to the spec and its policy floor, the
       image-backed stage constructor, the backend's `enforced.disk` per run, the detach at the end of a
       run and the sweep at the start of the next. At the end, a hard run writing past `diskMiB` ends
       with `disk_limit` or a write error the workload sees, never more bytes on the host than the

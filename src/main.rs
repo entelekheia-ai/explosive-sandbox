@@ -405,6 +405,7 @@ mod tests {
                 pids: Some(8),
                 cpus: Some(1),
                 disk_mib: Some(512),
+                disk: Some(crate::spec::DiskMode::Hard),
             },
         };
         let json = round_trip(Document::RunSpec, &spec);

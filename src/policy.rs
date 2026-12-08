@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::spec::{BackendId, NetworkProfile, RunSpec};
+use crate::spec::{BackendId, DiskMode, NetworkProfile, RunSpec};
 
 /// Why a run or a policy was refused.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -122,6 +122,11 @@ pub struct Policy {
     /// written before the key existed: `refuse`.
     #[serde(default)]
     pub container_service: ContainerService,
+    /// The weakest disk enforcement a run may get: a spec may ask for `hard` under a `soft` floor,
+    /// never for `soft` under a `hard` one. Absent in a policy file written before the key existed:
+    /// `soft`.
+    #[serde(default)]
+    pub disk: DiskMode,
 }
 
 /// Whether the `apple-container` backend may start a stopped container system.
@@ -175,6 +180,23 @@ impl ContainerService {
     }
 }
 
+/// The disk enforcement a run gets: the spec's request when it is at least the policy's floor, the
+/// floor when the spec asks for none. A request weaker than the floor is refused naming `disk`.
+fn disk_mode(asked: Option<DiskMode>, floor: DiskMode) -> Result<DiskMode, Refusal> {
+    match asked {
+        None => Ok(floor),
+        Some(m) if m >= floor => Ok(m),
+        Some(m) => Err(Refusal::keyed(
+            "disk",
+            format!(
+                "disk {} requested; the policy requires at least {}",
+                m.as_str(),
+                floor.as_str()
+            ),
+        )),
+    }
+}
+
 /// The default `diskMiB` bound: 2 GiB holds an ordinary project, since the clone's own size counts,
 /// plus what a build writes; the 8 GiB max leaves a loose policy well under a laptop's free space.
 fn default_disk_mib() -> Bound<u64> {
@@ -223,6 +245,7 @@ impl Default for Policy {
                 max_concurrent: 1,
             },
             container_service: ContainerService::Refuse,
+            disk: DiskMode::Soft,
         }
     }
 }
@@ -374,6 +397,8 @@ pub struct ResolvedLimits {
     /// Ceiling in MiB on the allocated size of the run's writable directory.
     #[serde(rename = "diskMiB")]
     pub disk_mib: u64,
+    /// How `diskMiB` is enforced for this run: the spec's request, or the policy's floor.
+    pub disk: DiskMode,
 }
 
 /// A spec with every policy-governed `Option` filled.
@@ -462,6 +487,7 @@ pub fn resolve(spec: &RunSpec, policy: &Policy) -> Result<ResolvedRun, Refusal> 
         pids: limit("pids", spec.limits.pids, &policy.pids)?,
         cpus: limit("cpus", spec.limits.cpus, &policy.cpus)?,
         disk_mib: limit("diskMiB", spec.limits.disk_mib, &policy.disk_mib)?,
+        disk: disk_mode(spec.limits.disk, policy.disk)?,
     };
     if limits.memory_mib > policy.queue.memory_budget_mib {
         return Err(Refusal::keyed(
@@ -500,6 +526,7 @@ pub fn resolve(spec: &RunSpec, policy: &Policy) -> Result<ResolvedRun, Refusal> 
             ("pids", spec.limits.pids.is_some()),
             ("cpus", spec.limits.cpus.is_some()),
             ("diskMiB", spec.limits.disk_mib.is_some()),
+            ("disk", limits.disk == DiskMode::Hard),
         ] {
             if asked {
                 return Err(Refusal::keyed(
@@ -691,6 +718,30 @@ mod tests {
             let r = ContainerService::resolve(policy, Some("Start")).unwrap_err();
             assert!(r.reason.contains(CONTAINER_SERVICE_ENV), "{r:?}");
         }
+    }
+
+    #[test]
+    fn a_spec_may_ask_for_a_harder_disk_mode_but_never_a_softer_one() {
+        use DiskMode::{Hard, Soft};
+        assert_eq!(disk_mode(None, Soft), Ok(Soft));
+        assert_eq!(disk_mode(None, Hard), Ok(Hard));
+        assert_eq!(disk_mode(Some(Hard), Soft), Ok(Hard));
+        assert_eq!(disk_mode(Some(Hard), Hard), Ok(Hard));
+        let r = disk_mode(Some(Soft), Hard).unwrap_err();
+        assert_eq!(r.key.as_deref(), Some("disk"), "{r:?}");
+    }
+
+    #[test]
+    fn macos_native_refuses_a_hard_disk_from_the_spec_or_the_floor() {
+        let mut p = Policy::default();
+        p.backends.allowed.push(BackendId::MacosNative);
+        let mut s = spec();
+        s.backend = Some(BackendId::MacosNative);
+        s.limits.disk = Some(DiskMode::Hard);
+        assert_eq!(resolve(&s, &p).unwrap_err().key.as_deref(), Some("disk"));
+        s.limits.disk = None;
+        p.disk = DiskMode::Hard;
+        assert_eq!(resolve(&s, &p).unwrap_err().key.as_deref(), Some("disk"));
     }
 
     #[test]

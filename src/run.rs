@@ -370,6 +370,7 @@ mod tests {
                 pids: 8,
                 cpus: 1,
                 disk_mib: 64,
+                disk: crate::spec::DiskMode::Soft,
             },
         }
     }

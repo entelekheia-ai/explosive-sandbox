@@ -21,7 +21,7 @@ use super::capture::{capped_reader, collect};
 use super::openfiles::VmProcess;
 use super::{Backend, RunReport};
 use crate::policy::{ContainerService, Refusal, ResolvedRun};
-use crate::spec::{BackendId, NetworkProfile};
+use crate::spec::{BackendId, DiskMode, NetworkProfile};
 use crate::stage::Stage;
 use crate::verdict::{
     Enforced, FilesystemEnforcement, NetworkEnforcement, Observations, RunOutcome, Strength,
@@ -89,6 +89,14 @@ pub fn invocations(
             "the apple-container backend runs only the offline profile; {} requested",
             run.network.as_str()
         )));
+    }
+    // Stub owned by the hard-disk-mode work: until the run directory can be a disk image, a `hard`
+    // run is refused rather than run soft (AGENTS.md: refuse, never fall back).
+    if run.limits.disk == DiskMode::Hard {
+        return Err(Refusal::keyed(
+            "disk",
+            "disk hard requested; this build of the apple-container backend enforces only soft",
+        ));
     }
     let image = run
         .image
@@ -1100,6 +1108,7 @@ mod tests {
                 pids: 32,
                 cpus: 2,
                 disk_mib: 2048,
+                disk: crate::spec::DiskMode::Soft,
             },
         }
     }
