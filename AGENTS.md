@@ -26,9 +26,10 @@ shaped for Linux and Windows later.
   project ships can still be started through LaunchServices outside App Sandbox and reach the original,
   which is why that backend reports `filesystem` and `network` as `best-effort`; hostile code goes to
   `apple-container`.
-  A stage is built only through `Stage::create_masked` (container) or `NativeBackend::stage_until`
-  (native): `Stage::create` removes no masks and exists for tests, so a new entry point that calls it
-  lets a masked file into the run.
+  A stage is built only through `Stage::create_masked` or `Stage::create_masked_on_image` (container,
+  the latter when its disk is `hard`) or `NativeBackend::stage_until` (native): `Stage::create`
+  removes no masks and exists for tests, so a new entry point that calls it lets a masked file into the
+  run.
 - **Policy is the user's.** Caller input — CLI flag, spec file, MCP argument — can only tighten the
   policy file's limits; a looser request is `refused` naming the policy key.
 - **The native launchers are signed at `setup`, on the user's machine**, never at build time: their
