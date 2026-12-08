@@ -371,6 +371,7 @@ const POLL: Duration = Duration::from_millis(10);
 const CONTROL_OUTPUT_CAP: u64 = 64 * 1024;
 
 /// A finished control command.
+#[derive(Debug)]
 struct Done {
     status: ExitStatus,
     stdout: String,
@@ -819,14 +820,21 @@ impl ContainerBackend {
             if service == ContainerService::Refuse {
                 return Err(stopped_refusal());
             }
-            start_outcome(ctl(
+            let started = start_outcome(ctl(
                 &args(&["container", "system", "start", "--disable-kernel-install"]),
                 CONTROL_DEADLINE,
             ))?;
             if !system_running()? {
-                return Err(setup_refusal(
-                    "`container system start` returned but the container system is still not running",
-                ));
+                return Err(Refusal::unkeyed(format!(
+                    "`container system start` returned but the container system is still not \
+                     running: {}",
+                    command_words(&started)
+                )));
+            }
+            // `--disable-kernel-install` makes the start succeed without a kernel; the run would
+            // fail later, so the refusal comes here, naming `setup`.
+            if !default_kernel_installed() {
+                return Err(missing_kernel_refusal());
             }
         }
         let images = ctl(
@@ -868,29 +876,69 @@ fn stopped_refusal() -> Refusal {
     )
 }
 
-/// Turns the result of `container system start --disable-kernel-install` into `Ok` or a refusal. A
-/// failure that mentions the kernel is a missing kernel and names `setup`; any other failure carries
-/// the command's own message.
-fn start_outcome(done: Result<Done, String>) -> Result<(), Refusal> {
+/// Turns the result of `container system start --disable-kernel-install` into its output, or an
+/// unkeyed refusal carrying the command's own message.
+fn start_outcome(done: Result<Done, String>) -> Result<Done, Refusal> {
     let done = done.map_err(|e| Refusal::unkeyed(format!("`container system start`: {e}")))?;
     if done.status.success() {
-        return Ok(());
+        return Ok(done);
     }
-    let message = [done.stderr.trim(), done.stdout.trim()]
-        .into_iter()
-        .find(|m| !m.is_empty())
-        .unwrap_or("no output");
-    if message.to_lowercase().contains("kernel") {
-        Err(setup_refusal(format!(
-            "`container system start` failed, and no kernel is installed (`start` never downloads \
-             one): run `explosive-sandbox setup` or `container system start` once by hand ({message})"
-        )))
-    } else {
-        Err(Refusal::unkeyed(format!(
-            "`container system start` failed ({}): {message}",
-            done.status
-        )))
+    Err(Refusal::unkeyed(format!(
+        "`container system start` failed ({}): {}",
+        done.status,
+        command_words(&done)
+    )))
+}
+
+/// What a command printed, stderr then stdout, for a refusal's reason.
+fn command_words(done: &Done) -> String {
+    let words = format!("{} {}", done.stderr.trim(), done.stdout.trim());
+    match words.trim() {
+        "" => "no output".to_string(),
+        w => w.to_string(),
     }
+}
+
+/// The text `container run` fails with when no default kernel is configured.
+const KERNEL_NOT_CONFIGURED: &str = "default kernel not configured";
+
+/// Where the container system keeps its default kernel for this machine's architecture, under the
+/// home of the password database (never `$HOME`). `None` when that home cannot be found.
+fn default_kernel_path() -> Option<std::path::PathBuf> {
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        other => other,
+    };
+    Some(super::native::user_home()?.join(format!(
+        "Library/Application Support/com.apple.container/kernels/default.kernel-{arch}"
+    )))
+}
+
+/// Whether the default kernel is installed. An unknown home counts as not installed.
+fn default_kernel_installed() -> bool {
+    default_kernel_path().is_some_and(|p| p.exists())
+}
+
+/// The refusal for a container system without a kernel. `start` never installs one; running
+/// `container system start` once by hand asks to, and the download is about 680 MB.
+fn missing_kernel_refusal() -> Refusal {
+    setup_refusal(
+        "no default kernel is installed, and `containerService: start` never downloads one: run \
+         `container system start` once by hand and accept the kernel install (about 680 MB)",
+    )
+}
+
+/// [`must_succeed`] for the run's start invocation, where a failure saying no default kernel is
+/// configured is the missing-kernel refusal naming `setup`.
+fn start_run_container(done: Result<Done, String>) -> Result<Done, Refusal> {
+    if let Ok(d) = &done
+        && !d.status.success()
+        && d.stderr.contains(KERNEL_NOT_CONFIGURED)
+    {
+        return Err(missing_kernel_refusal());
+    }
+    must_succeed("starting the container", done)
 }
 
 /// Fails the run, with the command's own words, when `done` did not succeed.
@@ -955,7 +1003,7 @@ impl Backend for ContainerBackend {
         let started = Instant::now();
         let mut stopper = Stopper::new(&name);
 
-        must_succeed("starting the container", ctl(&inv[START], CONTROL_DEADLINE))?;
+        start_run_container(ctl(&inv[START], CONTROL_DEADLINE))?;
         // Before anything runs: the process that holds the share is what counts the files the guest
         // unlinks while open. Not finding exactly one leaves the ceiling unenforceable: refuse.
         let vm = VmProcess::find(stage.dir()).map_err(|e| {
@@ -1073,9 +1121,15 @@ mod tests {
     }
 
     #[test]
-    fn a_start_that_fails_for_a_missing_kernel_names_setup() {
-        let r = start_outcome(failed("Error: default kernel not found")).unwrap_err();
+    fn a_run_start_that_finds_no_default_kernel_names_setup() {
+        let r = start_run_container(failed(
+            "Error: default kernel not configured for architecture arm64",
+        ))
+        .unwrap_err();
         assert_eq!(r.key.as_deref(), Some("setup"), "{r:?}");
+        assert!(!r.reason.contains("explosive-sandbox setup"), "{r:?}");
+        let r = start_run_container(failed("something else")).unwrap_err();
+        assert_eq!(r.key, None, "{r:?}");
     }
 
     #[test]
@@ -1085,6 +1139,16 @@ mod tests {
         assert!(r.reason.contains("apiserver did not answer"), "{r:?}");
         let r = start_outcome(Err("no such file".into())).unwrap_err();
         assert!(r.reason.contains("no such file"), "{r:?}");
+    }
+
+    #[test]
+    fn the_default_kernel_path_comes_from_the_password_database() {
+        let p = default_kernel_path().expect("a home");
+        let s = p.to_string_lossy();
+        assert!(
+            s.contains("com.apple.container/kernels/default.kernel-"),
+            "{s}"
+        );
     }
 
     use super::*;
@@ -1605,6 +1669,7 @@ mod acceptance {
                 pids: 32,
                 cpus: 2,
                 disk_mib: 2048,
+                disk: crate::spec::DiskMode::Soft,
             },
         }
     }

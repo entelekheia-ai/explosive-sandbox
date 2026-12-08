@@ -106,7 +106,8 @@ value in the variable is refused naming it.
 The first start on an account asks to install a Linux kernel: the download is about 680 MB, of which
 about 15 MB stays in `~/Library/Application Support/com.apple.container/kernels/`. Then run
 `explosive-sandbox setup --pull` to fetch the `alpine` image and the init image the VMs boot from. Until
-the system runs, every run on that backend is `refused`, naming `setup`.
+the system runs, every run on that backend is `refused`: naming `containerService` when the system is
+stopped, and `setup` when the kernel or the image is missing.
 
 `macos-native`, the backend for code that needs macOS binaries, runs only on a `project` that is listed
 in both `projectPaths` and `nativePaths` of `policy.json`; the default policy lists none. Add the folder

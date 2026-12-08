@@ -21,6 +21,22 @@ impl Drop for RestartOnDrop {
             .args(["system", "start", "--disable-kernel-install"])
             .stdin(Stdio::null())
             .status();
+        let running = Command::new("container")
+            .args(["system", "status"])
+            .output()
+            .is_ok_and(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["status", "running"])
+            });
+        if !running {
+            eprintln!("ERROR: the container system is NOT running after the test; start it by hand");
+            // A panic inside a drop that runs during unwinding would abort the process.
+            if !std::thread::panicking() {
+                panic!("the container system did not restart");
+            }
+        }
     }
 }
 
