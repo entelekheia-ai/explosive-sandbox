@@ -115,6 +115,8 @@ backend, `bin/`, `scripts/` or any other plan track's files; it returns the gate
 
 ## Surprises & Discoveries
 
+- Reviewed: 925fe21..4271572 (final review point, two reviewers split by concern: Rust backend under security+architecture, the mod under tests+product-claims).
+- Deferred minor: `setup` checks the container system with `ContainerBackend::new`, which always behaves as `refuse`, so a user with `start` in both places is still told to set `containerService` to `start` (src/setup.rs:145).
 - Ruling: the resolved value reaches the backend through `ContainerBackend::with_service` (default `Refuse` in `new`), resolved in `run.rs` — constructor path, so `ResolvedRun` and the `validate` output keep their shape — a field on `ResolvedRun` would change the published output — costs a second env read in `run.rs`, which falls back to `Refuse` (the stricter) if it ever fails.
 - Ruling: an unknown `EXPLOSIVE_SANDBOX_CONTAINER_SERVICE` is refused in `validate_text` (main.rs), the one point `run`, `validate` and every MCP call share; the MCP server itself stays up and refuses each call, as it does for a malformed policy — "startup" read as "before anything runs" — costs: a server with a bad variable starts and refuses per call instead of exiting.
 - Ruling: that refusal is unkeyed (the variable is not a policy key) and names the variable in its reason; the stopped-system refusal under `refuse` is keyed `containerService`; a missing kernel is keyed `setup`; any other failed start is unkeyed with the command's own message — the plan names no key for the last two beyond `setup` — a caller matching on `key` sees null for a generic start failure.

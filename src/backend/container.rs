@@ -981,6 +981,13 @@ impl Backend for ContainerBackend {
     }
 
     fn run(&self, run: &ResolvedRun, stage: &Stage) -> Result<RunReport, Refusal> {
+        // `enforced` claims `disk: hard` from the spec; only an image-backed stage makes it true.
+        if run.limits.disk == DiskMode::Hard && !stage.on_image() {
+            return Err(Refusal::unkeyed(
+                "a hard disk run needs a stage on a disk image, and this one is a plain directory"
+                    .to_string(),
+            ));
+        }
         let id = stage
             .root()
             .file_name()

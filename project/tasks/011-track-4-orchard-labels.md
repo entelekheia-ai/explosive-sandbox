@@ -48,6 +48,7 @@ Main loop, per the plan's Decision Log.
 
 ## Surprises & Discoveries
 
+- Reviewed: 925fe21..4271572 (final review point, two reviewers split by concern: Rust backend under security+architecture, the mod under tests+product-claims).
 - Ruling: the network label is the constant `none` — the backend refuses every profile but `offline` and
   always passes `--network none`, and `none` is one of the network words the installed Orchard binary
   carries (`strings` on `/Applications/Orchard.app`, beside `open`, `host`, `internet`). Cost if wrong:

@@ -89,6 +89,9 @@ Not owned: `hooks/`, `scripts/package-plugin.sh` (Track 2), the contract's froze
 
 ## Surprises & Discoveries
 
+- Reviewed: 925fe21..4271572 (final review point, two reviewers split by concern: Rust backend under security+architecture, the mod under tests+product-claims).
+- Observation: the container backend took `enforced.disk: hard` from the spec alone, so a hard run handed a plain stage ran on the host clone under a hard claim (reviewer probe). Fixed: `Stage::on_image` and a refusal at the top of `ContainerBackend::run`, test `a_hard_run_on_a_stage_without_an_image_is_refused` (red with the check removed).
+- Deferred minor: the sweep detaches a dead run's image at its first mount point even when that mount point lies outside the data directory (run.rs:224-233); only that run's own volume is affected, but the plan says the sweep acts only on mount points under the data directory, and no test covers the branch.
 - Ruling: `enforced.filesystem` stays `clone` on a hard run, read as "a disposable copy of the project" — the copy inside the image is as disposable as the clone, and a new value would change the macro vocabulary for no reader — a consumer reading `clone` literally as APFS clone would be wrong about how the copy was made.
 - Deferred minor: `src/spec.rs` (contract commit) fails `cargo fmt --check` at line 80; `src/testkit.rs:13` warns `dead_code` under clippy with `--features integration` (predates the plan).
 - Merged into the run branch at 6d67aed; full gate there: `cargo test` green, `--features integration` green (incl. Track 1's stopped-system test), clippy clean, check.sh exit 0.

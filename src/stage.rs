@@ -277,6 +277,12 @@ impl Stage {
         descend(&self.root_fd, &self.project_path, false)
     }
 
+    /// Whether `project/` lives on an attached disk image ([`Stage::create_masked_on_image`]): the
+    /// only stage a backend may run with `enforced.disk: hard`.
+    pub fn on_image(&self) -> bool {
+        self.image.is_some()
+    }
+
     /// The run directory, holding `project/`, `home/` and `tmp/`.
     pub fn root(&self) -> &Path {
         &self.root

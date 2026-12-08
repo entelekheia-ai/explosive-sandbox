@@ -52,6 +52,10 @@ Main loop, per the plan's Decision Log.
 
 ## Surprises & Discoveries
 
+- Reviewed: 925fe21..4271572 (final review point, two reviewers split by concern: Rust backend under security+architecture, the mod under tests+product-claims).
+- Observation: two of the four mod tests passed with `register` deleted, and the `process.run` stand-ins answered without `{ value }`. Fixed in 4271572: `$.ui.ask` is stubbed as the `AskUserQuestion` tool call it is; yes, no and failed-start tests; mutants killed: register removed, argv inlined, retry after a failed start.
+- Deferred minor: "about 680 MB" for the kernel download has no measurement in the repository; it appears in the question, the README and a refusal.
+- Deferred minor: the README says `claude -p` gets the refusal unchanged because `$.ui.ask` rejects there; not run headless in this track.
 - Observation: a `tool.call` hook on an MCP tool gets `{ ref, result, text }` from `next(e)`, with the
   verdict as a JSON string in both `result` and `text`; calling `next(e)` a second time runs the tool
   again and answers a new `ref`. So the module can repeat the call itself, which settles the plan's open
