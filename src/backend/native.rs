@@ -1616,6 +1616,7 @@ mod acceptance {
                 pids: 256,
                 cpus: 2,
                 disk_mib: 2048,
+                disk: crate::spec::DiskMode::Soft,
             },
         }
     }
