@@ -89,6 +89,9 @@ Not owned: `hooks/`, `scripts/package-plugin.sh` (Track 2), the contract's froze
 
 ## Surprises & Discoveries
 
+- Ruling: `enforced.filesystem` stays `clone` on a hard run, read as "a disposable copy of the project" — the copy inside the image is as disposable as the clone, and a new value would change the macro vocabulary for no reader — a consumer reading `clone` literally as APFS clone would be wrong about how the copy was made.
+- Deferred minor: `src/spec.rs` (contract commit) fails `cargo fmt --check` at line 80; `src/testkit.rs:13` warns `dead_code` under clippy with `--features integration` (predates the plan).
+- Merged into the run branch at 6d67aed; full gate there: `cargo test` green, `--features integration` green (incl. Track 1's stopped-system test), clippy clean, check.sh exit 0.
 - Ruling: `hdiutil create` gets the full `<run>/disk.sparseimage` path, not one without the extension — it appends the extension only when missing, and the run's `disk/` mount-point directory sits beside it — a probe made exactly that file — none, create verifies the file exists.
 - Ruling: a failed `hdiutil create` is refused keyed `diskMiB` with hdiutil's stderr; attach and lookup failures are unkeyed — a create fails on size — a mis-keyed refusal on a non-size create failure.
 - Ruling: `hdiutil create` is retried up to 4 more times and the post-attach `attached()` lookup up to 4 more times, 300 ms apart — runs of the hard tests in parallel showed an empty-stderr create failure and an attach not yet listed — a few hundred ms more on a failing host.
