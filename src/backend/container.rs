@@ -145,6 +145,15 @@ pub fn invocations(
         s(name),
         s("--network"),
         s("none"),
+        // Orchard, a container manager for Apple's container system, shows a container carrying
+        // these labels as a sandbox, with its owner and network. Host-side metadata: the guest can
+        // neither read nor change them. The network value mirrors `--network none` above.
+        s("--label"),
+        s("com.orchard.sandbox=true"),
+        s("--label"),
+        s("com.orchard.sandbox.owner=explosive-sandbox"),
+        s("--label"),
+        s("com.orchard.sandbox.network=none"),
         s("--memory"),
         format!("{}M", ceiling + MEMORY_HEADROOM_MIB),
         s("--cpus"),
@@ -1132,6 +1141,13 @@ mod tests {
             );
         }
         assert!(has_pair(start, "--network", "none"), "{start:?}");
+        for label in [
+            "com.orchard.sandbox=true",
+            "com.orchard.sandbox.owner=explosive-sandbox",
+            "com.orchard.sandbox.network=none",
+        ] {
+            assert!(has_pair(start, "--label", label), "{label}: {start:?}");
+        }
         assert!(has_pair(start, "--memory", "384M"), "256 + 128: {start:?}");
         assert!(has_pair(start, "--name", "es-run1"));
         assert!(has_pair(start, "--cpus", "2"));

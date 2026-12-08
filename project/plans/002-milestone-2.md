@@ -187,7 +187,7 @@ installed.
       with `disk_limit` or a write error the workload sees, never more bytes on the host than the
       image's size, and `enforced.disk: hard`; a killed host leaves no attached image after the next run.
       A security review attacks it before it merges.
-- [ ] **Track 4 — Orchard labels.** Adds the three labels to the run invocation and a unit test on the
+- [ ] **Track 4 — Orchard labels.** Task: [011](../tasks/011-track-4-orchard-labels.md). Adds the three labels to the run invocation and a unit test on the
       argument list. At the end, a run's VM shows in Orchard as a sandbox, checked by the maintainer.
 - [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
       itself is kept. Stays unchecked until the plan is actually closed; a track list that is otherwise
