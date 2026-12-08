@@ -106,17 +106,22 @@ Delegable as a whole to the implementer, under this contract: it may touch `src/
 backend, `bin/`, `scripts/` or any other plan track's files; it returns the gate's counts and one
 `Ruling:` line per choice this dossier leaves open.
 
-- [ ] P0 — items 1 and 2, with their unit tests
-- [ ] P0 — item 3, with its unit and integration tests
-- [ ] P0 — item 4
-- [ ] P1 — item 5
-- [ ] Gate: `cargo test`, `cargo test --features integration` (container running, `alpine` pulled),
+- [x] P0 — items 1 and 2, with their unit tests
+- [x] P0 — item 3, with its unit and integration tests
+- [x] P0 — item 4
+- [x] P1 — item 5
+- [x] Gate: `cargo test`, `cargo test --features integration` (container running, `alpine` pulled),
       `cargo clippy --all-targets -- -D warnings` if the repository runs it, `./scripts/check.sh`
 
 ## Surprises & Discoveries
 
-- Observation: …
-  Evidence: …
+- Ruling: the resolved value reaches the backend through `ContainerBackend::with_service` (default `Refuse` in `new`), resolved in `run.rs` — constructor path, so `ResolvedRun` and the `validate` output keep their shape — a field on `ResolvedRun` would change the published output — costs a second env read in `run.rs`, which falls back to `Refuse` (the stricter) if it ever fails.
+- Ruling: an unknown `EXPLOSIVE_SANDBOX_CONTAINER_SERVICE` is refused in `validate_text` (main.rs), the one point `run`, `validate` and every MCP call share; the MCP server itself stays up and refuses each call, as it does for a malformed policy — "startup" read as "before anything runs" — costs: a server with a bad variable starts and refuses per call instead of exiting.
+- Ruling: that refusal is unkeyed (the variable is not a policy key) and names the variable in its reason; the stopped-system refusal under `refuse` is keyed `containerService`; a missing kernel is keyed `setup`; any other failed start is unkeyed with the command's own message — the plan names no key for the last two beyond `setup` — a caller matching on `key` sees null for a generic start failure.
+- Ruling: "missing kernel" is detected by the word "kernel" in the failed start's stderr/stdout (lowercased) — the exact message of Apple's tool was not observed, since `--disable-kernel-install` starts fine here — costs: a failure mentioning a kernel for another reason names `setup`.
+- Ruling: the start command gets `CONTROL_DEADLINE` (60 s); a start that returns success but leaves the system not running is a `setup` refusal.
+- Ruling: the integration test is a new file `tests/container_service.rs`, outside the contract's file list — it stops the system, so it needs a test binary of its own (cargo runs test binaries one after another); a drop guard runs `container system start --disable-kernel-install` whatever the outcome — costs: one file beyond the list.
+- Ruling: the policy-and-variable table and the refusal texts are unit-tested; the policy tests were written after the code, so they were never red (the code compiled in the same step).
 
 ## Closure
 

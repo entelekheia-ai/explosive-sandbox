@@ -169,7 +169,7 @@ installed.
 
 ## Tracks
 
-- [ ] **Track 1 — The `containerService` key and its plugin mirror.** Task: [010](../tasks/010-track-1-container-service.md). Adds the policy key with its
+- [x] **Track 1 — The `containerService` key and its plugin mirror.** Task: [010](../tasks/010-track-1-container-service.md). Adds the policy key with its
       schema and default, the start path in the container backend's check, the environment variable and
       its combination with the policy, and the `userConfig` entry in `.claude-plugin/plugin.json`. At the
       end, a stopped container system with both sources at `start` runs; any `refuse` gives today's

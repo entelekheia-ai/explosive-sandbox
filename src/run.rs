@@ -11,7 +11,7 @@ use crate::backend::Backend;
 use crate::backend::container::{self, ContainerBackend};
 use crate::backend::native::NativeBackend;
 use crate::data;
-use crate::policy::{Policy, Refusal, ResolvedRun};
+use crate::policy::{ContainerService, Policy, Refusal, ResolvedRun};
 use crate::queue::{Queue, QueueError};
 use crate::spec::BackendId;
 use crate::stage::Stage;
@@ -83,7 +83,9 @@ pub fn run_text_unless(text: &str, policy_path: &Path, cancelled: &dyn Fn() -> b
                 .image
                 .clone()
                 .unwrap_or_else(|| policy.images.default.clone());
-            let backend = ContainerBackend::new(image);
+            // `validate_text` refused an unknown variable already; `Refuse` is the stricter value.
+            let service = ContainerService::effective(&policy).unwrap_or(ContainerService::Refuse);
+            let backend = ContainerBackend::new(image).with_service(service);
             drive(&backend, &policy, &run, &data, wait, cancelled, |id| {
                 let stage =
                     container_stage(&data, id, &run, &policy, &container::stop_run_container)?;

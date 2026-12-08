@@ -118,6 +118,61 @@ pub struct Policy {
     pub masks: Vec<String>,
     /// Queue admission budget.
     pub queue: QueuePolicy,
+    /// Whether a run may start the container system when it is stopped. Absent in a policy file
+    /// written before the key existed: `refuse`.
+    #[serde(default)]
+    pub container_service: ContainerService,
+}
+
+/// Whether the `apple-container` backend may start a stopped container system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ContainerService {
+    /// A stopped system is a refusal naming `containerService`.
+    #[default]
+    Refuse,
+    /// A stopped system is started with `container system start --disable-kernel-install`.
+    Start,
+}
+
+/// The environment variable the plugin sets from its `container_service` setting.
+pub const CONTAINER_SERVICE_ENV: &str = "EXPLOSIVE_SANDBOX_CONTAINER_SERVICE";
+
+impl ContainerService {
+    /// The value a run uses: `Start` only when the policy and `env` both say `start`. `env` of `None`
+    /// or an empty string is absent, so the policy alone decides.
+    ///
+    /// Refuses, naming `EXPLOSIVE_SANDBOX_CONTAINER_SERVICE`, a present value other than `refuse` or
+    /// `start`, even when the policy already says `refuse`.
+    pub fn resolve(policy: Self, env: Option<&str>) -> Result<Self, Refusal> {
+        let from_env = match env {
+            None | Some("") => return Ok(policy),
+            Some("refuse") => Self::Refuse,
+            Some("start") => Self::Start,
+            Some(other) => {
+                return Err(Refusal::unkeyed(format!(
+                    "{CONTAINER_SERVICE_ENV} is {other:?}: expected `refuse` or `start`"
+                )));
+            }
+        };
+        Ok(if policy == Self::Start && from_env == Self::Start {
+            Self::Start
+        } else {
+            Self::Refuse
+        })
+    }
+
+    /// [`ContainerService::resolve`] for `policy` and the process environment. A value that is not
+    /// valid Unicode is refused like any other unknown value.
+    pub fn effective(policy: &Policy) -> Result<Self, Refusal> {
+        match std::env::var(CONTAINER_SERVICE_ENV) {
+            Ok(v) => Self::resolve(policy.container_service, Some(&v)),
+            Err(std::env::VarError::NotPresent) => Ok(policy.container_service),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Self::resolve(policy.container_service, Some("<not unicode>"))
+            }
+        }
+    }
 }
 
 /// The default `diskMiB` bound: 2 GiB holds an ordinary project, since the clone's own size counts,
@@ -167,6 +222,7 @@ impl Default for Policy {
                 memory_budget_mib: 4096,
                 max_concurrent: 1,
             },
+            container_service: ContainerService::Refuse,
         }
     }
 }
@@ -612,6 +668,56 @@ fn check_native_project(spec: &RunSpec, policy: &Policy) -> Result<PathBuf, Refu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn container_service_resolves_to_the_stricter_source() {
+        use ContainerService::{Refuse, Start};
+        for (policy, env, want) in [
+            (Refuse, None, Refuse),
+            (Refuse, Some(""), Refuse),
+            (Refuse, Some("refuse"), Refuse),
+            (Refuse, Some("start"), Refuse),
+            (Start, None, Start),
+            (Start, Some(""), Start),
+            (Start, Some("refuse"), Refuse),
+            (Start, Some("start"), Start),
+        ] {
+            assert_eq!(
+                ContainerService::resolve(policy, env),
+                Ok(want),
+                "{policy:?} {env:?}"
+            );
+        }
+        for policy in [Refuse, Start] {
+            let r = ContainerService::resolve(policy, Some("Start")).unwrap_err();
+            assert!(r.reason.contains(CONTAINER_SERVICE_ENV), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn container_service_defaults_to_refuse_and_is_in_the_schema() {
+        let mut v = serde_json::to_value(Policy::default()).unwrap();
+        v.as_object_mut().unwrap().remove("containerService");
+        let p: Policy = serde_json::from_value(v).unwrap();
+        assert_eq!(p.container_service, ContainerService::Refuse);
+        let schema = serde_json::to_string(&schemars::schema_for!(Policy)).unwrap();
+        assert!(schema.contains("containerService"), "{schema}");
+        let p: Policy = serde_json::from_value(
+            serde_json::json!({"containerService": "start"})
+                .as_object()
+                .unwrap()
+                .iter()
+                .fold(
+                    serde_json::to_value(Policy::default()).unwrap(),
+                    |mut acc, (k, v)| {
+                        acc[k] = v.clone();
+                        acc
+                    },
+                ),
+        )
+        .unwrap();
+        assert_eq!(p.container_service, ContainerService::Start);
+    }
+
     use super::*;
     use crate::spec::Limits;
 

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use super::capture::{capped_reader, collect};
 use super::openfiles::VmProcess;
 use super::{Backend, RunReport};
-use crate::policy::{Refusal, ResolvedRun};
+use crate::policy::{ContainerService, Refusal, ResolvedRun};
 use crate::spec::{BackendId, NetworkProfile};
 use crate::stage::Stage;
 use crate::verdict::{
@@ -459,6 +459,7 @@ fn image_listed(listing: &str, image: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct ContainerBackend {
     image: String,
+    service: ContainerService,
 }
 
 /// How often the host measures the clone while the workload runs. The overshoot of a soft bound is
@@ -775,32 +776,41 @@ fn disk_baseline_refusal(usage: Usage, limit_mib: u64) -> Refusal {
 
 impl ContainerBackend {
     /// A backend whose `probe` expects `image` to be present locally. `run` checks the run's own
-    /// image again: it may be another of the policy's allowed images.
+    /// image again: it may be another of the policy's allowed images. A stopped container system is
+    /// refused; see [`ContainerBackend::with_service`].
     pub fn new(image: impl Into<String>) -> ContainerBackend {
         ContainerBackend {
             image: image.into(),
+            service: ContainerService::Refuse,
         }
     }
 
+    /// The same backend, starting a stopped container system when `service` is `Start`. The caller
+    /// passes the resolved value (policy and environment); the backend never reads either.
+    pub fn with_service(mut self, service: ContainerService) -> ContainerBackend {
+        self.service = service;
+        self
+    }
+
     /// Refuses, naming `setup`, unless the container system runs and `image` is present locally.
-    /// Never pulls: a pull is a network fetch the user did not ask for.
-    fn check(image: &str) -> Result<(), Refusal> {
+    /// A stopped system is refused naming `containerService` when `service` is `Refuse`; with `Start`
+    /// it is started once (never installing the kernel) and checked again. Never pulls: a pull is a
+    /// network fetch the user did not ask for.
+    fn check(image: &str, service: ContainerService) -> Result<(), Refusal> {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let status = ctl(
-            &args(&["container", "system", "status"]),
-            Duration::from_secs(20),
-        )
-        .map_err(|e| setup_refusal(format!("apple `container` is not usable: {e}")))?;
-        let running = status.status.success()
-            && status
-                .stdout
-                .lines()
-                .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["status", "running"]);
-        if !running {
-            return Err(setup_refusal(
-                "the container system is not running (it stops at every logout and restart): start \
-                 it with `container system start`",
-            ));
+        if !system_running()? {
+            if service == ContainerService::Refuse {
+                return Err(stopped_refusal());
+            }
+            start_outcome(ctl(
+                &args(&["container", "system", "start", "--disable-kernel-install"]),
+                CONTROL_DEADLINE,
+            ))?;
+            if !system_running()? {
+                return Err(setup_refusal(
+                    "`container system start` returned but the container system is still not running",
+                ));
+            }
         }
         let images = ctl(
             &args(&["container", "image", "ls"]),
@@ -813,6 +823,56 @@ impl ContainerBackend {
             )));
         }
         Ok(())
+    }
+}
+
+/// Whether `container system status` reports the system running. `Err` when the tool cannot run.
+fn system_running() -> Result<bool, Refusal> {
+    let status = ctl(
+        &["container", "system", "status"].map(String::from),
+        Duration::from_secs(20),
+    )
+    .map_err(|e| setup_refusal(format!("apple `container` is not usable: {e}")))?;
+    Ok(status.status.success()
+        && status
+            .stdout
+            .lines()
+            .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["status", "running"]))
+}
+
+/// The refusal for a stopped system under `containerService: refuse`; it names the key that allows
+/// starting it.
+fn stopped_refusal() -> Refusal {
+    Refusal::keyed(
+        "containerService",
+        "the container system is not running (it stops at every logout and restart): start it with \
+         `container system start`, or set `containerService` to `start` in the policy (and the \
+         plugin's `container_service` setting) to let a run start it",
+    )
+}
+
+/// Turns the result of `container system start --disable-kernel-install` into `Ok` or a refusal. A
+/// failure that mentions the kernel is a missing kernel and names `setup`; any other failure carries
+/// the command's own message.
+fn start_outcome(done: Result<Done, String>) -> Result<(), Refusal> {
+    let done = done.map_err(|e| Refusal::unkeyed(format!("`container system start`: {e}")))?;
+    if done.status.success() {
+        return Ok(());
+    }
+    let message = [done.stderr.trim(), done.stdout.trim()]
+        .into_iter()
+        .find(|m| !m.is_empty())
+        .unwrap_or("no output");
+    if message.to_lowercase().contains("kernel") {
+        Err(setup_refusal(format!(
+            "`container system start` failed, and no kernel is installed (`start` never downloads \
+             one): run `explosive-sandbox setup` or `container system start` once by hand ({message})"
+        )))
+    } else {
+        Err(Refusal::unkeyed(format!(
+            "`container system start` failed ({}): {message}",
+            done.status
+        )))
     }
 }
 
@@ -842,7 +902,7 @@ impl Backend for ContainerBackend {
     }
 
     fn probe(&self) -> Result<(), Refusal> {
-        ContainerBackend::check(&self.image)
+        ContainerBackend::check(&self.image, self.service)
     }
 
     fn enforced(&self, run: &ResolvedRun) -> Enforced {
@@ -868,7 +928,7 @@ impl Backend for ContainerBackend {
         let name = format!("es-{id}");
         let inv = invocations(run, &name, stage.dir())?;
         if let Some(image) = &run.image {
-            ContainerBackend::check(image)?;
+            ContainerBackend::check(image, self.service)?;
         }
         let disk_limit = run.limits.disk_mib.saturating_mul(1 << 20);
         let baseline = measure(stage.dir(), WALK_BUDGET);
@@ -979,6 +1039,37 @@ impl Backend for ContainerBackend {
 
 #[cfg(test)]
 mod tests {
+    fn failed(stderr: &str) -> Result<Done, String> {
+        use std::os::unix::process::ExitStatusExt;
+        Ok(Done {
+            status: ExitStatus::from_raw(1 << 8),
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+        })
+    }
+
+    #[test]
+    fn a_stopped_system_under_refuse_names_the_key_that_allows_starting_it() {
+        let r = stopped_refusal();
+        assert_eq!(r.key.as_deref(), Some("containerService"), "{r:?}");
+        assert!(r.reason.contains("containerService"), "{r:?}");
+    }
+
+    #[test]
+    fn a_start_that_fails_for_a_missing_kernel_names_setup() {
+        let r = start_outcome(failed("Error: default kernel not found")).unwrap_err();
+        assert_eq!(r.key.as_deref(), Some("setup"), "{r:?}");
+    }
+
+    #[test]
+    fn any_other_failed_start_carries_the_commands_message() {
+        let r = start_outcome(failed("apiserver did not answer")).unwrap_err();
+        assert_eq!(r.key, None, "{r:?}");
+        assert!(r.reason.contains("apiserver did not answer"), "{r:?}");
+        let r = start_outcome(Err("no such file".into())).unwrap_err();
+        assert!(r.reason.contains("no such file"), "{r:?}");
+    }
+
     use super::*;
     use crate::policy::ResolvedLimits;
     use std::path::PathBuf;
@@ -1460,7 +1551,7 @@ mod acceptance {
     static SEQ: AtomicU32 = AtomicU32::new(0);
 
     fn available() -> bool {
-        let ok = ContainerBackend::check("alpine").is_ok();
+        let ok = ContainerBackend::check("alpine", ContainerService::Refuse).is_ok();
         if !ok {
             eprintln!("skipped: `container` is not running or has no local alpine image");
         }
