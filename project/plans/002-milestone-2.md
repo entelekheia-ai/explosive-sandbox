@@ -192,7 +192,7 @@ installed.
       A security review attacks it before it merges.
 - [x] **Track 4 — Orchard labels.** Task: 011 (closed dossier — `git show 376149e84f588db4930d383eac3dd1bd09f4ad65:project/tasks/011-track-4-orchard-labels.md`). Adds the three labels to the run invocation and a unit test on the
       argument list. At the end, a run's VM shows in Orchard as a sandbox, checked by the maintainer.
-- [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
+- [x] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
       itself is kept. Stays unchecked until the plan is actually closed; a track list that is otherwise
       complete but has this box open is not finished.
 
@@ -253,7 +253,39 @@ installed.
 
 ## Outcomes & Retrospective
 
-*Nothing yet — the plan has not started.*
+Every goal is met, checked against the plan's own text on 2026-12-09:
+
+1. **`containerService`.** With the system stopped, a memory bomb on `apple-container` came back
+   `refused` naming `containerService` under `refuse`, and `oom` (peak 256 MiB, `enforced.memory: hard`)
+   once the policy said `start`; the integration suite stops the system and runs once per value. A
+   missing kernel is refused naming `setup`, a case the plan named and the review sharpened: the
+   container tool's own start succeeds without a kernel, so the check reads the kernel's file instead.
+2. **The plugin setting.** `container_service` in the plugin's `userConfig` reaches the server as an
+   environment variable, and the stricter of it and the policy wins; the combination table is unit
+   tested.
+3. **The mod.** Accepted live in a CLI session: a stopped system, the question naming the kernel
+   download, *Start it*, and the repeated run returned `ok`. Its tests reach the yes, no and failed-start
+   paths, and fail with `register` removed. The plan expected the module to read the refusal from
+   `next(e)` once; the probe showed `next(e)` may run twice, so the module repeats the call itself.
+4. **Hard disk mode.** A 64 MiB hard run writing 200 MiB stopped at 61 MB with `enforced.disk: hard`,
+   and `hdiutil info` listed no image under the data directory afterwards; the sweep detaches an image a
+   dead host left. The plan's acceptance allowed `disk_limit` or a write error; only the write error
+   happens, because the kernel stops the write with space still reported free, so the backend never
+   infers `disk_limit` from free space. Two refusals came out of the final review: a hard run on a stage
+   without an image, and any explicit `disk` on `macos-native`, which has no image to put the run on.
+5. **Orchard labels.** The VM shows in Orchard as a sandbox owned by `explosive-sandbox`. The network
+   label is the constant `none`, since the backend runs only `offline`; Orchard still displays the VM as
+   egress-open, which is its display and not a leak.
+
+Every success criterion ran: `cargo test` and `cargo test --features integration`, the stopped-system
+`refused`/`oom` pair above, both schemas listing the new keys, the hard-run check, and
+`./scripts/check.sh` exiting `0`.
+
+**What stays open.** The deferred minors recorded in the closed dossiers — among them that `setup`
+ignores `containerService`, and that the sweep detaches a mount point outside the data directory — go to
+the next plan. A graphical surface showing the run queue was expected in this milestone and never
+entered the plan; it is the next plan's subject. A native disk ceiling (an image under the native
+launcher's own data directory) is an experiment for later, not a commitment.
 
 ---
 
