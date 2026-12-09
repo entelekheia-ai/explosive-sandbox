@@ -210,6 +210,14 @@ installed.
 
 ## Decision Log
 
+- Decision: `macos-native` refuses any explicit `limits.disk`, keyed `disk`, as it refuses `diskMiB`;
+  a hard disk mode for native is left to a later probe.
+  Rationale: the final review found native accepting `disk: soft` and echoing it from `validate` while it
+  enforces no disk ceiling. A hard mode for native would need the launcher's own sandbox container
+  (`~/Library/Containers/<bundle>/Data`, its `HOME` and `TMPDIR`) on the run's image too, which nobody
+  has measured, and would still sit inside `filesystem: best-effort`.
+  Date / Author: 2026-12-08 / Danilo Borges
+
 - Decision: starting the container system is a policy key, `containerService` (`refuse` | `start`,
   default `refuse`), mirrored by the plugin's `userConfig`; the server takes the stricter of the two.
   Rationale: the maintainer asked that the plugin's constraint file carry the choice and that the
@@ -248,18 +256,9 @@ installed.
 
 ## Open questions
 
-Track 2's question — whether the module repeats the call itself — was answered by its probe:
-`next(e)` may run twice, so it does ([013](../tasks/013-track-2-the-mod-that-asks.md)).
-
-**Track 3 — an explicit `limits.disk: "soft"` on `macos-native`.** The final review found that native
-accepts a spec asking `disk: soft` although it enforces no disk ceiling at all (`enforced.disk: none`),
-while it refuses an explicit `diskMiB`. The verdict stays honest; the accepted request and `validate`'s
-`resolved.limits.disk: "soft"` do not. Options:
-
-1. Refuse any explicit `limits.disk` on native, keyed `disk`, as `diskMiB` is (recommended — the same
-   rule as `diskMiB`, one line in `policy.rs`).
-2. Keep accepting `soft`, and document that `disk` is ignored on native.
-
+*None open.* Track 2's question — whether the module repeats the call itself — was answered by its probe:
+`next(e)` may run twice, so it does ([013](../tasks/013-track-2-the-mod-that-asks.md)). The final review's question on an explicit
+`disk` for `macos-native` was answered in the Decision Log.
 
 ## Related
 

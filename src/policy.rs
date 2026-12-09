@@ -526,7 +526,7 @@ pub fn resolve(spec: &RunSpec, policy: &Policy) -> Result<ResolvedRun, Refusal> 
             ("pids", spec.limits.pids.is_some()),
             ("cpus", spec.limits.cpus.is_some()),
             ("diskMiB", spec.limits.disk_mib.is_some()),
-            ("disk", limits.disk == DiskMode::Hard),
+            ("disk", spec.limits.disk.is_some() || limits.disk == DiskMode::Hard),
         ] {
             if asked {
                 return Err(Refusal::keyed(
@@ -742,6 +742,20 @@ mod tests {
         s.limits.disk = None;
         p.disk = DiskMode::Hard;
         assert_eq!(resolve(&s, &p).unwrap_err().key.as_deref(), Some("disk"));
+    }
+
+    /// Native enforces no disk ceiling at all, so an explicit `soft` is refused as `diskMiB` is,
+    /// rather than accepted and echoed back as `soft`; the default floor still applies silently.
+    #[test]
+    fn macos_native_refuses_any_explicit_disk_mode() {
+        let mut p = Policy::default();
+        p.backends.allowed.push(BackendId::MacosNative);
+        let mut s = spec();
+        s.backend = Some(BackendId::MacosNative);
+        s.limits.disk = Some(DiskMode::Soft);
+        assert_eq!(resolve(&s, &p).unwrap_err().key.as_deref(), Some("disk"));
+        s.limits.disk = None;
+        assert_ne!(resolve(&s, &p).err().and_then(|r| r.key).as_deref(), Some("disk"));
     }
 
     #[test]

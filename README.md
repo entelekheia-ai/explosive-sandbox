@@ -150,8 +150,10 @@ read the verdict, not the exit code. A request can only tighten the policy: a lo
 - `soft` (the default): the host watches the run's directory and ends the run past `diskMiB` with
   `disk_limit`. A fast enough write can outrun the watch.
 - `hard`: the run works in a disk image of `diskMiB`, so the kernel refuses a write past its size and the
-  verdict reports `enforced.disk: "hard"`. Only `apple-container` offers it; `macos-native` refuses a
-  `hard` request rather than running it soft.
+  verdict reports `enforced.disk: "hard"`. Only `apple-container` offers it.
+
+`macos-native` enforces no disk ceiling (`enforced.disk: "none"`), so it refuses an explicit `disk` or
+`diskMiB`, and a `hard` policy floor, rather than running without them.
 
 The policy file's `disk` key is a floor, `soft` by default. A request can only tighten it: `hard` under a
 `soft` floor runs hard, and `soft` under a `hard` floor is `refused`, naming `disk`.
