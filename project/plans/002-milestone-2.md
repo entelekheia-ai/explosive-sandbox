@@ -162,8 +162,11 @@ directory, and it never follows a path from inside a run directory.
 
 The container backend's `container run` invocation in `src/backend/container.rs` gains
 `--label com.orchard.sandbox=true`, `--label com.orchard.sandbox.owner=explosive-sandbox` and
-`--label com.orchard.sandbox.network=<profile>`. Orchard, a container manager for Apple's container
-system, reads these three to show a VM as a sandbox with its owner and network. Labels are metadata on
+`--label com.orchard.sandbox.network=none`: the backend refuses every network profile but `offline`, so
+the value is a constant. Orchard, a container manager for Apple's container system, reads these three to
+show a VM as a sandbox with its owner and network. As shipped, Orchard 2.7.1 lists the VM as a sandbox
+but still displays it as "Egress open", network NAT; the VM has only `lo` and reaches nothing, so the
+display is Orchard's, not a leak. Labels are metadata on
 the host's side; the guest cannot see or change them. Nothing in the binary depends on Orchard being
 installed.
 

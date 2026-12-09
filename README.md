@@ -161,6 +161,8 @@ The policy file's `disk` key is a floor, `soft` by default. A request can only t
 A hard run costs more. The project is copied into the image rather than cloned, so the time and the space
 grow with its size. It counts against `diskMiB` inside the image, and APFS keeps about 2 MiB of a small
 image in reserve, so a very small `diskMiB` leaves little room.
+Deleting files in `/work` during a hard run frees no space until the run ends: the share into the VM
+keeps them open.
 
 ### Data directory
 
