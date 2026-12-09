@@ -45,13 +45,17 @@ or when the start fails, the refusal stands unchanged. The policy is never touch
 Main loop, per the plan's Decision Log.
 
 - [x] P0 — probe (2026-12-08)
-- [x] P0 — module and tests (`claude plugin test .`: 4 pass)
+- [x] P0 — module and tests (`claude plugin test .`: 7 pass after the final review's follow-up)
 - [x] P0 — packaging and README
-- [ ] P0 — live acceptance, after Track 3's container integration runs end (stopping the system would
-      turn their container tests into skips)
+- [x] P0 — live acceptance, 2026-12-08, CLI session `claude --plugin-dir <packaged tree of 0c6a20a's
+      sources>`, policy `containerService: refuse`, system stopped (`apiserver is not running`): a
+      `sandbox_run` of `echo ok` showed the question, the maintainer chose **Start it**, and the retried
+      call returned `verdict: ok`, `exitCode: 0`, stdout `ok`; the system was `running` afterwards. The
+      no path is covered by the module tests only.
 
 ## Surprises & Discoveries
 
+- Observation: a plugin loaded with `--plugin-dir` gets its own data directory (`…/plugins/data/explosive-sandbox-inline`), empty until `setup` runs there, so a live test of an unreleased build starts with `setup --data <that dir>`.
 - Reviewed: 925fe21..4271572 (final review point, two reviewers split by concern: Rust backend under security+architecture, the mod under tests+product-claims).
 - Observation: two of the four mod tests passed with `register` deleted, and the `process.run` stand-ins answered without `{ value }`. Fixed in 4271572: `$.ui.ask` is stubbed as the `AskUserQuestion` tool call it is; yes, no and failed-start tests; mutants killed: register removed, argv inlined, retry after a failed start.
 - Deferred minor: "about 680 MB" for the kernel download has no measurement in the repository; it appears in the question, the README and a refusal.
