@@ -172,25 +172,25 @@ installed.
 
 ## Tracks
 
-- [x] **Track 1 — The `containerService` key and its plugin mirror.** Task: [010](../tasks/010-track-1-container-service.md). Adds the policy key with its
+- [x] **Track 1 — The `containerService` key and its plugin mirror.** Task: 010 (closed dossier — `git show 376149e84f588db4930d383eac3dd1bd09f4ad65:project/tasks/010-track-1-container-service.md`). Adds the policy key with its
       schema and default, the start path in the container backend's check, the environment variable and
       its combination with the policy, and the `userConfig` entry in `.claude-plugin/plugin.json`. At the
       end, a stopped container system with both sources at `start` runs; any `refuse` gives today's
       refusal naming the key; a missing kernel gives a refusal naming `setup`. Unit tests cover the
       combination table and the refusal texts; an integration test stops the system and runs once per
       value.
-- [x] **Track 2 — The mod that asks.** Task: [013](../tasks/013-track-2-the-mod-that-asks.md). Adds `hooks/hooks.json` and the hooks module, and teaches
+- [x] **Track 2 — The mod that asks.** Task: 013 (closed dossier — `git show 376149e84f588db4930d383eac3dd1bd09f4ad65:project/tasks/013-track-2-the-mod-that-asks.md`). Adds `hooks/hooks.json` and the hooks module, and teaches
       `scripts/package-plugin.sh` to ship them. At the end, in a desktop or CLI session with the plugin
       at `refuse`, a `sandbox_run` against a stopped system asks, starts it on yes and returns the
       retried run's verdict, and returns the refusal unchanged on no. Its first act is to print the
       result `next(e)` returns for a refused call, since the shape the module reads is unverified.
-- [x] **Track 3 — The hard disk mode.** Task: [012](../tasks/012-track-3-hard-disk-mode.md). Adds `limits.disk` to the spec and its policy floor, the
+- [x] **Track 3 — The hard disk mode.** Task: 012 (closed dossier — `git show 376149e84f588db4930d383eac3dd1bd09f4ad65:project/tasks/012-track-3-hard-disk-mode.md`). Adds `limits.disk` to the spec and its policy floor, the
       image-backed stage constructor, the backend's `enforced.disk` per run, the detach at the end of a
       run and the sweep at the start of the next. At the end, a hard run writing past `diskMiB` ends
       with `disk_limit` or a write error the workload sees, never more bytes on the host than the
       image's size, and `enforced.disk: hard`; a killed host leaves no attached image after the next run.
       A security review attacks it before it merges.
-- [x] **Track 4 — Orchard labels.** Task: [011](../tasks/011-track-4-orchard-labels.md). Adds the three labels to the run invocation and a unit test on the
+- [x] **Track 4 — Orchard labels.** Task: 011 (closed dossier — `git show 376149e84f588db4930d383eac3dd1bd09f4ad65:project/tasks/011-track-4-orchard-labels.md`). Adds the three labels to the run invocation and a unit test on the
       argument list. At the end, a run's VM shows in Orchard as a sandbox, checked by the maintainer.
 - [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
       itself is kept. Stays unchecked until the plan is actually closed; a track list that is otherwise
@@ -260,10 +260,16 @@ installed.
 ## Open questions
 
 *None open.* Track 2's question — whether the module repeats the call itself — was answered by its probe:
-`next(e)` may run twice, so it does ([013](../tasks/013-track-2-the-mod-that-asks.md)). The final review's question on an explicit
+`next(e)` may run twice, so it does (013 (closed dossier — `git show 376149e84f588db4930d383eac3dd1bd09f4ad65:project/tasks/013-track-2-the-mod-that-asks.md`)). The final review's question on an explicit
 `disk` for `macos-native` was answered in the Decision Log.
 
 ## Related
 
 - [Plan-001](./shipped/001-sandbox-verdict-milestone-1.md) — the two disk modes and the measured probe
   behind the hard one.
+
+- Task dossiers closed and removed per the task lifecycle (`Planned → In Progress → Done → file removed, git history is the archive`):
+  - `git show 376149e84f588db4930d383eac3dd1bd09f4ad65:project/tasks/010-track-1-container-service.md`
+  - `git show 376149e84f588db4930d383eac3dd1bd09f4ad65:project/tasks/011-track-4-orchard-labels.md`
+  - `git show 376149e84f588db4930d383eac3dd1bd09f4ad65:project/tasks/012-track-3-hard-disk-mode.md`
+  - `git show 376149e84f588db4930d383eac3dd1bd09f4ad65:project/tasks/013-track-2-the-mod-that-asks.md`
