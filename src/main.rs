@@ -199,6 +199,9 @@ fn validate_text(text: &str, policy_path: &Path) -> Result<(Policy, policy::Reso
     }
     spec.check()?;
     let policy = Policy::load(policy_path)?;
+    // Refused here, with the malformed policy, so `run`, `validate` and every MCP call refuse an
+    // unknown variable alike.
+    policy::ContainerService::effective(&policy)?;
     let resolved = resolve(&spec, &policy)?;
     Ok((policy, resolved))
 }
@@ -402,6 +405,7 @@ mod tests {
                 pids: Some(8),
                 cpus: Some(1),
                 disk_mib: Some(512),
+                disk: Some(crate::spec::DiskMode::Hard),
             },
         };
         let json = round_trip(Document::RunSpec, &spec);

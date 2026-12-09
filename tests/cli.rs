@@ -78,6 +78,32 @@ fn validate_accepts_a_spec_and_prints_the_resolved_run() {
 }
 
 #[test]
+fn validate_refuses_an_unknown_container_service_variable_naming_it() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = write_policy(d.path());
+    let mut child = bin()
+        .env("EXPLOSIVE_SANDBOX_CONTAINER_SERVICE", "yes")
+        .args(["validate", "--spec", "-", "--policy"])
+        .arg(&policy)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"argv":["true"],"files":{"a":"b"}}"#)
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let v = json(&out);
+    assert_eq!(v["ok"], false);
+    let reason = v["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("EXPLOSIVE_SANDBOX_CONTAINER_SERVICE"), "{v}");
+}
+
+#[test]
 fn validate_refuses_a_loosening_with_its_key() {
     let d = tempfile::tempdir().unwrap();
     let policy = write_policy(d.path());

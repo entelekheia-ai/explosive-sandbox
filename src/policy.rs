@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::spec::{BackendId, NetworkProfile, RunSpec};
+use crate::spec::{BackendId, DiskMode, NetworkProfile, RunSpec};
 
 /// Why a run or a policy was refused.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -118,6 +118,83 @@ pub struct Policy {
     pub masks: Vec<String>,
     /// Queue admission budget.
     pub queue: QueuePolicy,
+    /// Whether a run may start the container system when it is stopped. Absent in a policy file
+    /// written before the key existed: `refuse`.
+    #[serde(default)]
+    pub container_service: ContainerService,
+    /// The weakest disk enforcement a run may get: a spec may ask for `hard` under a `soft` floor,
+    /// never for `soft` under a `hard` one. Absent in a policy file written before the key existed:
+    /// `soft`.
+    #[serde(default)]
+    pub disk: DiskMode,
+}
+
+/// Whether the `apple-container` backend may start a stopped container system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ContainerService {
+    /// A stopped system is a refusal naming `containerService`.
+    #[default]
+    Refuse,
+    /// A stopped system is started with `container system start --disable-kernel-install`.
+    Start,
+}
+
+/// The environment variable the plugin sets from its `container_service` setting.
+pub const CONTAINER_SERVICE_ENV: &str = "EXPLOSIVE_SANDBOX_CONTAINER_SERVICE";
+
+impl ContainerService {
+    /// The value a run uses: `Start` only when the policy and `env` both say `start`. `env` of `None`
+    /// or an empty string is absent, so the policy alone decides.
+    ///
+    /// Refuses, naming `EXPLOSIVE_SANDBOX_CONTAINER_SERVICE`, a present value other than `refuse` or
+    /// `start`, even when the policy already says `refuse`.
+    pub fn resolve(policy: Self, env: Option<&str>) -> Result<Self, Refusal> {
+        let from_env = match env {
+            None | Some("") => return Ok(policy),
+            Some("refuse") => Self::Refuse,
+            Some("start") => Self::Start,
+            Some(other) => {
+                return Err(Refusal::unkeyed(format!(
+                    "{CONTAINER_SERVICE_ENV} is {other:?}: expected `refuse` or `start`"
+                )));
+            }
+        };
+        Ok(if policy == Self::Start && from_env == Self::Start {
+            Self::Start
+        } else {
+            Self::Refuse
+        })
+    }
+
+    /// [`ContainerService::resolve`] for `policy` and the process environment. A value that is not
+    /// valid Unicode is refused like any other unknown value.
+    pub fn effective(policy: &Policy) -> Result<Self, Refusal> {
+        match std::env::var(CONTAINER_SERVICE_ENV) {
+            Ok(v) => Self::resolve(policy.container_service, Some(&v)),
+            Err(std::env::VarError::NotPresent) => Ok(policy.container_service),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Self::resolve(policy.container_service, Some("<not unicode>"))
+            }
+        }
+    }
+}
+
+/// The disk enforcement a run gets: the spec's request when it is at least the policy's floor, the
+/// floor when the spec asks for none. A request weaker than the floor is refused naming `disk`.
+fn disk_mode(asked: Option<DiskMode>, floor: DiskMode) -> Result<DiskMode, Refusal> {
+    match asked {
+        None => Ok(floor),
+        Some(m) if m >= floor => Ok(m),
+        Some(m) => Err(Refusal::keyed(
+            "disk",
+            format!(
+                "disk {} requested; the policy requires at least {}",
+                m.as_str(),
+                floor.as_str()
+            ),
+        )),
+    }
 }
 
 /// The default `diskMiB` bound: 2 GiB holds an ordinary project, since the clone's own size counts,
@@ -167,6 +244,8 @@ impl Default for Policy {
                 memory_budget_mib: 4096,
                 max_concurrent: 1,
             },
+            container_service: ContainerService::Refuse,
+            disk: DiskMode::Soft,
         }
     }
 }
@@ -318,6 +397,8 @@ pub struct ResolvedLimits {
     /// Ceiling in MiB on the allocated size of the run's writable directory.
     #[serde(rename = "diskMiB")]
     pub disk_mib: u64,
+    /// How `diskMiB` is enforced for this run: the spec's request, or the policy's floor.
+    pub disk: DiskMode,
 }
 
 /// A spec with every policy-governed `Option` filled.
@@ -406,6 +487,7 @@ pub fn resolve(spec: &RunSpec, policy: &Policy) -> Result<ResolvedRun, Refusal> 
         pids: limit("pids", spec.limits.pids, &policy.pids)?,
         cpus: limit("cpus", spec.limits.cpus, &policy.cpus)?,
         disk_mib: limit("diskMiB", spec.limits.disk_mib, &policy.disk_mib)?,
+        disk: disk_mode(spec.limits.disk, policy.disk)?,
     };
     if limits.memory_mib > policy.queue.memory_budget_mib {
         return Err(Refusal::keyed(
@@ -444,6 +526,7 @@ pub fn resolve(spec: &RunSpec, policy: &Policy) -> Result<ResolvedRun, Refusal> 
             ("pids", spec.limits.pids.is_some()),
             ("cpus", spec.limits.cpus.is_some()),
             ("diskMiB", spec.limits.disk_mib.is_some()),
+            ("disk", spec.limits.disk.is_some() || limits.disk == DiskMode::Hard),
         ] {
             if asked {
                 return Err(Refusal::keyed(
@@ -612,6 +695,94 @@ fn check_native_project(spec: &RunSpec, policy: &Policy) -> Result<PathBuf, Refu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn container_service_resolves_to_the_stricter_source() {
+        use ContainerService::{Refuse, Start};
+        for (policy, env, want) in [
+            (Refuse, None, Refuse),
+            (Refuse, Some(""), Refuse),
+            (Refuse, Some("refuse"), Refuse),
+            (Refuse, Some("start"), Refuse),
+            (Start, None, Start),
+            (Start, Some(""), Start),
+            (Start, Some("refuse"), Refuse),
+            (Start, Some("start"), Start),
+        ] {
+            assert_eq!(
+                ContainerService::resolve(policy, env),
+                Ok(want),
+                "{policy:?} {env:?}"
+            );
+        }
+        for policy in [Refuse, Start] {
+            let r = ContainerService::resolve(policy, Some("Start")).unwrap_err();
+            assert!(r.reason.contains(CONTAINER_SERVICE_ENV), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn a_spec_may_ask_for_a_harder_disk_mode_but_never_a_softer_one() {
+        use DiskMode::{Hard, Soft};
+        assert_eq!(disk_mode(None, Soft), Ok(Soft));
+        assert_eq!(disk_mode(None, Hard), Ok(Hard));
+        assert_eq!(disk_mode(Some(Hard), Soft), Ok(Hard));
+        assert_eq!(disk_mode(Some(Hard), Hard), Ok(Hard));
+        let r = disk_mode(Some(Soft), Hard).unwrap_err();
+        assert_eq!(r.key.as_deref(), Some("disk"), "{r:?}");
+    }
+
+    #[test]
+    fn macos_native_refuses_a_hard_disk_from_the_spec_or_the_floor() {
+        let mut p = Policy::default();
+        p.backends.allowed.push(BackendId::MacosNative);
+        let mut s = spec();
+        s.backend = Some(BackendId::MacosNative);
+        s.limits.disk = Some(DiskMode::Hard);
+        assert_eq!(resolve(&s, &p).unwrap_err().key.as_deref(), Some("disk"));
+        s.limits.disk = None;
+        p.disk = DiskMode::Hard;
+        assert_eq!(resolve(&s, &p).unwrap_err().key.as_deref(), Some("disk"));
+    }
+
+    /// Native enforces no disk ceiling at all, so an explicit `soft` is refused as `diskMiB` is,
+    /// rather than accepted and echoed back as `soft`; the default floor still applies silently.
+    #[test]
+    fn macos_native_refuses_any_explicit_disk_mode() {
+        let mut p = Policy::default();
+        p.backends.allowed.push(BackendId::MacosNative);
+        let mut s = spec();
+        s.backend = Some(BackendId::MacosNative);
+        s.limits.disk = Some(DiskMode::Soft);
+        assert_eq!(resolve(&s, &p).unwrap_err().key.as_deref(), Some("disk"));
+        s.limits.disk = None;
+        assert_ne!(resolve(&s, &p).err().and_then(|r| r.key).as_deref(), Some("disk"));
+    }
+
+    #[test]
+    fn container_service_defaults_to_refuse_and_is_in_the_schema() {
+        let mut v = serde_json::to_value(Policy::default()).unwrap();
+        v.as_object_mut().unwrap().remove("containerService");
+        let p: Policy = serde_json::from_value(v).unwrap();
+        assert_eq!(p.container_service, ContainerService::Refuse);
+        let schema = serde_json::to_string(&schemars::schema_for!(Policy)).unwrap();
+        assert!(schema.contains("containerService"), "{schema}");
+        let p: Policy = serde_json::from_value(
+            serde_json::json!({"containerService": "start"})
+                .as_object()
+                .unwrap()
+                .iter()
+                .fold(
+                    serde_json::to_value(Policy::default()).unwrap(),
+                    |mut acc, (k, v)| {
+                        acc[k] = v.clone();
+                        acc
+                    },
+                ),
+        )
+        .unwrap();
+        assert_eq!(p.container_service, ContainerService::Start);
+    }
+
     use super::*;
     use crate::spec::Limits;
 

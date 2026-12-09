@@ -83,6 +83,12 @@ claude plugin install explosive-sandbox@entelekheia
 Then run `/explosive-sandbox:setup` once, before the first sandbox call: a first download inside the MCP
 server's startup can outlast the client's timeout.
 
+When a run is refused with a refusal naming `containerService` — the container system is stopped and
+the policy or the plugin's `container_service` setting does not allow starting it — the plugin asks in the session whether to start it; on yes it runs
+`container system start` (which installs a missing kernel, about 680 MB) and repeats the run once. In a
+session that cannot ask — `claude -p`, or a client that does not load plugin modules — the refusal
+arrives as it is, naming the command.
+
 The default policy admits no project directory: until you list one under `projectPaths` in the data
 directory's `policy.json` (see [Data directory](#data-directory)), a run whose spec names a `project` is
 `refused`, and only code passed inline in the spec's `files` runs. For the plugin that file is
@@ -95,10 +101,19 @@ Start it once per login session:
 container system start
 ```
 
+Or let a run do it: set `"containerService": "start"` in `policy.json` (the default is `"refuse"`, and
+a stopped system then comes back as `refused`, naming `containerService`). A run then starts a stopped
+system with `container system start --disable-kernel-install` and never downloads the kernel: on a
+machine without one the run is `refused`, naming `setup`. The plugin mirrors the key as its
+`container_service` setting (`refuse` or `start`, default `refuse`), passed to the server as
+`EXPLOSIVE_SANDBOX_CONTAINER_SERVICE`; the stricter of the two wins, so `start` needs both, and any other
+value in the variable is refused naming it.
+
 The first start on an account asks to install a Linux kernel: the download is about 680 MB, of which
 about 15 MB stays in `~/Library/Application Support/com.apple.container/kernels/`. Then run
 `explosive-sandbox setup --pull` to fetch the `alpine` image and the init image the VMs boot from. Until
-the system runs, every run on that backend is `refused`, naming `setup`.
+the system runs, every run on that backend is `refused`: naming `containerService` when the system is
+stopped, and `setup` when the kernel or the image is missing.
 
 `macos-native`, the backend for code that needs macOS binaries, runs only on a `project` that is listed
 in both `projectPaths` and `nativePaths` of `policy.json`; the default policy lists none. Add the folder
@@ -127,6 +142,27 @@ explosive-sandbox [--data <dir>] <command>
 `explosive-sandbox schema run-spec` prints the shape of a spec. `run` exits 0 whatever the verdict says;
 read the verdict, not the exit code. A request can only tighten the policy: a looser one comes back as
 `refused`, naming the policy key.
+
+### Disk ceiling
+
+`limits.diskMiB` bounds what a run may write, and `limits.disk` says how it is enforced:
+
+- `soft` (the default): the host watches the run's directory and ends the run past `diskMiB` with
+  `disk_limit`. A fast enough write can outrun the watch.
+- `hard`: the run works in a disk image of `diskMiB`, so the kernel refuses a write past its size and the
+  verdict reports `enforced.disk: "hard"`. Only `apple-container` offers it.
+
+`macos-native` enforces no disk ceiling (`enforced.disk: "none"`), so it refuses an explicit `disk` or
+`diskMiB`, and a `hard` policy floor, rather than running without them.
+
+The policy file's `disk` key is a floor, `soft` by default. A request can only tighten it: `hard` under a
+`soft` floor runs hard, and `soft` under a `hard` floor is `refused`, naming `disk`.
+
+A hard run costs more. The project is copied into the image rather than cloned, so the time and the space
+grow with its size. It counts against `diskMiB` inside the image, and APFS keeps about 2 MiB of a small
+image in reserve, so a very small `diskMiB` leaves little room.
+Deleting files in `/work` during a hard run frees no space until the run ends: the share into the VM
+keeps them open.
 
 ### Data directory
 

@@ -11,10 +11,11 @@ use crate::backend::Backend;
 use crate::backend::container::{self, ContainerBackend};
 use crate::backend::native::NativeBackend;
 use crate::data;
-use crate::policy::{Policy, Refusal, ResolvedRun};
+use crate::policy::{ContainerService, Policy, Refusal, ResolvedRun};
 use crate::queue::{Queue, QueueError};
-use crate::spec::BackendId;
+use crate::spec::{BackendId, DiskMode};
 use crate::stage::Stage;
+use crate::stage::image;
 use crate::verdict::Verdict;
 
 /// The shortest a run waits for a queue slot, whatever its own timeout: a short timeout bounds the
@@ -83,7 +84,9 @@ pub fn run_text_unless(text: &str, policy_path: &Path, cancelled: &dyn Fn() -> b
                 .image
                 .clone()
                 .unwrap_or_else(|| policy.images.default.clone());
-            let backend = ContainerBackend::new(image);
+            // `validate_text` refused an unknown variable already; `Refuse` is the stricter value.
+            let service = ContainerService::effective(&policy).unwrap_or(ContainerService::Refuse);
+            let backend = ContainerBackend::new(image).with_service(service);
             drive(&backend, &policy, &run, &data, wait, cancelled, |id| {
                 let stage =
                     container_stage(&data, id, &run, &policy, &container::stop_run_container)?;
@@ -104,6 +107,18 @@ fn container_stage(
 ) -> Result<Stage, Refusal> {
     let root = data::container_root(data);
     remove_orphan_stages(&root, stop);
+    if run.limits.disk == DiskMode::Hard {
+        return Stage::create_masked_on_image(
+            &root,
+            id,
+            run.project.as_deref(),
+            &run.files,
+            run.cwd.as_deref(),
+            run.limits.output_bytes,
+            &policy.masks,
+            run.limits.disk_mib,
+        );
+    }
     Stage::create_masked(
         &root,
         id,
@@ -153,18 +168,74 @@ fn owner_alive(name: &str) -> Option<bool> {
 }
 
 /// Removes every run directory under `root` whose host is gone ([`owner_alive`] is `Some(false)`):
-/// a CLI or MCP process killed in the middle of a run leaves its stage behind. `stop` is called with
-/// the run id first, so a container the dead host started does not run on unwatched. A directory
-/// whose host still runs, or whose name is not a run id, is left alone. Best effort: a directory that
-/// cannot be removed now is tried again by the next run.
+/// a CLI or MCP process killed in the middle of a run leaves its stage behind. For each, `stop` is
+/// called with the run id first, so a container the dead host started does not run on unwatched; then
+/// the images a dead run left attached are detached ([`detach_orphan_images`]), so the
+/// removal does not descend into a mounted volume. A directory whose host still runs, or whose name is
+/// not a run id, is left alone. Best effort: a directory that cannot be removed now is tried again by
+/// the next run, and a failed listing of the attached images skips the detaching.
 fn remove_orphan_stages(root: &Path, stop: &dyn Fn(&str)) {
     let Ok(names) = crate::stage::names_in(root) else {
         return;
     };
-    for name in names {
-        if owner_alive(&name) == Some(false) {
-            stop(&name);
-            let _ = crate::stage::remove_in(root, &name);
+    let dead: Vec<_> = names
+        .into_iter()
+        .filter(|n| owner_alive(n) == Some(false))
+        .collect();
+    for name in &dead {
+        stop(name);
+    }
+    if !dead.is_empty()
+        && let Ok(attached) = image::attached()
+    {
+        detach_orphan_images(root, &attached, &|target| {
+            let _ = image::detach(target);
+        });
+    }
+    for name in &dead {
+        let _ = crate::stage::remove_in(root, name);
+    }
+}
+
+/// Detaches, by calling `detach` once with a target, every image in `attached` (what `hdiutil info`
+/// lists) that a dead run left under `root`: its backing file is exactly
+/// `<root>/<id>/`[`IMAGE_FILE`](crate::stage::image::IMAGE_FILE) or one of its mount points is exactly
+/// `<root>/<id>/`[`MOUNT_DIR`](crate::stage::image::MOUNT_DIR), and [`owner_alive`] of `<id>` is
+/// `Some(false)`. Paths are compared, never resolved.
+///
+/// The target is the dead run's mount point when the image is mounted there; else the image's first
+/// mount point when it is mounted elsewhere; else, for an image attached but not mounted, its device.
+/// A mount point is preferred because device numbers are reused at once: a device read from an
+/// earlier listing may by now belong to a live run's image (possibly of another host), whereas
+/// `hdiutil detach <path>` refuses a path that is not a mount point, even with `-force`.
+fn detach_orphan_images(root: &Path, attached: &[image::Attached], detach: &dyn Fn(&str)) {
+    let dead_run = |path: &Path, leaf: &str| {
+        let Some(run) = path.parent() else {
+            return false;
+        };
+        run.parent() == Some(root)
+            && path.file_name().is_some_and(|f| f == leaf)
+            && run
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|id| owner_alive(id) == Some(false))
+    };
+    for a in attached {
+        let dead_mount = a
+            .mount_points
+            .iter()
+            .find(|m| dead_run(m, image::MOUNT_DIR));
+        let target = if let Some(m) = dead_mount {
+            m.to_str()
+        } else if dead_run(&a.image_path, image::IMAGE_FILE) {
+            a.mount_points
+                .first()
+                .map_or(Some(a.device.as_str()), |m| m.to_str())
+        } else {
+            continue;
+        };
+        if let Some(target) = target {
+            detach(target);
         }
     }
 }
@@ -368,6 +439,7 @@ mod tests {
                 pids: 8,
                 cpus: 1,
                 disk_mib: 64,
+                disk: crate::spec::DiskMode::Soft,
             },
         }
     }
@@ -488,3 +560,6 @@ mod tests {
         assert_eq!(slot.trim(), "1", "the cancelled run wrote its ceiling");
     }
 }
+
+#[cfg(test)]
+mod hard_disk_tests;
