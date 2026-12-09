@@ -16,10 +16,10 @@ vibe-ops-template: plan@3
 
 | Field | Value |
 |---|---|
-| Status | Backlog |
+| Status | Shipped |
 | Created | 2026-12-08 |
 | Author | Danilo Borges |
-| Depends on | [Plan-001](./shipped/001-sandbox-verdict-milestone-1.md) |
+| Depends on | [Plan-001](./001-sandbox-verdict-milestone-1.md) |
 
 ---
 
@@ -297,7 +297,7 @@ launcher's own data directory) is an experiment for later, not a commitment.
 
 ## Related
 
-- [Plan-001](./shipped/001-sandbox-verdict-milestone-1.md) — the two disk modes and the measured probe
+- [Plan-001](./001-sandbox-verdict-milestone-1.md) — the two disk modes and the measured probe
   behind the hard one.
 
 - Task dossiers closed and removed per the task lifecycle (`Planned → In Progress → Done → file removed, git history is the archive`):
