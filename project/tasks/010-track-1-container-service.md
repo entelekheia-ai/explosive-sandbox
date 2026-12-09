@@ -137,5 +137,5 @@ backend, `bin/`, `scripts/` or any other plan track's files; it returns the gate
 
 ## Closure
 
-- [ ] Run `/vibe-ops:close-task` — do not just delete this file. Stays unchecked until closure actually
+- [x] Run `/vibe-ops:close-task` — do not just delete this file. Stays unchecked until closure actually
       runs; a dossier that looks otherwise finished but has this box open is not done.
