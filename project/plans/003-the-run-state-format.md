@@ -1,0 +1,286 @@
+---
+vibe-ops-template: plan@3
+---
+
+<!--
+ Copyright (c) 2026 Danilo Borges (https://github.com/daniloborges)
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+ https://www.apache.org/licenses/LICENSE-2.0
+-->
+
+# Plan-003: The run-state format — who runs, who waits, what ran
+
+| Field | Value |
+|---|---|
+| Status | Backlog |
+| Created | 2026-12-10 |
+| Author | Danilo Borges |
+| Depends on | [Plan-002](./shipped/002-milestone-2.md) |
+
+---
+
+## Summary
+
+The sandbox is about to get surfaces that show its state: a Claude Code mod and a command that read the
+queue (the next plan), and a macOS app that carries the plugin instead of the other way round (the plan
+after it). Today there is nothing for them to read. The queue is one lock file per slot holding a
+number, a run that waits leaves no trace, and a run that ends leaves nothing behind but the verdict its
+caller already received. The CLI and the plugin's MCP server — the same binary — keep two separate data
+directories, so even the slots they hold are two queues. This plan defines the state as files with a
+published format: every run gets a `ref:` identifier before it waits, the queue records who holds each
+slot and who is waiting, a journal records every run that ended, and the CLI and the MCP server share
+one data directory. It ships the format, its schema and its fixtures, and nothing that displays them, so
+the surfaces after it can be built in parallel against a contract that already holds.
+
+## Goals
+
+1. Every run, from the moment its caller hands over a spec, has one identifier in the `ref:` scheme,
+   built and checked only through the `ref-id` crate, and the same identifier appears in the queue, the
+   journal and the stage directory name.
+2. While a run holds a slot, its slot file describes it (identifier, pid, start time, backend, memory
+   ceiling, entry point); while a run waits, a file under `queue/waiting/` describes it; and a reader can
+   tell a held slot from a stale one without disturbing admission.
+3. Every run that reaches a verdict — including refusals that never enter `src/run.rs` — appends one line
+   to `journal/runs.jsonl`, and the journal keeps at most two files.
+4. `explosive-sandbox schema` prints the schema of the queue entry and of the journal entry, generated
+   from the Rust types, and committed fixtures validate against both.
+5. The CLI and the plugin's MCP server use one data directory,
+   `~/Library/Application Support/explosive-sandbox`, and therefore one queue and one journal.
+
+## Scope
+
+### In scope
+
+- The run identifier: its `ref:` form, minted at the entry point, threaded through the run.
+- The queue entry format, written into each held slot and into `queue/waiting/<id>.json`, and the
+  library function that reads a consistent snapshot of the queue.
+- The journal entry format, the append at both entry points, the rotation, and the library function that
+  reads the most recent entries.
+- Two new documents for `explosive-sandbox schema`, and fixtures under `tests/fixtures/run-state/`.
+- Removing the plugin's own data directory, with a one-time adoption of its `policy.json` by `setup`.
+
+### Out of scope
+
+- Any command, MCP tool or mod pane that shows this state. A `queue` command, a `sandbox_queue` tool
+  and the mod's pane are the next plan, Plan-004, which reads the library functions this plan adds.
+- The macOS app, the Rust library bridged to Swift, and the spike that decides whether a Mac App Store
+  build is possible. They are Plan-005. Nothing here assumes the app's sandbox; the format is plain files
+  under the data directory so any reader can consume it.
+- A daemon. The queue stays lock files with no process owning them.
+- Windows and Linux backends.
+
+## Design
+
+### The run identifier
+
+A run's identifier today is `r<pid>-<nanos hex>-<counter>`, minted by `run_id()` in `src/run.rs`
+(lines 137-148) only after the run holds a slot (line 285). A waiting run therefore has no name, and a
+refusal before the queue has none either. This plan moves the minting to the two entry points — the
+CLI's `run` dispatch in `src/main.rs` (lines 291-302) and `sandbox_run` in `src/mcp.rs`
+(lines 84-105) — into a `RunContext { id, started_at, entry }` that `run_text` receives. `entry` is
+`cli` or `mcp`; `started_at` is the wall clock in RFC 3339 UTC, because the verdict carries only
+durations (`durationMs`, `queuedMs`).
+
+The identifier is a `ref:` identifier: a published scheme that names anything a format declared, with
+its grammar and conformance vectors shipped as data. The binary builds, parses and compares it only
+through the `ref-id` crate (0.7.1 on crates.io), never by formatting the string by hand. The working form
+is `ref:pkg:cargo/explosive-sandbox@<version>#<local-id>`, where `<local-id>` keeps today's
+`r<pid>-<nanos hex>-<counter>`; that string parses with status `ok`. Track 1 settles the final form
+against the scheme's vectors before anything is written in it. The local part stays the stage directory
+and container name, so `owner_alive` (lines 156-168 of `src/run.rs`) keeps parsing it.
+
+### The queue entry
+
+`src/queue.rs` admits a run under the mutex `queue/queue.lock` by `try_lock` on `slot-0 … slot-N`, and
+writes into the slot only the ceiling in MiB as text (lines 218-220). The slot file outlives the lock:
+after release it still holds the last ceiling, so only a failed `try_lock` proves a slot is held. A
+waiting run polls with backoff and holds nothing between attempts (lines 173-191).
+
+The slot file becomes one JSON object, the queue entry:
+
+```json
+{ "formatVersion": 1, "ref": "ref:pkg:cargo/explosive-sandbox@0.2.0#r4242-1a2b3c-0",
+  "pid": 4242, "entry": "mcp", "backend": "apple-container", "ceilingMiB": 512,
+  "startedAt": "2026-12-10T14:03:11Z", "heldSince": "2026-12-10T14:03:12Z" }
+```
+
+Admission reads `ceilingMiB` from it; a held slot whose content does not parse still counts as the whole
+budget, as today. A waiting run writes the same object, without `heldSince`, to
+`queue/waiting/<local-id>.json` before its first attempt, by writing a temporary file and renaming it,
+and removes it when it gets a slot, times out or is cancelled. A waiter that dies leaves its file; the
+next admission removes any waiting file whose `pid` is no longer alive.
+
+The file is a description; the lock is the truth. `queue::snapshot(dir)` takes the mutex, `try_lock`s
+each slot and releases it at once, and returns the holders (slots whose lock failed, with their parsed
+entry) and the waiters (waiting files whose pid is alive). Holding the mutex is what keeps the reader from
+admitting itself into a slot between an admission's check and its write.
+
+```mermaid
+flowchart TD
+    E[Entry point: CLI run or sandbox_run] --> M[Mint RunContext: ref, startedAt, entry]
+    M --> V{Validates?}
+    V -- no --> R[Verdict refused]
+    V -- yes --> W[Write queue/waiting/id.json]
+    W --> A{Slot fits the budget?}
+    A -- not yet --> P[Back off and retry] --> A
+    A -- timed out or cancelled --> D[Remove waiting file] --> R
+    A -- yes --> S[Remove waiting file; write queue entry into slot]
+    S --> X[Stage, run, verdict] --> U[Release slot lock]
+    U --> J[Append journal line]
+    R --> J
+```
+
+### The journal
+
+Nothing in the data directory records a run after it ends. Today's layout is `policy.json`,
+`launchers/`, `work/native/`, `work/container/` and `queue/`, all mode 0700 (`src/data.rs`, lines 82-102).
+The journal lives at `journal/runs.jsonl` — mode 0700 directory, mode 0600 file, outside `work/` for the
+same reason the queue is: a native workload can write under `work/`.
+
+Each line is one journal entry, a JSON object: `formatVersion`, `ref`, `entry`, `startedAt`, `endedAt`,
+`backend` (absent when the refusal came before a backend was chosen), the spec's full `argv`, its
+project path, the limits requested, and the complete verdict, `enforced` included. The append happens at
+the two entry points, after the verdict exists, because `src/run.rs` has no single return and two
+refusals never reach it: the MCP pending-call cap (`src/mcp.rs`, lines 85-91) and the CLI's spec read
+(`src/main.rs`, lines 292-301). A `journal::record` function owns the write: it opens the file with
+`O_APPEND | O_NOFOLLOW`, takes an exclusive lock on `journal/journal.lock`, writes the line with one
+`write`, and rotates when the file passes 1000 lines — `runs.jsonl` becomes `runs.1.jsonl`, replacing
+the previous one. A journal that cannot be written does not change the verdict the caller receives; the
+failure goes to stderr.
+
+`journal::recent(dir, n)` returns the newest `n` entries across both files, skipping a line that does
+not parse instead of failing.
+
+### One data directory
+
+The data directory resolves in one place, `data::data_dir`: `--data`, else `EXPLOSIVE_SANDBOX_DATA`,
+else `~/Library/Application Support/explosive-sandbox` (`src/data.rs`, lines 16-52). The plugin sets
+`EXPLOSIVE_SANDBOX_DATA` to `${CLAUDE_PLUGIN_DATA}` for its MCP server (`.claude-plugin/plugin.json`,
+line 22), and its `/setup` command passes `--data "${CLAUDE_PLUGIN_DATA}"` (`commands/setup.md`,
+line 14), so the CLI and the server each have a queue. The plugin drops both, and the default directory
+becomes the only one; it survives plugin updates, which was the reason for the plugin's own. To keep the
+policy a user already edited, `setup` takes `--adopt-policy-from <dir>`: if that directory has a
+`policy.json` and the data directory has none, it copies it once, says so, and goes on; it never reads
+from that directory again. The plugin's `/setup` passes its old directory there. This is a source to
+copy from, not a second resolver.
+
+## Tracks
+
+Track 1 is the contract and lands first. Tracks 2, 3 and 4 touch disjoint files and run in parallel once
+it has landed; Track 4 needs nothing from Track 1 and may start at once.
+
+- [ ] **Track 1 — The contract.** Adds the `ref-id` dependency, settles the identifier's form against the
+      scheme's conformance vectors, and adds `RunContext` minted in `src/main.rs` and `src/mcp.rs` and
+      threaded into `src/run.rs` in place of `run_id()`. Adds the types `QueueEntry` and `JournalEntry`,
+      the two documents `queue-entry` and `journal-entry` to `explosive-sandbox schema`, and fixtures under
+      `tests/fixtures/run-state/` — a held slot, a waiter, and a journal line for each verdict kind,
+      refusals before and after the queue included. At the end, the fixtures validate against the printed
+      schemas in a round-trip test, every fixture's `ref` parses with status `ok`, and the stage
+      directory of a real run carries the local part of its `ref`.
+- [ ] **Track 2 — The queue entry.** Changes `src/queue.rs` to write and read the queue entry, adds the
+      waiting files and their sweep, and adds `queue::snapshot`. At the end, the hidden `queue-hold`
+      subcommand holding a slot leaves a parsing entry in `slot-0`; a second process waiting for it has
+      a file under `queue/waiting/` that disappears when it is admitted, times out or is cancelled;
+      `snapshot` taken during that wait returns one holder and one waiter; and a killed holder shows as no
+      holder. The existing tests in `src/queue.rs` and `tests/queue.rs` keep passing.
+- [ ] **Track 3 — The journal.** Adds `src/journal.rs` with `record`, the rotation and `recent`, and the
+      calls at both entry points. At the end, a CLI run, an MCP run, a run refused for a malformed spec
+      and a run refused by the pending-call cap each add one line that validates against the schema; two
+      processes appending at once interleave whole lines; the 1001st line rotates the file; and an
+      unwritable journal leaves the verdict unchanged. A security review on the strongest model reads it
+      before it merges, because it writes the command line to disk.
+- [ ] **Track 4 — One data directory.** Removes `EXPLOSIVE_SANDBOX_DATA` from
+      `.claude-plugin/plugin.json` and `--data` from `commands/setup.md`, adds `--adopt-policy-from` to
+      `setup`, and updates the data directory section of `README.md`. At the end, the MCP server started
+      as the plugin starts it and the CLI with no flag resolve the same directory, and `setup` with an
+      old directory holding a policy copies it once and leaves an existing one untouched.
+- [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
+      itself is kept. Stays unchecked until the plan is actually closed; a track list that is otherwise
+      complete but has this box open is not finished.
+
+## Success criteria
+
+- `cargo test` passes, and `cargo test --features integration` passes on a machine with the container
+  system running and `alpine` pulled.
+- `explosive-sandbox schema queue-entry` and `explosive-sandbox schema journal-entry` each print a JSON
+  Schema, and every file under `tests/fixtures/run-state/` validates against the matching one.
+- With `explosive-sandbox queue-hold` holding the only slot, `cat <data>/queue/slot-0` prints a JSON
+  object whose `ref` begins with `ref:pkg:cargo/explosive-sandbox@`, and a second run started meanwhile
+  shows as one file under `<data>/queue/waiting/` until it is admitted.
+- After a CLI run with no `--data` and a `sandbox_run` through the plugin, both lines are in
+  `~/Library/Application Support/explosive-sandbox/journal/runs.jsonl`, and
+  `grep -c EXPLOSIVE_SANDBOX_DATA .claude-plugin/plugin.json` prints `0`.
+- `./scripts/check.sh; echo $?` prints `0`.
+
+---
+
+## Decision Log
+
+- Decision: the graphical surface Plan-002 deferred is split into three plans, in this order: this
+  plan, the state format; Plan-004, the command and the Claude Code mod that read it; Plan-005, the spike
+  that decides whether a Mac App Store build is possible, and the macOS app.
+  Rationale: the maintainer asked for fronts that can run in parallel later. A format with a schema and
+  fixtures lets the mod, the command and the app be built against it at the same time, and the Mac App
+  Store question — whose sandbox may rule out the native backend and spawning the `container` CLI — is
+  answered by an experiment before any app design depends on it.
+  Date / Author: 2026-12-10 / Danilo Borges
+
+- Decision: the product becomes app-first. A macOS app carries the plugin, with as much of the Rust core
+  as possible in a library bridged to Swift and the rest native; the distribution channels are decided
+  after the spike in Plan-005.
+  Rationale: the maintainer's direction, so that the same bridge can serve Windows and Linux later. It is
+  recorded here because it is why this plan's format is plain files with a published schema rather than
+  something only the Rust binary reads.
+  Date / Author: 2026-12-10 / Danilo Borges
+
+- Decision: a run is named by a `ref:` identifier, built and parsed only through the `ref-id` crate, and
+  minted at the entry point, before validation and before the queue.
+  Rationale: the maintainer asked that runs carry the same identifier scheme the maintainer's other tools use, so a
+  store outside this repository can point at a run. Minting it at the entry point is what lets a waiting
+  run and an early refusal be named at all.
+  Date / Author: 2026-12-10 / Danilo Borges
+
+- Decision: the journal is JSON Lines at `journal/runs.jsonl`, one line per run, with the full `argv`
+  and the complete verdict, rotated at 1000 lines with one previous file kept.
+  Rationale: the maintainer chose the more complete record for now over recording only the executable.
+  JSON Lines stays readable with `cat` and needs no dependency; the rotation bounds it without a policy
+  key.
+  Date / Author: 2026-12-10 / Danilo Borges
+
+- Decision: the CLI and the plugin's MCP server share one data directory, the CLI's default; `setup`
+  adopts the plugin directory's `policy.json` once through `--adopt-policy-from`.
+  Rationale: the maintainer's ruling that the MCP server is the CLI and must see the same state. The
+  default survives plugin updates as the plugin directory did, and a copy flag keeps `data::data_dir` the
+  only resolver.
+  Date / Author: 2026-12-10 / Danilo Borges
+
+- Decision: how the work is carried out. Track 1 stays in the main loop, because it fixes a public
+  contract that two later plans and a Swift reader consume. Tracks 2, 3 and 4 each go to an implementer
+  subagent behind the `cargo test` and `./scripts/check.sh` gate, in parallel once Track 1 has landed
+  (Track 4 at once). Track 3 gets a security review on the strongest model before it merges.
+  Rationale: agreed with the maintainer on 2026-12-10. Once the types and fixtures exist, each of the
+  other tracks is a closed contract that fits in a paragraph; the journal writes command lines to disk,
+  which is the one place this plan can leak something.
+  Date / Author: 2026-12-10 / Danilo Borges
+
+## Outcomes & Retrospective
+
+*Not started.*
+
+---
+
+## Open questions
+
+- Whether a journal line should keep the verdict's `stdout`, `stderr` and changed-file contents, or only
+  their sizes. The plan keeps the complete verdict, as agreed; Track 3 measures the size of a line at the
+  verdict's truncation limits and brings the number back if it is large.
+- The exact `ref:` form for a run — whether `pkg` with the run as the fragment is the right type, and
+  whether the start time belongs in a qualifier. Track 1 settles it against the scheme's vectors.
+
+## Related
+
+- [Plan-002](./shipped/002-milestone-2.md) — the mod in `hooks/` that Plan-004 extends.
