@@ -166,7 +166,16 @@ becomes the only one; it survives plugin updates, which was the reason for the p
 policy a user already edited, `setup` takes `--adopt-policy-from <dir>`: if that directory has a
 `policy.json` and the data directory has none, it copies it once, says so, and goes on; it never reads
 from that directory again. The plugin's `/setup` passes its old directory there. This is a source to
-copy from, not a second resolver.
+copy from, not a second resolver, and it gets the guards the resolver has: a relative path is refused,
+and the source `policy.json` is opened with `O_NOFOLLOW` and copied only if it is owned by the effective
+user and writable by nobody else — the check `data::check_private` applies to the data directory's own
+`policy.json`. A policy planted where the flag points is never read.
+
+The launchers are signed at `setup` into the data directory's `launchers/`, with entitlements that
+carry that directory's paths, so the ones signed under the plugin's directory do not move. After the
+plugin update that ships Track 4, a `macos-native` run through the plugin is refused naming `setup`
+until `/setup` runs once more; `apple-container` runs are unaffected, because nothing they need lives in
+the data directory. Track 4 confirms that refusal's text and the release notes say so.
 
 ## Tracks
 
@@ -175,7 +184,8 @@ it has landed; Track 4 needs nothing from Track 1 and may start at once.
 
 - [ ] **Track 1 — The contract.** Adds the `ref-id` dependency, settles the identifier's form against the
       scheme's conformance vectors, and adds `RunContext` minted in `src/main.rs` and `src/mcp.rs` and
-      threaded into `src/run.rs` in place of `run_id()`. Adds the types `QueueEntry` and `JournalEntry`,
+      threaded into `src/run.rs` in place of `run_id()`; the hidden `queue-hold` subcommand
+      (`src/main.rs`, lines 76-94 and 326-347), which calls the queue directly, mints one too. Adds the types `QueueEntry` and `JournalEntry`,
       the two documents `queue-entry` and `journal-entry` to `explosive-sandbox schema`, and fixtures under
       `tests/fixtures/run-state/` — a held slot, a waiter, and a journal line for each verdict kind,
       refusals before and after the queue included. At the end, the fixtures validate against the printed
@@ -191,13 +201,16 @@ it has landed; Track 4 needs nothing from Track 1 and may start at once.
       calls at both entry points. At the end, a CLI run, an MCP run, a run refused for a malformed spec
       and a run refused by the pending-call cap each add one line that validates against the schema; two
       processes appending at once interleave whole lines; the 1001st line rotates the file; and an
-      unwritable journal leaves the verdict unchanged. A security review on the strongest model reads it
-      before it merges, because it writes the command line to disk.
+      unwritable journal leaves the verdict unchanged. Every test that asserts a journaled verdict also
+      asserts its `enforced`. The source-of-truth table in `AGENTS.md` gains the journal's row, pointing
+      at `src/journal.rs`. A security review on the strongest model reads it before it merges, because it
+      writes the command line to disk.
 - [ ] **Track 4 — One data directory.** Removes `EXPLOSIVE_SANDBOX_DATA` from
       `.claude-plugin/plugin.json` and `--data` from `commands/setup.md`, adds `--adopt-policy-from` to
       `setup`, and updates the data directory section of `README.md`. At the end, the MCP server started
       as the plugin starts it and the CLI with no flag resolve the same directory, and `setup` with an
-      old directory holding a policy copies it once and leaves an existing one untouched.
+      old directory holding a policy copies it once and leaves an existing one untouched, while a
+      relative source and a source whose `policy.json` is group-writable are both refused.
 - [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
       itself is kept. Stays unchecked until the plan is actually closed; a track list that is otherwise
       complete but has this box open is not finished.
@@ -214,6 +227,9 @@ it has landed; Track 4 needs nothing from Track 1 and may start at once.
 - After a CLI run with no `--data` and a `sandbox_run` through the plugin, both lines are in
   `~/Library/Application Support/explosive-sandbox/journal/runs.jsonl`, and
   `grep -c EXPLOSIVE_SANDBOX_DATA .claude-plugin/plugin.json` prints `0`.
+- On a machine set up under the plugin's old directory, after the plugin update a `macos-native`
+  `sandbox_run` returns `refused` naming `setup`; after `/setup` the same run returns a verdict, and
+  `policy.json` in the data directory equals the one the user had edited.
 - `./scripts/check.sh; echo $?` prints `0`.
 
 ---
@@ -263,8 +279,8 @@ it has landed; Track 4 needs nothing from Track 1 and may start at once.
   subagent behind the `cargo test` and `./scripts/check.sh` gate, in parallel once Track 1 has landed
   (Track 4 at once). Track 3 gets a security review on the strongest model before it merges.
   Rationale: agreed with the maintainer on 2026-12-10. Once the types and fixtures exist, each of the
-  other tracks is a closed contract that fits in a paragraph; the journal writes command lines to disk,
-  which is the one place this plan can leak something.
+  other tracks is a closed contract that fits in a paragraph; the journal is the one track that writes
+  caller-supplied command lines to disk, so it gets the stronger review.
   Date / Author: 2026-12-10 / Danilo Borges
 
 ## Outcomes & Retrospective
