@@ -40,7 +40,7 @@ the surfaces after it can be built in parallel against a contract that already h
 
 1. Every run, from the moment its caller hands over a spec, has one identifier in the `ref:` scheme,
    built and checked only through the `ref-id` crate, and the same identifier appears in the queue, the
-   journal and the stage directory name.
+   journal, with the stage directory named from it.
 2. While a run holds a slot, its slot file describes it (identifier, pid, start time, backend, memory
    ceiling, entry point); while a run waits, a file under `queue/waiting/` describes it; and a reader can
    tell a held slot from a stale one without disturbing admission.
@@ -81,17 +81,35 @@ A run's identifier today is `r<pid>-<nanos hex>-<counter>`, minted by `run_id()`
 (lines 137-148) only after the run holds a slot (line 285). A waiting run therefore has no name, and a
 refusal before the queue has none either. This plan moves the minting to the two entry points — the
 CLI's `run` dispatch in `src/main.rs` (lines 291-302) and `sandbox_run` in `src/mcp.rs`
-(lines 84-105) — into a `RunContext { id, started_at, entry }` that `run_text` receives. `entry` is
-`cli` or `mcp`; `started_at` is the wall clock in RFC 3339 UTC, because the verdict carries only
-durations (`durationMs`, `queuedMs`).
+(lines 84-105) — into a `RunContext { id, entry }` that `run_text` receives. `entry` is `cli` or
+`mcp`.
 
 The identifier is a `ref:` identifier: a published scheme that names anything a format declared, with
-its grammar and conformance vectors shipped as data. The binary builds, parses and compares it only
-through the `ref-id` crate (0.7.1 on crates.io), never by formatting the string by hand. The working form
-is `ref:pkg:cargo/explosive-sandbox@<version>#<local-id>`, where `<local-id>` keeps today's
-`r<pid>-<nanos hex>-<counter>`; that string parses with status `ok`. Track 1 settles the final form
-against the scheme's vectors before anything is written in it. The local part stays the stage directory
-and container name, so `owner_alive` (lines 156-168 of `src/run.rs`) keeps parsing it.
+its grammar, its qualifiers and its conformance vectors shipped as data. The binary builds, parses and
+compares it only through the `ref-id` crate (0.7.1 on crates.io) — `build`, `parse`, `relate` and
+`same_identifier` — never by formatting or splitting the string by hand. Every part of the run's name
+goes into a slot the scheme already defines, so no second encoding exists beside it:
+
+```text
+ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T14:03:11.123456789Z#r4242-0
+    └─ type and locator: the binary and its version
+                                      └─ when: the moment the run was handed over, RFC 3339 UTC
+                                                                           └─ fragment: r<pid>-<counter>
+```
+
+The start time is the `when` qualifier, whose form the scheme fixes as RFC 3339 UTC; it replaces the
+nanoseconds that today's id carries in hex, and it is the run's only wall-clock start — the verdict
+carries only durations (`durationMs`, `queuedMs`), and no entry repeats the time in a field of its own.
+The fragment keeps what no qualifier says: the pid, which `owner_alive` (lines 156-168 of `src/run.rs`)
+needs to tell a live owner from a dead one, and the per-process counter. That string parses with status
+`ok`; two runs that differ only in `when` are distinct (`same_identifier` is false, `relate` reports the
+qualifier as `differ`), and the identifier without `when` covers every run of that pid and counter.
+
+The stage directory, the container name and the waiting file need a name a filesystem and the
+`container` CLI accept, and a `ref:` string is not one. One function, `RunContext::local_name`, derives
+it from the parsed identifier — the fragment, then `when` in compact form, `r4242-0-20261210T140311123456789Z`
+— and is the only place that name is made; nothing parses it back except `owner_alive`, which reads the
+pid in front.
 
 ### The queue entry
 
@@ -103,14 +121,15 @@ waiting run polls with backoff and holds nothing between attempts (lines 173-191
 The slot file becomes one JSON object, the queue entry:
 
 ```json
-{ "formatVersion": 1, "ref": "ref:pkg:cargo/explosive-sandbox@0.2.0#r4242-1a2b3c-0",
+{ "formatVersion": 1,
+  "ref": "ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T14:03:11.123456789Z#r4242-0",
   "pid": 4242, "entry": "mcp", "backend": "apple-container", "ceilingMiB": 512,
-  "startedAt": "2026-12-10T14:03:11Z", "heldSince": "2026-12-10T14:03:12Z" }
+  "heldSince": "2026-12-10T14:03:12Z" }
 ```
 
 Admission reads `ceilingMiB` from it; a held slot whose content does not parse still counts as the whole
 budget, as today. A waiting run writes the same object, without `heldSince`, to
-`queue/waiting/<local-id>.json` before its first attempt, by writing a temporary file and renaming it,
+`queue/waiting/<local name>.json` before its first attempt, by writing a temporary file and renaming it,
 and removes it when it gets a slot, times out or is cancelled. A waiter that dies leaves its file; the
 next admission removes any waiting file whose `pid` is no longer alive.
 
@@ -121,7 +140,7 @@ admitting itself into a slot between an admission's check and its write.
 
 ```mermaid
 flowchart TD
-    E[Entry point: CLI run or sandbox_run] --> M[Mint RunContext: ref, startedAt, entry]
+    E[Entry point: CLI run or sandbox_run] --> M[Mint RunContext: ref with when, entry]
     M --> V{Validates?}
     V -- no --> R[Verdict refused]
     V -- yes --> W[Write queue/waiting/id.json]
@@ -141,7 +160,7 @@ Nothing in the data directory records a run after it ends. Today's layout is `po
 The journal lives at `journal/runs.jsonl` — mode 0700 directory, mode 0600 file, outside `work/` for the
 same reason the queue is: a native workload can write under `work/`.
 
-Each line is one journal entry, a JSON object: `formatVersion`, `ref`, `entry`, `startedAt`, `endedAt`,
+Each line is one journal entry, a JSON object: `formatVersion`, `ref` (whose `when` is the start), `entry`, `endedAt`,
 `backend` (absent when the refusal came before a backend was chosen), the spec's full `argv`, its
 project path, the limits requested, and the complete verdict, `enforced` included. The append happens at
 the two entry points, after the verdict exists, because `src/run.rs` has no single return and two
@@ -182,15 +201,15 @@ the data directory. Track 4 confirms that refusal's text and the release notes s
 Track 1 is the contract and lands first. Tracks 2, 3 and 4 touch disjoint files and run in parallel once
 it has landed; Track 4 needs nothing from Track 1 and may start at once.
 
-- [ ] **Track 1 — The contract.** Adds the `ref-id` dependency, settles the identifier's form against the
-      scheme's conformance vectors, and adds `RunContext` minted in `src/main.rs` and `src/mcp.rs` and
-      threaded into `src/run.rs` in place of `run_id()`; the hidden `queue-hold` subcommand
-      (`src/main.rs`, lines 76-94 and 326-347), which calls the queue directly, mints one too. Adds the types `QueueEntry` and `JournalEntry`,
-      the two documents `queue-entry` and `journal-entry` to `explosive-sandbox schema`, and fixtures under
+- [ ] **Track 1 — The contract.** Adds the `ref-id` dependency and `RunContext`, which builds the
+      identifier through `ref_id::build` with the `when` qualifier and derives `local_name`; it is minted
+      in `src/main.rs` and `src/mcp.rs` and threaded into `src/run.rs` in place of `run_id()`, and the
+      hidden `queue-hold` subcommand (`src/main.rs`, lines 76-94 and 326-347), which calls the queue
+      directly, mints one too. Adds the types `QueueEntry` and `JournalEntry`, the two documents `queue-entry` and `journal-entry` to `explosive-sandbox schema`, and fixtures under
       `tests/fixtures/run-state/` — a held slot, a waiter, and a journal line for each verdict kind,
       refusals before and after the queue included. At the end, the fixtures validate against the printed
       schemas in a round-trip test, every fixture's `ref` parses with status `ok`, and the stage
-      directory of a real run carries the local part of its `ref`.
+      directory of a real run is the `local_name` of its `ref`.
 - [ ] **Track 2 — The queue entry.** Changes `src/queue.rs` to write and read the queue entry, adds the
       waiting files and their sweep, and adds `queue::snapshot`. At the end, the hidden `queue-hold`
       subcommand holding a slot leaves a parsing entry in `slot-0`; a second process waiting for it has
@@ -255,10 +274,19 @@ it has landed; Track 4 needs nothing from Track 1 and may start at once.
 
 - Decision: a run is named by a `ref:` identifier, built and parsed only through the `ref-id` crate, and
   minted at the entry point, before validation and before the queue.
-  Rationale: the maintainer asked that runs carry the same identifier scheme the maintainer's other tools use, so a
-  store outside this repository can point at a run. Minting it at the entry point is what lets a waiting
-  run and an early refusal be named at all.
+  Rationale: the maintainer asked that runs carry the same identifier scheme the maintainer's other tools
+  use, so a store outside this repository can point at a run. Minting it at the entry point is what lets a
+  waiting run and an early refusal be named at all.
   Date / Author: 2026-12-10 / Danilo Borges
+
+- Decision: the run's start time is the scheme's `when` qualifier and the fragment is only
+  `r<pid>-<counter>`; no field repeats the time, and the filesystem name is derived from the parsed
+  identifier in one function.
+  Rationale: the maintainer asked to use the scheme's own qualifiers instead of encoding the time inside
+  the fragment, so that the crate that already parses, canonicalises and relates qualifiers is the only
+  code that handles them. Checked on 2026-12-17: the form parses `ok`, two runs differing only in `when`
+  are not the same identifier, and the form without `when` covers both.
+  Date / Author: 2026-12-17 / Danilo Borges
 
 - Decision: the journal is JSON Lines at `journal/runs.jsonl`, one line per run, with the full `argv`
   and the complete verdict, rotated at 1000 lines with one previous file kept.
@@ -294,8 +322,6 @@ it has landed; Track 4 needs nothing from Track 1 and may start at once.
 - Whether a journal line should keep the verdict's `stdout`, `stderr` and changed-file contents, or only
   their sizes. The plan keeps the complete verdict, as agreed; Track 3 measures the size of a line at the
   verdict's truncation limits and brings the number back if it is large.
-- The exact `ref:` form for a run — whether `pkg` with the run as the fragment is the right type, and
-  whether the start time belongs in a qualifier. Track 1 settles it against the scheme's vectors.
 
 ## Related
 
