@@ -1,0 +1,236 @@
+---
+vibe-ops-template: plan@3
+---
+
+<!--
+ Copyright (c) 2026 Danilo Borges (https://github.com/daniloborges)
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+ https://www.apache.org/licenses/LICENSE-2.0
+-->
+
+# Plan-004: The status command and the pane — the queue and the last runs, beside the chat
+
+| Field | Value |
+|---|---|
+| Status | Backlog |
+| Created | 2026-12-17 |
+| Author | Danilo Borges |
+| Depends on | [Plan-003](./003-the-run-state-format.md) |
+
+---
+
+## Summary
+
+Plan-003 puts the sandbox's state on disk with a published format: who holds a slot, who waits, and a
+journal line for every run that ended, each run named by a `ref:` identifier. Nothing shows it yet. This
+plan adds one read-only status document built from that state, two ways to get it — an
+`explosive-sandbox status` command and a `sandbox_status` MCP tool — and a pane in the plugin's Claude
+Code mod that keeps the queue and the last runs beside the chat while it is open. The command is also
+what the macOS app of Plan-005 reads until its own library binding exists.
+
+## Goals
+
+1. `explosive-sandbox status` prints one JSON document: the memory budget and slots, every run holding
+   a slot, every run waiting, and the most recent journal entries, newest first.
+2. The MCP server answers `sandbox_status` with the same document, so Claude can see the queue before it
+   sends a run; the call never waits on a run in progress.
+3. `explosive-sandbox schema status` prints the document's JSON Schema, generated from the Rust type, and
+   a committed fixture validates against it.
+4. In a Claude Code session with the plugin enabled, one command opens a pane that shows the holders,
+   the waiters and the last runs, and refreshes while it stays open; closing it stops the refresh.
+
+## Scope
+
+### In scope
+
+- The `Status` type, its schema document and its fixture.
+- The `status` subcommand and the `sandbox_status` tool.
+- The pane in the hooks module under `hooks/`, its command, its refresh, and its tests.
+- Correcting the `sandbox_run` tool description, which lists verdict kinds the verdict does not have.
+
+### Out of scope
+
+- The state itself — the queue entry, the journal and the run identifier are Plan-003's.
+- The macOS app and its menu-bar view, which are Plan-005.
+- Opening the pane on its own when a run starts. A pane the user did not ask for is placed only in a
+  terminal at least 144 columns wide, so the pane opens on the user's command; opening it unasked is a
+  later decision.
+- Acting on the queue from the pane — cancelling a run, raising a ceiling. The pane only shows.
+- An MCP resource the server pushes updates through. The server's crate can push resource updates, but
+  neither the mod API nor Claude Code's documentation consumes them, so the pane polls.
+
+## Design
+
+### The status document
+
+The document is a view over Plan-003's state, computed when asked and never stored:
+
+```json
+{ "formatVersion": 1, "takenAt": "2026-12-17T10:00:02Z",
+  "budget": { "memoryBudgetMiB": 4096, "maxConcurrent": 1, "heldMiB": 512 },
+  "holders": [ { "ref": "ref:folder:my-project;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-17T09:59:40Z",
+                 "project": "my-project", "elapsedMs": 22000, "entry": "mcp",
+                 "backend": "apple-container", "ceilingMiB": 512, "pid": 4242 } ],
+  "waiters": [],
+  "recent": [ { "ref": "…", "project": "my-project", "verdict": "oom", "durationMs": 3100, "…": "…" } ] }
+```
+
+`status::read(data_dir, recent)` in a new `src/status.rs` builds it from `queue::snapshot` and
+`journal::recent`, both from Plan-003, and from the policy's `queue.memoryBudgetMiB` and
+`queue.maxConcurrent` (`src/policy.rs`, lines 72-81). Each entry carries `project` and `elapsedMs`
+beside its `ref`. Both are derived: `project` is the identifier's locator and `elapsedMs` is `takenAt`
+minus its `when=`, read through the `ref-id` crate. They exist because the mod cannot parse a `ref:` the
+way the binary does: a hooks module imports only files inside the plugin by relative path and the
+`claude-code` module, so the scheme's published TypeScript package is out of its reach, and a second
+parser written into the mod is the thing Plan-003 refuses. The document is a view, so a derived field
+here copies nothing that is stored. `recent` defaults to 20 entries.
+
+`Status` derives `Serialize` and `JsonSchema` like the verdict, and `schema status` joins the documents
+`explosive-sandbox schema` prints (`enum Document` and `schema_of`, `src/main.rs`, lines 97-114).
+
+### The command and the tool
+
+`explosive-sandbox status [--recent N]` prints the document as one JSON line, as `run` and `validate`
+print theirs; the CLI has no `--json` flag because every command it has already prints JSON
+(`src/main.rs`, lines 262-307). A queue that cannot be read — a data directory that fails its privacy
+check, a queue directory with the wrong owner — prints a refusal object naming the reason, and exit code
+2, as the other commands do.
+
+`sandbox_status` is a tool in `#[tool_router] impl Sandbox` (`src/mcp.rs`, lines 65-129) with one
+optional parameter, `recent`. A tool with no required input is declared without `Parameters<>` and gets
+an empty input schema from the crate's macro; a single optional field keeps one `Parameters<StatusArgs>`.
+The read runs in `spawn_blocking` like the other tools (lines 51-57), so it never waits on the
+`sandbox_run` calls in flight, and it is not counted against their cap of four (line 20).
+
+The same file's `sandbox_run` description names kinds `exit_zero` and `signal` (line 77), which the
+verdict does not have (`src/verdict.rs`, lines 13-29); the description is corrected to the actual
+kinds while the file is open.
+
+### The pane
+
+```mermaid
+flowchart TD
+    C["User runs the pane command"] --> O["$.ui.open: pane opens"]
+    O --> T["$.clock.every: start polling"]
+    T --> F{"Fetch the status"}
+    F -- "$.mcp.call sandbox_status" --> D["Keep the document in a module variable"]
+    F -- "the call fails" --> P["$.process.run: the binary's status command"]
+    P --> D
+    D --> I["$.ui.invalidate ui.render"]
+    I --> R["ui.render draws holders, waiters, recent"]
+    R --> T
+    X["Pane closed"] --> S["Stop the timer"]
+```
+
+The hooks module `hooks/register.ts` already uses the API this needs: `$.process.run`, `$.ui.ask` and
+`$.ui.toast`, and a wrapper on `tool.call` for `sandbox_run` (lines 17-58). The pane adds:
+
+- **A command** registered with `$.command.register`, whose `command.run` handler calls
+  `$.ui.open({ id: 'sandbox-status', title: 'Sandbox', … })`.
+- **A render hook**, `on('ui.render', { component: 'Pane' }, …)`, which checks the request's id and
+  draws from the last document with the components `$.ui.resolve(e)` hands it — a header with the
+  budget, one row per holder (project, elapsed time, backend, ceiling), one per waiter, and the recent
+  runs with their verdict. Rows the pane cannot fit scroll with it.
+- **A poll** with `$.clock.every`, every two seconds while the pane is open. It asks the plugin's own
+  server through `$.mcp.call` — no process per tick, and no permission prompt. If that call fails, it
+  runs the binary's `status` command with `$.process.run`, which reads the same data directory since
+  Plan-003 made it one. A new document replaces the old and calls `$.ui.invalidate('ui.render')`.
+
+Three facts the documentation leaves open are settled by probing in a live session before the pane is
+written, as the mod in Plan-002 was: the server name `$.mcp.call` accepts for this plugin's server (the
+documentation's form is `plugin:explosive-sandbox:explosive-sandbox`), whether closing the pane fires an
+event the module can stop its timer on, and what a module reload does to a running timer. A pane that
+cannot learn it was closed stops polling after the first tick that finds it closed, if the API can tell;
+otherwise the poll stays, and that is recorded as a finding.
+
+## Tracks
+
+Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Track 2 adds.
+
+- [ ] **Track 1 — The status document.** Adds `src/status.rs` with `Status` and `status::read`, the
+      `status` document to `explosive-sandbox schema`, and `tests/fixtures/run-state/status.json`. At
+      the end, the fixture validates against the printed schema in the round-trip test, and `read` over
+      a data directory holding one `queue-hold` slot and two journal lines returns one holder whose
+      `project` and `elapsedMs` agree with its `ref`, no waiter, and both lines newest first.
+- [ ] **Track 2 — The command and the tool.** Adds the `status` subcommand and the `sandbox_status`
+      tool, and corrects the `sandbox_run` description. At the end, `explosive-sandbox status` prints a
+      document that validates; `sandbox_status` answers while four `sandbox_run` calls are in flight,
+      checked by an integration test beside `tests/mcp_bounds.rs`; and a data directory with a
+      group-writable root gives a refusal and exit code 2.
+- [ ] **Track 3 — The pane.** Probes the three open facts in a live session and records them in the
+      track's dossier, then adds the command, the render hook and the poll to `hooks/register.ts`, with
+      tests in `hooks/register.test.ts` that stub `$.mcp.call` and `ui.render`. At the end, in a
+      desktop and a CLI session with the plugin enabled, the command opens the pane; a `sandbox_run` that
+      waits behind a held slot appears under the waiters and then under the holders within two polls of
+      each change, and as the newest recent run after it ends. `claude plugin test .` passes.
+- [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
+      itself is kept. Stays unchecked until the plan is actually closed; a track list that is otherwise
+      complete but has this box open is not finished.
+
+## Success criteria
+
+- `cargo test` passes, and `cargo test --features integration` passes on a machine with the container
+  system running and `alpine` pulled.
+- `explosive-sandbox schema status` prints a JSON Schema, and `tests/fixtures/run-state/status.json`
+  validates against it.
+- With `explosive-sandbox queue-hold` holding the only slot, `explosive-sandbox status` prints one holder
+  whose `ref` carries `by=ref:pkg:cargo/explosive-sandbox@`, and its `elapsedMs` grows between two calls.
+- `claude plugin test .` passes, and in a live session the pane shows a waiting run move to the holders
+  and then to the recent runs.
+- `./scripts/check.sh; echo $?` prints `0`.
+
+---
+
+## Decision Log
+
+- Decision: the state is read through one document and two channels — the `status` command and the
+  `sandbox_status` MCP tool — and the pane uses the tool, falling back to the command.
+  Rationale: the maintainer chose both channels on 2026-12-17: the command serves the pane and, later,
+  the macOS app; the tool lets Claude see the queue before it sends a run. One document behind both keeps
+  a single schema.
+  Date / Author: 2026-12-17 / Danilo Borges
+
+- Decision: the command is `explosive-sandbox status`, printing JSON with no `--json` flag.
+  Rationale: every command the CLI has prints one JSON line already; a flag that selects the only
+  format would be noise.
+  Date / Author: 2026-12-17 / Danilo Borges
+
+- Decision: the status document carries `project` and `elapsedMs` derived from each `ref` by the binary.
+  Rationale: a hooks module can import only the plugin's own files and `claude-code`, so it cannot use
+  the scheme's package, and Plan-003 refuses a second parser of the identifier. The document is a view
+  computed per call, so the derived fields duplicate nothing stored.
+  Date / Author: 2026-12-17 / Danilo Borges
+
+- Decision: the pane polls every two seconds while open; it does not subscribe.
+  Rationale: the mod API offers timers and `$.mcp.call` but no MCP resource reading or subscription, and
+  Claude Code's documentation describes none, so a server push would reach nothing.
+  Date / Author: 2026-12-17 / Danilo Borges
+
+- Decision: the plan is run with `/orchestration:run-plan`, and its pre-flight reads this entry. Track 1
+  is `main loop`, because it fixes the document the pane and the app read. Track 2 is `implementer`,
+  depends on Track 1. Track 3 is `main loop`, depends on Track 2: its first act is probing the mod API in
+  a live session, and what it finds decides how the pane is written.
+  Rationale: the maintainer chose to drive the plan with that skill and left the split to this analysis.
+  Track 2 is one change in one subsystem whose acceptance is the gate; the pane repeats Plan-002's
+  situation, where the module's behaviour had to be observed before it could be specified.
+  Date / Author: 2026-12-17 / Danilo Borges
+
+## Outcomes & Retrospective
+
+*Not started.*
+
+---
+
+## Open questions
+
+- Whether the pane should open on its own at the first `sandbox_run` of a session in a wide enough
+  terminal. Left out of this plan; the live probe in Track 3 shows what it would look like.
+
+## Related
+
+- [Plan-002](./shipped/002-milestone-2.md) — the hooks module this pane joins.
+- [Plan-003](./003-the-run-state-format.md) — the queue entry, the journal and the run identifier.
