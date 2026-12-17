@@ -18,9 +18,10 @@ if [ -z "${SKIP_CARGO_BUILD:-}" ]; then
 fi
 
 rm -rf "$OUT"
-mkdir -p "$OUT/.claude-plugin" "$OUT/commands" "$OUT/bin"
+mkdir -p "$OUT/.claude-plugin" "$OUT/commands" "$OUT/hooks" "$OUT/bin"
 cp "$ROOT/.claude-plugin/plugin.json" "$OUT/.claude-plugin/plugin.json"
 cp "$ROOT/commands/"*.md "$OUT/commands/"
+cp "$ROOT/hooks/hooks.json" "$ROOT/hooks/register.ts" "$OUT/hooks/"
 cp "$ROOT/LICENSE" "$ROOT/README.md" "$OUT/"
 cp "$ROOT/target/release/explosive-sandbox" "$OUT/bin/explosive-sandbox"
 "$ROOT/scripts/build-launchers.sh" "$OUT/bin/launchers"

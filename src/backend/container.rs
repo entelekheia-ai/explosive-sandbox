@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 use super::capture::{capped_reader, collect};
 use super::openfiles::VmProcess;
 use super::{Backend, RunReport};
-use crate::policy::{Refusal, ResolvedRun};
-use crate::spec::{BackendId, NetworkProfile};
+use crate::policy::{ContainerService, Refusal, ResolvedRun};
+use crate::spec::{BackendId, DiskMode, NetworkProfile};
 use crate::stage::Stage;
 use crate::verdict::{
     Enforced, FilesystemEnforcement, NetworkEnforcement, Observations, RunOutcome, Strength,
@@ -66,7 +66,8 @@ pub const COUNTER_FILES: [&str; 4] = ["memory.peak", "memory.events", "pids.peak
 /// [`START`], [`SETUP`], [`WORKLOAD`], [`RELEASE`] and [`COUNTERS`].
 ///
 /// `name` is the container's id, `clone` the host directory the run works in (`Stage::dir()`),
-/// mounted read-write at [`GUEST_ROOT`]. The workload invocation must be started before
+/// mounted read-write at [`GUEST_ROOT`]; for a `hard` disk run it is the project directory inside the
+/// mounted disk image, bound exactly as a clone is. The workload invocation must be started before
 /// [`RELEASE`] runs, and the supervisor is stopped by the host, never by the guest.
 ///
 /// Refuses, with `key: None`, a run this backend cannot enforce: another backend, a network profile
@@ -145,6 +146,15 @@ pub fn invocations(
         s(name),
         s("--network"),
         s("none"),
+        // Orchard, a container manager for Apple's container system, shows a container carrying
+        // these labels as a sandbox, with its owner and network. Host-side metadata: the guest can
+        // neither read nor change them. The network value mirrors `--network none` above.
+        s("--label"),
+        s("com.orchard.sandbox=true"),
+        s("--label"),
+        s("com.orchard.sandbox.owner=explosive-sandbox"),
+        s("--label"),
+        s("com.orchard.sandbox.network=none"),
         s("--memory"),
         format!("{}M", ceiling + MEMORY_HEADROOM_MIB),
         s("--cpus"),
@@ -354,6 +364,7 @@ const POLL: Duration = Duration::from_millis(10);
 const CONTROL_OUTPUT_CAP: u64 = 64 * 1024;
 
 /// A finished control command.
+#[derive(Debug)]
 struct Done {
     status: ExitStatus,
     stdout: String,
@@ -459,6 +470,7 @@ fn image_listed(listing: &str, image: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct ContainerBackend {
     image: String,
+    service: ContainerService,
 }
 
 /// How often the host measures the clone while the workload runs. The overshoot of a soft bound is
@@ -775,32 +787,48 @@ fn disk_baseline_refusal(usage: Usage, limit_mib: u64) -> Refusal {
 
 impl ContainerBackend {
     /// A backend whose `probe` expects `image` to be present locally. `run` checks the run's own
-    /// image again: it may be another of the policy's allowed images.
+    /// image again: it may be another of the policy's allowed images. A stopped container system is
+    /// refused; see [`ContainerBackend::with_service`].
     pub fn new(image: impl Into<String>) -> ContainerBackend {
         ContainerBackend {
             image: image.into(),
+            service: ContainerService::Refuse,
         }
     }
 
+    /// The same backend, starting a stopped container system when `service` is `Start`. The caller
+    /// passes the resolved value (policy and environment); the backend never reads either.
+    pub fn with_service(mut self, service: ContainerService) -> ContainerBackend {
+        self.service = service;
+        self
+    }
+
     /// Refuses, naming `setup`, unless the container system runs and `image` is present locally.
-    /// Never pulls: a pull is a network fetch the user did not ask for.
-    fn check(image: &str) -> Result<(), Refusal> {
+    /// A stopped system is refused naming `containerService` when `service` is `Refuse`; with `Start`
+    /// it is started once (never installing the kernel) and checked again. Never pulls: a pull is a
+    /// network fetch the user did not ask for.
+    fn check(image: &str, service: ContainerService) -> Result<(), Refusal> {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let status = ctl(
-            &args(&["container", "system", "status"]),
-            Duration::from_secs(20),
-        )
-        .map_err(|e| setup_refusal(format!("apple `container` is not usable: {e}")))?;
-        let running = status.status.success()
-            && status
-                .stdout
-                .lines()
-                .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["status", "running"]);
-        if !running {
-            return Err(setup_refusal(
-                "the container system is not running (it stops at every logout and restart): start \
-                 it with `container system start`",
-            ));
+        if !system_running()? {
+            if service == ContainerService::Refuse {
+                return Err(stopped_refusal());
+            }
+            let started = start_outcome(ctl(
+                &args(&["container", "system", "start", "--disable-kernel-install"]),
+                CONTROL_DEADLINE,
+            ))?;
+            if !system_running()? {
+                return Err(Refusal::unkeyed(format!(
+                    "`container system start` returned but the container system is still not \
+                     running: {}",
+                    command_words(&started)
+                )));
+            }
+            // `--disable-kernel-install` makes the start succeed without a kernel; the run would
+            // fail later, so the refusal comes here, naming `setup`.
+            if !default_kernel_installed() {
+                return Err(missing_kernel_refusal());
+            }
         }
         let images = ctl(
             &args(&["container", "image", "ls"]),
@@ -814,6 +842,96 @@ impl ContainerBackend {
         }
         Ok(())
     }
+}
+
+/// Whether `container system status` reports the system running. `Err` when the tool cannot run.
+fn system_running() -> Result<bool, Refusal> {
+    let status = ctl(
+        &["container", "system", "status"].map(String::from),
+        Duration::from_secs(20),
+    )
+    .map_err(|e| setup_refusal(format!("apple `container` is not usable: {e}")))?;
+    Ok(status.status.success()
+        && status
+            .stdout
+            .lines()
+            .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["status", "running"]))
+}
+
+/// The refusal for a stopped system under `containerService: refuse`; it names the key that allows
+/// starting it.
+fn stopped_refusal() -> Refusal {
+    Refusal::keyed(
+        "containerService",
+        "the container system is not running (it stops at every logout and restart): start it with \
+         `container system start`, or set `containerService` to `start` in the policy (and the \
+         plugin's `container_service` setting) to let a run start it",
+    )
+}
+
+/// Turns the result of `container system start --disable-kernel-install` into its output, or an
+/// unkeyed refusal carrying the command's own message.
+fn start_outcome(done: Result<Done, String>) -> Result<Done, Refusal> {
+    let done = done.map_err(|e| Refusal::unkeyed(format!("`container system start`: {e}")))?;
+    if done.status.success() {
+        return Ok(done);
+    }
+    Err(Refusal::unkeyed(format!(
+        "`container system start` failed ({}): {}",
+        done.status,
+        command_words(&done)
+    )))
+}
+
+/// What a command printed, stderr then stdout, for a refusal's reason.
+fn command_words(done: &Done) -> String {
+    let words = format!("{} {}", done.stderr.trim(), done.stdout.trim());
+    match words.trim() {
+        "" => "no output".to_string(),
+        w => w.to_string(),
+    }
+}
+
+/// The text `container run` fails with when no default kernel is configured.
+const KERNEL_NOT_CONFIGURED: &str = "default kernel not configured";
+
+/// Where the container system keeps its default kernel for this machine's architecture, under the
+/// home of the password database (never `$HOME`). `None` when that home cannot be found.
+fn default_kernel_path() -> Option<std::path::PathBuf> {
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        other => other,
+    };
+    Some(super::native::user_home()?.join(format!(
+        "Library/Application Support/com.apple.container/kernels/default.kernel-{arch}"
+    )))
+}
+
+/// Whether the default kernel is installed. An unknown home counts as not installed.
+fn default_kernel_installed() -> bool {
+    default_kernel_path().is_some_and(|p| p.exists())
+}
+
+/// The refusal for a container system without a kernel. `start` never installs one; running
+/// `container system start` once by hand asks to, and the download is about 680 MB.
+fn missing_kernel_refusal() -> Refusal {
+    setup_refusal(
+        "no default kernel is installed, and `containerService: start` never downloads one: run \
+         `container system start` once by hand and accept the kernel install (about 680 MB)",
+    )
+}
+
+/// [`must_succeed`] for the run's start invocation, where a failure saying no default kernel is
+/// configured is the missing-kernel refusal naming `setup`.
+fn start_run_container(done: Result<Done, String>) -> Result<Done, Refusal> {
+    if let Ok(d) = &done
+        && !d.status.success()
+        && d.stderr.contains(KERNEL_NOT_CONFIGURED)
+    {
+        return Err(missing_kernel_refusal());
+    }
+    must_succeed("starting the container", done)
 }
 
 /// Fails the run, with the command's own words, when `done` did not succeed.
@@ -842,7 +960,7 @@ impl Backend for ContainerBackend {
     }
 
     fn probe(&self) -> Result<(), Refusal> {
-        ContainerBackend::check(&self.image)
+        ContainerBackend::check(&self.image, self.service)
     }
 
     fn enforced(&self, run: &ResolvedRun) -> Enforced {
@@ -854,12 +972,22 @@ impl Backend for ContainerBackend {
             },
             filesystem: FilesystemEnforcement::Clone,
             pids: Strength::Hard,
-            disk: Strength::Soft,
+            disk: match run.limits.disk {
+                DiskMode::Hard => Strength::Hard,
+                DiskMode::Soft => Strength::Soft,
+            },
             tree: TreeEnforcement::Contained,
         }
     }
 
     fn run(&self, run: &ResolvedRun, stage: &Stage) -> Result<RunReport, Refusal> {
+        // `enforced` claims `disk: hard` from the spec; only an image-backed stage makes it true.
+        if run.limits.disk == DiskMode::Hard && !stage.on_image() {
+            return Err(Refusal::unkeyed(
+                "a hard disk run needs a stage on a disk image, and this one is a plain directory"
+                    .to_string(),
+            ));
+        }
         let id = stage
             .root()
             .file_name()
@@ -868,7 +996,7 @@ impl Backend for ContainerBackend {
         let name = format!("es-{id}");
         let inv = invocations(run, &name, stage.dir())?;
         if let Some(image) = &run.image {
-            ContainerBackend::check(image)?;
+            ContainerBackend::check(image, self.service)?;
         }
         let disk_limit = run.limits.disk_mib.saturating_mul(1 << 20);
         let baseline = measure(stage.dir(), WALK_BUDGET);
@@ -878,7 +1006,7 @@ impl Backend for ContainerBackend {
         let started = Instant::now();
         let mut stopper = Stopper::new(&name);
 
-        must_succeed("starting the container", ctl(&inv[START], CONTROL_DEADLINE))?;
+        start_run_container(ctl(&inv[START], CONTROL_DEADLINE))?;
         // Before anything runs: the process that holds the share is what counts the files the guest
         // unlinks while open. Not finding exactly one leaves the ceiling unenforceable: refuse.
         let vm = VmProcess::find(stage.dir()).map_err(|e| {
@@ -979,6 +1107,53 @@ impl Backend for ContainerBackend {
 
 #[cfg(test)]
 mod tests {
+    fn failed(stderr: &str) -> Result<Done, String> {
+        use std::os::unix::process::ExitStatusExt;
+        Ok(Done {
+            status: ExitStatus::from_raw(1 << 8),
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+        })
+    }
+
+    #[test]
+    fn a_stopped_system_under_refuse_names_the_key_that_allows_starting_it() {
+        let r = stopped_refusal();
+        assert_eq!(r.key.as_deref(), Some("containerService"), "{r:?}");
+        assert!(r.reason.contains("containerService"), "{r:?}");
+    }
+
+    #[test]
+    fn a_run_start_that_finds_no_default_kernel_names_setup() {
+        let r = start_run_container(failed(
+            "Error: default kernel not configured for architecture arm64",
+        ))
+        .unwrap_err();
+        assert_eq!(r.key.as_deref(), Some("setup"), "{r:?}");
+        assert!(!r.reason.contains("explosive-sandbox setup"), "{r:?}");
+        let r = start_run_container(failed("something else")).unwrap_err();
+        assert_eq!(r.key, None, "{r:?}");
+    }
+
+    #[test]
+    fn any_other_failed_start_carries_the_commands_message() {
+        let r = start_outcome(failed("apiserver did not answer")).unwrap_err();
+        assert_eq!(r.key, None, "{r:?}");
+        assert!(r.reason.contains("apiserver did not answer"), "{r:?}");
+        let r = start_outcome(Err("no such file".into())).unwrap_err();
+        assert!(r.reason.contains("no such file"), "{r:?}");
+    }
+
+    #[test]
+    fn the_default_kernel_path_comes_from_the_password_database() {
+        let p = default_kernel_path().expect("a home");
+        let s = p.to_string_lossy();
+        assert!(
+            s.contains("com.apple.container/kernels/default.kernel-"),
+            "{s}"
+        );
+    }
+
     use super::*;
     use crate::policy::ResolvedLimits;
     use std::path::PathBuf;
@@ -1000,6 +1175,7 @@ mod tests {
                 pids: 32,
                 cpus: 2,
                 disk_mib: 2048,
+                disk: crate::spec::DiskMode::Soft,
             },
         }
     }
@@ -1041,6 +1217,13 @@ mod tests {
             );
         }
         assert!(has_pair(start, "--network", "none"), "{start:?}");
+        for label in [
+            "com.orchard.sandbox=true",
+            "com.orchard.sandbox.owner=explosive-sandbox",
+            "com.orchard.sandbox.network=none",
+        ] {
+            assert!(has_pair(start, "--label", label), "{label}: {start:?}");
+        }
         assert!(has_pair(start, "--memory", "384M"), "256 + 128: {start:?}");
         assert!(has_pair(start, "--name", "es-run1"));
         assert!(has_pair(start, "--cpus", "2"));
@@ -1460,7 +1643,7 @@ mod acceptance {
     static SEQ: AtomicU32 = AtomicU32::new(0);
 
     fn available() -> bool {
-        let ok = ContainerBackend::check("alpine").is_ok();
+        let ok = ContainerBackend::check("alpine", ContainerService::Refuse).is_ok();
         if !ok {
             eprintln!("skipped: `container` is not running or has no local alpine image");
         }
@@ -1489,6 +1672,7 @@ mod acceptance {
                 pids: 32,
                 cpus: 2,
                 disk_mib: 2048,
+                disk: crate::spec::DiskMode::Soft,
             },
         }
     }
@@ -2136,3 +2320,6 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
         no_containers_left();
     }
 }
+
+#[cfg(test)]
+mod hard_disk_tests;

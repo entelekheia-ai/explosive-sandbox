@@ -9,7 +9,8 @@
 //! the run. Every host read of what the workload left is bounded by the output cap.
 //!
 //! Layout: `<work_root>/<run_id>/` holds `project/` (the clone, the only tree diffed), `home/` and
-//! `tmp/` (what `HOME` and `TMPDIR` point at).
+//! `tmp/` (what `HOME` and `TMPDIR` point at). A `hard` disk run keeps `project/` inside a disk image
+//! mounted at `disk/` instead ([`image`]).
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
@@ -23,6 +24,8 @@ use sha2::{Digest, Sha256};
 
 use crate::policy::Refusal;
 use crate::verdict::ChangedFile;
+
+pub(crate) mod image;
 
 /// `clonefileat` flag: a final symlink is cloned as a link, never followed (`<sys/clonefile.h>`).
 const CLONE_NOFOLLOW: u32 = 0x0001;
@@ -38,6 +41,11 @@ pub struct Stage {
     root_fd: OwnedFd,
     run_id: CString,
     before: BTreeMap<String, Entry>,
+    /// The directories from the run directory down to `project/`: one on the clone path, two (the
+    /// mount point, then `project`) on the image path.
+    project_path: Vec<CString>,
+    /// The attached image of a `hard` disk run; detached before the run directory is emptied.
+    image: Option<image::DiskImage>,
 }
 
 /// What a snapshot records about one path.
@@ -92,6 +100,14 @@ impl Stage {
         masks: &[String],
     ) -> Result<Stage, Refusal> {
         let masks = mask_matcher(masks)?;
+        let mut stage = Stage::open_run(work_root, run_id, &["project"])?;
+        stage.fill(project, files, cwd, output_cap, &masks)?;
+        Ok(stage)
+    }
+
+    /// Creates `<work_root>/<run_id>/` and opens it; from here on dropping the half-built stage
+    /// removes it. `project_path` is where `project/` will be, below the run directory.
+    fn open_run(work_root: &Path, run_id: &str, project_path: &[&str]) -> Result<Stage, Refusal> {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -108,17 +124,121 @@ impl Stage {
         mkdir_at(&work_fd, &id).map_err(|e| io_refusal("create the run directory", &root, &e))?;
         let root_fd = step_dir(&work_fd, &id, false)
             .map_err(|e| io_refusal("open the run directory", &root, &e))?;
-        // From here on the directory exists; dropping the half-built stage removes it.
-        let mut stage = Stage {
-            dir: root.join("project"),
+        let mut dir = root.clone();
+        dir.extend(project_path);
+        Ok(Stage {
+            dir,
             root,
             work_fd,
             root_fd,
             run_id: id,
             before: BTreeMap::new(),
-        };
-        stage.fill(project, files, cwd, output_cap, &masks)?;
+            project_path: project_path
+                .iter()
+                .map(|c| CString::new(*c).expect("a literal without NUL"))
+                .collect(),
+            image: None,
+        })
+    }
+
+    /// [`Stage::create_masked`] on a disk image, for a run whose disk ceiling is `hard`: creates
+    /// `<work_root>/<run_id>/` with `home/` and `tmp/`, a sparse APFS image of `disk_mib` there
+    /// ([`image::IMAGE_FILE`]) attached at [`image::MOUNT_DIR`], and `project/` inside the mounted
+    /// volume, which [`Stage::dir`] returns. `project` is copied into it, not cloned (a clone cannot
+    /// cross volumes): directories, regular files with their permission bits, and symlinks as links,
+    /// never followed; any other file type is skipped and never opened; a path matching one of
+    /// `masks` is never written to the image. `files` and `cwd` are written as `create_masked` writes
+    /// them, and `changed_files` reads the mounted copy.
+    ///
+    /// Refuses as `create_masked` does, and refuses keyed `diskMiB` a project that does not fit in the
+    /// image. Dropping the stage detaches the image before it removes the directory; a refused stage
+    /// leaves no image attached and no directory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_masked_on_image(
+        work_root: &Path,
+        run_id: &str,
+        project: Option<&Path>,
+        files: &BTreeMap<String, String>,
+        cwd: Option<&str>,
+        output_cap: u64,
+        masks: &[String],
+        disk_mib: u64,
+    ) -> Result<Stage, Refusal> {
+        let masks = mask_matcher(masks)?;
+        let mut stage = Stage::open_run(work_root, run_id, &[image::MOUNT_DIR, "project"])?;
+        stage.fill_on_image(project, files, cwd, output_cap, &masks, disk_mib)?;
         Ok(stage)
+    }
+
+    fn fill_on_image(
+        &mut self,
+        project: Option<&Path>,
+        files: &BTreeMap<String, String>,
+        cwd: Option<&str>,
+        output_cap: u64,
+        masks: &[glob::Pattern],
+        disk_mib: u64,
+    ) -> Result<(), Refusal> {
+        let name = |s: &str| CString::new(s).expect("a literal without NUL");
+        for sub in ["home", "tmp", image::MOUNT_DIR] {
+            mkdir_at(&self.root_fd, &name(sub))
+                .map_err(|e| io_refusal("create a run subdirectory", &self.root.join(sub), &e))?;
+        }
+        self.image = Some(image::DiskImage::create_attached(
+            &self.root.join(image::IMAGE_FILE),
+            &self.root.join(image::MOUNT_DIR),
+            disk_mib,
+        )?);
+        let mount = step_dir(&self.root_fd, &name(image::MOUNT_DIR), false).map_err(|e| {
+            io_refusal(
+                "open the mount point",
+                &self.root.join(image::MOUNT_DIR),
+                &e,
+            )
+        })?;
+        // A volume that is not there would take the project onto the host's own disk, unbounded.
+        if fstat_dev(&mount) == fstat_dev(&self.root_fd) {
+            return Err(Refusal::unkeyed(format!(
+                "the disk image is not mounted at {}",
+                self.root.join(image::MOUNT_DIR).display()
+            )));
+        }
+        let full = |r: Refusal| {
+            if r.reason.contains("No space left on device")
+                || r.reason.contains("Disc quota exceeded")
+            {
+                Refusal::keyed(
+                    "diskMiB",
+                    format!(
+                        "the project and inline files do not fit in the {disk_mib} MiB disk image (diskMiB): {}",
+                        r.reason
+                    ),
+                )
+            } else {
+                r
+            }
+        };
+        mkdir_at(&mount, &name("project"))
+            .map_err(|e| full(io_refusal("create the project directory", &self.dir, &e)))?;
+        if let Some(p) = project {
+            let src = canonical_project(p)?;
+            let src_fd = open_dir(&src).map_err(|e| io_refusal("open the project", &src, &e))?;
+            let dst = step_dir(&mount, &name("project"), false)
+                .map_err(|e| symlink_refusal("project", &e))?;
+            copy_tree(&src_fd, &dst, "", masks, 0).map_err(full)?;
+        }
+        let project_fd = self
+            .project_fd()
+            .map_err(|e| symlink_refusal("project", &e))?;
+        apply_masks(&project_fd, "", masks, 0)?;
+        for (rel, content) in files {
+            write_nofollow(&project_fd, rel, content.as_bytes()).map_err(full)?;
+        }
+        if let Some(cwd) = cwd {
+            make_dirs_nofollow(&project_fd, cwd).map_err(full)?;
+        }
+        self.before = snapshot(&project_fd, output_cap).0;
+        Ok(())
     }
 
     fn fill(
@@ -154,11 +274,13 @@ impl Stage {
     }
 
     fn project_fd(&self) -> std::io::Result<OwnedFd> {
-        step_dir(
-            &self.root_fd,
-            &CString::new("project").expect("literal"),
-            false,
-        )
+        descend(&self.root_fd, &self.project_path, false)
+    }
+
+    /// Whether `project/` lives on an attached disk image ([`Stage::create_masked_on_image`]): the
+    /// only stage a backend may run with `enforced.disk: hard`.
+    pub fn on_image(&self) -> bool {
+        self.image.is_some()
     }
 
     /// The run directory, holding `project/`, `home/` and `tmp/`.
@@ -236,14 +358,7 @@ impl Stage {
         // opened: on APFS the copy is instant and shares blocks, the original is only read, and no
         // path the workload could touch is resolved. The source is canonicalised first because the
         // flag would otherwise clone a symlink given as the project instead of what it points to.
-        let src = std::fs::canonicalize(project)
-            .map_err(|e| io_refusal("resolve the project", project, &e))?;
-        if !src.is_dir() {
-            return Err(Refusal::unkeyed(format!(
-                "project {} is not a directory",
-                project.display()
-            )));
-        }
+        let src = canonical_project(project)?;
         let c_src = CString::new(src.as_os_str().as_encoded_bytes())
             .map_err(|_| Refusal::unkeyed("the project path contains a NUL".to_owned()))?;
         // SAFETY: valid C strings and an open descriptor; the call only reads `src`.
@@ -276,6 +391,9 @@ impl Stage {
 
 impl Drop for Stage {
     fn drop(&mut self) {
+        // The image goes first: emptying the run directory would otherwise descend into the mounted
+        // volume, and the rmdir of its mount point would fail with EBUSY.
+        drop(self.image.take());
         // Removal goes through the descriptors opened at creation, so a run directory the workload
         // renamed away and replaced by a link is emptied where it really is and the link is left.
         let _ = empty_fd(&self.root_fd);
@@ -288,6 +406,115 @@ impl Drop for Stage {
             );
         }
     }
+}
+
+/// The project's canonical path, which must be a directory. Canonicalised because a symlink given
+/// as the project would otherwise be cloned or copied as a link instead of what it points to.
+fn canonical_project(project: &Path) -> Result<PathBuf, Refusal> {
+    let src = std::fs::canonicalize(project)
+        .map_err(|e| io_refusal("resolve the project", project, &e))?;
+    if !src.is_dir() {
+        return Err(Refusal::unkeyed(format!(
+            "project {} is not a directory",
+            project.display()
+        )));
+    }
+    Ok(src)
+}
+
+/// Copies the tree under `src` into the empty directory `dst` through descriptors that follow no
+/// symlink: directories (owner-accessible, so the host can still walk them), regular files with their
+/// permission bits, symlinks as the same links. Any other file type is skipped and never opened. A
+/// path (relative to the walk's root) matching a mask is never read or written. Refuses a directory
+/// below `MAX_DEPTH` and anything that cannot be copied.
+fn copy_tree(
+    src: &OwnedFd,
+    dst: &OwnedFd,
+    prefix: &str,
+    masks: &[glob::Pattern],
+    depth: usize,
+) -> Result<(), Refusal> {
+    let names = list_names(src).map_err(|e| symlink_refusal(prefix, &e))?;
+    for name in names {
+        let leaf = name.to_string_lossy();
+        let rel = if prefix.is_empty() {
+            leaf.into_owned()
+        } else {
+            format!("{prefix}/{leaf}")
+        };
+        if masks.iter().any(|m| m.matches_with(&rel, MASK_OPTIONS)) {
+            continue;
+        }
+        let Some(st) = stat_at(src, &name) else {
+            continue;
+        };
+        let fail = |what: &str, e: &std::io::Error| {
+            Refusal::unkeyed(format!("{what} {rel:?} failed: {e}"))
+        };
+        match file_type(&st) {
+            libc::S_IFDIR => {
+                if depth >= MAX_DEPTH {
+                    return Err(Refusal::unkeyed(format!(
+                        "directory {rel:?} is nested deeper than the project is copied"
+                    )));
+                }
+                mkdir_at(dst, &name).map_err(|e| fail("creating", &e))?;
+                let from = step_dir(src, &name, false).map_err(|e| symlink_refusal(&rel, &e))?;
+                let to = step_dir(dst, &name, false).map_err(|e| symlink_refusal(&rel, &e))?;
+                copy_tree(&from, &to, &rel, masks, depth + 1)?;
+                let mode = libc::mode_t::from(st.st_mode & 0o777) | 0o700;
+                // SAFETY: a valid descriptor.
+                unsafe { libc::fchmod(to.as_raw_fd(), mode) };
+            }
+            libc::S_IFREG => {
+                let mut from = open_regular(src, &name).ok_or_else(|| {
+                    Refusal::unkeyed(format!("{rel:?} could not be opened as a regular file"))
+                })?;
+                // SAFETY: valid fd and C string; O_EXCL, so nothing already there is written through.
+                let fd = unsafe {
+                    libc::openat(
+                        dst.as_raw_fd(),
+                        name.as_ptr(),
+                        libc::O_WRONLY
+                            | libc::O_CREAT
+                            | libc::O_EXCL
+                            | libc::O_NOFOLLOW
+                            | libc::O_CLOEXEC,
+                        0o600 as libc::c_uint,
+                    )
+                };
+                let mut to = File::from(own(fd).map_err(|e| fail("creating", &e))?);
+                std::io::copy(&mut from, &mut to).map_err(|e| fail("copying", &e))?;
+                // SAFETY: a valid descriptor.
+                unsafe { libc::fchmod(to.as_raw_fd(), st.st_mode & 0o777) };
+            }
+            libc::S_IFLNK => {
+                let mut buf = vec![0u8; libc::PATH_MAX as usize + 1];
+                // SAFETY: valid fd and C string; the buffer holds `buf.len()` bytes.
+                let n = unsafe {
+                    libc::readlinkat(
+                        src.as_raw_fd(),
+                        name.as_ptr(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                    )
+                };
+                if n < 0 {
+                    return Err(fail("reading the link", &std::io::Error::last_os_error()));
+                }
+                buf.truncate(n as usize);
+                let target = CString::new(buf).map_err(|_| {
+                    Refusal::unkeyed(format!("the link {rel:?} has a NUL in its target"))
+                })?;
+                // SAFETY: valid C strings and descriptor.
+                if unsafe { libc::symlinkat(target.as_ptr(), dst.as_raw_fd(), name.as_ptr()) } < 0 {
+                    return Err(fail("creating the link", &std::io::Error::last_os_error()));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn io_refusal(what: &str, path: &Path, e: &std::io::Error) -> Refusal {
@@ -1861,3 +2088,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, feature = "integration"))]
+pub(crate) mod hard_disk_tests;

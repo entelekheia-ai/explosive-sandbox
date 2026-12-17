@@ -5,12 +5,22 @@
   "author": { "name": "Danilo Borges" },
   "license": "Apache-2.0",
   "keywords": ["sandbox", "security", "memory-limit", "macos"],
+  "userConfig": {
+    "container_service": {
+      "type": "string",
+      "title": "Start the container system",
+      "description": "What a run does when Apple's container system is stopped (it stops at every logout and restart): `refuse` returns a refusal, `start` runs `container system start --disable-kernel-install`. `start` takes effect only when the policy's `containerService` also says `start`.",
+      "options": ["refuse", "start"],
+      "default": "refuse"
+    }
+  },
   "mcpServers": {
     "explosive-sandbox": {
       "command": "${CLAUDE_PLUGIN_ROOT}/bin/explosive-sandbox",
       "args": ["mcp"],
       "env": {
-        "EXPLOSIVE_SANDBOX_DATA": "${CLAUDE_PLUGIN_DATA}"
+        "EXPLOSIVE_SANDBOX_DATA": "${CLAUDE_PLUGIN_DATA}",
+        "EXPLOSIVE_SANDBOX_CONTAINER_SERVICE": "${user_config.container_service}"
       }
     }
   }

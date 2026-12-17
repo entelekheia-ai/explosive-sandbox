@@ -402,7 +402,7 @@ fn container_path_fn() -> Option<ContainerPathFn> {
 
 /// The user's home directory from the password database: `$HOME` is the caller's to change, and a
 /// host started with another `HOME` must still find the user's containers and lock.
-fn user_home() -> Option<PathBuf> {
+pub(super) fn user_home() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     // SAFETY: getpwuid_r writes only into `pw` and `buf`, both sized as passed; `out` is null or
     // points at `pw`, whose `pw_dir` points into `buf`, which outlives the read below.
@@ -1616,6 +1616,7 @@ mod acceptance {
                 pids: 256,
                 cpus: 2,
                 disk_mib: 2048,
+                disk: crate::spec::DiskMode::Soft,
             },
         }
     }
