@@ -40,7 +40,7 @@ the surfaces after it can be built in parallel against a contract that already h
 
 1. Every run, from the moment its caller hands over a spec, has one identifier in the `ref:` scheme,
    built and checked only through the `ref-id` crate, and the same identifier appears in the queue, the
-   journal, with the stage directory named from it.
+   journal and names the stage directory.
 2. While a run holds a slot, its slot file describes it (identifier, pid, start time, backend, memory
    ceiling, entry point); while a run waits, a file under `queue/waiting/` describes it; and a reader can
    tell a held slot from a stale one without disturbing admission.
@@ -87,29 +87,43 @@ CLI's `run` dispatch in `src/main.rs` (lines 291-302) and `sandbox_run` in `src/
 The identifier is a `ref:` identifier: a published scheme that names anything a format declared, with
 its grammar, its qualifiers and its conformance vectors shipped as data. The binary builds, parses and
 compares it only through the `ref-id` crate (0.7.1 on crates.io) — `build`, `parse`, `relate` and
-`same_identifier` — never by formatting or splitting the string by hand. Every part of the run's name
-goes into a slot the scheme already defines, so no second encoding exists beside it:
+`same_identifier` — never by formatting or splitting the string by hand.
+
+Under that scheme a run is a reading, not a declared thing of its own: the sandbox reads a project under
+given conditions. The identifier therefore names what was read, and the conditions of the reading go
+into the scheme's own qualifiers — the ones it defines to tell two readings of one thing apart:
 
 ```text
-ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T14:03:11.123456789Z#r4242-0
-    └─ type and locator: the binary and its version
-                                      └─ when: the moment the run was handed over, RFC 3339 UTC
-                                                                           └─ fragment: r<pid>-<counter>
+ref:folder:my-project;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T14:03:11.123456789Z
+    └─ what was read: the project, by the last segment of the spec's `project`
+                      └─ by: the instrument, a bare pointer to this binary and its version
+                                                              └─ when: the moment the run was handed over
 ```
 
-The start time is the `when` qualifier, whose form the scheme fixes as RFC 3339 UTC; it replaces the
-nanoseconds that today's id carries in hex, and it is the run's only wall-clock start — the verdict
-carries only durations (`durationMs`, `queuedMs`), and no entry repeats the time in a field of its own.
-The fragment keeps what no qualifier says: the pid, which `owner_alive` (lines 156-168 of `src/run.rs`)
-needs to tell a live owner from a dead one, and the per-process counter. That string parses with status
-`ok`; two runs that differ only in `when` are distinct (`same_identifier` is false, `relate` reports the
-qualifier as `differ`), and the identifier without `when` covers every run of that pid and counter.
+- **The locator is the project's name**, the last segment of the spec's `project` path — a name the
+  `folder` type lets whoever writes the identifier claim. No machine path enters the identifier. A
+  segment that does not fit the type's pattern is not rewritten to fit; Track 1 decides that case with
+  the case of a spec that carries only inline `files` and no `project` (see Open questions).
+- **`by=` is the instrument**, a nested identifier that is a bare pointer:
+  `ref:pkg:cargo/explosive-sandbox@<version>`. A run of another version is another instrument.
+- **`when=` is the start**, RFC 3339 in UTC to the nanosecond, the form the scheme fixes. It is the run's
+  only wall-clock start: the verdict carries only durations (`durationMs`, `queuedMs`), and no entry
+  repeats the time in a field of its own.
+- **What the run found is not in the name.** The verdict, its kind, the peak memory, the pid, the
+  backend and the entry point are attributes; they are fields of the queue entry and the journal line
+  beside the identifier.
+
+That form parses with status `ok`, and two runs of one project that differ only in `when` are not the
+same identifier. Checked on 2026-12-17 against the scheme's TypeScript implementation; the form the
+maintainer first proposed, with `when=` and `over=` after the `#`, is refused there (`malformed`, part
+`when`), because after the `#` only the registered refinements `lines`, `item` and `para` are admitted
+and the condition keys belong before it.
 
 The stage directory, the container name and the waiting file need a name a filesystem and the
-`container` CLI accept, and a `ref:` string is not one. One function, `RunContext::local_name`, derives
-it from the parsed identifier — the fragment, then `when` in compact form, `r4242-0-20261210T140311123456789Z`
-— and is the only place that name is made; nothing parses it back except `owner_alive`, which reads the
-pid in front.
+`container` CLI accept, and a `ref:` string is not one. One function, `RunContext::local_name`, makes it:
+`r<pid>-<counter>-<when in compact form>`, for example `r4242-0-20261210T140311123456789Z`. The pid in
+front is what `owner_alive` (lines 156-168 of `src/run.rs`) reads to tell a live owner from a dead one;
+nothing else parses the local name.
 
 ### The queue entry
 
@@ -122,7 +136,7 @@ The slot file becomes one JSON object, the queue entry:
 
 ```json
 { "formatVersion": 1,
-  "ref": "ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T14:03:11.123456789Z#r4242-0",
+  "ref": "ref:folder:my-project;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T14:03:11.123456789Z",
   "pid": 4242, "entry": "mcp", "backend": "apple-container", "ceilingMiB": 512,
   "heldSince": "2026-12-10T14:03:12Z" }
 ```
@@ -198,14 +212,15 @@ the data directory. Track 4 confirms that refusal's text and the release notes s
 
 ## Tracks
 
-Track 1 is the contract and lands first. Tracks 2, 3 and 4 touch disjoint files and run in parallel once
-it has landed; Track 4 needs nothing from Track 1 and may start at once.
+Track 1 is the contract and lands first. Tracks 2 and 3 touch disjoint files and run in parallel once it
+has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
 
 - [ ] **Track 1 — The contract.** Adds the `ref-id` dependency and `RunContext`, which builds the
-      identifier through `ref_id::build` with the `when` qualifier and derives `local_name`; it is minted
+      identifier through `ref_id::build` — project name, `by=`, `when=` — and derives `local_name`; it is minted
       in `src/main.rs` and `src/mcp.rs` and threaded into `src/run.rs` in place of `run_id()`, and the
       hidden `queue-hold` subcommand (`src/main.rs`, lines 76-94 and 326-347), which calls the queue
-      directly, mints one too. Adds the types `QueueEntry` and `JournalEntry`, the two documents `queue-entry` and `journal-entry` to `explosive-sandbox schema`, and fixtures under
+      directly, mints one too. Adds the types `QueueEntry` and `JournalEntry`, the two documents
+      `queue-entry` and `journal-entry` to `explosive-sandbox schema`, and fixtures under
       `tests/fixtures/run-state/` — a held slot, a waiter, and a journal line for each verdict kind,
       refusals before and after the queue included. At the end, the fixtures validate against the printed
       schemas in a round-trip test, every fixture's `ref` parses with status `ok`, and the stage
@@ -241,7 +256,7 @@ it has landed; Track 4 needs nothing from Track 1 and may start at once.
 - `explosive-sandbox schema queue-entry` and `explosive-sandbox schema journal-entry` each print a JSON
   Schema, and every file under `tests/fixtures/run-state/` validates against the matching one.
 - With `explosive-sandbox queue-hold` holding the only slot, `cat <data>/queue/slot-0` prints a JSON
-  object whose `ref` begins with `ref:pkg:cargo/explosive-sandbox@`, and a second run started meanwhile
+  object whose `ref` carries `by=ref:pkg:cargo/explosive-sandbox@` and a `when=`, and a second run started meanwhile
   shows as one file under `<data>/queue/waiting/` until it is admitted.
 - After a CLI run with no `--data` and a `sandbox_run` through the plugin, both lines are in
   `~/Library/Application Support/explosive-sandbox/journal/runs.jsonl`, and
@@ -279,13 +294,16 @@ it has landed; Track 4 needs nothing from Track 1 and may start at once.
   waiting run and an early refusal be named at all.
   Date / Author: 2026-12-10 / Danilo Borges
 
-- Decision: the run's start time is the scheme's `when` qualifier and the fragment is only
-  `r<pid>-<counter>`; no field repeats the time, and the filesystem name is derived from the parsed
-  identifier in one function.
-  Rationale: the maintainer asked to use the scheme's own qualifiers instead of encoding the time inside
-  the fragment, so that the crate that already parses, canonicalises and relates qualifiers is the only
-  code that handles them. Checked on 2026-12-17: the form parses `ok`, two runs differing only in `when`
-  are not the same identifier, and the form without `when` covers both.
+- Decision: a run is named as a reading: the locator is the project's name under `folder`, `by=` is a
+  bare pointer to this binary at its version, `when=` is the start; what the run found, its pid, backend
+  and entry point are fields beside the identifier, never part of it. This replaces the form recorded
+  earlier on 2026-12-17, which put `when=` on the binary's own `pkg` locator with `#r<pid>-<counter>` as
+  the fragment.
+  Rationale: the maintainer pointed out that a qualifier on the binary's locator classifies the sandbox,
+  not the reading. The scheme's own guidance for minting identifiers — only declared things are named,
+  a reading is told apart by `by=`, `over=` and `when=`, and what it found is an attribute — gives this
+  form; the maintainer's other proposal, the conditions after the `#`, is refused by the parser. Checked
+  on 2026-12-17: the chosen form parses `ok`, and two runs differing only in `when` are distinct.
   Date / Author: 2026-12-17 / Danilo Borges
 
 - Decision: the journal is JSON Lines at `journal/runs.jsonl`, one line per run, with the full `argv`
@@ -311,6 +329,19 @@ it has landed; Track 4 needs nothing from Track 1 and may start at once.
   caller-supplied command lines to disk, so it gets the stronger review.
   Date / Author: 2026-12-10 / Danilo Borges
 
+- Decision: the plan is run with `/orchestration:run-plan`, and its pre-flight reads this entry. Track 1
+  is `main loop` (it freezes the contract, and settles the two cases under Open questions with the
+  maintainer); Track 2 is `implementer`, depends on Track 1; Track 3 is `implementer`, depends on
+  Track 1, and its security review on the strongest model is reserved to the main loop; Track 4 is
+  `implementer` and depends on Track 3, because both add to `src/main.rs` (the entry-point append and
+  the `setup` flag). No track is `lead`: each of Tracks 2–4 is one change in one subsystem whose
+  acceptance is the gate.
+  Rationale: the maintainer chose to drive the plan with that skill and left the split to this analysis.
+  Tracks 2 and 3 touch disjoint files — `src/queue.rs`; `src/journal.rs`, `src/main.rs` and
+  `src/mcp.rs` — and run at once after the contract commit; Track 4 adds `.claude-plugin/plugin.json`,
+  `commands/setup.md`, `src/setup.rs` and `README.md` to a file Track 3 writes.
+  Date / Author: 2026-12-17 / Danilo Borges
+
 ## Outcomes & Retrospective
 
 *Not started.*
@@ -322,6 +353,10 @@ it has landed; Track 4 needs nothing from Track 1 and may start at once.
 - Whether a journal line should keep the verdict's `stdout`, `stderr` and changed-file contents, or only
   their sizes. The plan keeps the complete verdict, as agreed; Track 3 measures the size of a line at the
   verdict's truncation limits and brings the number back if it is large.
+- What a run reads when its spec has no `project` — only inline `files` — and what the locator is when
+  the project's last segment does not fit the `folder` pattern. The scheme offers `over=` with a
+  `sha256` digest of members for a population, and refuses rewriting a name to slip past a pattern;
+  Track 1 brings both cases to the maintainer with a recommendation before it writes a fixture for them.
 
 ## Related
 
