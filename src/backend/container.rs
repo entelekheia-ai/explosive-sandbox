@@ -148,13 +148,15 @@ pub fn invocations(
         s("none"),
         // Orchard, a container manager for Apple's container system, shows a container carrying
         // these labels as a sandbox, with its owner and network. Host-side metadata: the guest can
-        // neither read nor change them. The network value mirrors `--network none` above.
+        // neither read nor change them. It knows three network values, `nat`, `host-only` and
+        // `allowlist`, and reads any other as open egress; `host-only`, which it shows as isolated, is
+        // the one that claims no egress.
         s("--label"),
         s("com.orchard.sandbox=true"),
         s("--label"),
         s("com.orchard.sandbox.owner=explosive-sandbox"),
         s("--label"),
-        s("com.orchard.sandbox.network=none"),
+        s("com.orchard.sandbox.network=host-only"),
         s("--memory"),
         format!("{}M", ceiling + MEMORY_HEADROOM_MIB),
         s("--cpus"),
@@ -1223,7 +1225,7 @@ mod tests {
         for label in [
             "com.orchard.sandbox=true",
             "com.orchard.sandbox.owner=explosive-sandbox",
-            "com.orchard.sandbox.network=none",
+            "com.orchard.sandbox.network=host-only",
         ] {
             assert!(has_pair(start, "--label", label), "{label}: {start:?}");
         }
