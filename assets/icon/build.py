@@ -7,6 +7,9 @@ Geometry is expressed in the concept's own pixels (a 1254 px canvas whose tile
 starts at 133,126) and mapped to the 1024 px Icon Composer canvas on output.
 The tile shape and its drop shadow are left to the system. The glass edge is ours: it
 follows the system mask and refracts the artwork, so the burst reads as contained.
+
+readme-light.png and readme-dark.png are not written here: they are the Default and Dark
+macOS renditions exported from Icon Composer, converted to sRGB and resized to 384 px.
 """
 import json, math, struct, zlib
 from concurrent.futures import ThreadPoolExecutor
