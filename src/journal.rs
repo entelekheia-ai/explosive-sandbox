@@ -377,6 +377,20 @@ mod tests {
         assert!(recent_names(&data, 0).is_empty());
     }
 
+    /// A later version can write a kind of verdict this one does not know; its line is passed on whole.
+    #[test]
+    fn recent_keeps_a_line_whose_verdict_is_unknown() {
+        let (_t, data) = data();
+        record_within(&data, &entry("a"), MAX_LINES, MAX_BYTES).unwrap();
+        let mut later = serde_json::to_value(entry("later")).unwrap();
+        later["data"]["verdict"]["verdict"] = serde_json::json!("a_later_kind");
+        append(&data, format!("{later}\n").as_bytes());
+        record_within(&data, &entry("b"), MAX_LINES, MAX_BYTES).unwrap();
+        assert_eq!(recent_names(&data, 10), ["b", "later", "a"]);
+        let kept = &recent(&data, 10).unwrap()[1];
+        assert_eq!(serde_json::to_value(kept).unwrap(), later);
+    }
+
     #[test]
     fn recent_creates_nothing() {
         let (t, data) = data();
