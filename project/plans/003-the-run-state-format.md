@@ -101,16 +101,23 @@ ref:folder:my-project;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T1
 
 - **The locator is the name the project declares**, not where its directory sits, so every clone and
   every worktree of one project get the same locator and no machine path enters the identifier. The
-  `ref-id` crate's next release exports `locate`, a pure function with no IO and no precedence of its
+  `ref-id` crate's next release exports `name()`, a pure function with no IO and no precedence of its
   own: the caller declares the facts it collected — a package (ecosystem, name, version, whether it is
-  published), a folder name and its `origin`, a subpath — and says which one to use; `locate` returns the
+  published), a folder name and its `origin`, a subpath — and says which one to use; `name` returns the
   type, the locator and the `origin=` qualifier in the shape `build` takes, with stable observation codes
   (`package-unpublished`, `package-declared`, `folder-without-origin`), or a refusal. The binary collects
-  the facts itself, offline — the project's root manifest and its git configuration — adds `by=` and
-  `when=` to the parts `locate` returned, and calls `build`; it never passes `locate`'s result to
+  the facts itself, offline — the project's root manifest and its git configuration — hands them over already in the scheme's form, adds `by=` and
+  `when=` to the parts `name` returned, and calls `build`; it never passes `name`'s result to
   `build` untouched, and it holds no copy of the scheme's minting rule. Which fact the binary chooses to
   use, which manifests it reads, and whether the observations travel with the run are settled in Track 1
   once that release exists (see Open questions).
+- **The binary normalises what it collects**, because `name()` never does: it refuses, as `out-of-format`,
+  an ecosystem that is not lowercase, a separator left raw in a package's name or version, a `.` or `..`
+  segment in a subpath, and an origin outside `https://host/path`. So the SSH form of a remote is
+  rewritten, the `.git` suffix, port and trailing slash are dropped, and the whole is lowercased. A user
+  name or token inside the remote URL is dropped before anything else: it must reach neither the
+  identifier nor the journal. The project's files are untrusted, so both are read as data, with no
+  include followed and no `git` run.
 - **`by=` is the instrument**, a nested identifier that is a bare pointer:
   `ref:pkg:cargo/explosive-sandbox@<version>`. A run of another version is another instrument.
 - **`when=` is the start**, RFC 3339 in UTC to the nanosecond, the form the scheme fixes. The system
@@ -333,13 +340,13 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
   on 2026-12-17: the chosen form parses `ok`, and two runs differing only in `when` are distinct.
   Date / Author: 2026-12-17 / Danilo Borges
 
-- Decision: the project's name is located through the `ref-id` crate's `locate`, which arrives in the
+- Decision: the project is named through the `ref-id` crate's `name`, which arrives in the
   crate's next release; Track 1 waits for that release, and until then no copy of the scheme's minting
   rule is written into this repository, not even provisionally.
   Rationale: the plan first took the last segment of the `project` path, which names one project
   differently in each worktree; the scheme's minting script, run on this repository's worktree on
   2026-12-17, gave `ref:pkg:cargo/explosive-sandbox` where that rule gave the worktree's directory name.
-  The maintainer ruled that the crate gains a pure `locate` — the caller declares the facts and chooses,
+  The maintainer ruled that the crate gains a pure `name` — the caller declares the facts and chooses,
   the crate applies no default and no precedence — and that collecting the facts stays with the caller.
   Until the release, this plan diverges from the scheme's minting skill on purpose: the skill's script
   collects and chooses with a precedence of its own (nearest manifest, then the `origin` remote, then a
@@ -380,7 +387,7 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
 
 - Decision: the plan is run with `/orchestration:run-plan`, and its pre-flight reads this entry. Track 1
   is `main loop`: it freezes the contract, settles the cases under Open questions with the maintainer,
-  and cannot start before the `ref-id` release that exports `locate`. Track 2 is `implementer`, depends
+  and cannot start before the `ref-id` release that exports `name`. Track 2 is `implementer`, depends
   on Track 1. Track 3 is `implementer`, depends on Track 1, and its security review on the strongest
   model is reserved to the main loop. Track 4 is `implementer` and depends on Track 3, because both add
   to `src/main.rs` (the entry-point append and the `setup` flag). No track is `lead`: each of Tracks 2–4
@@ -399,16 +406,17 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
 
 ## Open questions
 
-- The exact form of a run's `ref:` — which fact the binary passes to `locate` as the one to use (the
+- The exact form of a run's `ref:` — which fact the binary passes to `name` as the one to use (the
   package its manifest declares, or the folder its `origin` names), which manifests it reads beyond a
-  root `Cargo.toml`, and whether `locate`'s observations are kept beside the identifier in the queue
-  entry and the journal. It depends on the `ref-id` release that exports `locate`; Track 1 brings it to
+  root `Cargo.toml`, and whether `name`'s observations are kept beside the identifier in the queue
+  entry and the journal. It depends on the `ref-id` release that exports `name`; Track 1 brings it to
   the maintainer with a recommendation once that release exists.
 - Whether a journal line should keep the verdict's `stdout`, `stderr` and changed-file contents, or only
   their sizes. The plan keeps the complete verdict, as agreed; Track 3 measures the size of a line at the
   verdict's truncation limits and brings the number back if it is large.
 - What a run reads when its spec has no `project` — only inline `files` — and what it is named when
-  `locate` refuses the project because it declares no name. The scheme offers `over=` with a
+  the project gives `name()` nothing to use — no manifest that declares a name — or something it refuses,
+  such as an origin that cannot be normalised. The scheme offers `over=` with a
   `sha256` digest of members for a population, and refuses rewriting a name to slip past a pattern;
   Track 1 brings both cases to the maintainer with a recommendation before it writes a fixture for them,
   together with a third: a spec the CLI cannot read at all (`src/main.rs`, lines 292-301) has no project
