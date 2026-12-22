@@ -91,6 +91,8 @@ Ruling: a held slot with a bare number counts as that ceiling, where this dossie
 
 Deferred minor: a 0.1.2 run still waits behind a slot this version holds, and is refused if its deadline passes; only 0.1.2 could change that, and it ends when every process is updated.
 
+Deferred minor: `snapshot` gives a slot held by 0.1.2 as a holder with no entry, though admission reads its bare number, so a reader can only count it as the whole budget; accepted, because it lasts while a 0.1.2 process shares the queue.
+
 Deferred minor: `snapshot` shows a dead run as waiting while another process has its pid, until the next admission after that process ends; admission is unaffected.
 
 Ruling: `tests/queue.rs` covers what two processes show on disk (holder, waiter, admitted, killed holder, killed waiter swept); `snapshot`, timeout and cancel are unit tests in `src/queue.rs` — the crate has no library target, and `queue-hold` passes no deadline and no cancel, in `src/main.rs`, which this track does not own — if wrong, `snapshot` is never exercised across processes until `queue-hold` or a later command reaches it.
