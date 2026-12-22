@@ -141,6 +141,35 @@ impl Timestamp {
         format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{n:09}Z")
     }
 
+    /// Reads what [`Timestamp::rfc3339`] writes, with a fraction of one to nine digits or none; `None` for
+    /// any other form, a date that does not exist, or one outside 1970 to 2554.
+    pub fn parse(text: &str) -> Option<Timestamp> {
+        let body = text.strip_suffix('Z')?;
+        let (seconds, fraction) = body.split_once('.').unwrap_or((body, "0"));
+        if !(1..=9).contains(&fraction.len()) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let part = |range: std::ops::Range<usize>| seconds.get(range)?.parse::<u64>().ok();
+        let (y, mo, d) = (part(0..4)?, part(5..7)?, part(8..10)?);
+        let (h, mi, s) = (part(11..13)?, part(14..16)?, part(17..19)?);
+        // The inverse of `fields`: years start on 1 March.
+        let year = y.checked_sub(u64::from(mo <= 2))?;
+        let day_of_year = (153 * ((mo + 9) % 12) + 2) / 5 + d;
+        let days =
+            (year * 365 + year / 4 - year / 100 + year / 400 + day_of_year).checked_sub(719_469)?;
+        let nanos = (days * 86_400 + h * 3_600 + mi * 60 + s)
+            .checked_mul(1_000_000_000)?
+            .checked_add(format!("{fraction:0<9}").parse().ok()?)?;
+        let read = Timestamp { nanos };
+        // A separator, a sign or a field out of its range does not come back as it was.
+        (read.rfc3339().get(..19) == Some(seconds)).then_some(read)
+    }
+
+    /// Whole milliseconds from `earlier` to this moment; zero when `earlier` is later.
+    pub fn millis_since(&self, earlier: &Timestamp) -> u64 {
+        self.nanos.saturating_sub(earlier.nanos) / 1_000_000
+    }
+
     /// `20261210T140311123456789Z`: no character a file or a container name refuses.
     fn compact(&self) -> String {
         let (y, mo, d, h, mi, s, n) = self.fields();
@@ -269,6 +298,47 @@ mod tests {
     }
 
     #[test]
+    fn a_timestamp_is_read_back_and_another_form_is_not() {
+        let nanos = |t: &str| Timestamp::parse(t).map(|t| t.nanos);
+        // Every day from 1970 past the last leap rule there is, 2400.
+        for day in 0..160_000 {
+            let at = Timestamp {
+                nanos: (day * 86_400 + 86_399) * 1_000_000_000 + 5,
+            };
+            assert_eq!(nanos(&at.rfc3339()), Some(at.nanos), "{}", at.rfc3339());
+        }
+        assert_eq!(nanos("1970-01-01T00:00:01Z"), Some(1_000_000_000));
+        assert_eq!(nanos("1970-01-01T00:00:01.5Z"), Some(1_500_000_000));
+        for bad in [
+            "",
+            "Z",
+            "yesterday",
+            "2026-12-10T14:03:11",
+            "2026-12-10T14:03:11.Z",
+            "2026-12-10T14:03:11.1234567890Z",
+            "2026-12-10T14:03:11.+1Z",
+            "2026-12-10T14:03:11+00:00",
+            "2026-12-10 14:03:11Z",
+            "2026-12-10T14:03:111Z",
+            "2026-02-29T00:00:00Z",
+            "2026-00-10T00:00:00Z",
+            "2026-13-10T00:00:00Z",
+            "2026-12-00T00:00:00Z",
+            "2026-12-10T24:00:00Z",
+            "2026-12-10T14:60:00Z",
+            "2026-12-+1T14:03:11Z",
+            "0000-01-01T00:00:00Z",
+            "1969-12-31T23:59:59Z",
+            "9999-12-31T23:59:59Z",
+            "é026-12-10T14:03:11Z",
+        ] {
+            assert_eq!(nanos(bad), None, "{bad}");
+        }
+        let (a, b) = (Timestamp { nanos: 1 }, Timestamp { nanos: 2_999_999 });
+        assert_eq!((b.millis_since(&a), a.millis_since(&b)), (2, 0));
+    }
+
+    #[test]
     fn timestamps_are_utc_and_strictly_increasing() {
         for (secs, want) in [
             (0, "1970-01-01T00:00:00.000000007Z"),
@@ -279,6 +349,7 @@ mod tests {
         ] {
             let nanos = secs * 1_000_000_000 + 7;
             assert_eq!(Timestamp { nanos }.rfc3339(), want);
+            assert_eq!(Timestamp::parse(want).unwrap().nanos, nanos);
         }
         let threads: Vec<Vec<u64>> = std::thread::scope(|s| {
             let take = || (0..1000).map(|_| Timestamp::next().nanos).collect();

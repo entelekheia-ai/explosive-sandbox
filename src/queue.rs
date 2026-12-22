@@ -262,7 +262,6 @@ pub struct Snapshot {
 ///
 /// Errors: `Io` when the queue directory or its waiting directory is a symlink, is not owned by the
 /// user or is open to group or others, when a slot file is a symlink, or on any other I/O failure.
-#[cfg_attr(not(test), expect(dead_code, reason = "Plan-004 reads it"))]
 pub fn snapshot(dir: &Path) -> Result<Snapshot, QueueError> {
     let fd = match open_queue_dir(dir) {
         Err(QueueError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {

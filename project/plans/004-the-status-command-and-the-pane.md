@@ -16,7 +16,7 @@ vibe-ops-template: plan@3
 
 | Field | Value |
 |---|---|
-| Status | Backlog |
+| Status | In Progress |
 | Created | 2026-12-17 |
 | Author | Danilo Borges |
 | Depends on | [Plan-003](./003-the-run-state-format.md) |
@@ -77,13 +77,20 @@ The document is a view over Plan-003's state, computed when asked and never stor
                                "data": { "entry": "mcp", "backend": "apple-container", "ceilingMiB": 512, "…": "…" } } } ],
   "waiters": [],
   "recent": [ { "project": "my-project", "elapsedMs": 4100,
-                "envelope": { "id": "…", "data": { "verdict": { "verdict": "oom", "…": "…" }, "…": "…" } } } ] }
+                "envelope": { "id": "…", "data": { "verdict": { "verdict": "oom", "…": "…" }, "…": "…" } },
+                "omitted": { "stdoutBytes": 8192, "stderrBytes": 96, "changedFiles": 1, "changedFilesBytes": 640 } } ] }
 ```
 
 `status::read(data_dir, recent)` in a new `src/status.rs` builds it from `queue::snapshot` and
 `journal::recent`, both from Plan-003, and from the policy's `queue.memoryBudgetMiB` and
-`queue.maxConcurrent` (`src/policy.rs`, lines 72-81). Each entry is the record's envelope exactly as
-Plan-003 stores it, with `project` and `elapsedMs` beside it. Both are derived: `project` is the
+`queue.maxConcurrent` (`src/policy.rs`, lines 72-81). Each entry is the envelope Plan-003
+stores, with `project` and `elapsedMs` beside it, and two things taken out. The text a run produced is
+left out of `recent`: `stdout`, `stderr` and `changedFiles` are empty, as `--secure` leaves them, and
+`omitted` beside the envelope gives their sizes in the same shape. An entry the journal itself stored
+without text has no `omitted` beside the envelope, only the one in its `data`, so the two cases stay
+apart. What is left of the caller's text — the command, a refusal's reason — is cut at 1024 bytes a string
+and 32 items a list, in any field, and `clipped` says so. A slot that is held but cannot be read is an
+entry with no envelope, and counts as the whole budget in `heldMiB`. `project` and `elapsedMs` are derived: `project` is the
 envelope identifier's locator and `elapsedMs` is `takenAt` minus its `when=`, read through the `ref-id`
 crate. They exist because the mod cannot parse a `ref:` the
 way the binary does: a hooks module imports only files inside the plugin by relative path and the
@@ -153,7 +160,7 @@ otherwise the poll stays, and that is recorded as a finding.
 
 Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Track 2 adds.
 
-- [ ] **Track 1 — The status document.** Adds `src/status.rs` with `Status` and `status::read`, the
+- [x] **Track 1 — The status document.** ([dossier](../tasks/020-the-status-document.md)) Adds `src/status.rs` with `Status` and `status::read`, the
       `status` document to `explosive-sandbox schema`, and `tests/fixtures/run-state/status.json`. At
       the end, the fixture validates against the printed schema in the round-trip test, and `read` over
       a data directory holding one `queue-hold` slot and two journal lines returns one holder whose
@@ -220,6 +227,22 @@ Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Trac
   Track 2 is one change in one subsystem whose acceptance is the gate; the pane repeats Plan-002's
   situation, where the module's behaviour had to be observed before it could be specified.
   Date / Author: 2026-12-17 / Danilo Borges
+
+- Decision: the status document leaves out the text a run produced and gives its sizes; the journal keeps it.
+  Rationale: `outputBytes` is 1 MiB by default and 8 MiB at most, times 20 entries, read every two seconds;
+  and `sandbox_status` would put the untrusted output of one project's runs into the Claude session of
+  another. An option that asks for the text is a possible later addition.
+  Date / Author: 2026-12-22 / Danilo Borges
+
+- Decision: `journal::recent` returns each entry's `data` as raw JSON, and the status document passes it on, so
+  an unknown verdict never drops its line. Coordinator ruling, revertible by the maintainer.
+  Rationale: two versions of the binary can share one data directory.
+  Date / Author: 2026-12-22 / the coordinating session
+
+- Decision: this plan starts from Plan-003's branch and merges to main after it; Track 2 waits until Plan-003's
+  Tracks 4 and 5 are on that branch. Coordinator ruling, revertible by the maintainer.
+  Rationale: those tracks still change the files Track 2 edits.
+  Date / Author: 2026-12-22 / the coordinating session
 
 ## Outcomes & Retrospective
 

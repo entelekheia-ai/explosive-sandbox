@@ -14,6 +14,7 @@ mod setup;
 mod spec;
 mod stage;
 mod state;
+mod status;
 #[cfg(all(test, feature = "integration"))]
 mod testkit;
 mod verdict;
@@ -29,6 +30,7 @@ use crate::context::RunContext;
 use crate::policy::{Policy, Refusal, resolve};
 use crate::spec::{BackendId, RunSpec};
 use crate::state::{Entry, JournalEntry, QueueEntry};
+use crate::status::Status;
 use crate::verdict::Verdict;
 
 /// The command line.
@@ -114,6 +116,7 @@ enum Document {
     Policy,
     QueueEntry,
     JournalEntry,
+    Status,
 }
 
 /// The JSON Schema of a document, as a JSON value.
@@ -131,6 +134,7 @@ fn schema_of(document: Document) -> serde_json::Value {
             state::open_schema(&mut schema);
             schema
         }
+        Document::Status => render::<Status>(),
     }
 }
 
@@ -534,6 +538,9 @@ mod tests {
         for file in std::fs::read_dir(dir).unwrap() {
             let path = file.unwrap().path();
             let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            if name == "status.json" {
+                continue; // A view over entries, checked beside `status::read`.
+            }
             let text = std::fs::read_to_string(&path).unwrap();
             if name.starts_with("queue-") {
                 let e = check::<state::QueueData>(Document::QueueEntry, &text);

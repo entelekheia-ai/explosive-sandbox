@@ -242,7 +242,6 @@ fn absent_is_none<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 /// The newest `n` entries of the journal under `data`, newest first, across both files. A line that
 /// is not an envelope is passed over. A journal that does not exist is empty, and nothing is created.
 /// Errors when the journal directory is not private to the user, or a file of it cannot be read.
-#[cfg_attr(not(test), expect(dead_code, reason = "Plan-004 reads it"))]
 pub fn recent(data: &Path, n: usize) -> io::Result<Vec<StoredEntry>> {
     let mut found = Vec::new();
     let Some(dir) = absent_is_none(open_journal(&data::journal_dir(data)))? else {
