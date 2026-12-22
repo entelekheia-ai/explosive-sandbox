@@ -1,4 +1,11 @@
-# explosive-sandbox
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/icon/readme-dark.png">
+    <img alt="explosive-sandbox icon: a glowing seven-pointed burst held inside a glass tile" src="assets/icon/readme-light.png" width="160">
+  </picture>
+</p>
+
+<h1 align="center">explosive-sandbox</h1>
 
 <p align="center">
   <strong>Run untrusted code in a disposable, memory-capped sandbox and get back a typed verdict of how it ended.</strong><br>
