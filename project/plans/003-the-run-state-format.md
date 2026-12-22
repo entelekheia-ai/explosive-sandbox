@@ -235,7 +235,8 @@ refusals never reach it: the MCP pending-call cap (`src/mcp.rs`, lines 85-91) an
 failure goes to stderr.
 
 With `secure: true` in the run spec, which is also how an MCP client asks for one run, or with `--secure`,
-on `run` or on `mcp` for every run that server takes, the journal line keeps no text the
+on `run` or on `mcp` for every run that server takes, or with the plugin's `secure` setting, which reaches
+the binary as `EXPLOSIVE_SANDBOX_SECURE`, the journal line keeps no text the
 caller or the workload wrote: `data.omitted` holds the sizes in bytes of `stdout`, `stderr` and the
 changed files' contents and the number of changed files; `argv` is absent, the verdict's `stdout`,
 `stderr` and `changedFiles` are empty, and a refusal keeps its `key` and loses its reason. The verdict the
@@ -495,10 +496,12 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
   record.
   Date / Author: 2026-12-22 / Danilo Borges
 
-- Decision: `secure` is also a field of the run spec, so a client of `sandbox_run` asks for it the way it
-  passes `argv` or `limits`. Either the field or the flag is enough. The plugin gets no setting for it.
+- Decision: `secure` is on every surface: it is also a field of the run spec, so a client of `sandbox_run` asks for it the way it
+  passes `argv` or `limits`, and a setting of the plugin, off by default. Any one of the field, the flag and
+  the setting is enough, and none can turn off what another asked for.
   Rationale: the maintainer asked for the same way in that the other parameters use; until then a user of
-  the plugin had no way to keep a run's text off the disk. A spec that asks for it and is then refused as
+  the plugin had no way to keep a run's text off the disk. The setting makes it hold for every run without
+  depending on the client to ask. A spec that asks for it and is then refused as
   unreadable is still recorded without text.
   Date / Author: 2026-12-22 / Danilo Borges
 
