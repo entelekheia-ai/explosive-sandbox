@@ -223,9 +223,15 @@ the two entry points, after the verdict exists, because `src/run.rs` has no sing
 refusals never reach it: the MCP pending-call cap (`src/mcp.rs`, lines 85-91) and the CLI's spec read
 (`src/main.rs`, lines 292-301). A `journal::record` function owns the write: it opens the file with
 `O_APPEND | O_NOFOLLOW`, takes an exclusive lock on `journal/journal.lock`, writes the line with one
-`write`, and rotates when the file passes 1000 lines — `runs.jsonl` becomes `runs.1.jsonl`, replacing
-the previous one. A journal that cannot be written does not change the verdict the caller receives; the
+`write`, and rotates first when the file already holds 1000 lines or the new line would take it past
+64 MiB — `runs.jsonl` becomes `runs.1.jsonl`, replacing the previous one. A journal that cannot be written does not change the verdict the caller receives; the
 failure goes to stderr.
+
+With `--secure`, on `run` or on `mcp` for every run that server takes, the journal line keeps no text the
+caller or the workload wrote: `data.omitted` holds the sizes in bytes of `stdout`, `stderr` and the
+changed files' contents and the number of changed files; `argv` is absent, the verdict's `stdout`,
+`stderr` and `changedFiles` are empty, and a refusal keeps its `key` and loses its reason. The verdict the
+caller receives is always complete. There is no redaction in between.
 
 `journal::recent(dir, n)` returns the newest `n` entries across both files, skipping a line that does
 not parse instead of failing.
@@ -276,7 +282,9 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
 - [ ] **Track 3 — The journal.** Adds `src/journal.rs` with `record`, the rotation and `recent`, and the
       calls at both entry points. At the end, a CLI run, an MCP run, a run refused for an invalid spec
       and a run refused by the pending-call cap each add one line that validates against the schema; two
-      processes appending at once interleave whole lines; the 1001st line rotates the file; and an
+      processes appending at once interleave whole lines; the 1001st line rotates the file, and so does the
+      line that would take it past 64 MiB; a `--secure` run whose command, output, changed file and refusal
+      carry a marker leaves no marker in the journal; and an
       unwritable journal leaves the verdict unchanged. Every test that asserts a journaled verdict also
       asserts its `enforced`. The source-of-truth table in `AGENTS.md` gains the journal's row, pointing
       at `src/journal.rs`. A security review on the strongest model reads it before it merges, because it
@@ -442,6 +450,14 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
   called `inline-files` from a run with no project.
   Date / Author: 2026-12-22 / Danilo Borges
 
+- Decision: the journal keeps the complete verdict by default and rotates at 1000 lines or 64 MiB,
+  whichever comes first. A `--secure` flag records the sizes instead of the text.
+  Rationale: `outputBytes` caps `stdout`, `stderr` and the changed files separately, 1 MiB each by default,
+  so 2000 lines could reach about 6 GB; the byte limit keeps two files near 128 MiB. The maintainer wants
+  no redaction of sensitive data yet: a line holds everything or nothing. For that to be true the flag also
+  drops the command, the changed files' paths and the refusal's reason, which can quote the spec.
+  Date / Author: 2026-12-22 / Danilo Borges
+
 ## Outcomes & Retrospective
 
 *Not started.*
@@ -450,19 +466,7 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
 
 ## Open questions
 
-Track 1 carries the complete verdict, as the Decision Log already says; an answer that shortens it changes
-the journal entry before Track 3 writes the first line.
-
-- **Tracks 1 and 3 — what bounds the journal, whose rotation counts only lines.** `outputBytes` (1 MiB by default, 8 MiB at most)
-  caps `stdout`, `stderr` and the changed files separately, so a line can carry 3 MiB by default and
-  24 MiB at most before JSON escaping, which can multiply a control byte by six. Two files of 1000 lines
-  can therefore reach about 6 GB at the default cap, unescaped. Options:
-  1. *(recommended)* Keep the complete verdict, and rotate also when the file passes 64 MiB: about
-     128 MiB on disk, plus at most one line past the limit in each file.
-  2. Keep only the sizes of `stdout`, `stderr` and the changed files' contents.
-  3. Keep the first 64 KiB of each, marked as cut.
-
-  Track 3 still measures a real line at the truncation limits and reports the number.
+None. Track 3 still measures a real line at the truncation limits and reports the number.
 
 ## Related
 
