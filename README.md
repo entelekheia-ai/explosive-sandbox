@@ -138,7 +138,8 @@ target/release/explosive-sandbox --data "$HOME/sandbox-data" setup --launchers t
 ```text
 explosive-sandbox [--data <dir>] <command>
 
-  schema <run-spec|verdict|policy>   print a document's JSON Schema
+  schema <run-spec|verdict|policy|queue-entry|journal-entry>
+                                     print a document's JSON Schema
   validate --spec <file|->           check a run spec against the policy without running it
   run --spec <file|->                run a spec and print the verdict as JSON
   setup [--launchers <dir>] [--pull] prepare this machine

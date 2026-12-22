@@ -257,7 +257,7 @@ the data directory. Track 4 confirms that refusal's text and the release notes s
 Track 1 is the contract and lands first. Tracks 2 and 3 touch disjoint files and run in parallel once it
 has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
 
-- [ ] **Track 1 — The contract.** Adds the `ref-id` dependency, pinned to the commit named in Design, and `RunContext`, which builds the
+- [x] **Track 1 — The contract.** ([dossier](../tasks/014-the-run-state-contract.md)) Adds the `ref-id` dependency, pinned to the commit named in Design, and `RunContext`, which builds the
       identifier through `ref_id::build` — project name, `by=`, `when=` — and derives `local_name`; it is minted
       in `src/main.rs` and `src/mcp.rs` and threaded into `src/run.rs` in place of `run_id()`, and the
       hidden `queue-hold` subcommand (`src/main.rs`, lines 76-94 and 326-347), which calls the queue

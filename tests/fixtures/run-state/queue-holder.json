@@ -1,0 +1,12 @@
+{
+  "id": "ref:folder:handbook;origin=https://github.com/acme/handbook;state=none;by=ref:pkg:cargo/explosive-sandbox@0.1.2;when=2026-12-10T14:03:11.123456789Z",
+  "data": {
+    "formatVersion": 1,
+    "localName": "r4242-0-20261210T140311123456789Z",
+    "pid": 4242,
+    "entry": "mcp",
+    "backend": "apple-container",
+    "ceilingMiB": 512,
+    "heldSince": "2026-12-10T14:03:12.123456789Z"
+  }
+}

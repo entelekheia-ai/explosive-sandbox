@@ -11,8 +11,10 @@ use rmcp::model::{CallToolResult, ServerCapabilities, ServerConfig};
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 
+use crate::context::RunContext;
 use crate::policy::Refusal;
 use crate::spec::RunSpec;
+use crate::state::Entry;
 
 /// The most `sandbox_run` calls in flight, waiting or running. Each holds a blocking thread while it
 /// waits for a queue slot, so an unbounded burst would use up the pool `sandbox_validate` needs; the
@@ -94,9 +96,10 @@ impl Sandbox {
         let cancel = context.ct;
         let verdict = blocking(move || {
             let _place = place;
+            let context = RunContext::mint(Entry::Mcp, Some(&spec));
             match crate::data::policy_path_from_env() {
                 Ok(policy) => {
-                    crate::run::run_text_unless(&text, &policy, &|| cancel.is_cancelled())
+                    crate::run::run_text_unless(&text, &policy, &context, &|| cancel.is_cancelled())
                 }
                 Err(refusal) => crate::verdict::Verdict::refused(refusal, None, None),
             }

@@ -14,6 +14,8 @@ use std::path::PathBuf;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use crate::state::QueueEntry;
+
 const FIRST_SLEEP: Duration = Duration::from_millis(20);
 const MAX_SLEEP: Duration = Duration::from_millis(250);
 
@@ -133,7 +135,7 @@ impl Queue {
         }
     }
 
-    /// Blocks until a slot is free and the ceilings of all held slots plus `ceiling_mib` fit the
+    /// Blocks until a slot is free and the ceilings of all held slots plus that of `entry` fit the
     /// budget, then returns the slot and the milliseconds spent waiting.
     ///
     /// A ceiling above the whole budget returns `NeverFits` at once; a passed `deadline` returns
@@ -143,20 +145,21 @@ impl Queue {
     /// symlink, return `Io`.
     pub fn acquire(
         &self,
-        ceiling_mib: u64,
+        entry: &QueueEntry,
         deadline: Option<Instant>,
     ) -> Result<(Slot, u64), QueueError> {
-        self.acquire_unless(ceiling_mib, deadline, &|| false)
+        self.acquire_unless(entry, deadline, &|| false)
     }
 
     /// [`Queue::acquire`] that also gives up with `Cancelled` when `cancelled()` is true, checked
     /// before every attempt, so a caller that no longer wants the slot never takes it.
     pub fn acquire_unless(
         &self,
-        ceiling_mib: u64,
+        entry: &QueueEntry,
         deadline: Option<Instant>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(Slot, u64), QueueError> {
+        let ceiling_mib = entry.data.ceiling_mib;
         if ceiling_mib > self.budget_mib {
             return Err(QueueError::NeverFits {
                 ceiling_mib,
@@ -237,13 +240,21 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::RunContext;
+    use crate::spec::BackendId;
+    use crate::state::Entry;
     use std::time::Duration;
+
+    fn entry(ceiling_mib: u64) -> QueueEntry {
+        let run = RunContext::mint(Entry::Cli, None);
+        QueueEntry::waiting(&run, BackendId::AppleContainer, ceiling_mib)
+    }
 
     #[test]
     fn never_fits_returns_at_once() {
         let d = tempfile::tempdir().unwrap();
         let q = Queue::new(d.path().join("q"), 100, 1);
-        match q.acquire(101, None) {
+        match q.acquire(&entry(101), None) {
             Err(QueueError::NeverFits {
                 ceiling_mib: 101,
                 budget_mib: 100,
@@ -256,9 +267,12 @@ mod tests {
     fn times_out_at_the_deadline_while_a_slot_is_held() {
         let d = tempfile::tempdir().unwrap();
         let q = Queue::new(d.path().join("q"), 100, 1);
-        let (_held, _) = q.acquire(10, None).unwrap();
+        let (_held, _) = q.acquire(&entry(10), None).unwrap();
         let start = Instant::now();
-        let r = q.acquire(10, Some(Instant::now() + Duration::from_millis(150)));
+        let r = q.acquire(
+            &entry(10),
+            Some(Instant::now() + Duration::from_millis(150)),
+        );
         assert!(matches!(r, Err(QueueError::TimedOut)));
         assert!(start.elapsed() < Duration::from_secs(5));
     }
@@ -267,10 +281,10 @@ mod tests {
     fn an_unparsable_held_slot_counts_as_the_whole_budget() {
         let d = tempfile::tempdir().unwrap();
         let q = Queue::new(d.path().join("q"), 100, 2);
-        let (held, _) = q.acquire(10, None).unwrap();
+        let (held, _) = q.acquire(&entry(10), None).unwrap();
         // Corrupt the held slot's content: the other slot must now be blocked by the budget.
         std::fs::write(d.path().join("q/slot-0"), "garbage").unwrap();
-        let r = q.acquire(1, Some(Instant::now() + Duration::from_millis(150)));
+        let r = q.acquire(&entry(1), Some(Instant::now() + Duration::from_millis(150)));
         assert!(matches!(r, Err(QueueError::TimedOut)));
         drop(held);
     }
@@ -279,9 +293,9 @@ mod tests {
     fn a_free_queue_acquires_without_waiting() {
         let d = tempfile::tempdir().unwrap();
         let q = Queue::new(d.path().join("q"), 100, 2);
-        let (_a, queued) = q.acquire(60, None).unwrap();
+        let (_a, queued) = q.acquire(&entry(60), None).unwrap();
         assert!(queued < 100);
-        let (_b, _) = q.acquire(40, None).unwrap();
+        let (_b, _) = q.acquire(&entry(40), None).unwrap();
     }
 
     /// Class: the host follows a path the workload controls. A slot file swapped for a link, a queue
@@ -294,10 +308,13 @@ mod tests {
         std::fs::write(&victim, "keep").unwrap();
 
         let q = Queue::new(d.path().join("q"), 100, 1);
-        drop(q.acquire(10, None).unwrap());
+        drop(q.acquire(&entry(10), None).unwrap());
         std::fs::remove_file(d.path().join("q/slot-0")).unwrap();
         std::os::unix::fs::symlink(&victim, d.path().join("q/slot-0")).unwrap();
-        assert!(matches!(q.acquire(10, None), Err(QueueError::Io(_))));
+        assert!(matches!(
+            q.acquire(&entry(10), None),
+            Err(QueueError::Io(_))
+        ));
         assert_eq!(
             std::fs::read_to_string(&victim).unwrap(),
             "keep",
@@ -307,7 +324,10 @@ mod tests {
         std::fs::remove_file(d.path().join("q/slot-0")).unwrap();
         std::fs::set_permissions(d.path().join("q"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
-        assert!(matches!(q.acquire(10, None), Err(QueueError::Io(_))));
+        assert!(matches!(
+            q.acquire(&entry(10), None),
+            Err(QueueError::Io(_))
+        ));
 
         std::fs::DirBuilder::new()
             .mode(0o700)
@@ -315,6 +335,9 @@ mod tests {
             .unwrap();
         std::os::unix::fs::symlink(d.path().join("real"), d.path().join("link")).unwrap();
         let q = Queue::new(d.path().join("link"), 100, 1);
-        assert!(matches!(q.acquire(10, None), Err(QueueError::Io(_))));
+        assert!(matches!(
+            q.acquire(&entry(10), None),
+            Err(QueueError::Io(_))
+        ));
     }
 }

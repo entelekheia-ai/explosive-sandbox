@@ -2,14 +2,17 @@
 //! explosive-sandbox: run a command in a disposable, memory-capped sandbox and get a typed verdict.
 
 mod backend;
+mod context;
 mod data;
 mod mcp;
 mod policy;
+mod project_name;
 mod queue;
 mod run;
 mod setup;
 mod spec;
 mod stage;
+mod state;
 #[cfg(all(test, feature = "integration"))]
 mod testkit;
 mod verdict;
@@ -21,8 +24,10 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use schemars::{JsonSchema, schema_for};
 
+use crate::context::RunContext;
 use crate::policy::{Policy, Refusal, resolve};
-use crate::spec::RunSpec;
+use crate::spec::{BackendId, RunSpec};
+use crate::state::{Entry, JournalEntry, QueueEntry};
 use crate::verdict::Verdict;
 
 /// The command line.
@@ -99,6 +104,8 @@ enum Document {
     RunSpec,
     Verdict,
     Policy,
+    QueueEntry,
+    JournalEntry,
 }
 
 /// The JSON Schema of a document, as a JSON value.
@@ -110,6 +117,8 @@ fn schema_of(document: Document) -> serde_json::Value {
         Document::RunSpec => render::<RunSpec>(),
         Document::Verdict => render::<Verdict>(),
         Document::Policy => render::<Policy>(),
+        Document::QueueEntry => render::<QueueEntry>(),
+        Document::JournalEntry => render::<JournalEntry>(),
     }
 }
 
@@ -289,12 +298,18 @@ fn main() -> ExitCode {
             }
         }
         Command::Run { spec, policy } => {
-            let verdict = match read_spec(&spec).and_then(|text| {
+            let text = read_spec(&spec);
+            let parsed: Option<RunSpec> = text
+                .as_ref()
+                .ok()
+                .and_then(|t| serde_json::from_str(t).ok());
+            let context = RunContext::mint(Entry::Cli, parsed.as_ref());
+            let verdict = match text.and_then(|text| {
                 let policy_path = match policy {
                     Some(p) => p,
                     None => default_policy_path()?,
                 };
-                Ok(run::run_text(&text, &policy_path))
+                Ok(run::run_text(&text, &policy_path, &context))
             }) {
                 Ok(verdict) => verdict,
                 Err(refusal) => Verdict::refused(refusal, None, None),
@@ -331,7 +346,9 @@ fn main() -> ExitCode {
             hold_ms,
         } => {
             let queue = queue::Queue::new(dir, budget_mib, max_concurrent);
-            match queue.acquire(ceiling_mib, None) {
+            let context = RunContext::mint(Entry::Cli, None);
+            let entry = QueueEntry::waiting(&context, BackendId::AppleContainer, ceiling_mib);
+            match queue.acquire(&entry, None) {
                 Ok((_slot, queued_ms)) => {
                     if !print_line(&format!("acquired queued_ms={queued_ms}")) {
                         return ExitCode::FAILURE;
@@ -356,7 +373,7 @@ mod tests {
     use serde::de::DeserializeOwned;
 
     use super::*;
-    use crate::spec::{BackendId, Limits, NetworkProfile};
+    use crate::spec::{Limits, NetworkProfile};
     use crate::verdict::*;
 
     /// Serializes, validates against the generated schema, deserializes, and compares.
@@ -470,5 +487,68 @@ mod tests {
         let json = round_trip(Document::Verdict, &v);
         assert_eq!(json["verdict"], "refused");
         assert_eq!(json["refusal"]["key"], "memoryMiB.max");
+    }
+
+    /// Every committed example of the run state is what the types write, the schema admits and the
+    /// scheme stores; together they show every kind of verdict and every case with no project name.
+    #[test]
+    fn the_run_state_fixtures_hold() {
+        fn check<T>(doc: Document, text: &str) -> state::Envelope<T>
+        where
+            T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+        {
+            let value: state::Envelope<T> = serde_json::from_str(text).unwrap();
+            let json = round_trip(doc, &value);
+            let committed: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert_eq!(json, committed);
+            value.to_line().unwrap();
+            value
+        }
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run-state");
+        let mut seen = std::collections::BTreeSet::new();
+        for file in std::fs::read_dir(dir).unwrap() {
+            let path = file.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            let text = std::fs::read_to_string(&path).unwrap();
+            if name.starts_with("queue-") {
+                let e = check::<state::QueueData>(Document::QueueEntry, &text);
+                seen.insert(format!("held {}", e.data.held_since.is_some()));
+            } else {
+                let e = check::<state::JournalData>(Document::JournalEntry, &text);
+                let v = &e.data.verdict;
+                assert_eq!(v.enforced.is_some(), v.backend.is_some(), "{name}");
+                assert_eq!(e.data.backend, v.backend, "{name}");
+                seen.insert(format!("{:?}", v.verdict));
+                seen.extend(e.data.unnamed.map(|u| u.as_str().to_owned()));
+            }
+        }
+        for want in [
+            "held true",
+            "held false",
+            "Ok",
+            "ExitNonzero",
+            "Oom",
+            "Timeout",
+            "DiskLimit",
+            "PidLimit",
+            "Refused",
+            "inline-files",
+            "unnamed-project",
+            "unreadable-spec",
+        ] {
+            assert!(seen.contains(want), "no fixture shows {want}");
+        }
+    }
+
+    /// Two versions of the binary can share a data directory, so a later version's field is ignored.
+    #[test]
+    fn a_run_state_entry_with_an_unknown_field_is_still_read() {
+        let run = RunContext::mint(Entry::Mcp, None);
+        let verdict = Verdict::refused(Refusal::unkeyed("no"), None, None);
+        let entry = JournalEntry::ended(&run, None, verdict);
+        let mut json = round_trip(Document::JournalEntry, &entry);
+        json["data"]["later"] = serde_json::json!(1);
+        assert!(schema_errors(&schema_of(Document::JournalEntry), &json).is_empty());
+        assert_eq!(serde_json::from_value::<JournalEntry>(json).unwrap(), entry);
     }
 }

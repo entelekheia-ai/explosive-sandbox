@@ -1,0 +1,43 @@
+{
+  "id": "ref:folder:inline-files;state=none;by=ref:pkg:cargo/explosive-sandbox@0.1.2;when=2026-12-10T14:03:08.123456789Z",
+  "data": {
+    "formatVersion": 1,
+    "localName": "r4242-8-20261210T140308123456789Z",
+    "entry": "mcp",
+    "unnamed": "inline-files",
+    "endedAt": "2026-12-10T14:03:38.123456789Z",
+    "argv": [
+      "python",
+      "-c",
+      "1"
+    ],
+    "limits": {
+      "memoryMiB": 9000,
+      "timeoutMs": null,
+      "outputBytes": null,
+      "pids": null,
+      "cpus": null,
+      "diskMiB": null,
+      "disk": null
+    },
+    "verdict": {
+      "verdict": "refused",
+      "exitCode": null,
+      "signal": null,
+      "peakMiB": null,
+      "diskPeakMiB": null,
+      "durationMs": 0,
+      "queuedMs": 0,
+      "stdout": "",
+      "stderr": "",
+      "truncated": false,
+      "changedFiles": [],
+      "refusal": {
+        "key": "memoryMiB.max",
+        "reason": "memoryMiB 9000 is over the maximum 2048"
+      },
+      "backend": null,
+      "enforced": null
+    }
+  }
+}

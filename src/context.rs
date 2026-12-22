@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: Apache-2.0
+//! What a run is before it is validated or queued: its `ref:` identifier, its local name and the
+//! entrance it came through.
+
+use std::path::{Component, Path};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ref_id::{BuildParts, FolderFacts, NameInput, NameUse, QualifierValue};
+
+use crate::project_name::{Repository, manifest_name, repository};
+use crate::spec::RunSpec;
+use crate::state::{Entry, Unnamed};
+
+/// The identity of one run, minted by an entrance as soon as it has read the spec.
+#[derive(Debug, Clone)]
+pub struct RunContext {
+    /// The run's `ref:` identifier: the project read, by this binary, at one moment.
+    pub id: String,
+    /// The name of the run's stage directory, container and waiting file.
+    pub local_name: String,
+    /// The entrance the run came through.
+    pub entry: Entry,
+    /// Why the identifier names no project; `None` when it does.
+    pub unnamed: Option<Unnamed>,
+}
+
+impl RunContext {
+    /// Names a run of `spec`; `None` is a spec that could not be read. Reads the project's git and
+    /// manifest files, so it may block on the disk. Never fails: a project the scheme cannot name gets
+    /// the form [`Unnamed`] describes.
+    pub fn mint(entry: Entry, spec: Option<&RunSpec>) -> RunContext {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let (parts, unnamed) = match spec {
+            None => unnamed_parts(Unnamed::UnreadableSpec),
+            Some(spec) => match &spec.project {
+                None => unnamed_parts(Unnamed::InlineFiles),
+                Some(project) => match project_parts(project) {
+                    Some(parts) => (parts, None),
+                    None => unnamed_parts(Unnamed::UnnamedProject),
+                },
+            },
+        };
+        let when = Timestamp::next();
+        RunContext {
+            id: identify(parts, &when),
+            local_name: format!(
+                "r{}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed),
+                when.compact()
+            ),
+            entry,
+            unnamed,
+        }
+    }
+}
+
+/// Adds this reading's qualifiers to `parts` and builds the identifier.
+fn identify(mut parts: BuildParts, when: &Timestamp) -> String {
+    let instrument = ref_id::build(&BuildParts {
+        r#type: "pkg".into(),
+        locator: concat!("cargo/explosive-sandbox@", env!("CARGO_PKG_VERSION")).into(),
+        ..Default::default()
+    })
+    .expect("this package's own name and version are well formed");
+    parts.qualifiers.extend([
+        ("state".into(), QualifierValue::Plain("none".into())),
+        ("by".into(), QualifierValue::Nested(instrument)),
+        ("when".into(), QualifierValue::Plain(when.rfc3339())),
+    ]);
+    ref_id::build(&parts).expect("`name` accepted these parts, and the qualifiers are fixed forms")
+}
+
+/// The parts that name the project at `path`: its repository, else its manifest, else `None`.
+fn project_parts(path: &Path) -> Option<BuildParts> {
+    // The spec is not validated yet: a path it will be refused for is never opened.
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
+    repository(path)
+        .and_then(
+            |Repository {
+                 origin,
+                 name,
+                 subpath,
+             }| folder(name, Some(origin), subpath),
+        )
+        .or_else(|| folder(manifest_name(path)?, None, None))
+}
+
+fn folder(name: String, origin: Option<String>, subpath: Option<String>) -> Option<BuildParts> {
+    let choice = NameUse {
+        r#type: "folder".into(),
+        version: false,
+        subpath: subpath.is_some(),
+        origin: origin.is_some(),
+    };
+    ref_id::name(&NameInput {
+        package: None,
+        folder: Some(FolderFacts { name, origin }),
+        subpath,
+        r#use: choice,
+    })
+    .ok()
+    .map(|named| named.parts)
+}
+
+fn unnamed_parts(case: Unnamed) -> (BuildParts, Option<Unnamed>) {
+    let parts = folder(case.as_str().to_owned(), None, None).expect("the cases are valid names");
+    (parts, Some(case))
+}
+
+/// A moment in UTC, to the nanosecond.
+pub struct Timestamp {
+    nanos: u64,
+}
+
+impl Timestamp {
+    /// Now.
+    pub fn now() -> Timestamp {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        Timestamp { nanos }
+    }
+
+    /// Now, or one nanosecond past the last one returned in this process: the clock repeats values.
+    fn next() -> Timestamp {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let now = Timestamp::now().nanos;
+        let after = |last: u64| now.max(last.saturating_add(1));
+        let last = LAST
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |l| Some(after(l)))
+            .unwrap_or_else(|l| l);
+        Timestamp { nanos: after(last) }
+    }
+
+    /// `2026-12-10T14:03:11.123456789Z`.
+    pub fn rfc3339(&self) -> String {
+        let (y, mo, d, h, mi, s, n) = self.fields();
+        format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{n:09}Z")
+    }
+
+    /// `20261210T140311123456789Z`: no character a file or a container name refuses.
+    fn compact(&self) -> String {
+        let (y, mo, d, h, mi, s, n) = self.fields();
+        format!("{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}{n:09}Z")
+    }
+
+    fn fields(&self) -> (u64, u64, u64, u64, u64, u64, u64) {
+        let secs = self.nanos / 1_000_000_000;
+        let (days, rest) = (secs / 86_400, secs % 86_400);
+        // Days since 1970-01-01 to a Gregorian date, over 400-year eras that start on 1 March.
+        let z = days + 719_468;
+        let day_of_era = z % 146_097;
+        let year_of_era =
+            (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+        let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+        let shifted = (5 * day_of_year + 2) / 153;
+        let month = if shifted < 10 {
+            shifted + 3
+        } else {
+            shifted - 9
+        };
+        (
+            year_of_era + z / 146_097 * 400 + u64::from(month <= 2),
+            month,
+            day_of_year - (153 * shifted + 2) / 5 + 1,
+            rest / 3_600,
+            rest / 60 % 60,
+            rest % 60,
+            self.nanos % 1_000_000_000,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(project: Option<&Path>) -> RunSpec {
+        let mut json = serde_json::json!({"argv": ["true"], "files": {"a": "b"}});
+        if let Some(p) = project {
+            json["project"] = serde_json::json!(p);
+        }
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn mint(project: &Path) -> RunContext {
+        RunContext::mint(Entry::Cli, Some(&spec(Some(project))))
+    }
+
+    fn head(c: &RunContext) -> &str {
+        c.id.split_once(";state=none;by=").unwrap().0
+    }
+
+    #[test]
+    fn a_run_is_a_reading_of_its_project_by_this_binary() {
+        let t = tempfile::tempdir().unwrap();
+        let git = t.path().join(".git");
+        std::fs::create_dir(&git).unwrap();
+        std::fs::write(
+            git.join("config"),
+            "[remote \"origin\"]\nurl = https://me:s3cret@github.com/acme/handbook.git\n",
+        )
+        .unwrap();
+        std::fs::write(t.path().join("Cargo.toml"), "[package]\nname = \"other\"\n").unwrap();
+        let (a, b) = (mint(t.path()), mint(t.path()));
+        assert_eq!(
+            head(&a),
+            "ref:folder:handbook;origin=https://github.com/acme/handbook"
+        );
+        assert!(!a.id.contains("s3cret"));
+        assert_eq!(a.unnamed, None);
+        let by = concat!(
+            ";by=ref:pkg:cargo/explosive-sandbox@",
+            env!("CARGO_PKG_VERSION"),
+            ";when="
+        );
+        assert!(a.id.contains(by), "{}", a.id);
+        assert_eq!(ref_id::parse(&a.id).unwrap().status, "ok");
+        assert!(!ref_id::same_identifier(a.id.as_str(), b.id.as_str()));
+    }
+
+    #[test]
+    fn without_an_origin_the_manifest_names_the_project_and_nothing_rewrites_a_name() {
+        let t = tempfile::tempdir().unwrap();
+        assert_eq!(mint(t.path()).unnamed, Some(Unnamed::UnnamedProject));
+        let manifest = t.path().join("package.json");
+        std::fs::write(&manifest, r#"{"name": "my-project"}"#).unwrap();
+        assert_eq!(head(&mint(t.path())), "ref:folder:my-project");
+        std::fs::write(&manifest, r#"{"name": "@acme/x"}"#).unwrap();
+        let scoped = mint(t.path());
+        assert_eq!(head(&scoped), "ref:folder:unnamed-project");
+        assert_eq!(scoped.unnamed, Some(Unnamed::UnnamedProject));
+    }
+
+    #[test]
+    fn a_run_with_no_project_says_which_case_it_is() {
+        let inline = RunContext::mint(Entry::Mcp, Some(&spec(None)));
+        assert_eq!(head(&inline), "ref:folder:inline-files");
+        assert_eq!(inline.unnamed, Some(Unnamed::InlineFiles));
+        let unread = RunContext::mint(Entry::Cli, None);
+        assert_eq!(head(&unread), "ref:folder:unreadable-spec");
+        assert_eq!(unread.unnamed, Some(Unnamed::UnreadableSpec));
+        for refused in ["relative/path", "/tmp/../tmp"] {
+            assert_eq!(
+                mint(Path::new(refused)).unnamed,
+                Some(Unnamed::UnnamedProject)
+            );
+        }
+    }
+
+    #[test]
+    fn timestamps_are_utc_and_strictly_increasing() {
+        for (secs, want) in [
+            (0, "1970-01-01T00:00:00.000000007Z"),
+            (951_782_400, "2000-02-29T00:00:00.000000007Z"),
+            (1_796_911_391, "2026-12-10T14:03:11.000000007Z"),
+            (4_107_542_399, "2100-02-28T23:59:59.000000007Z"),
+            (4_107_542_400, "2100-03-01T00:00:00.000000007Z"),
+        ] {
+            let nanos = secs * 1_000_000_000 + 7;
+            assert_eq!(Timestamp { nanos }.rfc3339(), want);
+        }
+        let all: Vec<u64> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        (0..1000)
+                            .map(|_| Timestamp::next().nanos)
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .flat_map(|t| t.join().unwrap())
+                .collect()
+        });
+        let distinct: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(distinct.len(), all.len());
+    }
+}
