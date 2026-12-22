@@ -280,7 +280,7 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
       refusals before and after the queue included. At the end, the fixtures validate against the printed
       schemas in a round-trip test, every fixture is an envelope `validate_envelope` admits, and the
       stage directory of a real run is its `data.localName`.
-- [ ] **Track 2 — The queue entry.** Changes `src/queue.rs` to write and read the queue entry, adds the
+- [x] **Track 2 — The queue entry.** ([dossier](../tasks/015-the-queue-entry.md)) Changes `src/queue.rs` to write and read the queue entry, adds the
       waiting files and their sweep, and adds `queue::snapshot`. At the end, the hidden `queue-hold`
       subcommand holding a slot leaves a parsing entry in `slot-0`; a second process waiting for it has
       a file under `queue/waiting/` that disappears when it is admitted, times out or is cancelled;
