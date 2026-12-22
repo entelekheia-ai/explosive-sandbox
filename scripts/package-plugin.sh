@@ -23,6 +23,9 @@ cp "$ROOT/.claude-plugin/plugin.json" "$OUT/.claude-plugin/plugin.json"
 cp "$ROOT/commands/"*.md "$OUT/commands/"
 cp "$ROOT/hooks/hooks.json" "$ROOT/hooks/register.ts" "$OUT/hooks/"
 cp "$ROOT/LICENSE" "$ROOT/README.md" "$OUT/"
+# The images the README shows, at the relative paths it names; the icon's sources stay out.
+mkdir -p "$OUT/assets/icon"
+cp "$ROOT/assets/icon/readme-light.png" "$ROOT/assets/icon/readme-dark.png" "$OUT/assets/icon/"
 cp "$ROOT/target/release/explosive-sandbox" "$OUT/bin/explosive-sandbox"
 "$ROOT/scripts/build-launchers.sh" "$OUT/bin/launchers"
 # The Info.plist scratch files are build inputs, already embedded in each launcher.
