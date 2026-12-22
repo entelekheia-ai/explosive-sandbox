@@ -114,8 +114,8 @@ ref:folder:my-project;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T1
   the facts itself, offline — the project's root manifest and its git configuration — hands them over already in the scheme's form, adds `by=` and
   `when=` to the parts `name` returned, and calls `build`; it never passes `name`'s result to
   `build` untouched, and it holds no copy of the scheme's minting rule. Which fact the binary chooses to
-  use, which manifests it reads, and whether the observations travel with the run are settled before Track 1
-  starts (see Open questions). The binary does not call the crate's `describe`: at the pinned commit it
+  use, which manifests it reads, and whether the observations travel with the run are in the
+  Decision Log. The binary does not call the crate's `describe`: at the pinned commit it
   has a known defect, leaving parameters written `?a=b` inside the version it returns.
 - **The binary normalises what it collects**, because `name()` never does: it refuses, as `out-of-format`,
   an ecosystem that is not lowercase, a separator left raw in a package's name or version, a `.` or `..`
@@ -135,6 +135,8 @@ ref:folder:my-project;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T1
 - **What the run found is not in the name.** The verdict, its kind, the peak memory, the pid, the
   backend and the entry point are attributes; they are fields of the queue entry and the journal line
   beside the identifier.
+- **A run with no project name** is `ref:folder:<case>`, and `data.unnamed` holds the case (see the
+  Decision Log).
 - **`state=none` is declared.** The scheme's `state=` freezes the content that was read, and this plan
   does not yet know it: the identifier says so with the declared level `none`, which differs from saying
   nothing. Hashing the files that ran, and replacing `none` with that hash, is
@@ -419,6 +421,27 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
   condition because it should be built from published dependencies.
   Date / Author: 2026-12-22 / Danilo Borges
 
+- Decision: the project is named as a folder. The name comes from the `origin` remote, normalised, and
+  the identifier carries `origin=`; without a usable `origin` it is the name the root `Cargo.toml` or
+  `package.json` declares. A project that is a subdirectory of a repository carries its subpath.
+  `name`'s observations are not stored.
+  Rationale: the manifest is untrusted, so naming the package would let a hostile project that declares
+  `serde` be recorded under the published crate's name; and Plan-006 builds its members as
+  `ref:folder:<project>/<dir>#<file>`, while `name` refuses a package subpath without a version. With this
+  choice the observations say nothing the identifier does not.
+  Date / Author: 2026-12-22 / Danilo Borges
+
+- Decision: a run with no project name is `ref:folder:<case>`, with `<case>` one of `inline-files` (the
+  spec has only inline `files`), `unnamed-project` (the project gives no name the scheme accepts) and
+  `unreadable-spec`. The form is provisional, and the accepted cost is that it can equal the name of a
+  real folder. The entry's `data.unnamed` holds the case, absent when the project was named, and a reader
+  decides from that field, never from the folder's name.
+  Rationale: the maintainer chose to start with the folder form and improve it later. Naming inline
+  files by the hash of their content belongs to Plan-006, which carries the evolution as an item. The
+  field is an addition to the format this plan described; without it a reader could not tell a project
+  called `inline-files` from a run with no project.
+  Date / Author: 2026-12-22 / Danilo Borges
+
 ## Outcomes & Retrospective
 
 *Not started.*
@@ -427,31 +450,9 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
 
 ## Open questions
 
-The first three block Track 1, because it freezes the identifier, the journal entry and their fixtures.
-Every form below was built and parsed on 2026-12-22 with the pinned crate.
+Track 1 carries the complete verdict, as the Decision Log already says; an answer that shortens it changes
+the journal entry before Track 3 writes the first line.
 
-- **Track 1 — which fact names the project.** Options:
-  1. *(recommended)* The folder, in this order: the repository name of the normalised `origin` remote,
-     with `origin=` in the identifier; else the name declared by the root `Cargo.toml` or `package.json`;
-     else the project is unnamed (next question). A project that is a subdirectory of a repository carries
-     its subpath, `ref:folder:handbook/packages/x;origin=https://github.com/acme/handbook`. `name`'s
-     observations are not stored: with this choice they say nothing the identifier does not.
-  2. The package the root manifest declares, `ref:pkg:cargo/explosive-sandbox`, and the folder only
-     without a manifest.
-
-  The manifest is untrusted, so under option 2 a hostile project that declares `serde` is recorded under
-  the published crate's name, and whether it is published cannot be known offline. Plan-006 also
-  builds its members as `ref:folder:<project>/<dir>#<file>`, and `name` refuses a package subpath without
-  a version.
-- **Track 1 — what a run is named when there is no project name.** Three cases: a spec with only inline
-  `files`; a project that gives no name the scheme accepts (no `origin` and no manifest, or a name such as
-  `@acme/x` or `Meu Projeto`, which the `folder` type refuses); and a spec that cannot be read. Options:
-  1. *(recommended)* `ref:unknown:explosive-sandbox:<case>`, with `<case>` one of `inline-files`,
-     `unnamed-project` and `unreadable-spec`. `unknown` is the scheme's type for a name whose authority
-     it does not list, the authority here is this binary, and it cannot collide with a real folder.
-  2. `ref:folder:<case>`: shorter, and equal to the name of a real folder called `inline-files`.
-  3. For inline files, `over=sha256:` over the files, with its members in the envelope: it names the
-     content, and brings into this plan work that Plan-006 does for every run.
 - **Tracks 1 and 3 — what bounds the journal, whose rotation counts only lines.** `outputBytes` (1 MiB by default, 8 MiB at most)
   caps `stdout`, `stderr` and the changed files separately, so a line can carry 3 MiB by default and
   24 MiB at most before JSON escaping, which can multiply a control byte by six. Two files of 1000 lines
