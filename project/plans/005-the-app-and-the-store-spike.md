@@ -137,6 +137,14 @@ and Swift 6.4.2 are what this machine has; the deployment target is no lower tha
   waiters, and the last runs with their verdict, from `status`. It refreshes when the `queue/` or
   `journal/` directory changes, watched with a dispatch source, and every two seconds while open as a
   floor, since a held slot's elapsed time changes without any file changing.
+- **Open in Orchard**, on a holder in the menu-bar extra, opens `orchard://container/<name>`. Orchard, a
+  graphical client for `container`, declares that link and reads the name from its path (its 2.8.0
+  `Info.plist`, and `Orchard/Services/DeepLink.swift` in its source); opening one has not been tried
+  yet. The name is the VM's, `es-` followed by the run's local name (`src/backend/container.rs`, line
+  996), and the core builds it, so the app holds no copy of the rule. The action shows only when all
+  three hold: the backend is `apple-container`, macOS reports an application for the `orchard` scheme,
+  and `container` lists that name as running. A held slot alone is not enough, since the slot is taken
+  before the VM starts and released after it stops.
 - **The history window** lists the journal's runs with their verdict, `enforced`, durations and
   command line, newest first.
 - **Setup** runs the binary the app carries with `setup` and shows each step's result as the CLI reports
@@ -166,7 +174,10 @@ layout, and nothing from the app.
 - [ ] **Track 3 — The app.** Adds the app under `apps/macos/` with the menu-bar extra and the history
       window over the binding. At the end, `xcodebuild` builds it; with `explosive-sandbox queue-hold`
       holding a slot, the menu-bar extra shows the holder within two seconds and its elapsed time grows;
-      a finished run appears in the recent list and in the history window.
+      a finished run appears in the recent list and in the history window. With Orchard installed and two
+      `apple-container` runs alive, "Open in Orchard" on each selects that run's container and not the
+      other's; the action is absent for a `macos-native` run, for a slot held by `queue-hold`, once the
+      VM is gone, and on a machine without Orchard.
 - [ ] **Track 4 — Setup, policy and the container system in the app.** Adds the three actions. At the
       end, on a machine with no data directory, the app's setup leaves the same files the CLI's `setup`
       leaves; a policy edit that validates is saved and an invalid one is refused
@@ -260,6 +271,24 @@ layout, and nothing from the app.
   Rationale: the maintainer chose to drive the plan with that skill and left the split to this analysis.
   Tracks 2 and 3 each span several files and subsystems; Track 4 is one change in an app that exists.
   Date / Author: 2026-12-17 / Danilo Borges
+
+- Decision: coordinator ruling 1, revertible by the maintainer. The merge order is the network-label fix,
+  Plan-003, Plan-004, and only then this plan's Track 2 and Plan-006; a run whose base moved merges the
+  main branch before its own merge.
+  Rationale: Track 2 moves every file under `src/`, so it starts once the plans that write there are in.
+  Date / Author: 2026-12-22 / the coordinating session
+
+- Decision: coordinator ruling 2, revertible by the maintainer. While Plan-003 runs, work on this plan
+  edits neither `src/` nor Plan-003; a change its format needs goes to that run as a note.
+  Rationale: one writer per file while two plans are open.
+  Date / Author: 2026-12-22 / the coordinating session
+
+- Decision: coordinator ruling 3, revertible by the maintainer. Track 3 adds a link that opens a run's
+  container in Orchard, shown only while an `apple-container` VM is alive and Orchard is installed; it
+  is not part of Plan-003.
+  Rationale: the link needs only the container's name, which Plan-003's format already gives, and it is
+  worth something only where runs are shown.
+  Date / Author: 2026-12-22 / the coordinating session
 
 ## Outcomes & Retrospective
 
