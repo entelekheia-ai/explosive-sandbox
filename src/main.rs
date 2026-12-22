@@ -321,7 +321,10 @@ fn main() -> ExitCode {
                 .and_then(|t| serde_json::from_str(t).ok());
             let secure = secure
                 || journal::secure_from_env()
-                || text.as_ref().is_ok_and(|t| journal::asks_for_secure(t));
+                || parsed.is_none()
+                    && text
+                        .as_ref()
+                        .is_ok_and(|t| journal::unreadable_asks_for_secure(t));
             let context = RunContext::mint(Entry::Cli, parsed.as_ref());
             let verdict = match text.and_then(|text| {
                 let policy_path = match policy {

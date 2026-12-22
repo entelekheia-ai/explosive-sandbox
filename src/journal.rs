@@ -38,16 +38,22 @@ const SECURE_ENV: &str = "EXPLOSIVE_SANDBOX_SECURE";
 
 /// Whether the environment asks that the journal keep no text.
 pub fn secure_from_env() -> bool {
-    std::env::var_os(SECURE_ENV).is_some_and(|v| !v.is_empty() && v != "false")
+    turns_on(std::env::var_os(SECURE_ENV).as_deref())
 }
 
-/// Whether `text`, a spec that may be refused as unreadable, asks for `secure`. Text that is not JSON
-/// asks for nothing.
-pub fn asks_for_secure(text: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(text)
-        .ok()
-        .and_then(|v| v.get("secure").cloned())
-        .is_some_and(|v| v != false && !v.is_null())
+fn turns_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && v != "false")
+}
+
+/// Whether `text`, a spec that could not be read, may ask for `secure`: its refusal can quote it. Text
+/// that is not JSON, or that names `secure` twice, asks for it by holding the word.
+pub fn unreadable_asks_for_secure(text: &str) -> bool {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(v) if text.matches("\"secure\"").count() < 2 => {
+            v.get("secure").is_some_and(|v| *v != false && !v.is_null())
+        }
+        _ => text.contains("secure"),
+    }
 }
 
 /// Records that `run` ended with `verdict` in the journal of this process's data directory; `spec` is
@@ -71,17 +77,33 @@ pub fn record_ended(run: &RunContext, spec: Option<&RunSpec>, verdict: &Verdict,
 }
 
 /// Writes why a run is not recorded to standard error, once per reason and for a bounded number of
-/// them: an MCP client that never reads it would fill the pipe, and the next write would block the
-/// server.
+/// them. A client that never reads it can leave its pipe full, so a thread of its own does the write,
+/// and only a moment is given to it.
 pub fn report(why: &str) {
     static REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let mut reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
-    if reported.len() >= 8 || reported.iter().any(|r| r == why) {
+    let new = is_new(&mut REPORTED.lock().unwrap_or_else(|e| e.into_inner()), why);
+    if !new {
         return;
     }
-    reported.push(why.to_owned());
-    // Not `eprintln!`: it panics when standard error is closed, which would lose the verdict.
-    let _ = writeln!(io::stderr(), "journal: the run is not recorded: {why}");
+    let line = format!("journal: the run is not recorded: {why}");
+    let (written, done) = std::sync::mpsc::channel();
+    let writer = std::thread::Builder::new().spawn(move || {
+        // Not `eprintln!`: it panics when standard error is closed.
+        let _ = writeln!(io::stderr(), "{line}");
+        let _ = written.send(());
+    });
+    if writer.is_ok() {
+        let _ = done.recv_timeout(Duration::from_millis(200));
+    }
+}
+
+/// Adds `why` to `reported` unless it is there or eight are.
+fn is_new(reported: &mut Vec<String>, why: &str) -> bool {
+    let new = reported.len() < 8 && !reported.iter().any(|r| r == why);
+    if new {
+        reported.push(why.to_owned());
+    }
+    new
 }
 
 /// Takes the lock on `file`, shared or not, or errors after [`LOCK_WAIT`].
@@ -485,16 +507,49 @@ mod tests {
     }
 
     #[test]
-    fn a_spec_that_asks_for_secure_is_heard_even_when_it_is_refused() {
+    fn an_unreadable_spec_that_may_ask_for_secure_is_heard() {
+        let deep = format!(
+            r#"{{"secure": true, "a": {}1{}}}"#,
+            "[".repeat(200),
+            "]".repeat(200)
+        );
         for (text, asked) in [
             (r#"{"secure": true, "unknown": 1}"#, true),
             (r#"{"secure": "yes"}"#, true),
+            (r#"{"\u0073ecure": true}"#, true),
+            (r#"{"secure": true, "secure": false}"#, true),
+            (r#"{"secure": true,}"#, true),
+            (r#"{"secure": true, "a": 1e999}"#, true),
+            (r#"{"secure": true, "a": "\ud800"}"#, true),
+            (deep.as_str(), true),
             (r#"{"secure": false}"#, false),
-            (r#"{"argv": ["a"]}"#, false),
+            (r#"{"argv": ["secure"]}"#, false),
             ("not json", false),
         ] {
-            assert_eq!(asks_for_secure(text), asked, "{text}");
+            assert_eq!(unreadable_asks_for_secure(text), asked, "{text}");
         }
+    }
+
+    #[test]
+    fn the_variable_turns_secure_on_for_any_value_but_false_and_empty() {
+        for (value, on) in [
+            (None, false),
+            (Some(""), false),
+            (Some("false"), false),
+            (Some("true"), true),
+            (Some("ture"), true),
+        ] {
+            assert_eq!(turns_on(value.map(std::ffi::OsStr::new)), on, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_reason_is_reported_once_and_eight_at_most() {
+        let mut reported = Vec::new();
+        assert!(is_new(&mut reported, "a"));
+        assert!(!is_new(&mut reported, "a"));
+        let new = (0..20).filter(|n| is_new(&mut reported, &n.to_string()));
+        assert_eq!(new.count(), 7);
     }
 
     /// A later version can write a kind of verdict this one does not know; its line is passed on whole.

@@ -136,6 +136,7 @@ pub(crate) fn open(dir: &OwnedFd, name: &str, create: bool) -> std::io::Result<F
         if e.kind() != std::io::ErrorKind::NotFound || tries == 0 {
             return Err(e);
         }
+        std::thread::sleep(std::time::Duration::from_micros(100));
     };
     // SAFETY: fd is a fresh descriptor; File takes ownership.
     Ok(unsafe { File::from_raw_fd(fd) })

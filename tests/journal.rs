@@ -290,10 +290,60 @@ fn the_environment_asks_for_secure_and_the_spec_cannot_undo_it() {
     let mut client = McpClient::start_with(&rig.data, &env, Stdio::inherit());
     client.call("sandbox_run", &spec);
     client.finish();
+    let path = rig.root.join("spec.json");
+    std::fs::write(&path, spec.to_string()).unwrap();
+    let mut cli = bin();
+    cli.args(["run", "--spec"]).arg(&path);
+    cli.env("EXPLOSIVE_SANDBOX_DATA", &rig.data).envs(env);
+    printed(&cli.output().unwrap());
     let lines = lines(&rig.data);
-    assert_eq!(lines.len(), 1);
+    assert_eq!(lines.len(), 2);
     assert!(!journal_text(&rig.data).contains("MARK"));
-    assert_eq!(lines[0]["data"]["verdict"]["enforced"], Value::Null);
+    for l in &lines {
+        assert_eq!(l["data"]["verdict"]["enforced"], Value::Null);
+    }
+}
+
+/// Waiting their turn one after another, the last of these would be answered after 12 s.
+#[test]
+fn every_call_is_answered_while_another_process_holds_the_journal() {
+    let rig = Rig::new();
+    printed(&run_text(&rig.data, &[], "{ nothing"));
+    let lock = std::fs::File::open(rig.data.join("journal/journal.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut client = McpClient::start(&rig.data);
+    let start = std::time::Instant::now();
+    for _ in 0..10 {
+        client.send_call("sandbox_run", &refused_spec("MARK"));
+    }
+    for _ in 0..10 {
+        assert_eq!(client.next_result()["enforced"], Value::Null);
+    }
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(7), "{took:?}");
+    client.finish();
+}
+
+/// Nobody reads this pipe, and it is full before the server starts.
+#[test]
+fn a_full_standard_error_withholds_no_verdict() {
+    let rig = Rig::new();
+    std::fs::create_dir_all(&rig.data).unwrap();
+    std::fs::write(rig.data.join("journal"), "a file, not a directory").unwrap();
+    let (_reader, writer) = std::io::pipe().unwrap();
+    let mut filler = std::fs::File::from(std::os::fd::OwnedFd::from(writer.try_clone().unwrap()));
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&filler);
+    // SAFETY: a valid descriptor; `F_SETFL` takes an int.
+    let set = |flags: libc::c_int| assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }, 0);
+    set(libc::O_NONBLOCK);
+    while filler.write(&[b'x'; 1024]).is_ok() {}
+    while filler.write(b"x").is_ok() {}
+    set(0);
+    let mut client = McpClient::start_with(&rig.data, &[], Stdio::from(writer));
+    let id = client.send_call("sandbox_run", &refused_spec("MARK"));
+    let answer = client.reply_within(id, std::time::Duration::from_secs(10));
+    let verdict = &answer.expect("an answer")["result"]["structuredContent"];
+    assert_eq!(verdict["enforced"], Value::Null);
 }
 
 /// The limits the binary itself uses: 1000 lines, and 64 MiB.

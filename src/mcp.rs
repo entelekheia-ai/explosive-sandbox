@@ -20,7 +20,7 @@ use crate::verdict::Verdict;
 
 /// The most `sandbox_run` calls in flight, waiting or running. Each holds a blocking thread while it
 /// waits for a queue slot, so an unbounded burst would use up the pool `sandbox_validate` needs; the
-/// ones past the cap are refused at once.
+/// ones past the cap are refused without waiting for a slot, only for the journal, for a bounded time.
 const MAX_PENDING_RUNS: usize = 4;
 
 /// One counted `sandbox_run` in flight; dropping it frees the place.

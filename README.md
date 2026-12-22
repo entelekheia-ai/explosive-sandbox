@@ -218,10 +218,11 @@ command, no output, no changed paths or contents, and a refusal keeps the policy
 It keeps the sizes of what was left out (`omitted`), and also the identifier, which names the project, the
 project's path, the limits, and how the run ended: verdict kind, exit code, durations, peaks and
 `enforced`. The verdict you receive is complete either way, and earlier
-lines are not rewritten. A spec that is not valid JSON cannot ask for it, so only the other two apply there.
+lines are not rewritten. A spec that cannot be read is still heard when it holds the word `secure`.
 
 A run that cannot be recorded says so on standard error, once per reason in an MCP server; its verdict and
-exit code do not change. A run waits at most two seconds for another process that is writing the journal.
+exit code do not change. A run waits at most two seconds for another process that is writing the journal, and
+a call refused because too many are pending, at most four.
 
 ## Requirements
 
