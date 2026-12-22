@@ -296,12 +296,21 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
       asserts its `enforced`. The source-of-truth table in `AGENTS.md` gains the journal's row, pointing
       at `src/journal.rs`. A security review on the strongest model reads it before it merges, because it
       writes the command line to disk.
-- [ ] **Track 4 — One data directory.** Removes `EXPLOSIVE_SANDBOX_DATA` from
+- [ ] **Track 4 — One data directory.** ([dossier](../tasks/017-one-data-directory.md)) Removes `EXPLOSIVE_SANDBOX_DATA` from
       `.claude-plugin/plugin.json` and `--data` from `commands/setup.md`, adds `--adopt-policy-from` to
       `setup`, and updates the data directory section of `README.md`. At the end, the MCP server started
       as the plugin starts it and the CLI with no flag resolve the same directory, and `setup` with an
       old directory holding a policy copies it once and leaves an existing one untouched, while a
       relative source and a source whose `policy.json` is group-writable are both refused.
+- [ ] **Track 5 — A run stopped from outside is `interrupted`.** ([dossier](../tasks/018-the-interrupted-verdict.md))
+      Adds the verdict kind `interrupted` to both backends: once the command started, no failure ends as
+      `refused`. The run's output, changed files and duration are kept, and a peak nobody could measure is
+      `null`. At the end, a container run stopped with `container stop` while it works returns `interrupted`
+      with its partial output, a timeout or a disk limit the host had already seen still wins, a hostile
+      test records whether the workload can cause `interrupted` to hide an `oom` or a `pid_limit`, and the
+      journal's fixtures, the schema and the documents list the new kind. A security review on the
+      strongest model reads it before it merges. It depends on Track 3 and starts from a branch that has
+      merged `main`.
 - [ ] **Before the next release — the `ref-id` dependency comes from crates.io.** Replaces the git `rev`
       in `Cargo.toml` with the published version that exports `name` (0.8.0 is expected) and updates
       `Cargo.lock`. At the end, `grep -c 'git = ' Cargo.toml` prints `0` and the whole gate passes. It
@@ -475,6 +484,15 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
   needs in the format is sent as a note to whoever runs this plan.
   Rationale: one writer keeps the contract consistent.
   Date / Author: 2026-12-22 / coordinator ruling, revertible by the maintainer
+
+- Decision: a run that started and was stopped from outside ends as a new verdict, `interrupted`, with its
+  real duration, output and changed files, and `null` for a peak that could not be measured. In general,
+  once the command started no failure becomes `refused`. A timeout or a disk limit the host already
+  observed wins over `interrupted`. The work is Track 5 of this plan.
+  Rationale: the maintainer stopped a run's VM about 37 s in and got `refused` with no output and a
+  duration of zero, while `refused` is defined as "never ran". The journal would have stored that false
+  record.
+  Date / Author: 2026-12-22 / Danilo Borges
 
 ## Outcomes & Retrospective
 
