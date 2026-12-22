@@ -115,8 +115,8 @@ ref:folder:my-project;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T1
   `when=` to the parts `name` returned, and calls `build`; it never passes `name`'s result to
   `build` untouched, and it holds no copy of the scheme's minting rule. Which fact the binary chooses to
   use, which manifests it reads, and whether the observations travel with the run are in the
-  Decision Log. The binary does not call the crate's `describe`: at the pinned commit it
-  has a known defect, leaving parameters written `?a=b` inside the version it returns.
+  Decision Log. The binary has no use for the crate's `describe`, which reads an identifier
+  back into facts.
 - **The binary normalises what it collects**, because `name()` never does: it refuses, as `out-of-format`,
   an ecosystem that is not lowercase, a separator left raw in a package's name or version, a `.` or `..`
   segment in a subpath, and an origin outside `https://host/path`. So the SSH form of a remote is

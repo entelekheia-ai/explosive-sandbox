@@ -996,8 +996,9 @@ dependencies = [
 
 [[package]]
 name = "ref-id"
-version = "0.7.1"
-source = "git+https://github.com/entelekheia-ai/ref-id?rev=e142b635aca4be0435d1952e5a0590bbb31836b2#e142b635aca4be0435d1952e5a0590bbb31836b2"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffc37c89a936540195bfa78ffa2258359a1c20fc3548fa819dea8529c9b161bc"
 dependencies = [
  "packageurl",
  "regex",
