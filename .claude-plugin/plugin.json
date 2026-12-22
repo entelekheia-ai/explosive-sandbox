@@ -12,6 +12,13 @@
       "description": "What a run does when Apple's container system is stopped (it stops at every logout and restart): `refuse` returns a refusal, `start` runs `container system start --disable-kernel-install`. `start` takes effect only when the policy's `containerService` also says `start`.",
       "options": ["refuse", "start"],
       "default": "refuse"
+    },
+    "secure": {
+      "type": "string",
+      "title": "Keep run text out of the journal",
+      "description": "Every run adds a line to `journal/runs.jsonl` in the data directory. With `false` (the default) that line is written to your disk with the command, its stdout and stderr, the paths and contents of the files it changed and the reason of a refusal, unredacted: a password on a command line or a token a program prints is stored as it is. `true` keeps none of that text, only its sizes, beside the run's identifier, project path, limits and how it ended.",
+      "options": ["false", "true"],
+      "default": "false"
     }
   },
   "mcpServers": {
@@ -19,8 +26,8 @@
       "command": "${CLAUDE_PLUGIN_ROOT}/bin/explosive-sandbox",
       "args": ["mcp"],
       "env": {
-        "EXPLOSIVE_SANDBOX_DATA": "${CLAUDE_PLUGIN_DATA}",
-        "EXPLOSIVE_SANDBOX_CONTAINER_SERVICE": "${user_config.container_service}"
+        "EXPLOSIVE_SANDBOX_CONTAINER_SERVICE": "${user_config.container_service}",
+        "EXPLOSIVE_SANDBOX_SECURE": "${user_config.secure}"
       }
     }
   }

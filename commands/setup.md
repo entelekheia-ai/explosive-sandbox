@@ -1,6 +1,6 @@
 ---
 description: Prepare this machine for explosive-sandbox — download and verify the release, data directory, default policy, signed launchers, container image check
-allowed-tools: Bash("${CLAUDE_PLUGIN_ROOT}/bin/explosive-sandbox" --data "${CLAUDE_PLUGIN_DATA}" setup)
+allowed-tools: Bash("${CLAUDE_PLUGIN_ROOT}/bin/explosive-sandbox" setup --adopt-policy-from "${CLAUDE_PLUGIN_DATA}")
 ---
 
 Run the one-time setup of explosive-sandbox on this machine. The first run downloads the signed release
@@ -11,10 +11,14 @@ because their entitlements carry paths of this machine.
 Run exactly this command:
 
 ```bash
-"${CLAUDE_PLUGIN_ROOT}/bin/explosive-sandbox" --data "${CLAUDE_PLUGIN_DATA}" setup
+"${CLAUDE_PLUGIN_ROOT}/bin/explosive-sandbox" setup --adopt-policy-from "${CLAUDE_PLUGIN_DATA}"
 ```
 
 Report every line it prints, in order, without summarising. If a line says a step failed or was skipped,
 quote it and say what it means for the user (for example: without a signed launcher the `macos-native`
 backend stays unavailable; without Apple `container` the default backend refuses). Do not edit the
-policy file; tell the user where it is: `${CLAUDE_PLUGIN_DATA}/policy.json`.
+policy file; tell the user where it is: the path on the policy line, by default
+`~/Library/Application Support/explosive-sandbox/policy.json`.
+
+The plugin uses the same data directory as the `explosive-sandbox` command. `--adopt-policy-from` names
+the directory earlier versions of the plugin used, so that a policy edited there is copied once.

@@ -264,9 +264,10 @@ user and writable by nobody else — the check `data::check_private` applies to 
 
 The launchers are signed at `setup` into the data directory's `launchers/`, with entitlements that
 carry that directory's paths, so the ones signed under the plugin's directory do not move. After the
-plugin update that ships Track 4, a `macos-native` run through the plugin is refused naming `setup`
-until `/setup` runs once more; `apple-container` runs are unaffected, because nothing they need lives in
-the data directory. Track 4 confirms that refusal's text and the release notes say so.
+plugin update that ships Track 4, every run through the plugin is refused until `/setup` runs once more,
+unless the shared directory was already set up for the CLI: it has no policy yet, and a `macos-native` run
+needs the launchers too. The plugin's files and a release that knows `--adopt-policy-from` ship together,
+because the shim runs the release of its own `VERSION`. The release notes say to run `/setup` again.
 
 ## Tracks
 
@@ -299,7 +300,7 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
       asserts its `enforced`. The source-of-truth table in `AGENTS.md` gains the journal's row, pointing
       at `src/journal.rs`. A security review on the strongest model reads it before it merges, because it
       writes the command line to disk.
-- [ ] **Track 4 — One data directory.** ([dossier](../tasks/017-one-data-directory.md)) Removes `EXPLOSIVE_SANDBOX_DATA` from
+- [x] **Track 4 — One data directory.** ([dossier](../tasks/017-one-data-directory.md)) Removes `EXPLOSIVE_SANDBOX_DATA` from
       `.claude-plugin/plugin.json` and `--data` from `commands/setup.md`, adds `--adopt-policy-from` to
       `setup`, and updates the data directory section of `README.md`. At the end, the MCP server started
       as the plugin starts it and the CLI with no flag resolve the same directory, and `setup` with an

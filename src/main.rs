@@ -67,6 +67,9 @@ enum Command {
         /// is not present.
         #[arg(long)]
         pull: bool,
+        /// A data directory used before: copy its `policy.json` when this one has none.
+        #[arg(long, value_name = "DIR")]
+        adopt_policy_from: Option<PathBuf>,
     },
     /// Run a spec in the sandbox and print the verdict; the exit code is 0 whatever the verdict says.
     Run {
@@ -292,9 +295,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
-        Command::Setup { launchers, pull } => {
+        Command::Setup {
+            launchers,
+            pull,
+            adopt_policy_from,
+        } => {
             let steps = data::data_dir()
-                .map(|d| setup::setup(&d, launchers.as_deref(), pull))
+                .map(|d| setup::setup(&d, launchers.as_deref(), pull, adopt_policy_from.as_deref()))
                 .unwrap_or_else(|r| vec![setup::Step::failed(r.reason)]);
             let mut all_ok = true;
             for step in &steps {
