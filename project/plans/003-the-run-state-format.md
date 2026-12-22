@@ -16,7 +16,7 @@ vibe-ops-template: plan@3
 
 | Field | Value |
 |---|---|
-| Status | Backlog |
+| Status | In Progress |
 | Created | 2026-12-10 |
 | Author | Danilo Borges |
 | Depends on | [Plan-002](./shipped/002-milestone-2.md) |
@@ -85,8 +85,13 @@ spec has been read and before it is validated or queued. `entry` is `cli` or `mc
 
 The identifier is a `ref:` identifier: a published scheme that names anything a format declared, with
 its grammar, its qualifiers and its conformance vectors shipped as data. The binary builds, parses and
-compares it only through the `ref-id` crate (0.7.1 on crates.io) — `build`, `parse`, `relate` and
-`same_identifier` — never by formatting or splitting the string by hand.
+compares it only through the `ref-id` crate — `name`, `build`, `parse`, `relate` and `same_identifier` —
+never by formatting or splitting the string by hand. The crate is pinned to a commit of its public
+repository until the version that exports `name` is on crates.io (see the Decision Log):
+
+```toml
+ref-id = { git = "https://github.com/entelekheia-ai/ref-id", rev = "e142b635aca4be0435d1952e5a0590bbb31836b2" }
+```
 
 Under that scheme a run is a reading, not a declared thing of its own: the sandbox reads a project under
 given conditions. The identifier therefore names what was read, and the conditions of the reading go
@@ -101,7 +106,7 @@ ref:folder:my-project;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T1
 
 - **The locator is the name the project declares**, not where its directory sits, so every clone and
   every worktree of one project get the same locator and no machine path enters the identifier. The
-  `ref-id` crate's next release exports `name()`, a pure function with no IO and no precedence of its
+  `ref-id` crate, at the pinned commit, exports `name()`, a pure function with no IO and no precedence of its
   own: the caller declares the facts it collected — a package (ecosystem, name, version, whether it is
   published), a folder name and its `origin`, a subpath — and says which one to use; `name` returns the
   type, the locator and the `origin=` qualifier in the shape `build` takes, with stable observation codes
@@ -109,8 +114,9 @@ ref:folder:my-project;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T1
   the facts itself, offline — the project's root manifest and its git configuration — hands them over already in the scheme's form, adds `by=` and
   `when=` to the parts `name` returned, and calls `build`; it never passes `name`'s result to
   `build` untouched, and it holds no copy of the scheme's minting rule. Which fact the binary chooses to
-  use, which manifests it reads, and whether the observations travel with the run are settled in Track 1
-  once that release exists (see Open questions).
+  use, which manifests it reads, and whether the observations travel with the run are settled before Track 1
+  starts (see Open questions). The binary does not call the crate's `describe`: at the pinned commit it
+  has a known defect, leaving parameters written `?a=b` inside the version it returns.
 - **The binary normalises what it collects**, because `name()` never does: it refuses, as `out-of-format`,
   an ecosystem that is not lowercase, a separator left raw in a package's name or version, a `.` or `..`
   segment in a subpath, and an origin outside `https://host/path`. So the SSH form of a remote is
@@ -249,7 +255,7 @@ the data directory. Track 4 confirms that refusal's text and the release notes s
 Track 1 is the contract and lands first. Tracks 2 and 3 touch disjoint files and run in parallel once it
 has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
 
-- [ ] **Track 1 — The contract.** Adds the `ref-id` dependency and `RunContext`, which builds the
+- [ ] **Track 1 — The contract.** Adds the `ref-id` dependency, pinned to the commit named in Design, and `RunContext`, which builds the
       identifier through `ref_id::build` — project name, `by=`, `when=` — and derives `local_name`; it is minted
       in `src/main.rs` and `src/mcp.rs` and threaded into `src/run.rs` in place of `run_id()`, and the
       hidden `queue-hold` subcommand (`src/main.rs`, lines 76-94 and 326-347), which calls the queue
@@ -279,6 +285,11 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
       as the plugin starts it and the CLI with no flag resolve the same directory, and `setup` with an
       old directory holding a policy copies it once and leaves an existing one untouched, while a
       relative source and a source whose `policy.json` is group-writable are both refused.
+- [ ] **Before the next release — the `ref-id` dependency comes from crates.io.** Replaces the git `rev`
+      in `Cargo.toml` with the published version that exports `name` (0.8.0 is expected) and updates
+      `Cargo.lock`. At the end, `grep -c 'git = ' Cargo.toml` prints `0` and the whole gate passes. It
+      waits for that version to be published, blocks no other track, and no release of this repository is
+      cut while it is open.
 - [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
       itself is kept. Stays unchecked until the plan is actually closed; a track list that is otherwise
       complete but has this box open is not finished.
@@ -398,6 +409,16 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
   `commands/setup.md`, `src/setup.rs` and `README.md` to a file Track 3 writes.
   Date / Author: 2026-12-17 / Danilo Borges
 
+- Decision: Track 1 starts now, with `ref-id` pinned to commit
+  `e142b635aca4be0435d1952e5a0590bbb31836b2` of its public repository. This replaces the two entries
+  above where they make Track 1 wait for the crate's release; everything else they say stands. Condition:
+  before the next release of explosive-sandbox the dependency moves to the version on crates.io, which is
+  an item of its own under Tracks.
+  Rationale: `name` is ready at that commit, and a commit hash fixes the code as exactly as a version
+  does, so waiting would only delay the three plans that depend on this format. A release keeps the
+  condition because it should be built from published dependencies.
+  Date / Author: 2026-12-22 / Danilo Borges
+
 ## Outcomes & Retrospective
 
 *Not started.*
@@ -406,21 +427,41 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
 
 ## Open questions
 
-- The exact form of a run's `ref:` — which fact the binary passes to `name` as the one to use (the
-  package its manifest declares, or the folder its `origin` names), which manifests it reads beyond a
-  root `Cargo.toml`, and whether `name`'s observations are kept beside the identifier in the queue
-  entry and the journal. It depends on the `ref-id` release that exports `name`; Track 1 brings it to
-  the maintainer with a recommendation once that release exists.
-- Whether a journal line should keep the verdict's `stdout`, `stderr` and changed-file contents, or only
-  their sizes. The plan keeps the complete verdict, as agreed; Track 3 measures the size of a line at the
-  verdict's truncation limits and brings the number back if it is large.
-- What a run reads when its spec has no `project` — only inline `files` — and what it is named when
-  the project gives `name()` nothing to use — no manifest that declares a name — or something it refuses,
-  such as an origin that cannot be normalised. The scheme offers `over=` with a
-  `sha256` digest of members for a population, and refuses rewriting a name to slip past a pattern;
-  Track 1 brings both cases to the maintainer with a recommendation before it writes a fixture for them,
-  together with a third: a spec the CLI cannot read at all (`src/main.rs`, lines 292-301) has no project
-  to name, yet its refusal is journaled.
+The first three block Track 1, because it freezes the identifier, the journal entry and their fixtures.
+Every form below was built and parsed on 2026-12-22 with the pinned crate.
+
+- **Track 1 — which fact names the project.** Options:
+  1. *(recommended)* The folder, in this order: the repository name of the normalised `origin` remote,
+     with `origin=` in the identifier; else the name declared by the root `Cargo.toml` or `package.json`;
+     else the project is unnamed (next question). A project that is a subdirectory of a repository carries
+     its subpath, `ref:folder:handbook/packages/x;origin=https://github.com/acme/handbook`. `name`'s
+     observations are not stored: with this choice they say nothing the identifier does not.
+  2. The package the root manifest declares, `ref:pkg:cargo/explosive-sandbox`, and the folder only
+     without a manifest.
+
+  The manifest is untrusted, so under option 2 a hostile project that declares `serde` is recorded under
+  the published crate's name, and whether it is published cannot be known offline. Plan-006 also
+  builds its members as `ref:folder:<project>/<dir>#<file>`, and `name` refuses a package subpath without
+  a version.
+- **Track 1 — what a run is named when there is no project name.** Three cases: a spec with only inline
+  `files`; a project that gives no name the scheme accepts (no `origin` and no manifest, or a name such as
+  `@acme/x` or `Meu Projeto`, which the `folder` type refuses); and a spec that cannot be read. Options:
+  1. *(recommended)* `ref:unknown:explosive-sandbox:<case>`, with `<case>` one of `inline-files`,
+     `unnamed-project` and `unreadable-spec`. `unknown` is the scheme's type for a name whose authority
+     it does not list, the authority here is this binary, and it cannot collide with a real folder.
+  2. `ref:folder:<case>`: shorter, and equal to the name of a real folder called `inline-files`.
+  3. For inline files, `over=sha256:` over the files, with its members in the envelope: it names the
+     content, and brings into this plan work that Plan-006 does for every run.
+- **Tracks 1 and 3 — what bounds the journal, whose rotation counts only lines.** `outputBytes` (1 MiB by default, 8 MiB at most)
+  caps `stdout`, `stderr` and the changed files separately, so a line can carry 3 MiB by default and
+  24 MiB at most before JSON escaping, which can multiply a control byte by six. Two files of 1000 lines
+  can therefore reach about 6 GB at the default cap, unescaped. Options:
+  1. *(recommended)* Keep the complete verdict, and rotate also when the file passes 64 MiB: about
+     128 MiB on disk, plus at most one line past the limit in each file.
+  2. Keep only the sizes of `stdout`, `stderr` and the changed files' contents.
+  3. Keep the first 64 KiB of each, marked as cut.
+
+  Track 3 still measures a real line at the truncation limits and reports the number.
 
 ## Related
 
