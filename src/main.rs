@@ -4,6 +4,7 @@
 mod backend;
 mod context;
 mod data;
+mod journal;
 mod mcp;
 mod policy;
 mod project_name;
@@ -75,9 +76,16 @@ enum Command {
         /// Policy file; default `$EXPLOSIVE_SANDBOX_DATA/policy.json`, else the Application Support one.
         #[arg(long)]
         policy: Option<PathBuf>,
+        /// Keep no text of the run in the journal, only sizes; the printed verdict is complete.
+        #[arg(long)]
+        secure: bool,
     },
     /// Serve the `sandbox_run` and `sandbox_validate` tools over MCP on standard input and output.
-    Mcp,
+    Mcp {
+        /// Keep no text of any run in the journal, only sizes; the verdicts sent are complete.
+        #[arg(long)]
+        secure: bool,
+    },
     /// Hold a queue slot for a while; used only by the two-process queue tests.
     #[command(hide = true)]
     QueueHold {
@@ -301,12 +309,22 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
-        Command::Run { spec, policy } => {
+        Command::Run {
+            spec,
+            policy,
+            secure,
+        } => {
             let text = read_spec(&spec);
             let parsed: Option<RunSpec> = text
                 .as_ref()
                 .ok()
                 .and_then(|t| serde_json::from_str(t).ok());
+            let secure = secure
+                || journal::secure_from_env()
+                || parsed.is_none()
+                    && text
+                        .as_ref()
+                        .is_ok_and(|t| journal::unreadable_asks_for_secure(t));
             let context = RunContext::mint(Entry::Cli, parsed.as_ref());
             let verdict = match text.and_then(|text| {
                 let policy_path = match policy {
@@ -318,6 +336,8 @@ fn main() -> ExitCode {
                 Ok(verdict) => verdict,
                 Err(refusal) => Verdict::refused(refusal, None, None),
             };
+            // Before printing, so a reader that has closed the pipe still leaves a line.
+            journal::record_ended(&context, parsed.as_ref(), &verdict, secure);
             let text = serde_json::to_string(&verdict).expect("a verdict serializes");
             if print_line(&text) {
                 ExitCode::SUCCESS
@@ -325,12 +345,12 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
-        Command::Mcp => {
+        Command::Mcp { secure } => {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .expect("a tokio runtime starts");
-            let result = runtime.block_on(mcp::serve());
+            let result = runtime.block_on(mcp::serve(secure || journal::secure_from_env()));
             // A run blocked in a queue or a sandbox is not told to stop; dropping the runtime would
             // wait for it, so a client that left would keep the server alive for as long as it takes.
             runtime.shutdown_timeout(MCP_SHUTDOWN);
@@ -411,6 +431,7 @@ mod tests {
     #[test]
     fn run_spec_round_trips() {
         let spec = RunSpec {
+            secure: false,
             argv: vec!["python".into(), "-c".into(), "1".into()],
             project: Some("/abs/project".into()),
             files: BTreeMap::from([("a.py".into(), "x".into())]),
@@ -524,6 +545,7 @@ mod tests {
                 assert_eq!(e.data.backend, v.backend, "{name}");
                 seen.insert(format!("{:?}", v.verdict));
                 seen.extend(e.data.unnamed.map(|u| u.as_str().to_owned()));
+                seen.extend(e.data.omitted.map(|_| "omitted".to_owned()));
             }
         }
         for want in [
@@ -539,6 +561,7 @@ mod tests {
             "inline-files",
             "unnamed-project",
             "unreadable-spec",
+            "omitted",
         ] {
             assert!(seen.contains(want), "no fixture shows {want}");
         }

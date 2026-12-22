@@ -12,13 +12,15 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 
 use crate::context::RunContext;
+use crate::journal;
 use crate::policy::Refusal;
 use crate::spec::RunSpec;
 use crate::state::Entry;
+use crate::verdict::Verdict;
 
 /// The most `sandbox_run` calls in flight, waiting or running. Each holds a blocking thread while it
 /// waits for a queue slot, so an unbounded burst would use up the pool `sandbox_validate` needs; the
-/// ones past the cap are refused at once.
+/// ones past the cap are refused without waiting for a slot, only for the journal, for a bounded time.
 const MAX_PENDING_RUNS: usize = 4;
 
 /// One counted `sandbox_run` in flight; dropping it frees the place.
@@ -47,6 +49,10 @@ impl Drop for Pending {
 struct Sandbox {
     tool_router: ToolRouter<Self>,
     pending_runs: Arc<AtomicUsize>,
+    /// Held while a run refused by the pending cap is recorded.
+    capped: Arc<tokio::sync::Mutex<()>>,
+    /// Whether the journal keeps sizes in place of text.
+    secure: bool,
 }
 
 /// Runs `job` on a thread that may block: a run waits for a queue slot and for the sandbox.
@@ -64,12 +70,21 @@ fn spec_text(spec: &RunSpec) -> Result<String, ErrorData> {
         .map_err(|e| ErrorData::internal_error(format!("cannot serialize the spec: {e}"), None))
 }
 
+/// A verdict as the result of `sandbox_run`.
+fn structured(verdict: Verdict) -> Result<CallToolResult, ErrorData> {
+    let value = serde_json::to_value(verdict)
+        .map_err(|e| ErrorData::internal_error(format!("cannot serialize: {e}"), None))?;
+    Ok(CallToolResult::structured(value))
+}
+
 #[tool_router]
 impl Sandbox {
-    fn new() -> Self {
+    fn new(secure: bool) -> Self {
         Sandbox {
             tool_router: Self::tool_router(),
             pending_runs: Arc::new(AtomicUsize::new(0)),
+            capped: Arc::new(tokio::sync::Mutex::new(())),
+            secure,
         }
     }
 
@@ -84,30 +99,45 @@ impl Sandbox {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let text = spec_text(&spec)?;
+        let secure = self.secure;
         let Some(place) = Pending::take(&self.pending_runs) else {
+            // One at a time: a blocking thread for each of a burst would undo the cap. The turn
+            // goes into the thread, which outlives this future if it is dropped. The refusal is
+            // sent without a record when the turn is long in coming.
             let refusal = Refusal::unkeyed(format!(
                 "{MAX_PENDING_RUNS} sandbox_run calls are already pending; wait for one to finish"
             ));
-            let value = serde_json::to_value(crate::verdict::Verdict::refused(refusal, None, None))
-                .map_err(|e| ErrorData::internal_error(format!("cannot serialize: {e}"), None))?;
-            return Ok(CallToolResult::structured(value));
+            let verdict = Verdict::refused(refusal, None, None);
+            let turn = Arc::clone(&self.capped).lock_owned();
+            let Ok(turn) = tokio::time::timeout(journal::LOCK_WAIT, turn).await else {
+                journal::report("too many refused calls wait to be recorded");
+                return structured(verdict);
+            };
+            let verdict = blocking(move || {
+                let _turn = turn;
+                let run = RunContext::mint(Entry::Mcp, Some(&spec));
+                journal::record_ended(&run, Some(&spec), &verdict, secure);
+                verdict
+            })
+            .await?;
+            return structured(verdict);
         };
         // The token is cancelled when the client sends `notifications/cancelled`; the run polls it.
         let cancel = context.ct;
         let verdict = blocking(move || {
             let _place = place;
             let context = RunContext::mint(Entry::Mcp, Some(&spec));
-            match crate::data::policy_path_from_env() {
+            let verdict = match crate::data::policy_path_from_env() {
                 Ok(policy) => {
                     crate::run::run_text_unless(&text, &policy, &context, &|| cancel.is_cancelled())
                 }
-                Err(refusal) => crate::verdict::Verdict::refused(refusal, None, None),
-            }
+                Err(refusal) => Verdict::refused(refusal, None, None),
+            };
+            journal::record_ended(&context, Some(&spec), &verdict, secure);
+            verdict
         })
         .await?;
-        let value = serde_json::to_value(verdict)
-            .map_err(|e| ErrorData::internal_error(format!("cannot serialize: {e}"), None))?;
-        Ok(CallToolResult::structured(value))
+        structured(verdict)
     }
 
     /// Checks a run spec against the user's policy without running it.
@@ -143,9 +173,10 @@ impl ServerHandler for Sandbox {
 /// Serves the two tools on standard input and output until the client closes them.
 ///
 /// Errors with a message when the transport cannot start or ends abnormally. Nothing but protocol
-/// frames is written to standard output.
-pub async fn serve() -> Result<(), String> {
-    let service = Sandbox::new()
+/// frames is written to standard output. Every `sandbox_run` verdict is recorded in the journal; with
+/// `secure`, without the text of the run.
+pub async fn serve(secure: bool) -> Result<(), String> {
+    let service = Sandbox::new(secure)
         .serve(rmcp::transport::stdio())
         .await
         .map_err(|e| format!("cannot start the MCP server: {e}"))?;

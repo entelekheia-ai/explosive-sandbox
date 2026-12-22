@@ -51,7 +51,7 @@ Gate: `cargo test`, `cargo clippy --all-targets --features integration -- -D war
 `StoredEntry` and takes only `data.ceilingMiB`, so an entry of a later version still counts what it holds.
 **Why:** a held slot says who holds it.
 **Change:** an entry that does not parse still counts as the whole budget. The text a 0.1.2 binary writes,
-a bare number, is such an entry. Reads of a slot or waiting file are bounded (64 KiB).
+a bare number, counts as the ceiling it is. Reads of a slot or waiting file are bounded (64 KiB).
 
 ### 2. The waiting files and their sweep — P0
 
@@ -84,6 +84,14 @@ directory does not exist, and releases each lock it takes before it returns.
       waiter's file is swept by the next admission (partial: see the first ruling)
 
 ## Surprises & Discoveries
+
+Reviewed: `c3c9c79..571d9d7`, queue and project name.
+
+Ruling: a held slot with a bare number counts as that ceiling, where this dossier first had it count as the whole budget — the review measured a run that fits waiting about 2 s behind a 0.1.2 holder — none found: 0.1.2 writes the same number it admits by.
+
+Deferred minor: a 0.1.2 run still waits behind a slot this version holds, and is refused if its deadline passes; only 0.1.2 could change that, and it ends when every process is updated.
+
+Deferred minor: `snapshot` shows a dead run as waiting while another process has its pid, until the next admission after that process ends; admission is unaffected.
 
 Ruling: `tests/queue.rs` covers what two processes show on disk (holder, waiter, admitted, killed holder, killed waiter swept); `snapshot`, timeout and cancel are unit tests in `src/queue.rs` — the crate has no library target, and `queue-hold` passes no deadline and no cancel, in `src/main.rs`, which this track does not own — if wrong, `snapshot` is never exercised across processes until `queue-hold` or a later command reaches it.
 
