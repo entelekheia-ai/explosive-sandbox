@@ -67,8 +67,7 @@ the surfaces after it can be built in parallel against a contract that already h
 
 - Any command, MCP tool or mod pane that shows this state. A `queue` command, a `sandbox_queue` tool
   and the mod's pane are the next plan, Plan-004, which reads the library functions this plan adds.
-- The macOS app, the Rust library bridged to Swift, and the spike that decides whether a Mac App Store
-  build is possible. They are Plan-005. Nothing here assumes the app's sandbox; the format is plain files
+- The macOS app and the Rust library bridged to Swift. They are Plan-005. Nothing here assumes the app's sandbox; the format is plain files
   under the data directory so any reader can consume it.
 - A daemon. The queue stays lock files with no process owning them.
 - Windows and Linux backends.

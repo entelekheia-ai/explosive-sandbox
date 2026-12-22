@@ -12,11 +12,11 @@ vibe-ops-template: plan@3
  https://www.apache.org/licenses/LICENSE-2.0
 -->
 
-# Plan-005: The app — a portable core behind UniFFI, a menu-bar app, and the spike that decides the store
+# Plan-005: The app — a portable core behind UniFFI and a menu-bar app, distributed with a Developer ID
 
 | Field | Value |
 |---|---|
-| Status | Backlog |
+| Status | In Progress |
 | Created | 2026-12-17 |
 | Author | Danilo Borges |
 | Depends on | [Plan-003](./003-the-run-state-format.md), [Plan-004](./004-the-status-command-and-the-pane.md) |
@@ -27,22 +27,16 @@ vibe-ops-template: plan@3
 
 The product is turning around. It began as a Claude Code plugin that downloads a binary; it becomes a
 macOS app that carries the binary and the plugin, shows the sandbox's queue and history, and does what
-today needs a terminal — setup, editing the policy, starting Apple's container system. The maintainer
-wants it on the Mac App Store, and wants as much of the Rust as possible in a library bridged to Swift,
-so that the same bridge can serve Windows and Linux later. The store is not a given: it requires App
-Sandbox, a self-contained bundle and no code that installs or changes the app, and the sandbox runs
-today by spawning Apple's `container` CLI and by signing launchers on the user's machine. This plan
-answers that question with a spike, in parallel builds the portable core and its Swift binding, and
-then builds the app that both possible channels share. Which channels ship is decided by the
-maintainer once the spike reports.
+today needs a terminal — setup, editing the policy, starting Apple's container system. As much of the
+Rust as possible goes into a library bridged to Swift, so that the same bridge can serve Windows and
+Linux later. The app is a Developer ID download: it runs without App Sandbox and uses the `container`
+the developer already has. A spike settled that, and also found that the native launchers can be signed
+before they reach the user, which this plan adopts.
 
 ## Goals
 
-1. A spike answers four questions with evidence, each yes or no: can a sandboxed app spawn the
-   `container` CLI and `codesign`; can it act as a client of an `explosive-sandbox` service that runs
-   outside it on the same machine; does an archive carrying a Rust static library bound with UniFFI
-   pass App Store Connect validation; and can it read the CLI's data directory through a folder the user
-   grants. The maintainer then rules on the distribution channels.
+1. The distribution channel is chosen from a spike's evidence: what an app can and cannot do inside App
+   Sandbox.
 2. A portable `core` crate holds the spec, policy, verdict, queue, journal and status code, builds with
    no Darwin-only API, and is what the binary and the binding both use.
 3. Swift reaches the core through UniFFI: an XCFramework built from the repository answers `status`,
@@ -51,6 +45,8 @@ maintainer once the spike reports.
    window with the history.
 5. In the app, the user runs setup, edits the policy with validation, and starts the container system
    after a confirmation, without a terminal.
+6. With the default data directory, the native launchers arrive signed and `setup` signs nothing on the
+   user's machine; the isolation they give is the one they give today.
 
 ## Scope
 
@@ -59,6 +55,7 @@ maintainer once the spike reports.
 - The spike, in a throwaway project under `spikes/app-store/`, and its result recorded in this plan.
 - The cargo workspace split: `core`, the `explosive-sandbox` binary, and an `ffi` crate for UniFFI.
 - The build of the XCFramework.
+- The native launchers signed by the release, with `setup` signing only for a custom data directory.
 - The app under `apps/macos/`: the menu-bar extra, the history window, setup, the policy editor, and
   starting the container system.
 
@@ -66,59 +63,39 @@ maintainer once the spike reports.
 
 - Any sandbox backend beyond the two the binary has. The app uses the `container` installation the
   developer already has.
-- Signing, notarising, packaging and releasing the app, and choosing between a Developer ID download and
-  the Mac App Store. Both wait for the maintainer's ruling on the spike.
+- The Mac App Store.
+- Notarising, packaging and releasing the app, which follow once it exists.
 - The app installing the Claude Code plugin it carries (see Open questions).
 - Windows and Linux builds. The core is shaped so they can come; none is built here.
-- Launch at login. `SMAppService` offers it from macOS 13, and the store requires consent for it; it is
-  a later step.
+- Launch at login. `SMAppService` offers it from macOS 13; it is a later step.
 
 ## Design
 
-### What the store asks, and what the sandbox does today
+### The channel, and what the spike asked
 
-The App Review Guidelines, read on 2026-12-09 at developer.apple.com/app-store/review/guidelines,
-require of a Mac App Store app (2.4.5) that it be sandboxed, packaged as one self-contained bundle,
-installs nothing in shared locations, downloads or installs no standalone code, and updates only through
-the store; and of every app (2.5.2) that it not download, install or execute code that adds or changes
-its features. Measured against that, today's sandbox does four things a store build cannot plainly do:
+The sandbox spawns the `container` CLI (`src/setup.rs`, lines 130 and 175; `src/backend/container.rs`,
+lines 376 and 1020), `/usr/bin/hdiutil` (`src/stage/image.rs`, line 77) and signed launchers
+(`src/backend/native.rs`), and writes under the user's `Library`. The spike in `spikes/app-store/` put a
+minimal app inside App Sandbox and tried each of those needs; its results are in the Decision Log. The
+app cannot start `container` from there, so it ships with a Developer ID and without App Sandbox. The
+spike's code is not built on; its findings are.
 
-- it spawns the `container` CLI (`src/setup.rs`, lines 130 and 175; `src/backend/container.rs`, lines
-  376 and 1020) and `/usr/bin/hdiutil` (`src/stage/image.rs`, line 77);
-- it signs launchers at `setup` with entitlements that carry the user's own paths
-  (`src/backend/native.rs`, lines 137 and 169-190), and runs them;
-- it writes outside any app container — two files under `~/Library/Caches` (`src/backend/native.rs`,
-  lines 53 and 56) and the launchers' own containers under `~/Library/Containers`;
-- it is fetched by a shell shim that downloads and executes a release tarball.
+### The launchers, signed in advance
 
-Apple documents embedding a command-line tool in a sandboxed app, which covers a Rust binary built
-outside Xcode, and a sandboxed app's children inherit its sandbox. Whether that sandbox still lets the
-child reach the container system's service, or run `codesign`, is not documented anywhere the survey
-found. Rust in a store app
-is a static library like any other; no rule names a language.
+A launcher is signed at `setup` today because its read-write exception carries the absolute path of the
+work root (`entitlements`, `src/backend/native.rs`). Plan-003 makes the data directory one fixed path
+under the home directory, and macOS accepts an exception written relative to it
+(`com.apple.security.temporary-exception.files.home-relative-path.read-write`), so one signature serves
+every Mac. The read-only exception is a constant already, `/opt/homebrew/`.
 
-### The spike
+The release signs the three launchers with the Developer ID that signs the binary, and `setup` copies
+them without signing. A data directory given with `--data` or `EXPLOSIVE_SANDBOX_DATA` is a path the
+release cannot know: there `setup` signs on the machine, as today. The probe that refuses a launcher
+whose signature or App Sandbox entitlement is missing stays, and also refuses a launcher signed in
+advance when the data directory is not the default one, since its exception would name another place.
 
-```mermaid
-flowchart TD
-    S["Spike app: App Sandbox on"] --> Q1{"Spawns container CLI and codesign?"}
-    S --> Q2{"Reaches an explosive-sandbox service outside the app?"}
-    S --> Q3{"Archive with a UniFFI static library passes App Store Connect validation?"}
-    S --> Q4{"Reads the CLI data directory through a user-granted folder?"}
-    Q1 & Q2 & Q3 & Q4 --> R["Results and evidence into this plan's Decision Log"]
-    R --> M{"Maintainer rules on channels"}
-    M --> D["Developer ID build: today's backends, bundled binary"]
-    M --> A["Mac App Store build"]
-```
-
-The spike is a minimal app in `spikes/app-store/`, signed with the maintainer's Apple Developer account
-and App Sandbox on. Each question gets the smallest experiment that answers it: a `Process` that runs
-`container system status` and `/usr/bin/codesign --version` and records exit codes and errors; a
-connection from the sandboxed app to a stand-in service outside it, over loopback TCP and over a Unix
-socket; a one-function Rust library bound with UniFFI 0.33.0, built into an XCFramework, archived and
-put through validation in App Store Connect without being submitted; and an `NSOpenPanel` grant on the
-data directory, kept as a security-scoped bookmark, that then reads `queue/` and `journal/`. A question
-answered no is a result, not a failure. The spike's code is not built on; its findings are.
+The spike compared the two signatures ad-hoc. A Developer ID signature with the hardened runtime, and
+its notarisation, are for Track 5 to verify before the invariant in `AGENTS.md` changes.
 
 ### The core and the binding
 
@@ -163,7 +140,7 @@ and Swift 6.4.2 are what this machine has; the deployment target is no lower tha
 - **The history window** lists the journal's runs with their verdict, `enforced`, durations and
   command line, newest first.
 - **Setup** runs the binary the app carries with `setup` and shows each step's result as the CLI reports
-  it, refusals included. It exists only in a build without App Sandbox until the spike says otherwise.
+  it, refusals included.
 - **The policy editor** reads `policy.json` through the binding, shows the keys as a form, and saves only
   what `write_policy` accepts.
 - **Starting the container system** asks first, as the plugin's mod does, then runs
@@ -171,18 +148,15 @@ and Swift 6.4.2 are what this machine has; the deployment target is no lower tha
   as it is in the mod.
 
 The data directory is the CLI's, `~/Library/Application Support/explosive-sandbox`, which Plan-003 made
-the only one. A sandboxed build reaches it only through the user's grant, which the spike's fourth
-question tests.
+the only one.
 
 ## Tracks
 
-Tracks 1 and 2 start together. Track 3 needs Track 2's binding; Track 4 extends Track 3's app.
+Track 1 is done. Track 3 needs Track 2's binding; Track 4 extends Track 3's app. Track 5 needs Track 2's
+layout, and nothing from the app.
 
-- [ ] **Track 1 — The spike.** Builds the spike app in `spikes/app-store/`, signed with the maintainer's
-      account — the team id and the provisioning profile come from a local `.xcconfig` that git
-      ignores, as `release.yml` takes `TEAM_ID` from a CI variable — and runs the four experiments. At
-      the end, each question has a yes or a no in this plan's Decision Log with its evidence — the command and its output, the validation result —
-      and the maintainer has ruled on the channels, recorded there too.
+- [x] **Track 1 — The spike.** A minimal app in `spikes/app-store/` answered what App Sandbox allows, and
+      the maintainer ruled on the channel; both are in the Decision Log.
 - [ ] **Track 2 — The core and the binding.** Splits the package into the three crates, moves the
       portable code into `core` with no behaviour change, adds the `ffi` crate and the XCFramework
       script. At the end, `cargo test` passes for the workspace; `core` uses no Darwin-only symbol, checked
@@ -198,14 +172,21 @@ Tracks 1 and 2 start together. Track 3 needs Track 2's binding; Track 4 extends 
       leaves; a policy edit that validates is saved and an invalid one is refused
       with the schema's message; and with the container system stopped, confirming the prompt starts it
       and `container system status` reports it running.
+- [ ] **Track 5 — Launchers signed in advance.** The release signs the launchers with the home-relative
+      exception; `setup` copies them for the default data directory and signs only for a custom one. At
+      the end, the native integration tests pass on both kinds of launcher; a launcher signed in advance
+      is refused, naming `setup`, under a custom data directory; a notarised release build runs a native
+      command after `setup` without `codesign` having been called to sign; and `AGENTS.md` states the
+      new invariant. A security review on the strongest model reads it before it merges.
 - [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
       itself is kept. Stays unchecked until the plan is actually closed; a track list that is otherwise
       complete but has this box open is not finished.
 
 ## Success criteria
 
-- Every question of the spike has a recorded yes or no with evidence, and the channel ruling is in the
-  Decision Log.
+- The channel ruling is in the Decision Log, with the spike's evidence.
+- On a Mac with the default data directory, `codesign -dv` on an installed launcher names the release's
+  team, and a native run reports the same `enforced` as before.
 - `cargo test --workspace` passes, and `cargo check -p core --target aarch64-unknown-linux-gnu`
   succeeds.
 - The XCFramework script produces a universal framework, and the Swift test package's tests pass with
@@ -228,9 +209,8 @@ Tracks 1 and 2 start together. Track 3 needs Track 2's binding; Track 4 extends 
 
 - Decision: the Mac App Store question is answered by a spike before any channel is chosen; the
   maintainer rules on the channels from its results.
-  Rationale: the store's sandbox may rule out the native backend and spawning the `container` CLI, and
-  nothing found in Apple's documentation settles it. The maintainer has an Apple Developer account, so the
-  spike can carry validation in App Store Connect rather than stop at a local signature.
+  Rationale: App Sandbox may rule out the native backend and spawning the `container` CLI, and nothing
+  found in Apple's documentation settles it.
   Date / Author: 2026-12-17 / Danilo Borges
 
 - Decision: the app manages the `container` installation the developer already has.
@@ -238,20 +218,30 @@ Tracks 1 and 2 start together. Track 3 needs Track 2's binding; Track 4 extends 
   Date / Author: 2026-12-22 / Danilo Borges
 
 - Spike results, on macOS 27.3 with `container` 1.7.1, from `spikes/app-store/`.
-  - Question 1: **no** for `container`; `codesign` runs, but the app cannot start the file it signed.
-  - Question 2: **yes** over loopback TCP, **no** over a Unix socket in `/tmp`. Such a service needs
-    authentication, since every local process reaches a loopback port.
-  - Question 3: **open.** The universal archive with the UniFFI library builds and is signed for the
-    store; validation waits for an app record. Setting `MACOSX_DEPLOYMENT_TARGET=13.0` breaks the Rust
-    build, because rustc then cannot load the proc macros.
-  - Question 4: **yes**, and the grant survives a restart of the app through a bookmark.
+  - Inside App Sandbox an app cannot start `container`. `codesign` runs, but the app cannot start a file
+    it signed there.
+  - It can be a client of a local service over loopback TCP, not over a Unix socket in `/tmp`.
+  - It can keep reading the data directory after the user chooses the folder once.
+  - A Rust library bound with UniFFI 0.33.0 builds universal and runs in the app. Setting
+    `MACOSX_DEPLOYMENT_TARGET=13.0` breaks the Rust build, because rustc then cannot load the proc macros.
   Date / Author: 2026-12-22 / Danilo Borges
 
 - Spike finding: the native launchers can be signed before they reach the user. Signed with a path
   relative to the home directory, a launcher isolated exactly as one signed at `setup` with the absolute
   path (`spikes/app-store/presigned/run.sh`). A data directory chosen with `--data` would still need
-  signing on the machine. Adopting it changes the repository's invariant that launchers are signed only
-  at `setup`, and is the maintainer's to rule.
+  signing on the machine.
+  Date / Author: 2026-12-22 / Danilo Borges
+
+- Decision: the app is distributed with a Developer ID, and not through the Mac App Store.
+  Rationale: the maintainer's ruling after the spike. The app exists to work with the `container` the
+  developer installed, and App Sandbox, which the store requires, does not let it.
+  Date / Author: 2026-12-22 / Danilo Borges
+
+- Decision: the release signs the native launchers; `setup` signs only for a custom data directory. This
+  replaces the repository's invariant that launchers are signed only at `setup`, which `AGENTS.md` keeps
+  stating until Track 5 lands.
+  Rationale: the maintainer's ruling. A machine path was the only reason to sign on the machine, and the
+  home-relative exception removes it for the one directory almost every user has.
   Date / Author: 2026-12-22 / Danilo Borges
 
 - Decision: the spec and the policy cross the binding as JSON text validated by the core; the status
@@ -262,11 +252,11 @@ Tracks 1 and 2 start together. Track 3 needs Track 2's binding; Track 4 extends 
   Date / Author: 2026-12-17 / Danilo Borges
 
 - Decision: the plan is run with `/orchestration:run-plan`, and its pre-flight reads this entry. Track 1
-  is `main loop`: it uses the maintainer's account, and each result changes the plan. Track 2 is
-  `lead`: it restructures the package across every module, needs its own micro design and red tests,
-  and its architecture review on the strongest model is reserved to the main loop. Track 3 is `lead`,
-  depends on Track 2: it creates the app project, the build of the framework into it and the views.
-  Track 4 is `implementer`, depends on Track 3. Tracks 1 and 2 run at once.
+  is done. Track 2 is `lead`: it restructures the package across every module, needs its own micro
+  design and red tests, and its architecture review on the strongest model is reserved to the main loop.
+  Track 3 is `lead`, depends on Track 2: it creates the app project, the build of the framework into it
+  and the views. Track 4 is `implementer`, depends on Track 3. Track 5 is `implementer`, depends on Track
+  2, runs beside Track 3, and its security review is reserved to the main loop.
   Rationale: the maintainer chose to drive the plan with that skill and left the split to this analysis.
   Tracks 2 and 3 each span several files and subsystems; Track 4 is one change in an app that exists.
   Date / Author: 2026-12-17 / Danilo Borges
@@ -281,8 +271,7 @@ Tracks 1 and 2 start together. Track 3 needs Track 2's binding; Track 4 extends 
 
 - Where the app installing the plugin it carries lands — a track here once Track 3 exists, or with the
   release in the plan that follows the channel ruling. Claude Code adds a marketplace from a local
-  directory (`claude plugin marketplace add <path>`) and installs from it, which is the likely route; a
-  sandboxed build would need the user's grant on Claude Code's own directory.
+  directory (`claude plugin marketplace add <path>`) and installs from it, which is the likely route.
 - The app's deployment target, macOS 13 or later.
 
 ## Related
