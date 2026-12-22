@@ -526,7 +526,10 @@ pub fn resolve(spec: &RunSpec, policy: &Policy) -> Result<ResolvedRun, Refusal> 
             ("pids", spec.limits.pids.is_some()),
             ("cpus", spec.limits.cpus.is_some()),
             ("diskMiB", spec.limits.disk_mib.is_some()),
-            ("disk", spec.limits.disk.is_some() || limits.disk == DiskMode::Hard),
+            (
+                "disk",
+                spec.limits.disk.is_some() || limits.disk == DiskMode::Hard,
+            ),
         ] {
             if asked {
                 return Err(Refusal::keyed(
@@ -755,7 +758,10 @@ mod tests {
         s.limits.disk = Some(DiskMode::Soft);
         assert_eq!(resolve(&s, &p).unwrap_err().key.as_deref(), Some("disk"));
         s.limits.disk = None;
-        assert_ne!(resolve(&s, &p).err().and_then(|r| r.key).as_deref(), Some("disk"));
+        assert_ne!(
+            resolve(&s, &p).err().and_then(|r| r.key).as_deref(),
+            Some("disk")
+        );
     }
 
     #[test]

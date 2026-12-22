@@ -22,8 +22,7 @@
   <a href="#install">Install</a> ·
   <a href="#usage">Usage</a> ·
   <a href="#data-directory">Data directory</a> ·
-  <a href="https://github.com/entelekheia-ai/explosive-sandbox/releases">Releases</a> ·
-  <a href="GOVERNANCE.md">Governance</a>
+  <a href="https://github.com/entelekheia-ai/explosive-sandbox/releases">Releases</a>
 </p>
 
 A shell loop that doubles a string until memory runs out, run under a 256 MiB ceiling:
@@ -193,5 +192,4 @@ survives plugin updates.
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE). Governance and decisions: [`project/`](project/), described in
-[GOVERNANCE.md](GOVERNANCE.md).
+Apache-2.0 — see [LICENSE](LICENSE).

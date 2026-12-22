@@ -100,7 +100,10 @@ fn validate_refuses_an_unknown_container_service_variable_naming_it() {
     let v = json(&out);
     assert_eq!(v["ok"], false);
     let reason = v["refusal"]["reason"].as_str().unwrap();
-    assert!(reason.contains("EXPLOSIVE_SANDBOX_CONTAINER_SERVICE"), "{v}");
+    assert!(
+        reason.contains("EXPLOSIVE_SANDBOX_CONTAINER_SERVICE"),
+        "{v}"
+    );
 }
 
 #[test]
