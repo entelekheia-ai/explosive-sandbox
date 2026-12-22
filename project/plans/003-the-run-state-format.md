@@ -234,7 +234,8 @@ refusals never reach it: the MCP pending-call cap (`src/mcp.rs`, lines 85-91) an
 64 MiB — `runs.jsonl` becomes `runs.1.jsonl`, replacing the previous one. A journal that cannot be written does not change the verdict the caller receives; the
 failure goes to stderr.
 
-With `--secure`, on `run` or on `mcp` for every run that server takes, the journal line keeps no text the
+With `secure: true` in the run spec, which is also how an MCP client asks for one run, or with `--secure`,
+on `run` or on `mcp` for every run that server takes, the journal line keeps no text the
 caller or the workload wrote: `data.omitted` holds the sizes in bytes of `stdout`, `stderr` and the
 changed files' contents and the number of changed files; `argv` is absent, the verdict's `stdout`,
 `stderr` and `changedFiles` are empty, and a refusal keeps its `key` and loses its reason. The verdict the
@@ -492,6 +493,13 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
   Rationale: the maintainer stopped a run's VM about 37 s in and got `refused` with no output and a
   duration of zero, while `refused` is defined as "never ran". The journal would have stored that false
   record.
+  Date / Author: 2026-12-22 / Danilo Borges
+
+- Decision: `secure` is also a field of the run spec, so a client of `sandbox_run` asks for it the way it
+  passes `argv` or `limits`. Either the field or the flag is enough. The plugin gets no setting for it.
+  Rationale: the maintainer asked for the same way in that the other parameters use; until then a user of
+  the plugin had no way to keep a run's text off the disk. A spec that asks for it and is then refused as
+  unreadable is still recorded without text.
   Date / Author: 2026-12-22 / Danilo Borges
 
 ## Outcomes & Retrospective
