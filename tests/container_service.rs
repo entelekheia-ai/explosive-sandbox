@@ -31,7 +31,9 @@ impl Drop for RestartOnDrop {
                         .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["status", "running"])
             });
         if !running {
-            eprintln!("ERROR: the container system is NOT running after the test; start it by hand");
+            eprintln!(
+                "ERROR: the container system is NOT running after the test; start it by hand"
+            );
             // A panic inside a drop that runs during unwinding would abort the process.
             if !std::thread::panicking() {
                 panic!("the container system did not restart");

@@ -247,10 +247,13 @@ chmod 755 {GATE_DIR}; mkfifo -m 666 {GATE}",
 }
 
 /// The workload's wrapper; `"$@"` is the command, passed as arguments so no shell parses it.
+/// A name that starts with `-` ends as not found: a shell's `exec` would read it as an option, and
+/// `exec --` is no way out, since dash (the `sh` of Debian images) looks for a command of that name.
 fn workload_script() -> String {
     format!(
         "read _ < {GATE} || exit 124; \
-[ \"$(cat /proc/self/cgroup)\" = \"0::/work\" ] || exit 125; exec -- \"$@\""
+[ \"$(cat /proc/self/cgroup)\" = \"0::/work\" ] || exit 125; \
+case \"$1\" in -*) echo \"sh: exec: $1: not found\" >&2; exit 127;; esac; exec \"$@\""
     )
 }
 
@@ -1293,10 +1296,42 @@ mod tests {
         let script = &w[script_at];
         assert!(script.starts_with("read _ < /run/es/gate || exit 124;"));
         assert!(script.contains("[ \"$(cat /proc/self/cgroup)\" = \"0::/work\" ] || exit 125;"));
-        assert!(script.ends_with("exec -- \"$@\""), "{script}");
+        assert!(script.ends_with(" esac; exec \"$@\""), "{script}");
         // The command follows as arguments (`sh` is $0), never spliced into the script.
         assert_eq!(w[script_at + 1..], ["sh", "sh", "-c", "echo $A; exit 3"]);
         assert!(!script.contains("echo $A"));
+    }
+
+    /// The end of the wrapper, past the gate, under `shell` with `argv`: its exit code and stdout.
+    fn hand_over(shell: &str, argv: &[&str]) -> (Option<i32>, String) {
+        let script = workload_script();
+        let end = &script[script.find("exit 125; ").unwrap() + "exit 125; ".len()..];
+        let out = Command::new(shell)
+            .args(["-c", end, "sh"])
+            .args(argv)
+            .output()
+            .unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    }
+
+    /// The image's own `sh` runs the wrapper: dash in Debian images, whose `exec` takes no `--`.
+    #[test]
+    fn workload_command_runs_under_dash_and_bash() {
+        for shell in ["/bin/dash", "/bin/bash"] {
+            let got = hand_over(shell, &["echo", "a  b"]);
+            assert_eq!(got, (Some(0), "a  b\n".into()), "{shell}");
+        }
+    }
+
+    /// `exec` would take such a name as an option, and a run that executed nothing would read as `ok`.
+    #[test]
+    fn workload_command_named_like_an_option_is_not_found() {
+        for shell in ["/bin/dash", "/bin/bash"] {
+            for argv in [&["--"][..], &["-a", "x"], &["-c"], &["--", "echo", "hi"]] {
+                let got = hand_over(shell, argv);
+                assert_eq!(got, (Some(127), String::new()), "{shell} {argv:?}");
+            }
+        }
     }
 
     #[test]
@@ -1643,9 +1678,13 @@ mod acceptance {
     static SEQ: AtomicU32 = AtomicU32::new(0);
 
     fn available() -> bool {
-        let ok = ContainerBackend::check("alpine", ContainerService::Refuse).is_ok();
+        has_image("alpine")
+    }
+
+    fn has_image(image: &str) -> bool {
+        let ok = ContainerBackend::check(image, ContainerService::Refuse).is_ok();
         if !ok {
-            eprintln!("skipped: `container` is not running or has no local alpine image");
+            eprintln!("skipped: `container` is not running or has no local {image} image");
         }
         ok
     }
@@ -1784,6 +1823,39 @@ mod acceptance {
             "peak {peak} MiB against a 512 ceiling"
         );
         assert_eq!(digest(&p), before);
+        no_containers_left();
+    }
+
+    /// A Debian image's `sh` is dash, not the busybox shell every other test here runs under.
+    #[test]
+    fn container_runs_an_image_whose_sh_is_dash() {
+        if !has_image("debian:trixie-slim") {
+            return;
+        }
+        let (_t, work, p) = rig();
+        let mut r = spec(&["cat", "input.txt"], Some(p), 256, 30_000);
+        r.image = Some("debian:trixie-slim".into());
+        let v = go(&work, &r, "dash", &[]);
+        assert_eq!(v.verdict, VerdictKind::Ok, "{v:?}");
+        assert_eq!(v.stdout, "do not touch");
+        assert_eq!(v.enforced.unwrap().memory, Strength::Hard);
+        no_containers_left();
+    }
+
+    /// On alpine's shell `exec --` alone succeeds, so without the guard this run would be `ok`.
+    #[test]
+    fn container_a_command_named_like_an_option_is_never_ok() {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        for argv in [&["--"][..], &["-a", "x"]] {
+            let r = spec(argv, Some(p.clone()), 256, 30_000);
+            let v = go(&work, &r, "dashed", &[]);
+            assert_eq!(v.verdict, VerdictKind::ExitNonzero, "{argv:?} {v:?}");
+            assert_eq!(v.exit_code, Some(127), "{argv:?}");
+            assert_eq!(v.enforced.unwrap().memory, Strength::Hard);
+        }
         no_containers_left();
     }
 

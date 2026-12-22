@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 /// directory after that.
 pub struct SparseVolume {
     // Holds the image and the mount point; removed after `drop` detached the volume.
-    dir: tempfile::TempDir,
+    _dir: tempfile::TempDir,
     mount: PathBuf,
 }
 
@@ -59,7 +59,7 @@ impl SparseVolume {
             ]),
             "hdiutil attach failed"
         );
-        SparseVolume { dir, mount }
+        SparseVolume { _dir: dir, mount }
     }
 
     /// Where the volume is mounted.
