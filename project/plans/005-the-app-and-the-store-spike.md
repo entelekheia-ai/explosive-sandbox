@@ -147,13 +147,16 @@ and Swift 6.4.2 are what this machine has; the deployment target is no lower tha
   `journal/` directory changes, watched with a dispatch source, and every two seconds while open as a
   floor, since a held slot's elapsed time changes without any file changing.
 - **Open in Orchard**, on a holder in the menu-bar extra, opens `orchard://container/<name>`. Orchard, a
-  graphical client for `container`, declares that link and reads the name from its path (its 2.8.0
-  `Info.plist`, and `Orchard/Services/DeepLink.swift` in its source); opening one has not been tried
-  yet. The name is the VM's, `es-` followed by the run's local name (`src/backend/container.rs`, line
+  graphical client for `container`, declares that link and reads the name from its path. Tested on
+  2026-12-22 with Orchard 2.8.0 and a live VM, it selected the right container among twelve. The name is the VM's, `es-` followed by the run's local name (`src/backend/container.rs`, line
   996), and the core builds it, so the app holds no copy of the rule. The action shows only when all
   three hold: the backend is `apple-container`, macOS reports an application for the `orchard` scheme,
   and `container` lists that name as running. A held slot alone is not enough, since the slot is taken
-  before the VM starts and released after it stops.
+  before the VM starts and released after it stops. The app asks `container` again at the click, and
+  opens nothing if the VM is gone, saying so: given the name of a VM that ended, Orchard reports no error
+  and selects another container, with that container's actions within reach. A VM that ends between that
+  check and Orchard's own reading can still land there; the check narrows the gap and does not close it.
+  Known limitation: every link opens one more Orchard window, which is Orchard's own behaviour.
 - **The history window** lists the journal's runs with their verdict, `enforced`, durations and
   command line, newest first.
 - **Setup** runs the binary the app carries with `setup` and shows each step's result as the CLI reports
@@ -187,7 +190,8 @@ layout, and nothing from the app.
       holding a slot, the menu-bar extra shows the holder within two seconds and its elapsed time grows;
       a finished run appears in the recent list and in the history window. With Orchard installed and two
       `apple-container` runs alive, "Open in Orchard" on each selects that run's container and not the
-      other's; the action is absent for a `macos-native` run, for a slot held by `queue-hold`, once the
+      other's; when a run's VM ends while its action is still on screen, a click opens no link and says the
+      container is gone; the action is absent for a `macos-native` run, for a slot held by `queue-hold`, once the
       VM is gone, and on a machine without Orchard. A verdict the app does not know appears by its name
       with a neutral mark, never as a success, and absent peaks read as not measured.
 - [ ] **Track 4 — Setup, policy and the container system in the app.** Adds the three actions. At the
