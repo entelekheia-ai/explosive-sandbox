@@ -469,7 +469,9 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
 - Decision: the journal keeps the complete verdict by default and rotates at 1000 lines or 64 MiB,
   whichever comes first. A `--secure` flag records the sizes instead of the text.
   Rationale: `outputBytes` caps `stdout`, `stderr` and the changed files separately, 1 MiB each by default,
-  so 2000 lines could reach about 6 GB; the byte limit keeps two files near 128 MiB. The maintainer wants
+  so 2000 lines could reach about 6 GB; the byte limit keeps two files near 128 MiB. A single longer line
+  gets a file to itself: Track 3 measured 3 MiB of plain text at the default cap and 151 MB of NUL bytes,
+  escaped, at the maximum one. The maintainer wants
   no redaction of sensitive data yet: a line holds everything or nothing. For that to be true the flag also
   drops the command, the changed files' paths and the refusal's reason, which can quote the spec.
   Date / Author: 2026-12-22 / Danilo Borges

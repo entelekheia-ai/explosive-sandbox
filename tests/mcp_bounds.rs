@@ -49,12 +49,11 @@ fn hold_slot(rig: &Rig, hold_ms: u64) -> Child {
     child
 }
 
-/// The ceiling last written to the queue's only slot file.
-fn slot_text(rig: &Rig) -> String {
-    std::fs::read_to_string(rig.data.join("queue/slot-0"))
-        .unwrap()
-        .trim()
-        .to_owned()
+/// The ceiling of the entry last written to the queue's only slot; `None` before there is one.
+fn slot_ceiling(rig: &Rig) -> Option<u64> {
+    let text = std::fs::read_to_string(rig.data.join("queue/slot-0")).ok()?;
+    let entry: Value = serde_json::from_str(&text).ok()?;
+    entry["data"]["ceilingMiB"].as_u64()
 }
 
 #[test]
@@ -68,7 +67,11 @@ fn a_cancelled_run_queued_behind_a_held_slot_never_takes_it() {
     std::thread::sleep(Duration::from_millis(400));
     // Leave the client open past the holder: the slot is then free for a run that still wanted it.
     std::thread::sleep(Duration::from_millis(3000));
-    assert_eq!(slot_text(&rig), "1", "the cancelled run took the slot");
+    assert_eq!(
+        slot_ceiling(&rig),
+        Some(1),
+        "the cancelled run took the slot"
+    );
     assert!(client.close_and_wait(Duration::from_secs(6)).is_some());
     holder.wait().unwrap();
 }
@@ -128,7 +131,7 @@ fn the_server_exits_soon_after_its_input_closes_with_a_run_in_progress() {
     client.send_call("sandbox_run", &spec);
     // The run is past the queue once its slot file records the ceiling.
     let end = std::time::Instant::now() + Duration::from_secs(20);
-    while slot_text_or_empty(&rig) != "77" {
+    while slot_ceiling(&rig) != Some(77) {
         assert!(
             std::time::Instant::now() < end,
             "the run never took the slot"
@@ -140,11 +143,4 @@ fn the_server_exits_soon_after_its_input_closes_with_a_run_in_progress() {
         .close_and_wait(Duration::from_secs(10))
         .expect("the server waited for the run it could not stop");
     assert!(took < Duration::from_secs(7), "{took:?}");
-}
-
-fn slot_text_or_empty(rig: &Rig) -> String {
-    std::fs::read_to_string(rig.data.join("queue/slot-0"))
-        .unwrap_or_default()
-        .trim()
-        .to_owned()
 }

@@ -55,18 +55,6 @@ fn open_journal(dir: &Path) -> io::Result<OwnedFd> {
     })
 }
 
-/// Opens `name` in `dir` to write, creating it. "No such file" is tried again, a bounded number of
-/// times: macOS answers that to one of several processes creating one name at once.
-fn create(dir: &OwnedFd, name: &str) -> io::Result<File> {
-    let mut left = 100;
-    loop {
-        match queue::open(dir, name, true) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound && left > 0 => left -= 1,
-            done => return done,
-        }
-    }
-}
-
 /// Appends `entry` to the journal under `data`, rotating first when the file holds `max_lines` lines
 /// or the line would take it past `max_bytes`. Errors, writing nothing, when the data directory or
 /// the journal is one another user can change, or a part of the journal is a link.
@@ -85,10 +73,10 @@ fn record_within(
         .mode(0o700)
         .create(&path)?;
     let dir = open_journal(&path)?;
-    let lock = create(&dir, LOCK)?;
+    let lock = queue::open(&dir, LOCK, true)?;
     lock.lock()?;
 
-    let mut file = create(&dir, FILE)?;
+    let mut file = queue::open(&dir, FILE, true)?;
     let len = file.metadata()?.len();
     let mut last = [b'\n'];
     if len > 0 {
@@ -99,7 +87,7 @@ fn record_within(
     // An empty file is never rotated: it would replace the previous one with nothing.
     if len > 0 && (len.saturating_add(added) > max_bytes || holds_lines(&file, cut, max_lines)?) {
         rename(&dir, FILE, PREVIOUS)?;
-        file = create(&dir, FILE)?;
+        file = queue::open(&dir, FILE, true)?;
         cut = false;
     }
     let mut bytes = Vec::with_capacity(line.len() + 2);

@@ -118,20 +118,10 @@ source-of-truth table in `AGENTS.md` gains the journal's row.
 - Ruling: `create_layout` creates `journal/` as it creates `queue/`; `record` creates it too when `setup`
   never ran, the data directory included — a refusal before `setup` is still a run — cost if wrong: a first
   refused run leaves a data directory behind.
-- Ruling: `journal.rs` retries a creating open that answers `ENOENT`, up to 100 times, instead of changing
-  `queue::open` — the queue's file belongs to Track 2 — cost if wrong: a directory removed meanwhile is
+- Ruling: the retry of a creating open that answers `ENOENT` lives in `queue::open`, which the queue and
+  the journal share — the queue had the same defect, shown by
+  `many_openers_that_create_one_name_at_once_all_get_it` — cost if wrong: a directory removed meanwhile is
   tried 100 times before the error.
-
-### Measurement
-
-Bytes of one journal line, newline included, with `stdout`, `stderr` and one changed file (path and
-content) each at the output cap. Measured on 2026-12-22 with `line_bytes` of a real `JournalEntry`.
-
-| `outputBytes` | plain ASCII | NUL bytes (`\u0000`) |
-|---|---|---|
-| default, 1 MiB | 3,146,540 (3.0 MiB) | 18,875,175 (18.0 MiB) |
-| maximum, 8 MiB | 25,166,636 (24.0 MiB) | 150,995,751 (144.0 MiB) |
-
 - Observation: at the maximum `outputBytes` one NUL-filled line passes 64 MiB, so it has a file to itself
   and two such runs in a row leave two files of about 288 MiB together, before `argv` or many small changed
   files; the plan's Decision Log says the byte limit keeps two files near 128 MiB. A policy that sets a

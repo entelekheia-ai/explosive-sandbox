@@ -108,7 +108,8 @@ pub(crate) fn open_queue_dir(dir: &std::path::Path) -> Result<OwnedFd, QueueErro
 }
 
 /// Opens one file of the queue through its directory descriptor, following no symlink; with
-/// `create` it is created mode 0600 and not truncated.
+/// `create` it is created mode 0600 and not truncated. "No such file" is then tried again, a bounded
+/// number of times: macOS answers that to one of several processes creating one name at once.
 pub(crate) fn open(dir: &OwnedFd, name: &str, create: bool) -> std::io::Result<File> {
     let c = CString::new(name)?;
     let flags = if create {
@@ -116,18 +117,26 @@ pub(crate) fn open(dir: &OwnedFd, name: &str, create: bool) -> std::io::Result<F
     } else {
         libc::O_RDONLY
     };
-    // SAFETY: valid descriptor and C string; the new descriptor is owned by the File below.
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            c.as_ptr(),
-            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
+    let mut tries = if create { 100 } else { 1 };
+    let fd = loop {
+        // SAFETY: valid descriptor and C string; the new descriptor is owned by the File below.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                c.as_ptr(),
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd >= 0 {
+            break fd;
+        }
+        let e = std::io::Error::last_os_error();
+        tries -= 1;
+        if e.kind() != std::io::ErrorKind::NotFound || tries == 0 {
+            return Err(e);
+        }
     };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
     // SAFETY: fd is a fresh descriptor; File takes ownership.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
@@ -767,5 +776,28 @@ mod tests {
         let got = snapshot(&d.path().join("q")).unwrap();
         assert!(got.holders.is_empty() && got.waiters.is_empty());
         assert!(!d.path().join("q").exists());
+    }
+
+    /// The first runs on a new data directory create its files at the same moment; none may fail.
+    #[test]
+    fn many_openers_that_create_one_name_at_once_all_get_it() {
+        for _ in 0..100 {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(
+                d.path(),
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )
+            .unwrap();
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| {
+                        let dir = open_queue_dir(d.path()).unwrap();
+                        start.wait();
+                        open(&dir, "queue.lock", true).unwrap();
+                    });
+                }
+            });
+        }
     }
 }

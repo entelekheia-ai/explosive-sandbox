@@ -84,7 +84,7 @@ impl<T: Serialize> Envelope<T> {
         if !checked.admissible {
             return Err(checked.reason.unwrap_or_default());
         }
-        Ok(value.to_string())
+        serde_json::to_string(self).map_err(|e| e.to_string())
     }
 }
 
