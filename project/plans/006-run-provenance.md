@@ -204,6 +204,13 @@ Track 1 decides the numbers. Track 2 builds on them; Tracks 3 and 4 each consume
       for inline files, their content through `over=sha256:` and its members. It lands with Track 3, which
       writes the members. At the end, two runs of different inline files have different `over=` roots, and
       no run without a project shares its identifier's locator with a real folder.
+- [ ] **The container says which project it runs.** `container run` gets two more labels, the project's name
+      and the memory ceiling, so Orchard can group the containers (coordinator ruling of 2026-12-22,
+      revertible by the maintainer). The name is the project's own claim, so it is untrusted: the label
+      takes the locator of the run's identifier, which the scheme's `folder` pattern has already checked,
+      and never a path on the host. At the end, a run's container carries both labels, a run with no project
+      name says so instead of naming a folder, and a project whose declared name holds `=`, a comma, a
+      space or a leading `-` changes no other argument of `container run`.
 - [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
       itself is kept. Stays unchecked until the plan is actually closed; a track list that is otherwise
       complete but has this box open is not finished.
