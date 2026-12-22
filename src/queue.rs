@@ -4,20 +4,28 @@
 //! CLI invocations and the MCP server are separate processes, so the cap on concurrent runs and the
 //! global memory budget live on disk: one lock file per slot under a queue directory. There is no
 //! daemon, and a slot held by a process that died is released by the kernel with its descriptor.
+//!
+//! A held slot's file holds its run's [`QueueEntry`]; a run that waits has the same entry in
+//! `waiting/<localName>.json`. Both describe a run; only a slot's lock says it is held.
 
 use std::ffi::CString;
 use std::fs::{File, TryLockError};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use crate::state::QueueEntry;
+use crate::context::Timestamp;
+use crate::run::owner_alive;
+use crate::state::{QueueEntry, StoredEntry};
 
 const FIRST_SLEEP: Duration = Duration::from_millis(20);
 const MAX_SLEEP: Duration = Duration::from_millis(250);
+/// The most read of a slot or a waiting file; a longer one is no entry.
+const MAX_ENTRY_BYTES: u64 = 64 * 1024;
+const WAITING_DIR: &str = "waiting";
 
 /// The queue: a directory of lock files shared by every process of this user.
 pub struct Queue {
@@ -26,7 +34,7 @@ pub struct Queue {
     max_concurrent: u32,
 }
 
-/// A held slot; its lock file records the ceiling it reserved. Dropping it releases the lock.
+/// A held slot; its lock file records the entry of the run that holds it. Dropping it releases the lock.
 pub struct Slot {
     _file: File,
 }
@@ -124,6 +132,166 @@ fn open(dir: &OwnedFd, name: &str, create: bool) -> std::io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+/// Reads the entry in the file `name` of `dir`; `None` when it cannot be read, is longer than 64 KiB
+/// or is not an entry.
+fn read_entry(dir: &OwnedFd, name: &str) -> Option<StoredEntry> {
+    let mut bytes = Vec::new();
+    open(dir, name, false)
+        .ok()?
+        .take(MAX_ENTRY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_ENTRY_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn temporary_name(local_name: &str) -> String {
+    format!("{local_name}.json.tmp")
+}
+
+fn waiting_name(local_name: &str) -> String {
+    format!("{local_name}.json")
+}
+
+/// Removes `name` from `dir`, best effort: a file that is already gone, or cannot be removed, is left.
+fn unlink(dir: &OwnedFd, name: &str) {
+    if let Ok(c) = CString::new(name) {
+        // SAFETY: valid descriptor and C string.
+        unsafe { libc::unlinkat(dir.as_raw_fd(), c.as_ptr(), 0) };
+    }
+}
+
+/// A run's file in the waiting directory; dropping it removes the file.
+struct Waiting {
+    dir: OwnedFd,
+    local_name: String,
+}
+
+impl Waiting {
+    /// Writes `entry` through a temporary file and a rename, so a reader sees all of it or none.
+    /// `None` when it cannot: the file is a description, and the run waits without one. The mutex is
+    /// not needed here, because the rename is atomic and no other run uses this name.
+    fn write(queue: &Path, entry: &QueueEntry) -> Option<Waiting> {
+        let local_name = &entry.data.local_name;
+        // Only a local name is ever a file name here: it has no separator, and a sweep knows it.
+        owner_alive(local_name)?;
+        let path = queue.join(WAITING_DIR);
+        if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&path)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return None;
+        }
+        let waiting = Waiting {
+            dir: open_queue_dir(&path).ok()?,
+            local_name: local_name.clone(),
+        };
+        let line = entry.to_line().ok()?;
+        let temporary = temporary_name(local_name);
+        let mut file = open(&waiting.dir, &temporary, true).ok()?;
+        file.write_all(line.as_bytes()).ok()?;
+        let from = CString::new(temporary).ok()?;
+        let to = CString::new(waiting_name(local_name)).ok()?;
+        let fd = waiting.dir.as_raw_fd();
+        // SAFETY: a valid descriptor and two C strings.
+        if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } != 0 {
+            return None;
+        }
+        Some(waiting)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        unlink(&self.dir, &temporary_name(&self.local_name));
+        unlink(&self.dir, &waiting_name(&self.local_name));
+    }
+}
+
+/// The local name a file of the waiting directory belongs to, temporary or not.
+fn waiting_owner(file: &str) -> Option<&str> {
+    file.strip_suffix(".json")
+        .or_else(|| file.strip_suffix(".json.tmp"))
+}
+
+/// Removes the waiting and temporary files of processes that are gone; a file whose name is not a
+/// local name's is never touched. Needs no mutex: a dead process writes nothing, no later run reuses
+/// its name, and [`snapshot`] passes over dead pids by itself.
+fn sweep(queue: &Path) {
+    let path = queue.join(WAITING_DIR);
+    let (Ok(dir), Ok(names)) = (open_queue_dir(&path), crate::stage::names_in(&path)) else {
+        return;
+    };
+    for name in names {
+        if waiting_owner(&name).and_then(owner_alive) == Some(false) {
+            unlink(&dir, &name);
+        }
+    }
+}
+
+/// The queue as it is at one moment.
+#[derive(Debug, Default)]
+pub struct Snapshot {
+    /// One per held slot, in slot order; `None` when the slot's content is not a readable entry.
+    pub holders: Vec<Option<StoredEntry>>,
+    /// The runs that wait and whose process is alive, ordered by local name, which is not the order
+    /// they arrived in.
+    pub waiters: Vec<StoredEntry>,
+}
+
+/// The holders and waiters of the queue at `dir`, read under its mutex, so no admission happens in
+/// between. Every `slot-<n>` file present is looked at, whatever the policy says now, and every lock
+/// taken is released before it returns. A queue directory that does not exist is an empty queue, and
+/// nothing is created for it.
+///
+/// A held slot whose content does not parse is a holder with no entry. A waiting file that does not
+/// parse, is not named as a local name, or belongs to a dead process is not a waiter.
+///
+/// Errors: `Io` when the queue directory or its waiting directory is a symlink, is not owned by the
+/// user or is open to group or others, when a slot file is a symlink, or on any other I/O failure.
+#[cfg_attr(not(test), expect(dead_code, reason = "Plan-004 reads it"))]
+pub fn snapshot(dir: &Path) -> Result<Snapshot, QueueError> {
+    let fd = match open_queue_dir(dir) {
+        Err(QueueError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Snapshot::default());
+        }
+        other => other?,
+    };
+    let mutex = open(&fd, "queue.lock", true)?;
+    mutex.lock()?;
+    let mut snapshot = Snapshot::default();
+
+    let mut slots: Vec<(u32, String)> = crate::stage::names_in(dir)?
+        .into_iter()
+        .filter_map(|n| Some((n.strip_prefix("slot-")?.parse().ok()?, n)))
+        .collect();
+    slots.sort();
+    for (_, name) in slots {
+        match open(&fd, &name, false)?.try_lock() {
+            // Free: the lock just taken goes with the file at the end of the `match`.
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => snapshot.holders.push(read_entry(&fd, &name)),
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+
+    let path = dir.join(WAITING_DIR);
+    let waiting = match open_queue_dir(&path) {
+        Err(QueueError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(snapshot),
+        other => other?,
+    };
+    let mut names = crate::stage::names_in(&path)?;
+    names.sort();
+    snapshot.waiters = names
+        .iter()
+        .filter(|n| n.strip_suffix(".json").and_then(owner_alive) == Some(true))
+        // A file removed since the listing is a run that stopped waiting.
+        .filter_map(|n| read_entry(&waiting, n))
+        .collect();
+    Ok(snapshot)
+}
+
 impl Queue {
     /// A queue over `dir` (created, mode 0700, on first acquire) with a memory budget in MiB and a
     /// cap on concurrent slots. Takes the values of `QueuePolicy`.
@@ -136,13 +304,19 @@ impl Queue {
     }
 
     /// Blocks until a slot is free and the ceilings of all held slots plus that of `entry` fit the
-    /// budget, then returns the slot and the milliseconds spent waiting.
+    /// budget, then returns the slot and the milliseconds spent waiting. The slot's file then holds
+    /// `entry` with `heldSince` set.
+    ///
+    /// Until it returns, the run has a waiting file, mode 0600 in a 0700 directory, that is removed on
+    /// every exit; a waiting file that cannot be written does not refuse the run. An admission also
+    /// removes the waiting files of dead processes.
     ///
     /// A ceiling above the whole budget returns `NeverFits` at once; a passed `deadline` returns
-    /// `TimedOut`. A held slot whose content does not parse counts as the whole budget. A slot held
+    /// `TimedOut`. A held slot counts its entry's `ceilingMiB`, whichever version wrote it; one whose
+    /// content does not give it counts as the whole budget. A slot held
     /// by a process that died is free: the kernel dropped its lock. A queue directory that is a
     /// symlink, is not owned by the user, or is open to group or others, and a slot file that is a
-    /// symlink, return `Io`.
+    /// symlink, return `Io`, as does an `entry` whose `id` the `ref:` scheme refuses.
     pub fn acquire(
         &self,
         entry: &QueueEntry,
@@ -171,13 +345,16 @@ impl Queue {
             .mode(0o700)
             .create(&self.dir)?;
         let dir = open_queue_dir(&self.dir)?;
+        // Removed on every return below, and by `attempt` on admission.
+        let mut waiting = Waiting::write(&self.dir, entry);
         let start = Instant::now();
         let mut pause = FIRST_SLEEP;
         loop {
             if cancelled() {
                 return Err(QueueError::Cancelled);
             }
-            if let Some(slot) = self.attempt(&dir, ceiling_mib)? {
+            if let Some(slot) = self.attempt(&dir, entry, &mut waiting)? {
+                sweep(&self.dir);
                 let waited = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                 return Ok((slot, waited));
             }
@@ -195,7 +372,12 @@ impl Queue {
     }
 
     /// One attempt under the selection mutex; `None` when no slot is free or the budget does not fit.
-    fn attempt(&self, dir: &OwnedFd, ceiling_mib: u64) -> Result<Option<Slot>, QueueError> {
+    fn attempt(
+        &self,
+        dir: &OwnedFd,
+        entry: &QueueEntry,
+        waiting: &mut Option<Waiting>,
+    ) -> Result<Option<Slot>, QueueError> {
         let mutex = open(dir, "queue.lock", true)?;
         mutex.lock()?;
         let mut chosen: Option<File> = None;
@@ -215,24 +397,28 @@ impl Queue {
         let Some(mut file) = chosen else {
             return Ok(None);
         };
-        if held_mib.saturating_add(ceiling_mib) > self.budget_mib {
+        if held_mib.saturating_add(entry.data.ceiling_mib) > self.budget_mib {
             return Ok(None);
         }
+        let mut held = entry.clone();
+        held.data.held_since = Some(Timestamp::now().rfc3339());
+        let line = held
+            .to_line()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         file.set_len(0)?;
-        file.write_all(ceiling_mib.to_string().as_bytes())?;
+        file.write_all(line.as_bytes())?;
         file.flush()?;
-        // `mutex` is released on drop, after the ceiling is on disk, so a peer never reads it stale.
+        // Removed while the mutex is held, so a snapshot never sees one run as holder and waiter.
+        drop(waiting.take());
+        // `mutex` is released on drop, after the entry is on disk, so a peer never reads it stale.
         Ok(Some(Slot { _file: file }))
     }
 
-    /// The ceiling recorded in a held slot; the whole budget when it does not parse, which blocks
+    /// The ceiling recorded in a held slot; the whole budget when it cannot be told, which blocks
     /// the budget instead of overcommitting it.
     fn held_ceiling(&self, dir: &OwnedFd, name: &str) -> u64 {
-        let mut text = String::new();
-        open(dir, name, false)
-            .and_then(|mut f| f.read_to_string(&mut text))
-            .ok()
-            .and_then(|_| text.trim().parse().ok())
+        read_entry(dir, name)
+            .and_then(|e| e.data.get("ceilingMiB")?.as_u64())
             .unwrap_or(self.budget_mib)
     }
 }
@@ -339,5 +525,247 @@ mod tests {
             q.acquire(&entry(10), None),
             Err(QueueError::Io(_))
         ));
+    }
+
+    fn waiting_names(q: &std::path::Path) -> Vec<String> {
+        let mut names = crate::stage::names_in(&q.join("waiting")).unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    fn soon() -> Option<Instant> {
+        Some(Instant::now() + Duration::from_millis(100))
+    }
+
+    fn slot_json(q: &std::path::Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(q.join("slot-0")).unwrap()).unwrap()
+    }
+
+    /// The pid of a process that has ended and been reaped.
+    fn dead_pid() -> u32 {
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        child.wait().unwrap();
+        child.id()
+    }
+
+    #[test]
+    fn a_held_slot_holds_the_entry_with_held_since() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        let q = Queue::new(path.clone(), 100, 1);
+        let e = entry(10);
+        let (_held, _) = q.acquire(&e, None).unwrap();
+        let got = slot_json(&path);
+        assert_eq!(got["id"], e.id.as_str());
+        assert_eq!(got["data"]["localName"], e.data.local_name.as_str());
+        assert_eq!(got["data"]["ceilingMiB"], 10);
+        assert!(got["data"]["heldSince"].as_str().unwrap().ends_with('Z'));
+    }
+
+    #[test]
+    fn a_later_versions_entry_counts_only_what_it_holds() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        let q = Queue::new(path.clone(), 100, 2);
+        let (_held, _) = q.acquire(&entry(10), None).unwrap();
+        let later =
+            r#"{"id":"x","data":{"formatVersion":9,"backend":"new","ceilingMiB":60,"more":1}}"#;
+        std::fs::write(path.join("slot-0"), later).unwrap();
+        assert!(matches!(
+            q.acquire(&entry(41), soon()),
+            Err(QueueError::TimedOut)
+        ));
+        q.acquire(&entry(40), soon()).unwrap();
+    }
+
+    /// A bare number is what 0.1.2 writes; an oversize file is not read to its end.
+    #[test]
+    fn a_slot_that_is_no_entry_counts_as_the_whole_budget() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        let q = Queue::new(path.clone(), 100, 2);
+        let (_held, _) = q.acquire(&entry(10), None).unwrap();
+        let big = format!(
+            r#"{{"id":"x","data":{{"ceilingMiB":1,"pad":"{}"}}}}"#,
+            "a".repeat(70_000)
+        );
+        for text in ["10", big.as_str(), r#"{"id":"x","data":{"ceilingMiB":-1}}"#] {
+            std::fs::write(path.join("slot-0"), text).unwrap();
+            assert!(matches!(
+                q.acquire(&entry(1), soon()),
+                Err(QueueError::TimedOut)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_waiting_file_exists_while_it_waits_and_goes_on_every_exit() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        let q = Queue::new(path.clone(), 100, 1);
+        let (held, _) = q.acquire(&entry(10), None).unwrap();
+        assert!(waiting_names(&path).is_empty(), "admitted");
+
+        let e = entry(10);
+        let name = format!("{}.json", e.data.local_name);
+        let seen = std::cell::RefCell::new(None);
+        let look = || {
+            let text = std::fs::read_to_string(path.join("waiting").join(&name)).ok();
+            *seen.borrow_mut() = text;
+        };
+        let r = q.acquire_unless(&e, soon(), &|| {
+            look();
+            false
+        });
+        assert!(matches!(r, Err(QueueError::TimedOut)));
+        let text = seen.borrow_mut().take().expect("a waiting file");
+        assert_eq!(serde_json::from_str::<QueueEntry>(&text).unwrap(), e);
+        assert!(waiting_names(&path).is_empty(), "timed out");
+
+        let r = q.acquire_unless(&e, None, &|| {
+            look();
+            true
+        });
+        assert!(matches!(r, Err(QueueError::Cancelled)));
+        assert!(seen.borrow().is_some());
+        assert!(waiting_names(&path).is_empty(), "cancelled");
+        drop(held);
+
+        let r = q.acquire_unless(&e, None, &|| {
+            look();
+            std::fs::remove_file(path.join("slot-0")).unwrap();
+            std::os::unix::fs::symlink(d.path().join("v"), path.join("slot-0")).unwrap();
+            false
+        });
+        assert!(matches!(r, Err(QueueError::Io(_))));
+        assert!(waiting_names(&path).is_empty(), "I/O error");
+    }
+
+    #[test]
+    fn never_fits_leaves_no_file() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        assert!(
+            Queue::new(path.clone(), 100, 1)
+                .acquire(&entry(101), None)
+                .is_err()
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_waiting_file_that_cannot_be_written_does_not_refuse_the_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        let q = Queue::new(path.clone(), 100, 1);
+        drop(q.acquire(&entry(1), None).unwrap());
+
+        // The final name is a directory: the rename fails and the temporary file is removed.
+        let e = entry(1);
+        let blocked = format!("{}.json", e.data.local_name);
+        std::fs::create_dir(path.join("waiting").join(&blocked)).unwrap();
+        drop(q.acquire(&e, None).unwrap());
+        assert_eq!(waiting_names(&path), std::slice::from_ref(&blocked));
+
+        // A directory open to others, and a link, are never written into.
+        std::fs::remove_dir(path.join("waiting").join(&blocked)).unwrap();
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(path.join("waiting"), mode).unwrap();
+        drop(q.acquire(&entry(1), None).unwrap());
+        std::fs::remove_dir(path.join("waiting")).unwrap();
+        let elsewhere = d.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let dead = format!("r{}-0-20261210T140311123456789Z.json", dead_pid());
+        std::fs::write(elsewhere.join(&dead), "keep").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, path.join("waiting")).unwrap();
+        drop(q.acquire(&entry(1), None).unwrap());
+        assert_eq!(crate::stage::names_in(&elsewhere).unwrap(), [dead]);
+    }
+
+    #[test]
+    fn an_admission_sweeps_the_files_of_dead_processes_only() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        let q = Queue::new(path.clone(), 100, 1);
+        drop(q.acquire(&entry(1), None).unwrap());
+        let (dead, live) = (dead_pid(), std::process::id());
+        let stamp = "20261210T140311123456789Z";
+        let kept = [
+            format!("r{live}-0-{stamp}.json"),
+            format!("r{live}-1-{stamp}.json.tmp"),
+            "notes.json".to_owned(),
+            format!("r{dead}-0-{stamp}.txt"),
+        ];
+        let swept = [
+            format!("r{dead}-0-{stamp}.json"),
+            format!("r{dead}-1-{stamp}.json.tmp"),
+        ];
+        for name in kept.iter().chain(&swept) {
+            std::fs::write(path.join("waiting").join(name), "{}").unwrap();
+        }
+        drop(q.acquire(&entry(1), None).unwrap());
+        let mut want = kept.to_vec();
+        want.sort();
+        assert_eq!(waiting_names(&path), want);
+    }
+
+    #[test]
+    fn a_snapshot_shows_holders_and_live_waiters() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        let q = Queue::new(path.clone(), 100, 2);
+        let holder = entry(100);
+        let (held, _) = q.acquire(&holder, None).unwrap();
+        let waiter = entry(5);
+        let dead = format!("r{}-0-20261210T140311123456789Z.json", dead_pid());
+
+        let seen = std::cell::RefCell::new(None);
+        let r = q.acquire_unless(&waiter, None, &|| {
+            std::fs::write(path.join("waiting").join(&dead), r#"{"id":"d","data":{}}"#).unwrap();
+            *seen.borrow_mut() = Some(snapshot(&path).unwrap());
+            true
+        });
+        assert!(matches!(r, Err(QueueError::Cancelled)));
+        let got = seen.borrow_mut().take().unwrap();
+        assert_eq!(got.holders.len(), 1, "slot-1 is free");
+        let entry_held = got.holders[0].as_ref().unwrap();
+        assert_eq!(entry_held.id, holder.id);
+        assert!(entry_held.data["heldSince"].is_string());
+        assert_eq!(got.waiters.len(), 1, "the dead one is not a waiter");
+        assert_eq!(
+            got.waiters[0].data,
+            serde_json::to_value(&waiter.data).unwrap()
+        );
+
+        std::fs::write(path.join("slot-0"), "100").unwrap();
+        let got = snapshot(&path).unwrap();
+        assert!(matches!(got.holders.as_slice(), [None]), "held, no entry");
+
+        // A released slot keeps its last content and is no holder; the lock is released too.
+        drop(held);
+        assert!(snapshot(&path).unwrap().holders.is_empty());
+        q.acquire(&entry(100), soon()).unwrap();
+    }
+
+    /// The end state only: the order, the waiting file removed before the mutex is released, is what
+    /// keeps a snapshot taken in between from seeing one run twice.
+    #[test]
+    fn an_admitted_run_is_a_holder_and_not_a_waiter() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        let (_held, _) = Queue::new(path.clone(), 100, 1)
+            .acquire(&entry(1), None)
+            .unwrap();
+        let got = snapshot(&path).unwrap();
+        assert_eq!((got.holders.len(), got.waiters.len()), (1, 0));
+    }
+
+    #[test]
+    fn a_snapshot_of_no_queue_is_empty_and_creates_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let got = snapshot(&d.path().join("q")).unwrap();
+        assert!(got.holders.is_empty() && got.waiters.is_empty());
+        assert!(!d.path().join("q").exists());
     }
 }

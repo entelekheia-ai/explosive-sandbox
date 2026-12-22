@@ -77,10 +77,6 @@ pub struct Envelope<T> {
 impl<T: Serialize> Envelope<T> {
     /// The envelope as one line of JSON, without its newline. Errors with the scheme's reason when it
     /// would refuse the envelope, so such a record is never stored.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the queue and the journal write through it")
-    )]
     pub fn to_line(&self) -> Result<String, String> {
         let value = serde_json::to_value(self).map_err(|e| e.to_string())?;
         let checked = ref_id::validate_envelope(&self.id, &value).map_err(|e| format!("{e:?}"))?;
@@ -93,10 +89,6 @@ impl<T: Serialize> Envelope<T> {
 
 /// An entry as it is on disk, whichever version wrote it: a reader takes from `data` only the fields it
 /// needs. An entry read and passed on keeps every field.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the queue and the journal read it")
-)]
 pub type StoredEntry = Envelope<serde_json::Value>;
 
 /// Drops `additionalProperties: false` everywhere in a schema: the entries embed the verdict and the
