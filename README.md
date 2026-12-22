@@ -61,7 +61,8 @@ Security tests, fuzzers and code a model just wrote can exhaust memory, fill the
 network, and a crashed host tells you nothing about which one happened. This tool runs them in a
 throwaway environment — an Apple `container` VM with a hard memory ceiling, or a native App Sandbox for
 code that needs macOS binaries — and answers with a verdict a caller can branch on: `ok`,
-`exit_nonzero`, `oom`, `timeout`, `disk_limit`, `pid_limit` or `refused`. Every verdict carries
+`exit_nonzero`, `oom`, `timeout`, `disk_limit`, `pid_limit`, `interrupted` (it started, or may have,
+and its end was not seen: stopped from outside, for one) or `refused` (it never ran). Every verdict carries
 `enforced`, what the sandbox actually guaranteed for that run, so a `soft` ceiling is never mistaken for a
 hard one.
 

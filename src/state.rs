@@ -189,7 +189,7 @@ pub struct JournalData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<Limits>,
     /// The verdict the caller received. When the entry has `omitted`, its `stdout`, `stderr` and
-    /// `changedFiles` are empty and a refusal's reason is a fixed sentence.
+    /// `changedFiles` are empty, and a refusal's reason and an `interruption` are a fixed sentence.
     pub verdict: Verdict,
     /// The sizes of what `--secure` left out of the entry; absent when the entry holds the text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,7 +210,8 @@ pub struct Omitted {
     pub changed_files_bytes: u64,
 }
 
-/// What stands where a refusal's reason was in an entry with [`JournalData::omitted`].
+/// What stands where a refusal's reason or an interruption was in an entry with
+/// [`JournalData::omitted`].
 pub const OMITTED_REASON: &str = "the reason was omitted from the journal by --secure";
 
 impl JournalEntry {
@@ -237,8 +238,8 @@ impl JournalEntry {
 
     /// [`JournalEntry::ended`] keeping no text the caller or the workload wrote: no `argv`, the
     /// verdict's `stdout`, `stderr` and `changedFiles` empty, a refusal keeping its `key` with
-    /// [`OMITTED_REASON`] for its reason, and their sizes in `omitted`. The project's path and the
-    /// identifier stay. `verdict` is not changed.
+    /// [`OMITTED_REASON`] for its reason, that same sentence for an `interruption`, and their sizes in
+    /// `omitted`. The project's path and the identifier stay. `verdict` is not changed.
     pub fn ended_without_text(
         run: &RunContext,
         spec: Option<&RunSpec>,
@@ -273,6 +274,10 @@ impl JournalEntry {
                 key: r.key.clone(),
                 reason: OMITTED_REASON.to_owned(),
             }),
+            interruption: verdict
+                .interruption
+                .as_ref()
+                .map(|_| OMITTED_REASON.to_owned()),
             backend: verdict.backend,
             enforced: verdict.enforced,
         };
@@ -280,5 +285,48 @@ impl JournalEntry {
         entry.data.argv = None;
         entry.data.omitted = Some(omitted);
         entry
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verdict::{
+        Enforced, FilesystemEnforcement, NetworkEnforcement, Observations, RunOutcome, Strength,
+        TreeEnforcement, VerdictKind,
+    };
+
+    /// An interruption quotes what a tool of the host printed, so `--secure` replaces it as it does a
+    /// refusal's reason; the kind and what was enforced stay.
+    #[test]
+    fn a_secure_entry_keeps_the_interrupted_kind_and_not_its_text() {
+        let enforced = Enforced {
+            memory: Strength::Hard,
+            network: NetworkEnforcement::Blocked,
+            filesystem: FilesystemEnforcement::Clone,
+            pids: Strength::Hard,
+            disk: Strength::Soft,
+            tree: TreeEnforcement::Contained,
+        };
+        let verdict = Verdict::finished(
+            &Observations {
+                interruption: Some("reading the counters failed: MARK".into()),
+                ..Default::default()
+            },
+            BackendId::AppleContainer,
+            enforced,
+            RunOutcome::default(),
+        );
+        let run = RunContext::mint(Entry::Cli, None);
+        let kept = JournalEntry::ended_without_text(&run, None, &verdict);
+        assert!(!kept.to_line().unwrap().contains("MARK"));
+        assert_eq!(kept.data.verdict.verdict, VerdictKind::Interrupted);
+        assert_eq!(
+            kept.data.verdict.interruption.as_deref(),
+            Some(OMITTED_REASON)
+        );
+        assert_eq!(kept.data.verdict.enforced, Some(enforced));
+        let whole = JournalEntry::ended(&run, None, verdict.clone());
+        assert_eq!(whole.data.verdict, verdict);
     }
 }

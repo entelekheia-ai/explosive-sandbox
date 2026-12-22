@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 /// Basename of the executable that serves a container's share, in the user's session.
 const VM_EXECUTABLE: &str = "com.apple.Virtualization.VirtualMachine";
 
+/// How long a VM process whose descriptors cannot be listed gets to turn out to be exiting.
+const EXIT_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// `PROC_PIDFDVNODEPATHINFO` of `<sys/proc_info.h>`.
 const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
 /// `MAXPATHLEN`.
@@ -148,12 +151,24 @@ impl VmProcess {
     /// The allocated bytes the VM holds open under the clone that `seen` does not already hold.
     ///
     /// `Err(ProcError::Gone)` when the process is gone or its pid now belongs to another program;
-    /// `Err(ProcError::Failed)` when `libproc` fails. Both mean the ceiling cannot be checked.
+    /// `Err(ProcError::Failed)` when `libproc` goes on failing for [`EXIT_GRACE`] on a process that is
+    /// still there. Both mean the ceiling cannot be checked.
     pub fn open_bytes(&self, seen: &HashSet<(u32, u64)>) -> Result<u64, ProcError> {
-        if !is_own_vm(self.pid) {
-            return Err(ProcError::Gone);
+        let deadline = std::time::Instant::now() + EXIT_GRACE;
+        loop {
+            if !is_own_vm(self.pid) {
+                return Err(ProcError::Gone);
+            }
+            match vnode_fds(self.pid) {
+                Ok(files) => return Ok(unseen_bytes(&files, &self.clone, seen)),
+                // A process on its way out has closed its descriptors before its pid is free: that is
+                // a VM that is going, not one that hides its files.
+                Err(ProcError::Failed(_)) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => return Err(e),
+            }
         }
-        Ok(unseen_bytes(&vnode_fds(self.pid)?, &self.clone, seen))
     }
 }
 

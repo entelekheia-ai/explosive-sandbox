@@ -550,6 +550,7 @@ mod tests {
             "Timeout",
             "DiskLimit",
             "PidLimit",
+            "Interrupted",
             "Refused",
             "inline-files",
             "unnamed-project",
