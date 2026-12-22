@@ -458,6 +458,17 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
   drops the command, the changed files' paths and the refusal's reason, which can quote the spec.
   Date / Author: 2026-12-22 / Danilo Borges
 
+- Decision: this plan merges after the pending fix of the container network's label and before Plan-004,
+  which Plan-005's Track 2 and Plan-006 follow. A run whose base moved merges `main` before its own merge.
+  Rationale: Plans 004 to 006 build on this format, and share `src/main.rs`, `src/mcp.rs` and the
+  run-state fixtures with it.
+  Date / Author: 2026-12-22 / coordinator ruling, revertible by the maintainer
+
+- Decision: while this plan runs, the work on Plan-005 edits neither `src/` nor this file; a change it
+  needs in the format is sent as a note to whoever runs this plan.
+  Rationale: one writer keeps the contract consistent.
+  Date / Author: 2026-12-22 / coordinator ruling, revertible by the maintainer
+
 ## Outcomes & Retrospective
 
 *Not started.*
