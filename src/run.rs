@@ -158,7 +158,7 @@ fn elapsed_ms(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Whether the host that made the run directory `name` (a run's
+/// Whether the host that made the run directory or queue waiting file `name` (a run's
 /// [`local_name`](RunContext::local_name)) may still run: its pid names a
 /// live process. A pid reused since by another process keeps the stage until that process ends too —
 /// a stage kept too long is a leak, and one removed under a live run breaks it. Neither the process's
@@ -166,7 +166,7 @@ fn elapsed_ms(since: Instant) -> u64 {
 /// make a live host look like a reused pid. The form
 /// `r<pid>-<nanos hex>-<counter>` is what versions up to 0.1.2 left behind. `None` for any other name:
 /// such a directory is never touched.
-fn owner_alive(name: &str) -> Option<bool> {
+pub(crate) fn owner_alive(name: &str) -> Option<bool> {
     let mut parts = name.strip_prefix('r')?.split('-');
     let pid: libc::pid_t = parts.next()?.parse().ok()?;
     let (second, third) = (parts.next()?, parts.next()?);
@@ -622,8 +622,18 @@ mod tests {
         });
         assert_eq!(v.verdict, VerdictKind::Refused);
         assert!(v.refusal.unwrap().reason.contains("cancelled"));
-        let slot = std::fs::read_to_string(data::queue_dir(t.path()).join("slot-0")).unwrap();
-        assert_eq!(slot.trim(), "1", "the cancelled run wrote its ceiling");
+        let queue = data::queue_dir(t.path());
+        let slot = std::fs::read_to_string(queue.join("slot-0")).unwrap();
+        let slot: crate::state::StoredEntry = serde_json::from_str(&slot).unwrap();
+        assert_eq!(
+            slot.data["ceilingMiB"], 1,
+            "the cancelled run wrote its entry"
+        );
+        let waiting = crate::stage::names_in(&queue.join("waiting")).unwrap();
+        assert!(
+            waiting.is_empty(),
+            "the cancelled run left {waiting:?} behind"
+        );
     }
 }
 

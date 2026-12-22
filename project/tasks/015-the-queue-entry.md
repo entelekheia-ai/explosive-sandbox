@@ -76,11 +76,25 @@ directory does not exist, and releases each lock it takes before it returns.
 
 ## Implementation order
 
-- [ ] P0 — the slot file
-- [ ] P0 — the waiting files
-- [ ] P0 — the snapshot
+- [x] P0 — the slot file
+- [x] P0 — the waiting files
+- [x] P0 — the snapshot
 - [ ] P0 — two-process tests in `tests/queue.rs`: a holder and a waiter seen on disk and by `snapshot`;
       the waiter's file gone when admitted, timed out and cancelled; a killed holder is no holder; a killed
-      waiter's file is swept by the next admission
+      waiter's file is swept by the next admission (partial: see the first ruling)
 
 ## Surprises & Discoveries
+
+Ruling: `tests/queue.rs` covers what two processes show on disk (holder, waiter, admitted, killed holder, killed waiter swept); `snapshot`, timeout and cancel are unit tests in `src/queue.rs` — the crate has no library target, and `queue-hold` passes no deadline and no cancel, in `src/main.rs`, which this track does not own — if wrong, `snapshot` is never exercised across processes until `queue-hold` or a later command reaches it.
+
+Ruling: `queue::snapshot` returns `Snapshot { holders: Vec<Option<StoredEntry>>, waiters: Vec<StoredEntry> }`, holders in slot order, waiters by local name — the dossier names no type and the local name must not be parsed for a time — Plan-004 would change the type to get slot numbers or arrival order.
+
+Ruling: a waiting file that does not parse, or is over 64 KiB, is not a waiter; a `waiting/` that is absent means no waiters, but one that is a link or open to others makes `snapshot` return `Io` — an empty list would claim nobody waits — a reader fails where it could have shown holders only.
+
+Ruling: an entry the `ref:` scheme refuses makes `acquire` return `Io(InvalidData)` instead of writing the slot — such a record is never stored, and a slot without it would block the whole budget — unreachable with a minted `RunContext`; if it happens the run is refused.
+
+Ruling: the temporary file is `<localName>.json.tmp`, and nothing is written for an entry whose `localName` is not shaped as a local name — the sweep must attribute a temporary file, and no other string becomes a path — none for minted names.
+
+Ruling: the waiting directory is opened with `open_queue_dir` on its path, after the queue directory passed the same check, and its names are listed with `stage::names_in`; files are opened, renamed and unlinked through the descriptor — the `openat` helpers in `src/stage.rs` are private — only this user could swap `queue/` between the two opens.
+
+Ruling: neither the write of a waiting file nor the sweep holds the mutex (rename is atomic, a dead pid writes nothing); the run's own waiting file is removed under it, after the slot write, so `snapshot` never sees one run twice — a snapshot between a sweep and its admission is unaffected because it filters dead pids — if wrong, a snapshot shows a stale or doubled waiter, never a wrong admission.
