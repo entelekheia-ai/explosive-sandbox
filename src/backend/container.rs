@@ -247,10 +247,11 @@ chmod 755 {GATE_DIR}; mkfifo -m 666 {GATE}",
 }
 
 /// The workload's wrapper; `"$@"` is the command, passed as arguments so no shell parses it.
+/// `exec` takes no `--`: dash, the `sh` of Debian images, would look for a command of that name.
 fn workload_script() -> String {
     format!(
         "read _ < {GATE} || exit 124; \
-[ \"$(cat /proc/self/cgroup)\" = \"0::/work\" ] || exit 125; exec -- \"$@\""
+[ \"$(cat /proc/self/cgroup)\" = \"0::/work\" ] || exit 125; exec \"$@\""
     )
 }
 
@@ -1293,10 +1294,23 @@ mod tests {
         let script = &w[script_at];
         assert!(script.starts_with("read _ < /run/es/gate || exit 124;"));
         assert!(script.contains("[ \"$(cat /proc/self/cgroup)\" = \"0::/work\" ] || exit 125;"));
-        assert!(script.ends_with("exec -- \"$@\""), "{script}");
+        assert!(script.ends_with(" || exit 125; exec \"$@\""), "{script}");
         // The command follows as arguments (`sh` is $0), never spliced into the script.
         assert_eq!(w[script_at + 1..], ["sh", "sh", "-c", "echo $A; exit 3"]);
         assert!(!script.contains("echo $A"));
+    }
+
+    /// The image's `sh` runs the wrapper, and in Debian images that is dash, whose `exec` takes no `--`.
+    #[test]
+    fn workload_exec_runs_under_dash() {
+        let script = workload_script();
+        let exec = &script[script.rfind("exec ").unwrap()..];
+        let out = Command::new("/bin/dash")
+            .args(["-c", exec, "sh", "echo", "a b"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"a b\n");
     }
 
     #[test]
@@ -1643,9 +1657,13 @@ mod acceptance {
     static SEQ: AtomicU32 = AtomicU32::new(0);
 
     fn available() -> bool {
-        let ok = ContainerBackend::check("alpine", ContainerService::Refuse).is_ok();
+        has_image("alpine")
+    }
+
+    fn has_image(image: &str) -> bool {
+        let ok = ContainerBackend::check(image, ContainerService::Refuse).is_ok();
         if !ok {
-            eprintln!("skipped: `container` is not running or has no local alpine image");
+            eprintln!("skipped: `container` is not running or has no local {image} image");
         }
         ok
     }
@@ -1784,6 +1802,22 @@ mod acceptance {
             "peak {peak} MiB against a 512 ceiling"
         );
         assert_eq!(digest(&p), before);
+        no_containers_left();
+    }
+
+    /// A Debian image's `sh` is dash, not the busybox shell every other test here runs under.
+    #[test]
+    fn container_runs_an_image_whose_sh_is_dash() {
+        if !has_image("debian:trixie-slim") {
+            return;
+        }
+        let (_t, work, p) = rig();
+        let mut r = spec(&["cat", "input.txt"], Some(p), 256, 30_000);
+        r.image = Some("debian:trixie-slim".into());
+        let v = go(&work, &r, "dash", &[]);
+        assert_eq!(v.verdict, VerdictKind::Ok, "{v:?}");
+        assert_eq!(v.stdout, "do not touch");
+        assert_eq!(v.enforced.unwrap().memory, Strength::Hard);
         no_containers_left();
     }
 

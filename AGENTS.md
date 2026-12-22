@@ -49,7 +49,8 @@ shaped for Linux and Windows later.
 
 - `cargo test` — unit tests; needs nothing installed.
 - `cargo test --features integration` adds the tests that build and sign real launchers (needs a C
-  compiler and `codesign`) or start containers (needs Apple `container` running with `alpine` pulled);
+  compiler and `codesign`) or start containers (needs Apple `container` running with `alpine` pulled, and
+  `debian:trixie-slim` for the one test of an image whose `sh` is dash, which skips itself without it);
   plain `cargo test` skips them. Native runs share one lock per user, so two native suites serialise.
 - `claude plugin test .` — the tests of the hooks module under `hooks/` (the mod that offers to start
   the container system); `cargo test` does not run them.
