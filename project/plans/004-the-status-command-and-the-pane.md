@@ -88,8 +88,9 @@ stores, with `project` and `elapsedMs` beside it, and two things taken out. The 
 left out of `recent`: `stdout`, `stderr` and `changedFiles` are empty, as `--secure` leaves them, and
 `omitted` beside the envelope gives their sizes in the same shape. An entry the journal itself stored
 without text has no `omitted` beside the envelope, only the one in its `data`, so the two cases stay
-apart. What is left of the caller's text — the command, a refusal's reason — is cut at 1024 bytes a string
-and 32 items a list, in any field, and `clipped` says so. A slot that is held but cannot be read is an
+apart. What is left of the caller's text — the command, a refusal's reason — is cut
+until the entry's `data` fits 8 KiB, and text in a verdict member this version does not know is removed,
+since it could be output; `clipped` says that either happened. A slot that is held but cannot be read is an
 entry with no envelope, and counts as the whole budget in `heldMiB`. `project` and `elapsedMs` are derived: `project` is the
 envelope identifier's locator and `elapsedMs` is `takenAt` minus its `when=`, read through the `ref-id`
 crate. They exist because the mod cannot parse a `ref:` the

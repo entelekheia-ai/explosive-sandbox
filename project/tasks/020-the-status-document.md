@@ -55,9 +55,13 @@ Gate: `cargo test`, `cargo clippy --all-targets --features integration -- -D war
 
 ## Surprises & Discoveries
 
-- Ruling: text the caller wrote is clipped by one rule over every string and list of `data`, 1024 bytes and 32
-  items, with `clipped` set — a rule that names no field also bounds the ones a later version adds — cost if
-  wrong: a long command is shown cut, and the reader has to open the journal.
+- Ruling: an entry's `data` is cut to 8 KiB by one rule over every string and list, tighter until it fits, with
+  `clipped` set — a rule that names no field also bounds the ones a later version adds — cost if wrong: a
+  long command is shown cut, and the reader has to open the journal.
+- Ruling: a verdict member this version does not know is removed when it holds text, and numbers and flags are
+  shown — it could be a later version's name for output, which the maintainer decided to leave out — cost if
+  wrong: a later version's harmless sentence is not shown by this one. A new text member of the verdict has to
+  be added to `SHOWN_TEXT`; `interruption`, which Plan-003 is adding, is there already.
 - Ruling: `omitted` beside the envelope means left out by the view, and `data.omitted` means never stored; both
   have the `--secure` shape — one shape for text that is missing, two places to tell why — cost if wrong: a
   reader that looks at one place only misses the sizes of the other case.
@@ -76,3 +80,7 @@ Gate: `cargo test`, `cargo clippy --all-targets --features integration -- -D war
 - Observation for Track 2: `queue::snapshot` waits for the queue's mutex with no limit, and `journal::recent`
   gives up after two seconds. `recent` has no upper bound here; the command and the tool have to set one.
 - Observation for Track 3: `argv` and a refusal's reason are untrusted text and can hold control characters.
+- Reviewed: 808b338..dfe1241, on Opus with the security lens. No BLOCKER, five SHOULD-FIX, four NOTE, all
+  fixed: the fixture was not newest first (1); no test saw a waiter (2); a long `id`, `sets` or key was not
+  bounded (3); unknown verdict text was shown (4); twenty valid entries could make 4 MB (5); the descriptions of
+  absent fields and of `heldMiB` (6, 7, 8); two untested branches (9).
