@@ -822,7 +822,12 @@ mod tests {
 
         // A released slot keeps its last content and is no holder; the lock is released too.
         drop(held);
-        assert!(snapshot(&path).unwrap().holders.is_empty());
+        // A child another test forks can hold a copy of the descriptor until it execs.
+        let end = Instant::now() + Duration::from_secs(5);
+        while !snapshot(&path).unwrap().holders.is_empty() {
+            assert!(Instant::now() < end, "the slot is still held");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         q.acquire(&entry(100), soon()).unwrap();
     }
 

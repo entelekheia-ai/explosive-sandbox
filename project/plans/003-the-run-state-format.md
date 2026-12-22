@@ -127,7 +127,7 @@ ref:folder:my-project;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T1
   identifier never passes 4096. The project's files are untrusted, so both are read as data, with no
   include followed and no `git` run. A `.git` file is believed only when it points to a place the
   repository itself made: its `worktrees/<name>`, which names that file back, or a submodule's directory
-  under the `modules` of the checkout above.
+  under the `modules` of the checkout above, whose `core.worktree` is this checkout.
 - **`by=` is the instrument**, a nested identifier that is a bare pointer:
   `ref:pkg:cargo/explosive-sandbox@<version>`. A run of another version is another instrument.
 - **`when=` is the start**, RFC 3339 in UTC to the nanosecond, the form the scheme fixes. The system
@@ -289,7 +289,7 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
       a file under `queue/waiting/` that disappears when it is admitted, times out or is cancelled;
       `snapshot` taken during that wait returns one holder and one waiter; and a killed holder shows as no
       holder. The existing tests in `src/queue.rs` and `tests/queue.rs` keep passing.
-- [ ] **Track 3 — The journal.** Adds `src/journal.rs` with `record`, the rotation and `recent`, and the
+- [x] **Track 3 — The journal.** Adds `src/journal.rs` with `record`, the rotation and `recent`, and the
       calls at both entry points. At the end, a CLI run, an MCP run, a run refused for an invalid spec
       and a run refused by the pending-call cap each add one line that validates against the schema; two
       processes appending at once interleave whole lines; the 1001st line rotates the file, and so does the
