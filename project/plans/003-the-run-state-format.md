@@ -125,8 +125,9 @@ ref:folder:my-project;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T1
   else: they reach neither the identifier nor the journal. A token written in the remote's path cannot be
   told from the path, and stays. An origin, name or subpath over 1024 bytes is treated as absent, so an
   identifier never passes 4096. The project's files are untrusted, so both are read as data, with no
-  include followed and no `git` run. A `.git` file is believed only when the directory it points to names
-  that file back, or is a submodule's in the repository above.
+  include followed and no `git` run. A `.git` file is believed only when it points to a place the
+  repository itself made: its `worktrees/<name>`, which names that file back, or a submodule's directory
+  under the `modules` of the checkout above.
 - **`by=` is the instrument**, a nested identifier that is a bare pointer:
   `ref:pkg:cargo/explosive-sandbox@<version>`. A run of another version is another instrument.
 - **`when=` is the start**, RFC 3339 in UTC to the nanosecond, the form the scheme fixes. The system
