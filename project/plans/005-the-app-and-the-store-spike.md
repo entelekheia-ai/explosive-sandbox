@@ -124,11 +124,10 @@ atomically; the policy is the user's, and the app is one of the user's ways to e
 
 **A verdict the app does not know is shown by its name.** The command line and the app are updated apart,
 so the app can read a journal a newer binary wrote, and a new verdict value does not raise
-`formatVersion`. Swift never parses the journal: the core does, and today `VerdictKind` is a closed Rust
-enum whose deserialization fails on a value it lacks (`src/verdict.rs`, lines 12-31). So the reading side
-of the core keeps an unknown value as the text it was, while the writing side stays closed, and the
-binding carries the verdict as that text and not as a UniFFI enum, which would be closed on the Swift
-side too. One unknown value never hides its own line or the lines around it. The peaks cross as optional
+`formatVersion`. Swift never parses the journal: the core does, through the tolerant reader Plan-003
+builds. Its `journal::recent` returns each line as a `StoredEntry` whose `data` stays raw JSON, so an
+unknown verdict or field fails nothing. This plan adds no reader of its own; the binding carries the
+verdict as text and not as a UniFFI enum, which would be closed on the Swift side. The peaks cross as optional
 values: a run whose verdict is `interrupted` — one that started and was stopped from outside, which
 Plan-003 adds — may have none, and the app shows them as not measured, never as zero.
 
@@ -307,6 +306,11 @@ layout, and nothing from the app.
   Rationale: Plan-003 gains the verdict `interrupted`, approved by the maintainer and relayed by the
   coordinating session, without raising `formatVersion`. An app that fails to read a journal over one
   new word would lose the whole history at the first update of the command line.
+  Date / Author: 2026-12-22 / the coordinating session
+
+- Decision: coordinator ruling 5, revertible by the maintainer. The tolerant journal reader belongs to
+  Plan-003's Track 3; this plan only carries its values across the binding, the verdict as text.
+  Rationale: the command line, the status command and the app then share one reader.
   Date / Author: 2026-12-22 / the coordinating session
 
 ## Outcomes & Retrospective
