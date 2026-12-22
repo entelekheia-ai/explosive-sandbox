@@ -193,7 +193,8 @@ survives plugin updates.
 **By default, the command of every run, its output and the files it changed are written to your disk**, the
 output and contents up to the run's `outputBytes` limit.
 Each verdict from `run` or `sandbox_run`, refusals included, adds one line of JSON to
-`journal/runs.jsonl` in the data directory. The files are readable by your user only, and nothing is
+`journal/runs.jsonl` in the data directory. The files are readable by your user only (unless the directory you
+chose for the data passes an access control list on to them), and nothing is
 redacted: a password on a command line or a token a program prints is stored as it is.
 
 A line holds the run's identifier and start and end times, the entrance (`cli` or `mcp`), the command
@@ -207,14 +208,22 @@ take it past 64 MiB, it becomes `runs.1.jsonl`, replacing the one before. A sing
 file to itself. Delete the `journal/`
 directory to erase what is stored.
 
-With `--secure`, on `run` or on `mcp` for every run that server takes, a line keeps none of the text: no
+To keep the text out, ask for it in any of these ways; one is enough, and none turns off another:
+
+- `"secure": true` in the spec, which is also a parameter of `sandbox_run`, for that run;
+- `--secure`, on `run`, or on `mcp` for every run that server takes;
+- the environment variable `EXPLOSIVE_SANDBOX_SECURE` set to `true`.
+
+A line then keeps none of the text: no
 command, no output, no changed paths or contents, and a refusal keeps the policy key but not its reason.
 It keeps the sizes of what was left out (`omitted`), and also the identifier, which names the project, the
 project's path, the limits, and how the run ended: verdict kind, exit code, durations, peaks and
-`enforced`. The verdict you receive is complete either way, and `--secure` does not rewrite earlier
-lines. The Claude Code plugin does not pass `--secure`.
+`enforced`. The verdict you receive is complete either way, and earlier
+lines are not rewritten. A spec that cannot be read is still heard when it holds the word `secure`.
 
-A run that cannot be recorded says so on standard error; its verdict and exit code do not change.
+A run that cannot be recorded says so on standard error, once per reason in an MCP server; its verdict and
+exit code do not change. A run waits at most two seconds for another process that is writing the journal, and
+a call refused because too many are pending, at most four.
 
 ## Requirements
 

@@ -90,7 +90,7 @@ source-of-truth table in `AGENTS.md` gains the journal's row.
 
 ## Surprises & Discoveries
 
-- Ruling: `--secure` is a flag of the two commands, not a field of the run spec — the maintainer asked for a
+- Superseded on 2026-12-22 by the maintainer, who asked for it on every surface: `--secure` is a flag of the two commands, not a field of the run spec — the maintainer asked for a
   flag, and a field would change the published spec — cost if wrong: an MCP client cannot ask for it on one
   run.
 - Ruling: `--secure` keeps the project's path and identifier — they say which project ran, and hold nothing
@@ -108,8 +108,9 @@ source-of-truth table in `AGENTS.md` gains the journal's row.
   error it could have ignored.
 - Ruling: an empty file is never rotated, and a line cut by a crash counts towards the 1000 — a single
   oversized line would otherwise replace `runs.1.jsonl` with nothing — cost if wrong: none found.
-- Ruling: each entrance records before it sends the verdict — a closed pipe or a client gone still leaves
-  the line — cost if wrong: a journal lock held by a stuck process delays the verdict.
+- Ruling: each entrance records before it sends the verdict — a closed pipe still leaves
+  the line; a client that leaves loses the line of a run that lasts over the server's 5 s of shutdown — cost
+  if wrong: a journal lock held by a stuck process delays the verdict, by 2 s at most.
 - Ruling: a failure is written with `writeln!` to stderr, its result ignored — `eprintln!` panics on a
   closed stderr and would lose the verdict — cost if wrong: none found.
 - Ruling: `omitted.changedFilesBytes` counts contents and not paths, and `changedFiles` counts binary files
@@ -134,8 +135,23 @@ source-of-truth table in `AGENTS.md` gains the journal's row.
 - Observation: on macOS, `openat(O_CREAT | O_NOFOLLOW)` of one new name by several callers at once can
   answer one of them `ENOENT`. It lost 1 of 24 concurrent records in 2 of 10 test runs, always on
   `journal.lock`. `journal.rs` retries it; `writers_that_create_the_journal_at_once_all_record` shows it.
-  `queue::open`, which `Queue::acquire` uses for `queue.lock` and the slots, has no retry, so two first
-  runs on a fresh data directory can refuse one with a queue I/O error (inferred from the same call, not
-  reproduced on the queue).
-- Observation: the plugin starts `mcp` without `--secure` (`.claude-plugin/plugin.json`, not a file of
-  this track), so a plugin user cannot turn it on.
+  The queue had the same defect, and `queue::open` now retries for both.
+- Reviewed: `61c1a38..571d9d7`, the journal, under the security and product-claims lenses. One blocker, a
+  lock waited for without bound, and four should-fix, all fixed or stated in `README.md`.
+- Ruling: a record waits 2 s for the lock and then is lost with a line on stderr; a refusal over the pending
+  cap waits 2 s for its turn too — a verdict is worth more than its line — cost if wrong: a very slow disk
+  shared by many runs loses lines.
+- Ruling: a reason for not recording is reported once per process, eight reasons at most — a client that
+  never reads stderr would block the server — cost if wrong: a later failure for the same reason is silent.
+- Ruling: `EXPLOSIVE_SANDBOX_SECURE` turns `secure` on for any value but `false` and empty — a mistyped
+  value must not store text — cost if wrong: `0` or `no` turns it on.
+- Ruling: a spec that cannot be read is heard when its one `secure` is anything but `false` or null, or, for
+  text that is not JSON or names it twice, when it holds the word — its refusal can quote it — cost if
+  wrong: a line without text; a key written with escapes in text that is not JSON is not heard.
+- Reviewed: `efa5789..1498f37`, the fixes of both reviews, under the security lens: three should-fix and four
+  notes, fixed here.
+- Deferred minor: `writers_that_create_the_journal_at_once_all_record` failed in 4 of 28 runs of modified
+  code during that review, with no message kept, and in none of about 150 of this code. The retry now
+  pauses between tries; the message of a failure in CI would say more.
+- Deferred minor: an access control list inherited from the directory the user chose is not refused, for
+  the journal as for the queue; `README.md` says so.

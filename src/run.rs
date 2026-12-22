@@ -262,7 +262,7 @@ fn detach_orphan_images(root: &Path, attached: &[image::Attached], detach: &dyn 
     }
 }
 
-/// Probes, queues, stages and runs; every failure is a refused verdict. `make_stage` returns the stage
+/// Probes, queues, stages and runs; a failure before the run starts is a refused verdict. `make_stage` returns the stage
 /// and the milliseconds it spent waiting for a lock, which count as queue time.
 #[allow(clippy::too_many_arguments)]
 fn drive<B, S>(

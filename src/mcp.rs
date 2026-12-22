@@ -20,7 +20,7 @@ use crate::verdict::Verdict;
 
 /// The most `sandbox_run` calls in flight, waiting or running. Each holds a blocking thread while it
 /// waits for a queue slot, so an unbounded burst would use up the pool `sandbox_validate` needs; the
-/// ones past the cap are refused at once.
+/// ones past the cap are refused without waiting for a slot, only for the journal, for a bounded time.
 const MAX_PENDING_RUNS: usize = 4;
 
 /// One counted `sandbox_run` in flight; dropping it frees the place.
@@ -102,15 +102,20 @@ impl Sandbox {
         let secure = self.secure;
         let Some(place) = Pending::take(&self.pending_runs) else {
             // One at a time: a blocking thread for each of a burst would undo the cap. The turn
-            // goes into the thread, which outlives this future if it is dropped.
-            let turn = Arc::clone(&self.capped).lock_owned().await;
+            // goes into the thread, which outlives this future if it is dropped. The refusal is
+            // sent without a record when the turn is long in coming.
+            let refusal = Refusal::unkeyed(format!(
+                "{MAX_PENDING_RUNS} sandbox_run calls are already pending; wait for one to finish"
+            ));
+            let verdict = Verdict::refused(refusal, None, None);
+            let turn = Arc::clone(&self.capped).lock_owned();
+            let Ok(turn) = tokio::time::timeout(journal::LOCK_WAIT, turn).await else {
+                journal::report("too many refused calls wait to be recorded");
+                return structured(verdict);
+            };
             let verdict = blocking(move || {
                 let _turn = turn;
                 let run = RunContext::mint(Entry::Mcp, Some(&spec));
-                let refusal = Refusal::unkeyed(format!(
-                    "{MAX_PENDING_RUNS} sandbox_run calls are already pending; wait for one to finish"
-                ));
-                let verdict = Verdict::refused(refusal, None, None);
                 journal::record_ended(&run, Some(&spec), &verdict, secure);
                 verdict
             })

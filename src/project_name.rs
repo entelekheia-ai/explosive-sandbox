@@ -37,7 +37,7 @@ pub fn repository(project: &Path) -> Option<Repository> {
         .ancestors()
         .map(|dir| (dir, dir.join(".git")))
         .find(|(_, git)| git.symlink_metadata().is_ok())?;
-    let config = read_text(&common_dir(root, &dot_git)?.join("config"))?;
+    let config = read_text(&git_dirs(&dot_git)?.common.join("config"))?;
     let origin = normalise_origin(&origin_url(&config)?)?;
     let name = origin.rsplit('/').next()?.to_owned();
     let inside = project.strip_prefix(root).ok()?.to_str()?;
@@ -67,32 +67,53 @@ pub fn manifest_name(project: &Path) -> Option<String> {
         .filter(|name| name.len() <= MAX_FACT_BYTES)
 }
 
-/// The directory that holds the repository's `config`: `.git` itself, or, for a worktree or a
-/// submodule, the one the `.git` file and then `commondir` point to.
+/// The two directories git keeps for a checkout: its own, and the one with the repository's `config`,
+/// which differ only in a linked worktree.
+struct GitDirs {
+    own: PathBuf,
+    common: PathBuf,
+}
+
+/// The git directories behind `dot_git`, the `.git` of a canonical path.
 ///
-/// The `.git` file is the project's, so it is believed only when what it points to agrees: a worktree's
-/// directory names that `.git` file back, and a submodule's lies in the `.git` of a directory above.
+/// A `.git` file and all it leads to can be the project's own, so it is believed only for a place the
+/// named repository itself made: `<common>/worktrees/<name>`, which names the `.git` file back, or a
+/// directory under the `modules` of the checkout above, whose `core.worktree` is this checkout.
 /// Otherwise a project could name its runs after any repository on the machine.
-fn common_dir(root: &Path, dot_git: &Path) -> Option<PathBuf> {
+fn git_dirs(dot_git: &Path) -> Option<GitDirs> {
     // A `.git` that is a symlink is neither, so it names nothing.
     if dot_git.symlink_metadata().ok()?.is_dir() {
-        return Some(dot_git.to_owned());
+        return Some(GitDirs {
+            own: dot_git.to_owned(),
+            common: dot_git.to_owned(),
+        });
     }
-    let pointer = read_text(dot_git)?;
-    let git_dir = std::fs::canonicalize(root.join(pointer.strip_prefix("gitdir:")?.trim())).ok()?;
-    let is_worktree = read_text(&git_dir.join("gitdir"))
-        .and_then(|back| std::fs::canonicalize(git_dir.join(back.trim())).ok())
-        .is_some_and(|back| back == dot_git);
-    let is_submodule = root
+    let root = dot_git.parent()?;
+    let own = {
+        let pointer = read_text(dot_git)?;
+        std::fs::canonicalize(root.join(pointer.strip_prefix("gitdir:")?.trim())).ok()?
+    };
+    let leads_to = |file: &str| {
+        let path = read_text(&own.join(file))?;
+        std::fs::canonicalize(own.join(path.trim())).ok()
+    };
+    if leads_to("gitdir").is_some_and(|back| back == dot_git) {
+        let common = leads_to("commondir")?;
+        return (own.parent()? == common.join("worktrees")).then_some(GitDirs { own, common });
+    }
+    // A submodule. Only the nearest checkout above counts, as for git, so the walk stays linear.
+    let above = root
         .ancestors()
         .skip(1)
-        .any(|above| git_dir.starts_with(above.join(".git/modules")));
-    if !is_worktree && !is_submodule {
-        return None;
-    }
-    Some(match read_text(&git_dir.join("commondir")) {
-        Some(common) => git_dir.join(common.trim()),
-        None => git_dir,
+        .map(|dir| dir.join(".git"))
+        .find(|git| git.symlink_metadata().is_ok())?;
+    let modules = git_dirs(&above)?.own.join("modules");
+    let config = read_text(&own.join("config"))?;
+    let checkout = own.join(config_value(&config, "core", "", "worktree")?);
+    let is_ours = own.starts_with(modules) && std::fs::canonicalize(checkout).ok()? == root;
+    is_ours.then(|| GitDirs {
+        common: own.clone(),
+        own,
     })
 }
 
@@ -112,28 +133,35 @@ fn read_text(path: &Path) -> Option<String> {
     (text.len() as u64 <= MAX_FILE_BYTES).then_some(text)
 }
 
-/// The first `url` of `[remote "origin"]` in a git config. A value continued on the next line is absent.
+/// The first `url` of `[remote "origin"]` in a git config.
 fn origin_url(config: &str) -> Option<String> {
-    let mut in_origin = false;
+    let url = config_value(config, "remote", "\"origin\"", "url")?;
+    Some(url.split([' ', '\t']).next()?.to_owned())
+}
+
+/// The first `key` of `[section]`, or of `[section subsection]`, in a git config; `subsection` is as
+/// written there, quotes included, and empty for none. A value that is empty, has an escape or is
+/// continued on the next line is absent.
+fn config_value(config: &str, section: &str, subsection: &str, key: &str) -> Option<String> {
+    let mut inside = false;
     for line in config.lines() {
         let mut line = line.trim();
         if let Some(header) = line.strip_prefix('[') {
-            let (section, rest) = header.split_once(']')?;
-            in_origin = section
+            let (header, rest) = header.split_once(']')?;
+            let (name, sub) = header
                 .split_once(char::is_whitespace)
-                .is_some_and(|(s, sub)| {
-                    s.eq_ignore_ascii_case("remote") && sub.trim() == "\"origin\""
-                });
+                .unwrap_or((header, ""));
+            inside = name.eq_ignore_ascii_case(section) && sub.trim() == subsection;
             line = rest.trim();
         }
-        if in_origin
-            && let Some((key, value)) = line.split_once('=')
-            && key.trim().eq_ignore_ascii_case("url")
+        if inside
+            && let Some((found, value)) = line.split_once('=')
+            && found.trim().eq_ignore_ascii_case(key)
         {
             let value = value.trim();
             let value = match value.strip_prefix('"') {
                 Some(quoted) => quoted.split_once('"')?.0,
-                None => value.split([' ', '\t', '#', ';']).next()?,
+                None => value.split(['#', ';']).next()?.trim(),
             };
             return (!value.is_empty() && !value.contains('\\')).then(|| value.to_owned());
         }
@@ -253,7 +281,11 @@ mod tests {
             Some("packages/x")
         );
 
-        write(&t.path().join("clone/.git/modules/sub/config"), config);
+        let of_sub = |back: &str| format!("[core]\n\tworktree = {back}\n{config}");
+        write(
+            &t.path().join("clone/.git/modules/sub/config"),
+            &of_sub("../../../sub"),
+        );
         write(
             &t.path().join("clone/sub/.git"),
             "gitdir: ../.git/modules/sub\n",
@@ -266,6 +298,78 @@ mod tests {
             &format!("gitdir: {}\n", pointer.display()),
         );
         assert_eq!(repository(&t.path().join("hostile")), None);
+
+        // A submodule checked out in a linked worktree is kept under that worktree's git directory.
+        write(
+            &pointer.join("modules/sub/config"),
+            &of_sub(t.path().join("elsewhere/sub").to_str().unwrap()),
+        );
+        write(
+            &t.path().join("elsewhere/sub/.git"),
+            &format!("gitdir: {}\n", pointer.join("modules/sub").display()),
+        );
+        assert_eq!(of("elsewhere/sub").name, "handbook");
+    }
+
+    /// Class: a git directory the project made for itself, which leads to another repository.
+    #[test]
+    fn a_forged_git_directory_borrows_no_name() {
+        let t = tempfile::tempdir().unwrap();
+        let at = |p: &str| t.path().join(p);
+        let config = "[remote \"origin\"]\n\turl = https://h.io/private/victim\n";
+        write(&at("victim/.git/config"), config);
+        write(&at("victim/.git/modules/s/config"), config);
+        write(&at("victim/.git/worktrees/w/modules/s/config"), config);
+
+        write(&at("victim/evil/.git"), "gitdir: ../.git/modules/s\n");
+        assert_eq!(repository(&at("victim/evil")), None, "names no checkout");
+        let elsewhere = format!("[core]\n\tworktree = ../../../real\n{config}");
+        write(&at("victim/.git/modules/s/config"), &elsewhere);
+        std::fs::create_dir_all(at("victim/real")).unwrap();
+        assert_eq!(repository(&at("victim/evil")), None, "names another one");
+
+        write(&at("a/.git"), "gitdir: g\n");
+        write(&at("a/g/gitdir"), "../.git\n");
+        write(&at("a/g/commondir"), "../../victim/.git\n");
+        assert_eq!(repository(&at("a")), None, "a worktree outside `worktrees`");
+
+        write(&at("b/p/.git"), "gitdir: ../.git/modules/x\n");
+        write(
+            &at("b/.git/modules/x/commondir"),
+            "../../../../victim/.git\n",
+        );
+        assert_eq!(repository(&at("b/p")), None, "a submodule's `commondir`");
+
+        write(&at("c/.git"), "gitdir: ../victim/.git/worktrees/w\n");
+        write(
+            &at("c/p/.git"),
+            "gitdir: ../../victim/.git/worktrees/w/modules/s\n",
+        );
+        assert_eq!(
+            repository(&at("c/p")),
+            None,
+            "a checkout above that is forged"
+        );
+
+        std::fs::create_dir_all(at("d/.git/modules")).unwrap();
+        std::os::unix::fs::symlink(at("victim/.git/modules/s"), at("d/.git/modules/s")).unwrap();
+        write(&at("d/p/.git"), "gitdir: ../.git/modules/s\n");
+        assert_eq!(repository(&at("d/p")), None, "a link inside `modules`");
+    }
+
+    /// Every directory of a deep path names the one above; the walk must not multiply.
+    #[test]
+    fn a_deep_chain_of_git_files_ends_at_once() {
+        let t = tempfile::tempdir().unwrap();
+        let mut dir = t.path().to_owned();
+        for _ in 0..200 {
+            write(&dir.join(".git"), "gitdir: .\n");
+            dir.push("d");
+        }
+        write(&dir.join(".git"), "gitdir: .\n");
+        let start = std::time::Instant::now();
+        assert_eq!(repository(&dir), None);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
     /// Class: a project's file that is not a plain small file. None may block, be followed or be read.

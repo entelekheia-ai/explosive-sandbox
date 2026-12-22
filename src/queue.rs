@@ -136,6 +136,7 @@ pub(crate) fn open(dir: &OwnedFd, name: &str, create: bool) -> std::io::Result<F
         if e.kind() != std::io::ErrorKind::NotFound || tries == 0 {
             return Err(e);
         }
+        std::thread::sleep(std::time::Duration::from_micros(100));
     };
     // SAFETY: fd is a fresh descriptor; File takes ownership.
     Ok(unsafe { File::from_raw_fd(fd) })
@@ -144,16 +145,18 @@ pub(crate) fn open(dir: &OwnedFd, name: &str, create: bool) -> std::io::Result<F
 /// Reads the entry in the file `name` of `dir`; `None` when it cannot be read, is longer than 64 KiB
 /// or is not an entry.
 fn read_entry(dir: &OwnedFd, name: &str) -> Option<StoredEntry> {
+    serde_json::from_slice(&read_bounded(dir, name)?).ok()
+}
+
+/// The content of the file `name` of `dir`; `None` when it cannot be read or is longer than 64 KiB.
+fn read_bounded(dir: &OwnedFd, name: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     open(dir, name, false)
         .ok()?
         .take(MAX_ENTRY_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() as u64 > MAX_ENTRY_BYTES {
-        return None;
-    }
-    serde_json::from_slice(&bytes).ok()
+    (bytes.len() as u64 <= MAX_ENTRY_BYTES).then_some(bytes)
 }
 
 fn temporary_name(local_name: &str) -> String {
@@ -423,12 +426,17 @@ impl Queue {
         Ok(Some(Slot { _file: file }))
     }
 
-    /// The ceiling recorded in a held slot; the whole budget when it cannot be told, which blocks
-    /// the budget instead of overcommitting it.
+    /// The ceiling recorded in a held slot, as an entry or as the bare number 0.1.2 writes; the whole
+    /// budget when it cannot be told, which blocks the budget instead of overcommitting it.
     fn held_ceiling(&self, dir: &OwnedFd, name: &str) -> u64 {
-        read_entry(dir, name)
-            .and_then(|e| e.data.get("ceilingMiB")?.as_u64())
-            .unwrap_or(self.budget_mib)
+        let ceiling = || {
+            let bytes = read_bounded(dir, name)?;
+            match serde_json::from_slice::<StoredEntry>(&bytes) {
+                Ok(entry) => entry.data.get("ceilingMiB")?.as_u64(),
+                Err(_) => std::str::from_utf8(&bytes).ok()?.trim().parse().ok(),
+            }
+        };
+        ceiling().unwrap_or(self.budget_mib)
     }
 }
 
@@ -587,7 +595,7 @@ mod tests {
         q.acquire(&entry(40), soon()).unwrap();
     }
 
-    /// A bare number is what 0.1.2 writes; an oversize file is not read to its end.
+    /// An oversize file is not read to its end.
     #[test]
     fn a_slot_that_is_no_entry_counts_as_the_whole_budget() {
         let d = tempfile::tempdir().unwrap();
@@ -598,13 +606,74 @@ mod tests {
             r#"{{"id":"x","data":{{"ceilingMiB":1,"pad":"{}"}}}}"#,
             "a".repeat(70_000)
         );
-        for text in ["10", big.as_str(), r#"{"id":"x","data":{"ceilingMiB":-1}}"#] {
+        for text in [
+            "",
+            "ten",
+            big.as_str(),
+            r#"{"id":"x","data":{"ceilingMiB":-1}}"#,
+        ] {
             std::fs::write(path.join("slot-0"), text).unwrap();
             assert!(matches!(
                 q.acquire(&entry(1), soon()),
                 Err(QueueError::TimedOut)
             ));
         }
+    }
+
+    /// 0.1.2 writes a bare number, and the two versions can share a queue during an update.
+    #[test]
+    fn a_bare_number_in_a_held_slot_is_its_ceiling() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        let q = Queue::new(path.clone(), 100, 2);
+        let (_held, _) = q.acquire(&entry(1), None).unwrap();
+        std::fs::write(path.join("slot-0"), "60").unwrap();
+        assert!(matches!(
+            q.acquire(&entry(41), soon()),
+            Err(QueueError::TimedOut)
+        ));
+        q.acquire(&entry(40), soon()).unwrap();
+    }
+
+    /// The file appears whole, by a rename: a reader of the name never sees part of an entry.
+    #[test]
+    fn a_waiting_file_replaces_its_name_and_is_not_written_in_place() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        let q = Queue::new(path.clone(), 100, 1);
+        let (_held, _) = q.acquire(&entry(100), None).unwrap();
+        let e = entry(1);
+        let waiting = path.join(WAITING_DIR);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&waiting)
+            .unwrap();
+        let name = waiting.join(waiting_name(&e.data.local_name));
+        std::fs::write(&name, "before").unwrap();
+        let mut before = File::open(&name).unwrap();
+        assert!(matches!(q.acquire(&e, soon()), Err(QueueError::TimedOut)));
+        let mut text = String::new();
+        before.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "before");
+    }
+
+    #[test]
+    fn a_snapshot_waits_for_an_admission_in_progress() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        let (_held, _) = Queue::new(path.clone(), 100, 1)
+            .acquire(&entry(1), None)
+            .unwrap();
+        let admission = File::open(path.join("queue.lock")).unwrap();
+        admission.lock().unwrap();
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| snapshot(&path).unwrap());
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!reader.is_finished(), "it read during the admission");
+            drop(admission);
+            assert_eq!(reader.join().unwrap().holders.len(), 1);
+        });
     }
 
     #[test]
@@ -753,7 +822,12 @@ mod tests {
 
         // A released slot keeps its last content and is no holder; the lock is released too.
         drop(held);
-        assert!(snapshot(&path).unwrap().holders.is_empty());
+        // A child another test forks can hold a copy of the descriptor until it execs.
+        let end = Instant::now() + Duration::from_secs(5);
+        while !snapshot(&path).unwrap().holders.is_empty() {
+            assert!(Instant::now() < end, "the slot is still held");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         q.acquire(&entry(100), soon()).unwrap();
     }
 

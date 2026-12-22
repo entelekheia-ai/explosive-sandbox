@@ -115,8 +115,8 @@ ref:folder:my-project;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T1
   `when=` to the parts `name` returned, and calls `build`; it never passes `name`'s result to
   `build` untouched, and it holds no copy of the scheme's minting rule. Which fact the binary chooses to
   use, which manifests it reads, and whether the observations travel with the run are in the
-  Decision Log. The binary does not call the crate's `describe`: at the pinned commit it
-  has a known defect, leaving parameters written `?a=b` inside the version it returns.
+  Decision Log. The binary has no use for the crate's `describe`, which reads an identifier
+  back into facts.
 - **The binary normalises what it collects**, because `name()` never does: it refuses, as `out-of-format`,
   an ecosystem that is not lowercase, a separator left raw in a package's name or version, a `.` or `..`
   segment in a subpath, and an origin outside `https://host/path`. So the SSH form of a remote is
@@ -125,8 +125,9 @@ ref:folder:my-project;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T1
   else: they reach neither the identifier nor the journal. A token written in the remote's path cannot be
   told from the path, and stays. An origin, name or subpath over 1024 bytes is treated as absent, so an
   identifier never passes 4096. The project's files are untrusted, so both are read as data, with no
-  include followed and no `git` run. A `.git` file is believed only when the directory it points to names
-  that file back, or is a submodule's in the repository above.
+  include followed and no `git` run. A `.git` file is believed only when it points to a place the
+  repository itself made: its `worktrees/<name>`, which names that file back, or a submodule's directory
+  under the `modules` of the checkout above, whose `core.worktree` is this checkout.
 - **`by=` is the instrument**, a nested identifier that is a bare pointer:
   `ref:pkg:cargo/explosive-sandbox@<version>`. A run of another version is another instrument.
 - **`when=` is the start**, RFC 3339 in UTC to the nanosecond, the form the scheme fixes. The system
@@ -234,7 +235,9 @@ refusals never reach it: the MCP pending-call cap (`src/mcp.rs`, lines 85-91) an
 64 MiB — `runs.jsonl` becomes `runs.1.jsonl`, replacing the previous one. A journal that cannot be written does not change the verdict the caller receives; the
 failure goes to stderr.
 
-With `--secure`, on `run` or on `mcp` for every run that server takes, the journal line keeps no text the
+With `secure: true` in the run spec, which is also how an MCP client asks for one run, or with `--secure`,
+on `run` or on `mcp` for every run that server takes, or with the plugin's `secure` setting, which reaches
+the binary as `EXPLOSIVE_SANDBOX_SECURE`, the journal line keeps no text the
 caller or the workload wrote: `data.omitted` holds the sizes in bytes of `stdout`, `stderr` and the
 changed files' contents and the number of changed files; `argv` is absent, the verdict's `stdout`,
 `stderr` and `changedFiles` are empty, and a refusal keeps its `key` and loses its reason. The verdict the
@@ -286,7 +289,7 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
       a file under `queue/waiting/` that disappears when it is admitted, times out or is cancelled;
       `snapshot` taken during that wait returns one holder and one waiter; and a killed holder shows as no
       holder. The existing tests in `src/queue.rs` and `tests/queue.rs` keep passing.
-- [ ] **Track 3 — The journal.** Adds `src/journal.rs` with `record`, the rotation and `recent`, and the
+- [x] **Track 3 — The journal.** Adds `src/journal.rs` with `record`, the rotation and `recent`, and the
       calls at both entry points. At the end, a CLI run, an MCP run, a run refused for an invalid spec
       and a run refused by the pending-call cap each add one line that validates against the schema; two
       processes appending at once interleave whole lines; the 1001st line rotates the file, and so does the
@@ -494,6 +497,15 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
   Rationale: the maintainer stopped a run's VM about 37 s in and got `refused` with no output and a
   duration of zero, while `refused` is defined as "never ran". The journal would have stored that false
   record.
+  Date / Author: 2026-12-22 / Danilo Borges
+
+- Decision: `secure` is on every surface: it is also a field of the run spec, so a client of `sandbox_run` asks for it the way it
+  passes `argv` or `limits`, and a setting of the plugin, off by default. Any one of the field, the flag and
+  the setting is enough, and none can turn off what another asked for.
+  Rationale: the maintainer asked for the same way in that the other parameters use; until then a user of
+  the plugin had no way to keep a run's text off the disk. The setting makes it hold for every run without
+  depending on the client to ask. A spec that asks for it and is then refused as
+  unreadable is still recorded without text.
   Date / Author: 2026-12-22 / Danilo Borges
 
 ## Outcomes & Retrospective

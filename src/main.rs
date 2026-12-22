@@ -319,6 +319,12 @@ fn main() -> ExitCode {
                 .as_ref()
                 .ok()
                 .and_then(|t| serde_json::from_str(t).ok());
+            let secure = secure
+                || journal::secure_from_env()
+                || parsed.is_none()
+                    && text
+                        .as_ref()
+                        .is_ok_and(|t| journal::unreadable_asks_for_secure(t));
             let context = RunContext::mint(Entry::Cli, parsed.as_ref());
             let verdict = match text.and_then(|text| {
                 let policy_path = match policy {
@@ -344,7 +350,7 @@ fn main() -> ExitCode {
                 .enable_all()
                 .build()
                 .expect("a tokio runtime starts");
-            let result = runtime.block_on(mcp::serve(secure));
+            let result = runtime.block_on(mcp::serve(secure || journal::secure_from_env()));
             // A run blocked in a queue or a sandbox is not told to stop; dropping the runtime would
             // wait for it, so a client that left would keep the server alive for as long as it takes.
             runtime.shutdown_timeout(MCP_SHUTDOWN);
@@ -425,6 +431,7 @@ mod tests {
     #[test]
     fn run_spec_round_trips() {
         let spec = RunSpec {
+            secure: false,
             argv: vec!["python".into(), "-c".into(), "1".into()],
             project: Some("/abs/project".into()),
             files: BTreeMap::from([("a.py".into(), "x".into())]),

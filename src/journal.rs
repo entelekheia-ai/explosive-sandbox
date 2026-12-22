@@ -3,11 +3,13 @@
 //! two files: `runs.jsonl` and the one before it, `runs.1.jsonl`.
 
 use std::collections::VecDeque;
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileExt};
 use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::context::RunContext;
 use crate::data;
@@ -26,12 +28,40 @@ const MAX_LINES: u64 = 1000;
 /// The size a journal file does not pass, unless a single line does.
 const MAX_BYTES: u64 = 64 << 20;
 
+/// How long to wait for another process that holds the journal: a record takes milliseconds, and a
+/// process stopped in the middle of one must not withhold everybody's verdicts.
+pub const LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// Set by the plugin's `secure` setting. Any value but `false` or none asks for it, so a mistyped one
+/// keeps text out of the journal instead of letting it in.
+const SECURE_ENV: &str = "EXPLOSIVE_SANDBOX_SECURE";
+
+/// Whether the environment asks that the journal keep no text.
+pub fn secure_from_env() -> bool {
+    turns_on(std::env::var_os(SECURE_ENV).as_deref())
+}
+
+fn turns_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && v != "false")
+}
+
+/// Whether `text`, a spec that could not be read, may ask for `secure`: its refusal can quote it. Text
+/// that is not JSON, or that names `secure` twice, asks for it by holding the word.
+pub fn unreadable_asks_for_secure(text: &str) -> bool {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(v) if text.matches("\"secure\"").count() < 2 => {
+            v.get("secure").is_some_and(|v| *v != false && !v.is_null())
+        }
+        _ => text.contains("secure"),
+    }
+}
+
 /// Records that `run` ended with `verdict` in the journal of this process's data directory; `spec` is
-/// `None` when it could not be read, and `secure` keeps sizes in place of text
-/// ([`JournalEntry::ended_without_text`]). Never fails: why a run was not recorded goes to standard
-/// error. May block while another process records.
+/// `None` when it could not be read. With `secure`, or a spec that asks for it, sizes are kept in place
+/// of text ([`JournalEntry::ended_without_text`]). Never fails: why a run was not recorded goes to
+/// standard error. Waits at most [`LOCK_WAIT`] while another process records.
 pub fn record_ended(run: &RunContext, spec: Option<&RunSpec>, verdict: &Verdict, secure: bool) {
-    let entry = if secure {
+    let entry = if secure || spec.is_some_and(|s| s.secure) {
         JournalEntry::ended_without_text(run, spec, verdict)
     } else {
         JournalEntry::ended(run, spec, verdict.clone())
@@ -42,22 +72,81 @@ pub fn record_ended(run: &RunContext, spec: Option<&RunSpec>, verdict: &Verdict,
             record_within(&dir, &entry, MAX_LINES, MAX_BYTES).map_err(|e| e.to_string())
         });
     if let Err(why) = recorded {
-        // Not `eprintln!`: it panics when standard error is closed, which would lose the verdict.
-        let _ = writeln!(io::stderr(), "journal: the run is not recorded: {why}");
+        report(&why);
+    }
+}
+
+/// Writes why a run is not recorded to standard error, once per reason and for a bounded number of
+/// them. A client that never reads it can leave its pipe full, so a thread of its own does the write,
+/// and only a moment is given to it.
+pub fn report(why: &str) {
+    static REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let new = is_new(&mut REPORTED.lock().unwrap_or_else(|e| e.into_inner()), why);
+    if !new {
+        return;
+    }
+    let line = format!("journal: the run is not recorded: {why}");
+    let (written, done) = std::sync::mpsc::channel();
+    let writer = std::thread::Builder::new().spawn(move || {
+        // Not `eprintln!`: it panics when standard error is closed.
+        let _ = writeln!(io::stderr(), "{line}");
+        let _ = written.send(());
+    });
+    if writer.is_ok() {
+        let _ = done.recv_timeout(Duration::from_millis(200));
+    }
+}
+
+/// Adds `why` to `reported` unless it is there or eight are.
+fn is_new(reported: &mut Vec<String>, why: &str) -> bool {
+    let new = reported.len() < 8 && !reported.iter().any(|r| r == why);
+    if new {
+        reported.push(why.to_owned());
+    }
+    new
+}
+
+/// Takes the lock on `file`, shared or not, or errors after [`LOCK_WAIT`].
+fn lock(file: &File, shared: bool) -> io::Result<()> {
+    let end = Instant::now() + LOCK_WAIT;
+    loop {
+        let tried = if shared {
+            file.try_lock_shared()
+        } else {
+            file.try_lock()
+        };
+        match tried {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::Error(e)) => return Err(e),
+            Err(TryLockError::WouldBlock) if Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("another process has held {LOCK} for over {LOCK_WAIT:?}"),
+                ));
+            }
+        }
     }
 }
 
 /// Opens the journal directory with the check the queue directory has.
 fn open_journal(dir: &Path) -> io::Result<OwnedFd> {
     queue::open_queue_dir(dir).map_err(|e| match e {
-        QueueError::Io(e) => e,
+        // The shared check names the directory a queue's.
+        QueueError::Io(e) => match e.to_string().strip_prefix("queue directory") {
+            Some(rest) => io::Error::new(e.kind(), format!("journal directory{rest}")),
+            None => e,
+        },
         other => io::Error::other(other),
     })
 }
 
 /// Appends `entry` to the journal under `data`, rotating first when the file holds `max_lines` lines
 /// or the line would take it past `max_bytes`. Errors, writing nothing, when the data directory or
-/// the journal is one another user can change, or a part of the journal is a link.
+/// the journal is one another user can change, a part of the journal is a link, or another process holds
+/// the journal for over [`LOCK_WAIT`]. A write that fails leaves the file as it was.
 fn record_within(
     data: &Path,
     entry: &JournalEntry,
@@ -73,8 +162,8 @@ fn record_within(
         .mode(0o700)
         .create(&path)?;
     let dir = open_journal(&path)?;
-    let lock = queue::open(&dir, LOCK, true)?;
-    lock.lock()?;
+    let mutex = queue::open(&dir, LOCK, true)?;
+    lock(&mutex, false)?;
 
     let mut file = queue::open(&dir, FILE, true)?;
     let len = file.metadata()?.len();
@@ -97,7 +186,12 @@ fn record_within(
     bytes.extend_from_slice(line.as_bytes());
     bytes.push(b'\n');
     append_only(&file)?;
-    file.write_all(&bytes)
+    let before = file.metadata()?.len();
+    file.write_all(&bytes).inspect_err(|_| {
+        // A part of a line left behind would count as one, and a large part as a full file, so the
+        // next record would rotate it over the history.
+        let _ = file.set_len(before);
+    })
 }
 
 /// Whether `file` has at least `max` lines, a last one without its newline (`cut`) included.
@@ -154,16 +248,16 @@ pub fn recent(data: &Path, n: usize) -> io::Result<Vec<StoredEntry>> {
     let Some(dir) = absent_is_none(open_journal(&data::journal_dir(data)))? else {
         return Ok(found);
     };
-    let Some(lock) = absent_is_none(queue::open(&dir, LOCK, false))? else {
+    let Some(mutex) = absent_is_none(queue::open(&dir, LOCK, false))? else {
         return Ok(found);
     };
     // Both files are opened under the lock, so a rotation cannot show one of them twice.
-    lock.lock_shared()?;
+    lock(&mutex, true)?;
     let files = [
         absent_is_none(queue::open(&dir, FILE, false))?,
         absent_is_none(queue::open(&dir, PREVIOUS, false))?,
     ];
-    drop(lock);
+    drop(mutex);
     for file in files.into_iter().flatten() {
         let wanted = n - found.len();
         if wanted == 0 {
@@ -213,6 +307,7 @@ mod tests {
 
     fn spec(argv: &str) -> RunSpec {
         RunSpec {
+            secure: false,
             argv: vec![argv.to_owned()],
             project: None,
             files: Default::default(),
@@ -375,6 +470,86 @@ mod tests {
         assert_eq!(recent_names(&data, 2), ["d", "c"]);
         assert_eq!(recent_names(&data, 1), ["d"]);
         assert!(recent_names(&data, 0).is_empty());
+    }
+
+    /// A process stopped in the middle of a record holds the lock for as long as it is stopped.
+    #[test]
+    fn a_lock_held_for_good_ends_in_an_error() {
+        let (_t, data) = data();
+        record_within(&data, &entry("a"), MAX_LINES, MAX_BYTES).unwrap();
+        let held = File::open(data.join("journal").join(LOCK)).unwrap();
+        held.lock().unwrap();
+        let start = Instant::now();
+        let e = record_within(&data, &entry("b"), MAX_LINES, MAX_BYTES).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        // `recent` waits for a rotation in progress too, and gives up the same way.
+        let e = recent(&data, 1).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < LOCK_WAIT * 3);
+        drop(held);
+        assert_eq!(recent_names(&data, 5), ["a"]);
+    }
+
+    #[test]
+    fn writers_that_rotate_at_once_lose_nothing() {
+        let (_t, data) = data();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..10 {
+                        record_within(&data, &entry("a"), 50, MAX_BYTES).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(names(&data, PREVIOUS).len(), 50);
+        assert_eq!(names(&data, FILE).len(), 30);
+    }
+
+    #[test]
+    fn an_unreadable_spec_that_may_ask_for_secure_is_heard() {
+        let deep = format!(
+            r#"{{"secure": true, "a": {}1{}}}"#,
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        for (text, asked) in [
+            (r#"{"secure": true, "unknown": 1}"#, true),
+            (r#"{"secure": "yes"}"#, true),
+            (r#"{"\u0073ecure": true}"#, true),
+            (r#"{"secure": true, "secure": false}"#, true),
+            (r#"{"secure": true,}"#, true),
+            (r#"{"secure": true, "a": 1e999}"#, true),
+            (r#"{"secure": true, "a": "\ud800"}"#, true),
+            (deep.as_str(), true),
+            (r#"{"secure": false}"#, false),
+            (r#"{"argv": ["secure"]}"#, false),
+            ("not json", false),
+        ] {
+            assert_eq!(unreadable_asks_for_secure(text), asked, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_variable_turns_secure_on_for_any_value_but_false_and_empty() {
+        for (value, on) in [
+            (None, false),
+            (Some(""), false),
+            (Some("false"), false),
+            (Some("true"), true),
+            (Some("ture"), true),
+        ] {
+            assert_eq!(turns_on(value.map(std::ffi::OsStr::new)), on, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_reason_is_reported_once_and_eight_at_most() {
+        let mut reported = Vec::new();
+        assert!(is_new(&mut reported, "a"));
+        assert!(!is_new(&mut reported, "a"));
+        let new = (0..20).filter(|n| is_new(&mut reported, &n.to_string()));
+        assert_eq!(new.count(), 7);
     }
 
     /// A later version can write a kind of verdict this one does not know; its line is passed on whole.

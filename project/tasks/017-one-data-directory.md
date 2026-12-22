@@ -42,6 +42,7 @@ Gate: `cargo test`, `cargo clippy --all-targets --features integration -- -D war
 |---|---|---|---|
 | 1 | P0 | The plugin uses the default directory | S |
 | 2 | P0 | `setup --adopt-policy-from <dir>` | S |
+| 3 | P0 | The plugin's `secure` setting | S |
 
 ### 1. The plugin uses the default directory — P0
 
@@ -59,6 +60,13 @@ opened with `O_NOFOLLOW`, must be a regular file of the effective user that nobo
 from that descriptor up to a bound, and must parse as a policy. The copy is created exclusively, 0600. A
 missing directory or policy is no failure: the plugin passes the flag on every setup. A source that is
 refused is a failed step, and the default policy is not written in its place.
+
+### 3. The plugin's `secure` setting — P0
+
+**What:** a `userConfig` entry in `plugin.json`, off by default, passed to the server as
+`EXPLOSIVE_SANDBOX_SECURE`, which the binary already reads; `README.md` says how to turn it on.
+**Why:** the maintainer wants `secure` on every surface.
+**Change:** the same shape as `container_service`. The description says what is written to disk without it.
 
 ## Implementation order
 
