@@ -27,7 +27,7 @@
       "args": ["mcp"],
       "env": {
         "EXPLOSIVE_SANDBOX_CONTAINER_SERVICE": "${user_config.container_service}",
-        "EXPLOSIVE_SANDBOX_SECURE": "${user_config.secure}"
+        "EXPLOSIVE_SANDBOX_PLUGIN_SECURE": "${user_config.secure}"
       }
     }
   }

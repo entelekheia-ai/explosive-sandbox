@@ -237,7 +237,7 @@ failure goes to stderr.
 
 With `secure: true` in the run spec, which is also how an MCP client asks for one run, or with `--secure`,
 on `run` or on `mcp` for every run that server takes, or with the plugin's `secure` setting, which reaches
-the binary as `EXPLOSIVE_SANDBOX_SECURE`, the journal line keeps no text the
+the binary as `EXPLOSIVE_SANDBOX_PLUGIN_SECURE`, or with the variable `EXPLOSIVE_SANDBOX_SECURE`, the journal line keeps no text the
 caller or the workload wrote: `data.omitted` holds the sizes in bytes of `stdout`, `stderr` and the
 changed files' contents and the number of changed files; `argv` is absent, the verdict's `stdout`,
 `stderr` and `changedFiles` are empty, and a refusal keeps its `key` and loses its reason. The verdict the

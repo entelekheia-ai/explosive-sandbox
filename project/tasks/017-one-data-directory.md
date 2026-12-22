@@ -64,7 +64,7 @@ refused is a failed step, and the default policy is not written in its place.
 ### 3. The plugin's `secure` setting — P0
 
 **What:** a `userConfig` entry in `plugin.json`, off by default, passed to the server as
-`EXPLOSIVE_SANDBOX_SECURE`, which the binary already reads; `README.md` says how to turn it on.
+`EXPLOSIVE_SANDBOX_PLUGIN_SECURE`, which the binary reads beside the user's `EXPLOSIVE_SANDBOX_SECURE`; `README.md` says how to turn it on.
 **Why:** the maintainer wants `secure` on every surface.
 **Change:** the same shape as `container_service`. The description says what is written to disk without it.
 
@@ -86,10 +86,17 @@ Gate counts, 2026-12-22. Before, in the worktree: `cargo test` 257 passed, clipp
 `project/log/README.md`; an unpatched clone gives the same two. It was not run on the patched worktree.
 
 Ruling: a relative `<dir>` is refused even when the data directory already has a policy — a bad argument is
-heard on the first setup, not later — a plugin whose substitution broke fails a step on every setup.
+heard on the first setup, not later — a plugin whose substitution broke fails a step on every setup, and
+an empty one stops setup with a usage error.
 
-Ruling: with a policy in the data directory the source is never opened, and setup prints only its "kept as
-it is" line — "never reads from that directory again" — a user is not told the old file was ignored.
+Reviewed: `b25b7f9`, under the security and product-claims lenses: one blocker and one should-fix, fixed.
+
+Ruling: with a policy in the data directory the source is only compared with it, and named when the two
+differ — a stricter policy left behind must not go unsaid — the line repeats on every setup until the old
+file is removed.
+
+Ruling: the plugin's setting has a variable of its own — with the user's, its default `false` would have
+turned off a `true` the user exported — two names for one switch.
 
 Ruling: the adopted copy is the source's bytes, written to a temporary file beside `policy.json` and
 hard-linked into place — a kill part way leaves no partial policy and a link never replaces a file — the

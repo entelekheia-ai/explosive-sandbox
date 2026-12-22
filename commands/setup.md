@@ -16,7 +16,9 @@ Run exactly this command:
 
 Report every line it prints, in order, without summarising. If a line says a step failed or was skipped,
 quote it and say what it means for the user (for example: without a signed launcher the `macos-native`
-backend stays unavailable; without Apple `container` the default backend refuses). Do not edit the
+backend stays unavailable; without Apple `container` the default backend refuses). If the policy line
+says a different policy is NOT in use, tell the user that its limits and `masks` do not apply until they
+copy them by hand. Do not edit the
 policy file; tell the user where it is: the path on the policy line, by default
 `~/Library/Application Support/explosive-sandbox/policy.json`.
 

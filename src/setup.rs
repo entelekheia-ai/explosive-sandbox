@@ -53,7 +53,7 @@ impl Step {
 /// 2. Writes the default `policy.json` only when absent; an existing one is never touched. With
 ///    `adopt_from`, a directory this program used before, its `policy.json` is copied instead, byte
 ///    for byte and mode 0600, when `data` has none; a directory or policy that does not exist there
-///    leaves the default. The step fails, and no default is written in its place, when `adopt_from`
+///    leaves the default, and a policy there that differs from the one kept is named. The step fails, and no default is written in its place, when `adopt_from`
 ///    is relative, or when its policy is a link, is not a regular file of the effective user, is
 ///    writable by group or others, is larger than 1 MiB, is not a valid policy, or cannot be copied.
 /// 3. Signs the launchers from `launchers` (the unsigned builds of `scripts/build-launchers.sh`) with
@@ -101,13 +101,20 @@ pub fn setup(
 fn policy(data: &Path, adopt_from: Option<&Path>) -> Step {
     match adopt_from.map(|from| adopt_policy(data, from)) {
         Some(Ok(Some(step))) => step,
-        None | Some(Ok(None)) => write_policy(data),
+        None => write_policy(data),
+        Some(Ok(None)) => {
+            let mut step = write_policy(data);
+            if let Some(note) = adopt_from.and_then(|from| not_adopted(data, from)) {
+                step.line.push_str(&note);
+            }
+            step
+        }
         Some(Err(why)) => Step::failed(format!("policy not adopted: {why}")),
     }
 }
 
 /// Copies `from`'s `policy.json` into `data`. `None` when there is nothing to copy: `data` has a
-/// policy, which is then never read from `from`, or `from` has none.
+/// policy, or `from` has none.
 fn adopt_policy(data: &Path, from: &Path) -> Result<Option<Step>, String> {
     if !from.is_absolute() {
         return Err(format!(
@@ -116,6 +123,7 @@ fn adopt_policy(data: &Path, from: &Path) -> Result<Option<Step>, String> {
         ));
     }
     let dest = data::policy_path(data);
+    // [`not_adopted`] says what is in `from`.
     if dest.symlink_metadata().is_ok() {
         return Ok(None);
     }
@@ -144,6 +152,30 @@ fn adopt_policy(data: &Path, from: &Path) -> Result<Option<Step>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
         Err(e) => Err(format!("{} cannot be written: {e}", dest.display())),
     }
+}
+
+/// What the user should know when nothing was copied from `from`: it holds a policy other than the one
+/// in use, whose limits and masks therefore do not apply, or it holds none and a default was written.
+/// `None` when the two are the same.
+fn not_adopted(data: &Path, from: &Path) -> Option<String> {
+    let source = data::policy_path(from);
+    if source.symlink_metadata().is_err() {
+        return Some(format!("; there is no policy in {}", from.display()));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    let read = |path: &Path| {
+        data::read_private(path, me, MAX_POLICY_BYTES)
+            .ok()
+            .flatten()
+    };
+    let same = read(&source).is_some_and(|old| read(&data::policy_path(data)) == Some(old));
+    (!same).then(|| {
+        format!(
+            "; {} is different and is NOT in use: copy by hand what you need from it",
+            source.display()
+        )
+    })
 }
 
 /// Creates `path` holding `bytes`, mode 0600, whole or not at all: it fails with `AlreadyExists`

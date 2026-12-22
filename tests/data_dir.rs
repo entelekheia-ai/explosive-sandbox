@@ -153,17 +153,30 @@ fn a_private_policy_is_copied_once_byte_for_byte_with_mode_0600() {
 }
 
 #[test]
-fn an_existing_policy_wins_and_the_source_is_not_read() {
+fn an_existing_policy_wins_and_a_different_source_is_named() {
     let world = World::new();
     world.old_policy(&edited_policy(), 0o600);
     world.adopt(&world.old());
     std::fs::write(world.data().join("policy.json"), "mine").unwrap();
-    // A source that would be refused, to show it is never opened.
-    world.old_policy("not a policy", 0o666);
+    // The second would be refused as a source, and is no failure when nothing is copied.
+    for (text, mode) in [(edited_policy(), 0o600), ("not a policy".to_owned(), 0o666)] {
+        world.old_policy(&text, mode);
+        let out = world.adopt(&world.old());
+        assert!(out.contains("ok: policy"), "{out}");
+        assert!(out.contains("kept as it is"), "{out}");
+        assert!(out.contains("NOT in use"), "{out}");
+        assert_eq!(world.policy_text().as_deref(), Some("mine"));
+    }
+}
+
+#[test]
+fn a_policy_already_adopted_is_not_reported_again() {
+    let world = World::new();
+    world.old_policy(&edited_policy(), 0o600);
+    world.adopt(&world.old());
     let out = world.adopt(&world.old());
     assert!(out.contains("kept as it is"), "{out}");
-    assert!(!out.contains("adopt"), "{out}");
-    assert_eq!(world.policy_text().as_deref(), Some("mine"));
+    assert!(!out.contains("NOT in use"), "{out}");
 }
 
 #[test]
@@ -172,7 +185,7 @@ fn a_missing_directory_or_file_is_no_failure() {
         let world = World::new();
         let out = world.adopt(&world.root.join(from));
         assert!(out.contains("wrote the default policy"), "{from}: {out}");
-        assert!(!out.contains("adopt"), "{from}: {out}");
+        assert!(out.contains("there is no policy in"), "{from}: {out}");
     }
 }
 
@@ -241,8 +254,14 @@ fn plugin_file(name: &str) -> String {
 
 /// `sandbox_run` of `spec` on a server started with the arguments and environment `plugin.json`
 /// gives it, the host's substitutions made: `${CLAUDE_PLUGIN_DATA}` is a directory of the plugin's
-/// own, and a `${user_config.x}` is `settings`' value or else the option's default.
-fn plugin_server_run(world: &World, settings: &[(&str, &str)], spec: &Value) {
+/// own, and a `${user_config.x}` is `settings`' value or else the option's default. `user` is what the
+/// user's own environment holds, under the plugin's.
+fn plugin_server_run(
+    world: &World,
+    user: &[(&str, &str)],
+    settings: &[(&str, &str)],
+    spec: &Value,
+) {
     let plugin: Value = serde_json::from_str(&plugin_file(".claude-plugin/plugin.json")).unwrap();
     let server = &plugin["mcpServers"]["explosive-sandbox"];
     let substitute = |v: &str| -> String {
@@ -266,6 +285,7 @@ fn plugin_server_run(world: &World, settings: &[(&str, &str)], spec: &Value) {
         v.to_owned()
     };
     let mut cmd = world.cmd();
+    cmd.envs(user.iter().copied());
     for arg in server["args"].as_array().unwrap() {
         cmd.arg(substitute(arg.as_str().unwrap()));
     }
@@ -334,7 +354,7 @@ fn the_plugins_server_and_the_cli_with_no_flag_use_one_directory() {
     let world = World::new();
     place_policy(&world);
 
-    plugin_server_run(&world, &[], &refused_spec());
+    plugin_server_run(&world, &[], &[], &refused_spec());
     let mut child = world
         .cmd()
         .args(["run", "--spec", "-"])
@@ -367,7 +387,7 @@ fn the_plugins_secure_setting_is_off_by_default_and_keeps_text_out_when_on() {
     for (settings, secure) in [(&[][..], false), (&[("secure", "true")][..], true)] {
         let world = World::new();
         place_policy(&world);
-        plugin_server_run(&world, settings, &refused_spec());
+        plugin_server_run(&world, &[], settings, &refused_spec());
         // Wherever the server wrote, so this test is about the setting and not the directory.
         let mut lines = journal(&world.data());
         lines.extend(journal(&world.root.join("plugin-data")));
@@ -379,6 +399,21 @@ fn the_plugins_secure_setting_is_off_by_default_and_keeps_text_out_when_on() {
             lines[0]
         );
     }
+}
+
+/// The client lays the plugin's variables over the user's, so the setting's default must not undo them.
+#[test]
+fn the_plugins_default_does_not_turn_off_the_users_variable() {
+    let plugin: Value = serde_json::from_str(&plugin_file(".claude-plugin/plugin.json")).unwrap();
+    let env = &plugin["mcpServers"]["explosive-sandbox"]["env"];
+    assert!(env.get("EXPLOSIVE_SANDBOX_SECURE").is_none(), "{env}");
+    let world = World::new();
+    place_policy(&world);
+    let user = [("EXPLOSIVE_SANDBOX_SECURE", "true")];
+    plugin_server_run(&world, &user, &[], &refused_spec());
+    let lines = journal(&world.data());
+    assert_eq!(lines.len(), 1);
+    assert!(!lines[0].to_string().contains("MARK"), "{}", lines[0]);
 }
 
 #[test]
