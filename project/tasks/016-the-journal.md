@@ -108,8 +108,9 @@ source-of-truth table in `AGENTS.md` gains the journal's row.
   error it could have ignored.
 - Ruling: an empty file is never rotated, and a line cut by a crash counts towards the 1000 — a single
   oversized line would otherwise replace `runs.1.jsonl` with nothing — cost if wrong: none found.
-- Ruling: each entrance records before it sends the verdict — a closed pipe or a client gone still leaves
-  the line — cost if wrong: a journal lock held by a stuck process delays the verdict.
+- Ruling: each entrance records before it sends the verdict — a closed pipe still leaves
+  the line; a client that leaves loses the line of a run that lasts over the server's 5 s of shutdown — cost
+  if wrong: a journal lock held by a stuck process delays the verdict, by 2 s at most.
 - Ruling: a failure is written with `writeln!` to stderr, its result ignored — `eprintln!` panics on a
   closed stderr and would lose the verdict — cost if wrong: none found.
 - Ruling: `omitted.changedFilesBytes` counts contents and not paths, and `changedFiles` counts binary files
@@ -137,5 +138,16 @@ source-of-truth table in `AGENTS.md` gains the journal's row.
   `queue::open`, which `Queue::acquire` uses for `queue.lock` and the slots, has no retry, so two first
   runs on a fresh data directory can refuse one with a queue I/O error (inferred from the same call, not
   reproduced on the queue).
-- Observation: the plugin starts `mcp` without `--secure` (`.claude-plugin/plugin.json`, not a file of
-  this track), so a plugin user cannot turn it on.
+- Reviewed: `61c1a38..571d9d7`, the journal, under the security and product-claims lenses. One blocker, a
+  lock waited for without bound, and four should-fix, all fixed or stated in `README.md`.
+- Ruling: a record waits 2 s for the lock and then is lost with a line on stderr; a refusal over the pending
+  cap waits 2 s for its turn too — a verdict is worth more than its line — cost if wrong: a very slow disk
+  shared by many runs loses lines.
+- Ruling: a reason for not recording is reported once per process, eight reasons at most — a client that
+  never reads stderr would block the server — cost if wrong: a later failure for the same reason is silent.
+- Ruling: `EXPLOSIVE_SANDBOX_SECURE` turns `secure` on for any value but `false` and empty — a mistyped
+  value must not store text — cost if wrong: `0` or `no` turns it on.
+- Ruling: a spec that is JSON but refused is still heard when its `secure` is anything but `false` or null —
+  cost if wrong: a line without text.
+- Deferred minor: an access control list inherited from the directory the user chose is not refused, for
+  the journal as for the queue; `README.md` says so.

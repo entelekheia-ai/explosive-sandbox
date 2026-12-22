@@ -108,18 +108,36 @@ fn an_mcp_run_adds_one_line() {
 
 #[test]
 fn a_run_refused_by_the_pending_cap_adds_a_line_too() {
+    let lines = over_the_pending_cap(&[]);
+    for l in &lines {
+        assert_eq!(l["data"]["argv"][0], "echo");
+        assert!(l["data"].get("omitted").is_none());
+    }
+}
+
+#[test]
+fn a_secure_server_records_no_text_of_a_run_refused_by_the_cap() {
+    for l in over_the_pending_cap(&[("EXPLOSIVE_SANDBOX_SECURE", "true")]) {
+        assert!(!l.to_string().contains("MARK"), "{l}");
+        assert!(l["data"]["omitted"].is_object());
+    }
+}
+
+/// The lines of five calls sent while four are the most that may be pending.
+fn over_the_pending_cap(env: &[(&str, &str)]) -> Vec<Value> {
     let rig = Rig::new();
     let journal = rig.data.join("journal");
     std::fs::create_dir_all(&journal).unwrap();
     std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o700)).unwrap();
-    // While this is held no run can be recorded, so the first four keep their places.
+    // While this is held no run can be recorded, so the first four keep their places. It is held for
+    // less than a record waits.
     let lock = std::fs::File::create(journal.join("journal.lock")).unwrap();
     lock.lock().unwrap();
-    let mut client = McpClient::start(&rig.data);
+    let mut client = McpClient::start_with(&rig.data, env, Stdio::inherit());
     let ids: Vec<u64> = (0..5)
         .map(|_| client.send_call("sandbox_run", &refused_spec("MARK")))
         .collect();
-    std::thread::sleep(std::time::Duration::from_millis(1500));
+    std::thread::sleep(std::time::Duration::from_millis(700));
     assert_eq!(journal_text(&rig.data), "");
     drop(lock);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -127,22 +145,22 @@ fn a_run_refused_by_the_pending_cap_adds_a_line_too() {
         assert!(std::time::Instant::now() < deadline, "five lines");
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    client.finish();
-    let lines = lines(&rig.data);
-    assert_eq!(lines.len(), 5);
-    let capped = lines
-        .iter()
-        .filter(|l| {
-            let refusal = &l["data"]["verdict"]["refusal"]["reason"];
-            refusal.as_str().unwrap().contains("pending")
+    let capped = (0..ids.len())
+        .filter(|_| {
+            let answer = client.next_result();
+            let reason = &answer["refusal"]["reason"];
+            reason.as_str().unwrap().contains("pending")
         })
         .count();
     assert_eq!(capped, 1);
+    client.finish();
+    let lines = lines(&rig.data);
+    assert_eq!(lines.len(), 5);
     for l in &lines {
         assert_eq!(l["data"]["entry"], "mcp");
-        assert_eq!(l["data"]["argv"][0], "echo");
         assert_eq!(l["data"]["verdict"]["enforced"], Value::Null);
     }
+    lines
 }
 
 #[test]
@@ -242,6 +260,114 @@ fn an_unwritable_journal_leaves_the_verdict_and_the_exit_code() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("not recorded"), "{stderr}");
     assert_eq!(rig.run_mcp(&spec)["verdict"], "refused");
+}
+
+#[test]
+fn a_spec_that_asks_for_secure_records_no_text_at_either_entrance() {
+    let rig = Rig::new();
+    let mut spec = refused_spec("MARK");
+    spec["secure"] = json!(true);
+    printed(&run_text(&rig.data, &[], &spec.to_string()));
+    rig.run_mcp(&spec);
+    // Refused as unreadable, and still heard.
+    spec["MARK-unknown"] = json!(1);
+    printed(&run_text(&rig.data, &[], &spec.to_string()));
+    let lines = lines(&rig.data);
+    assert_eq!(lines.len(), 3);
+    for l in &lines {
+        assert!(l["data"]["omitted"].is_object(), "{l}");
+        assert_eq!(l["data"]["verdict"]["enforced"], Value::Null);
+    }
+    assert!(!journal_text(&rig.data).contains("MARK"));
+}
+
+#[test]
+fn the_environment_asks_for_secure_and_the_spec_cannot_undo_it() {
+    let rig = Rig::new();
+    let mut spec = refused_spec("MARK");
+    spec["secure"] = json!(false);
+    let env = [("EXPLOSIVE_SANDBOX_SECURE", "true")];
+    let mut client = McpClient::start_with(&rig.data, &env, Stdio::inherit());
+    client.call("sandbox_run", &spec);
+    client.finish();
+    let lines = lines(&rig.data);
+    assert_eq!(lines.len(), 1);
+    assert!(!journal_text(&rig.data).contains("MARK"));
+    assert_eq!(lines[0]["data"]["verdict"]["enforced"], Value::Null);
+}
+
+/// The limits the binary itself uses: 1000 lines, and 64 MiB.
+#[test]
+fn the_file_rotates_at_a_thousand_lines_and_at_64_mib() {
+    let record_after = |fill: &dyn Fn(&std::fs::File)| {
+        let rig = Rig::new();
+        printed(&run_text(&rig.data, &[], "{ nothing"));
+        let file = std::fs::File::create(rig.data.join("journal/runs.jsonl")).unwrap();
+        fill(&file);
+        printed(&run_text(&rig.data, &[], "{ nothing"));
+        rig.data.join("journal/runs.1.jsonl").exists()
+    };
+    let with_lines = |n: usize| record_after(&|mut f| f.write_all(&b"{}\n".repeat(n)).unwrap());
+    assert!(!with_lines(999));
+    assert!(with_lines(1000));
+    let with_bytes = |n: u64| record_after(&|f| f.set_len(n).unwrap());
+    assert!(!with_bytes(63 << 20));
+    assert!(with_bytes((64 << 20) - 10));
+}
+
+/// A size limit on the process stands for a full disk: the write stops in the middle of the line.
+#[test]
+fn a_write_that_fails_leaves_the_journal_as_it_was() {
+    use std::os::unix::process::CommandExt;
+    let rig = Rig::new();
+    printed(&run_text(&rig.data, &[], "{ nothing"));
+    let before = journal_text(&rig.data);
+    let mut spec = refused_spec("MARK");
+    spec["argv"] = json!(["echo", "x".repeat(200_000)]);
+    let path = rig.root.join("spec.json");
+    std::fs::write(&path, spec.to_string()).unwrap();
+    let mut command = bin();
+    command
+        .args(["run", "--spec"])
+        .arg(&path)
+        .env("EXPLOSIVE_SANDBOX_DATA", &rig.data);
+    // SAFETY: both calls are async-signal-safe and touch only the child.
+    unsafe {
+        command.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 100_000,
+                rlim_max: 100_000,
+            };
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            match libc::setrlimit(libc::RLIMIT_FSIZE, &limit) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    }
+    let out = command.output().unwrap();
+    assert_eq!(printed(&out)["enforced"], Value::Null);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("not recorded"), "{stderr}");
+    assert_eq!(journal_text(&rig.data), before);
+}
+
+/// A client that never reads standard error must keep getting answers.
+#[test]
+fn a_server_reports_a_journal_it_cannot_write_once() {
+    let rig = Rig::new();
+    std::fs::create_dir_all(&rig.data).unwrap();
+    std::fs::write(rig.data.join("journal"), "a file, not a directory").unwrap();
+    let log = rig.root.join("stderr");
+    let stderr = Stdio::from(std::fs::File::create(&log).unwrap());
+    let mut client = McpClient::start_with(&rig.data, &[], stderr);
+    for _ in 0..5 {
+        let verdict = client.call("sandbox_run", &refused_spec("MARK"));
+        assert_eq!(verdict["enforced"], Value::Null);
+    }
+    client.finish();
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(text.matches("not recorded").count(), 1, "{text}");
 }
 
 /// The runs that reach a backend, so their verdict has an `enforced`.
