@@ -118,7 +118,11 @@ fn schema_of(document: Document) -> serde_json::Value {
         Document::Verdict => render::<Verdict>(),
         Document::Policy => render::<Policy>(),
         Document::QueueEntry => render::<QueueEntry>(),
-        Document::JournalEntry => render::<JournalEntry>(),
+        Document::JournalEntry => {
+            let mut schema = render::<JournalEntry>();
+            state::open_schema(&mut schema);
+            schema
+        }
     }
 }
 
@@ -540,15 +544,47 @@ mod tests {
         }
     }
 
-    /// Two versions of the binary can share a data directory, so a later version's field is ignored.
+    /// Class: an entry a later version wrote. A field added to any object at any depth passes the schema,
+    /// and it and a new enum value are read and kept.
     #[test]
-    fn a_run_state_entry_with_an_unknown_field_is_still_read() {
+    fn an_entry_of_a_later_version_is_still_read() {
+        fn add_everywhere(v: &mut serde_json::Value) {
+            match v {
+                serde_json::Value::Object(map) => {
+                    map.values_mut().for_each(add_everywhere);
+                    map.insert("later".into(), serde_json::json!(1));
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(add_everywhere),
+                _ => {}
+            }
+        }
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run-state");
+        for (doc, name) in [
+            (Document::QueueEntry, "queue-holder.json"),
+            (Document::JournalEntry, "journal-ok.json"),
+            (
+                Document::JournalEntry,
+                "journal-refused-before-a-backend.json",
+            ),
+        ] {
+            let text = std::fs::read_to_string(dir.join(name)).unwrap();
+            let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            add_everywhere(&mut json["data"]);
+            let errors = schema_errors(&schema_of(doc), &json);
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+            json["data"]["backend"] = serde_json::json!("a-later-backend");
+            let stored: state::StoredEntry = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&stored).unwrap(), json);
+        }
+    }
+
+    #[test]
+    fn a_new_entry_round_trips() {
         let run = RunContext::mint(Entry::Mcp, None);
         let verdict = Verdict::refused(Refusal::unkeyed("no"), None, None);
-        let entry = JournalEntry::ended(&run, None, verdict);
-        let mut json = round_trip(Document::JournalEntry, &entry);
-        json["data"]["later"] = serde_json::json!(1);
-        assert!(schema_errors(&schema_of(Document::JournalEntry), &json).is_empty());
-        assert_eq!(serde_json::from_value::<JournalEntry>(json).unwrap(), entry);
+        round_trip(
+            Document::JournalEntry,
+            &JournalEntry::ended(&run, None, verdict),
+        );
     }
 }

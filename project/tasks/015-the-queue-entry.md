@@ -47,7 +47,8 @@ Gate: `cargo test`, `cargo clippy --all-targets --features integration -- -D war
 
 ### 1. The slot file is the queue entry — P0
 
-**What:** the slot holds `QueueEntry::to_line` with `heldSince` set; admission reads `data.ceilingMiB`.
+**What:** the slot holds `QueueEntry::to_line` with `heldSince` set; admission reads the slot as a
+`StoredEntry` and takes only `data.ceilingMiB`, so an entry of a later version still counts what it holds.
 **Why:** a held slot says who holds it.
 **Change:** an entry that does not parse still counts as the whole budget. The text a 0.1.2 binary writes,
 a bare number, is such an entry. Reads of a slot or waiting file are bounded (64 KiB).
@@ -67,7 +68,8 @@ truth.
 ### 3. `queue::snapshot` — P0
 
 **What:** `queue::snapshot(dir)` returns the holders and the waiters under the mutex, as the plan says. A
-held slot whose entry does not parse is still reported as held, with no entry.
+held slot whose entry does not parse is still reported as held, with no entry. Holders and waiters are
+`StoredEntry` values, passed on with every field.
 **Why:** Plan-004 reads it.
 **Change:** it looks at every `slot-<n>` file present, takes no policy, creates nothing when the queue
 directory does not exist, and releases each lock it takes before it returns.

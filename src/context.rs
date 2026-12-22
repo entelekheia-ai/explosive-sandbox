@@ -251,6 +251,23 @@ mod tests {
         }
     }
 
+    /// Class: a name of the project's choosing that is unbounded once it is written to disk.
+    #[test]
+    fn a_projects_facts_never_make_an_identifier_past_the_published_bound() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir(t.path().join(".git")).unwrap();
+        for n in [900, 1000, 100_000] {
+            let long = "a".repeat(n);
+            let config = format!("[remote \"origin\"]\nurl = https://h.io/{long}\n");
+            std::fs::write(t.path().join(".git/config"), config).unwrap();
+            let manifest = format!("{{\"name\": \"{long}\"}}");
+            std::fs::write(t.path().join("package.json"), manifest).unwrap();
+            let run = mint(t.path());
+            assert!(run.id.len() <= crate::state::MAX_ID_BYTES);
+            assert_eq!(run.unnamed.is_some(), n > 1024);
+        }
+    }
+
     #[test]
     fn timestamps_are_utc_and_strictly_increasing() {
         for (secs, want) in [
@@ -263,22 +280,15 @@ mod tests {
             let nanos = secs * 1_000_000_000 + 7;
             assert_eq!(Timestamp { nanos }.rfc3339(), want);
         }
-        let all: Vec<u64> = std::thread::scope(|s| {
-            let threads: Vec<_> = (0..4)
-                .map(|_| {
-                    s.spawn(|| {
-                        (0..1000)
-                            .map(|_| Timestamp::next().nanos)
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            threads
-                .into_iter()
-                .flat_map(|t| t.join().unwrap())
-                .collect()
+        let threads: Vec<Vec<u64>> = std::thread::scope(|s| {
+            let take = || (0..1000).map(|_| Timestamp::next().nanos).collect();
+            let threads: Vec<_> = (0..4).map(|_| s.spawn(take)).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
         });
-        let distinct: std::collections::HashSet<_> = all.iter().collect();
-        assert_eq!(distinct.len(), all.len());
+        for one in &threads {
+            assert!(one.is_sorted_by(|a, b| a < b));
+        }
+        let distinct: std::collections::HashSet<_> = threads.iter().flatten().collect();
+        assert_eq!(distinct.len(), 4000);
     }
 }

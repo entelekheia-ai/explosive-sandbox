@@ -121,9 +121,12 @@ ref:folder:my-project;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T1
   an ecosystem that is not lowercase, a separator left raw in a package's name or version, a `.` or `..`
   segment in a subpath, and an origin outside `https://host/path`. So the SSH form of a remote is
   rewritten, the `.git` suffix, port and trailing slash are dropped, and the whole is lowercased. A user
-  name or token inside the remote URL is dropped before anything else: it must reach neither the
-  identifier nor the journal. The project's files are untrusted, so both are read as data, with no
-  include followed and no `git` run.
+  name and password in the remote's user-info (`https://user:token@host/…`) are dropped before anything
+  else: they reach neither the identifier nor the journal. A token written in the remote's path cannot be
+  told from the path, and stays. An origin, name or subpath over 1024 bytes is treated as absent, so an
+  identifier never passes 4096. The project's files are untrusted, so both are read as data, with no
+  include followed and no `git` run. A `.git` file is believed only when the directory it points to names
+  that file back, or is a submodule's in the repository above.
 - **`by=` is the instrument**, a nested identifier that is a bare pointer:
   `ref:pkg:cargo/explosive-sandbox@<version>`. A run of another version is another instrument.
 - **`when=` is the start**, RFC 3339 in UTC to the nanosecond, the form the scheme fixes. The system
@@ -165,6 +168,10 @@ The stage directory, the container name and the waiting file need a name a files
 `r<pid>-<counter>-<when in compact form>`, for example `r4242-0-20261210T140311123456789Z`. The pid in
 front is what `owner_alive` (lines 156-168 of `src/run.rs`) reads to tell a live owner from a dead one;
 nothing else parses the local name.
+
+A reader parses the envelope and takes from `data` only the fields it needs, because two versions of the
+binary can share one data directory: a new field or a new enum value does not raise `formatVersion`, and
+an entry that has one is still read. The printed schemas are open for the same reason.
 
 ### The queue entry
 

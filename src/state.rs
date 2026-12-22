@@ -2,7 +2,8 @@
 //! The published format of the run state: the queue entry and the journal entry.
 //!
 //! Both are envelopes of the `ref:` scheme: the run's identifier, and our data beside it. Two versions
-//! of the binary can share one data directory, so a reader ignores a field it does not know.
+//! of the binary can share one data directory, so what is stored is read as a [`StoredEntry`], never
+//! into the types it was written from: those refuse a field or an enum value of a later version.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -14,8 +15,12 @@ use crate::context::{RunContext, Timestamp};
 use crate::spec::{BackendId, Limits, RunSpec};
 use crate::verdict::Verdict;
 
-/// The version both entries are written at.
+/// The version both entries are written at. It rises when a field is removed or changes meaning; a new
+/// field or a new enum value keeps it, and a reader passes over what it does not know.
 pub const FORMAT_VERSION: u32 = 1;
+
+/// The longest identifier a run gets: [`context`](crate::context) bounds each part the project supplies.
+pub const MAX_ID_BYTES: usize = 4096;
 
 /// The entrance a run came through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -60,6 +65,7 @@ impl Unnamed {
 #[schemars(rename = "EnvelopeOf{T}")]
 pub struct Envelope<T> {
     /// The run's `ref:` identifier; its `when=` is the run's start.
+    #[schemars(length(max = MAX_ID_BYTES))]
     pub id: String,
     /// The members of each qualifier of `id` whose value is a digest; absent when there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,6 +91,29 @@ impl<T: Serialize> Envelope<T> {
     }
 }
 
+/// An entry as it is on disk, whichever version wrote it: a reader takes from `data` only the fields it
+/// needs. An entry read and passed on keeps every field.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the queue and the journal read it")
+)]
+pub type StoredEntry = Envelope<serde_json::Value>;
+
+/// Drops `additionalProperties: false` everywhere in a schema: the entries embed the verdict and the
+/// limits, whose own documents are closed, and a stored entry can hold a later version's fields.
+pub fn open_schema(schema: &mut serde_json::Value) {
+    match schema {
+        serde_json::Value::Object(map) => {
+            if map.get("additionalProperties") == Some(&serde_json::Value::Bool(false)) {
+                map.remove("additionalProperties");
+            }
+            map.values_mut().for_each(open_schema);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(open_schema),
+        _ => {}
+    }
+}
+
 /// A run that holds a queue slot, in `queue/slot-<n>`, or waits for one, in
 /// `queue/waiting/<localName>.json`. The file describes the run; only the slot's lock says it is held.
 pub type QueueEntry = Envelope<QueueData>;
@@ -93,7 +122,8 @@ pub type QueueEntry = Envelope<QueueData>;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueData {
-    /// The version of this format.
+    /// The version of this format. A new field or enum value keeps it: a reader ignores what it does
+    /// not know.
     pub format_version: u32,
     /// The run's name inside the data directory.
     pub local_name: String,
@@ -141,7 +171,8 @@ pub type JournalEntry = Envelope<JournalData>;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct JournalData {
-    /// The version of this format.
+    /// The version of this format. A new field or enum value keeps it: a reader ignores what it does
+    /// not know.
     pub format_version: u32,
     /// The run's name inside the data directory; it opens with the pid of the process that ran it.
     pub local_name: String,

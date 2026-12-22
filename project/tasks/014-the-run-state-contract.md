@@ -57,9 +57,10 @@ schema documents; fixtures for every verdict kind and every case with no project
 
 ## Surprises & Discoveries
 
-- Ruling: the entries accept fields they do not know, unlike the spec, the policy and the verdict — two
-  versions of the binary can share a data directory, and a refused entry would count as the whole budget
-  or drop a journal line — cost if wrong: a misspelt field is ignored, not reported.
+- Ruling: an entry on disk is read as an envelope with opaque `data`, never into the types it was written
+  from, and its schema is open at every depth — two versions of the binary can share a data directory, and
+  a refused entry would count as the whole budget or drop a journal line — cost if wrong: a misspelt field
+  is ignored, not reported.
 - Ruling: a spec the CLI cannot deserialise, malformed or with an unknown field, is `unreadable-spec` and
   its entry has no `argv` — nothing in it can be trusted to mean what the caller meant — cost if wrong: the
   journal line of such a refusal does not show the command.
@@ -75,3 +76,16 @@ schema documents; fixtures for every verdict kind and every case with no project
   stages left by version 0.1.2 are still removed.
 - Deferred minor: a repository whose name starts with a dot, such as `.github`, is refused by the scheme's
   `folder` pattern, so it falls back to the manifest and then to `unnamed-project`.
+- Reviewed: 4c29986..c3c9c79, on Opus with the security lens. One BLOCKER, three SHOULD-FIX, five NOTE.
+  Fixed: a later version's field or enum value inside the embedded verdict made the entry unreadable (1, 2);
+  an untrusted project could supply an identifier of 2 MB (3); a `.git` file could name the run after any
+  repository (5); an unterminated quote was accepted (9); the ordering of `when` was not tested (7). The
+  pending-cap refusal went to [016](./016-the-journal.md) (8).
+- Ruling: the plan's promise about tokens in a remote covers its user-info only — one written in the path
+  cannot be detected — cost if wrong: such a token is recorded in the identifier.
+- Ruling: a repository made with `--separate-git-dir`, or a worktree moved by hand, is not believed and
+  falls back to the manifest — its directory does not name it back — cost if wrong: two names for one
+  project.
+- Deferred minor: Plan-006 says its journal identifier drops `state=none`, and then the queue's identifier
+  does not cover it (`covers` is false; keeping `state=none` beside `over=` gives true). Nothing changes
+  here; Plan-006 has to keep it.

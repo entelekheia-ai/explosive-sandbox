@@ -55,7 +55,8 @@ A security review on the strongest model reads the track before it merges.
 queue directory has (reuse it, do not copy it). The lock covers the count, the rotation and the append. The rotation comes
 first, when the file has 1000 lines or the line would take it past 64 MiB, so a file exceeds that size only
 when a single line does. A file whose last line was cut by a crash gets a newline before the append.
-`recent` is newest first across both files, skips a line that does not parse, and creates nothing.
+`recent` returns `StoredEntry` values, newest first across both files, skips a line that is not an
+envelope, and creates nothing.
 
 ### 2. The calls at both entrances — P0
 
@@ -63,7 +64,9 @@ when a single line does. A file whose last line was cut by a crash gets a newlin
 unreadable spec included. A failure to record goes to stderr and changes neither the verdict nor the exit
 code.
 **Why:** `src/run.rs` has no single return.
-**Change:** in `sandbox_run` the mint and the record run on a blocking thread, for the refusal too.
+**Change:** in `sandbox_run` the mint and the record run on a blocking thread, for the pending-cap refusal
+too. Those refusals go one at a time, behind an async lock taken before the thread: a blocking thread for
+each would undo the cap that refused them.
 
 ### 3. `--secure` — P0
 

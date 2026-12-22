@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
 /// The most bytes read of a git or manifest file; a larger one is treated as absent.
 const MAX_FILE_BYTES: u64 = 1 << 20;
 
+/// The longest origin, name or subpath a project may supply; a longer one is treated as absent. The
+/// identifier they build is written to the queue and the journal, outside every limit on output.
+const MAX_FACT_BYTES: usize = 1024;
+
 /// The `origin` of the repository that holds a project, in the scheme's `origin-url` form.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Repository {
@@ -37,6 +41,9 @@ pub fn repository(project: &Path) -> Option<Repository> {
     let origin = normalise_origin(&origin_url(&config)?)?;
     let name = origin.rsplit('/').next()?.to_owned();
     let inside = project.strip_prefix(root).ok()?.to_str()?;
+    if origin.len() > MAX_FACT_BYTES || inside.len() > MAX_FACT_BYTES {
+        return None;
+    }
     Some(Repository {
         origin,
         name,
@@ -55,18 +62,34 @@ pub fn manifest_name(project: &Path) -> Option<String> {
         let json: serde_json::Value = serde_json::from_str(&text).ok()?;
         Some(json.get("name")?.as_str()?.to_owned())
     };
-    cargo().or_else(npm)
+    cargo()
+        .or_else(npm)
+        .filter(|name| name.len() <= MAX_FACT_BYTES)
 }
 
 /// The directory that holds the repository's `config`: `.git` itself, or, for a worktree or a
 /// submodule, the one the `.git` file and then `commondir` point to.
+///
+/// The `.git` file is the project's, so it is believed only when what it points to agrees: a worktree's
+/// directory names that `.git` file back, and a submodule's lies in the `.git` of a directory above.
+/// Otherwise a project could name its runs after any repository on the machine.
 fn common_dir(root: &Path, dot_git: &Path) -> Option<PathBuf> {
     // A `.git` that is a symlink is neither, so it names nothing.
     if dot_git.symlink_metadata().ok()?.is_dir() {
         return Some(dot_git.to_owned());
     }
     let pointer = read_text(dot_git)?;
-    let git_dir = root.join(pointer.strip_prefix("gitdir:")?.trim());
+    let git_dir = std::fs::canonicalize(root.join(pointer.strip_prefix("gitdir:")?.trim())).ok()?;
+    let is_worktree = read_text(&git_dir.join("gitdir"))
+        .and_then(|back| std::fs::canonicalize(git_dir.join(back.trim())).ok())
+        .is_some_and(|back| back == dot_git);
+    let is_submodule = root
+        .ancestors()
+        .skip(1)
+        .any(|above| git_dir.starts_with(above.join(".git/modules")));
+    if !is_worktree && !is_submodule {
+        return None;
+    }
     Some(match read_text(&git_dir.join("commondir")) {
         Some(common) => git_dir.join(common.trim()),
         None => git_dir,
@@ -109,7 +132,7 @@ fn origin_url(config: &str) -> Option<String> {
         {
             let value = value.trim();
             let value = match value.strip_prefix('"') {
-                Some(quoted) => quoted.split('"').next()?,
+                Some(quoted) => quoted.split_once('"')?.0,
                 None => value.split([' ', '\t', '#', ';']).next()?,
             };
             return (!value.is_empty() && !value.contains('\\')).then(|| value.to_owned());
@@ -200,6 +223,7 @@ mod tests {
         );
         assert_eq!(url("[remote \"origin\"]\nurl = https://h.io/\\\na"), None);
         assert_eq!(url("[remote \"origin\"\nurl = x"), None);
+        assert_eq!(url("[remote \"origin\"]\nurl = \"https://h.io/a"), None);
     }
 
     #[test]
@@ -212,6 +236,8 @@ mod tests {
             "../..\n",
         );
         let pointer = t.path().join("clone/.git/worktrees/w");
+        let back = t.path().join("elsewhere/.git");
+        write(&pointer.join("gitdir"), &format!("{}\n", back.display()));
         write(
             &t.path().join("elsewhere/.git"),
             &format!("gitdir: {}\n", pointer.display()),
@@ -226,6 +252,20 @@ mod tests {
             of("elsewhere/packages/x").subpath.as_deref(),
             Some("packages/x")
         );
+
+        write(&t.path().join("clone/.git/modules/sub/config"), config);
+        write(
+            &t.path().join("clone/sub/.git"),
+            "gitdir: ../.git/modules/sub\n",
+        );
+        assert_eq!(of("clone/sub").subpath, None);
+
+        // A project that points at a repository which does not know it takes no name from it.
+        write(
+            &t.path().join("hostile/.git"),
+            &format!("gitdir: {}\n", pointer.display()),
+        );
+        assert_eq!(repository(&t.path().join("hostile")), None);
     }
 
     /// Class: a project's file that is not a plain small file. None may block, be followed or be read.
