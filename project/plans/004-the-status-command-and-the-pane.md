@@ -72,18 +72,20 @@ The document is a view over Plan-003's state, computed when asked and never stor
 ```json
 { "formatVersion": 1, "takenAt": "2026-12-17T10:00:02Z",
   "budget": { "memoryBudgetMiB": 4096, "maxConcurrent": 1, "heldMiB": 512 },
-  "holders": [ { "ref": "ref:folder:my-project;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-17T09:59:40Z",
-                 "project": "my-project", "elapsedMs": 22000, "entry": "mcp",
-                 "backend": "apple-container", "ceilingMiB": 512, "pid": 4242 } ],
+  "holders": [ { "project": "my-project", "elapsedMs": 22000,
+                 "envelope": { "id": "ref:folder:my-project;state=none;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-17T09:59:40Z",
+                               "data": { "entry": "mcp", "backend": "apple-container", "ceilingMiB": 512, "…": "…" } } } ],
   "waiters": [],
-  "recent": [ { "ref": "…", "project": "my-project", "verdict": "oom", "durationMs": 3100, "…": "…" } ] }
+  "recent": [ { "project": "my-project", "elapsedMs": 4100,
+                "envelope": { "id": "…", "data": { "verdict": { "verdict": "oom", "…": "…" }, "…": "…" } } } ] }
 ```
 
 `status::read(data_dir, recent)` in a new `src/status.rs` builds it from `queue::snapshot` and
 `journal::recent`, both from Plan-003, and from the policy's `queue.memoryBudgetMiB` and
-`queue.maxConcurrent` (`src/policy.rs`, lines 72-81). Each entry carries `project` and `elapsedMs`
-beside its `ref`. Both are derived: `project` is the identifier's locator and `elapsedMs` is `takenAt`
-minus its `when=`, read through the `ref-id` crate. They exist because the mod cannot parse a `ref:` the
+`queue.maxConcurrent` (`src/policy.rs`, lines 72-81). Each entry is the record's envelope exactly as
+Plan-003 stores it, with `project` and `elapsedMs` beside it. Both are derived: `project` is the
+envelope identifier's locator and `elapsedMs` is `takenAt` minus its `when=`, read through the `ref-id`
+crate. They exist because the mod cannot parse a `ref:` the
 way the binary does: a hooks module imports only files inside the plugin by relative path and the
 `claude-code` module, so the scheme's published TypeScript package is out of its reach, and a second
 parser written into the mod is the thing Plan-003 refuses. The document is a view, so a derived field
@@ -155,7 +157,7 @@ Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Trac
       `status` document to `explosive-sandbox schema`, and `tests/fixtures/run-state/status.json`. At
       the end, the fixture validates against the printed schema in the round-trip test, and `read` over
       a data directory holding one `queue-hold` slot and two journal lines returns one holder whose
-      `project` and `elapsedMs` agree with its `ref`, no waiter, and both lines newest first.
+      `project` and `elapsedMs` agree with its envelope's `id`, no waiter, and both lines newest first.
 - [ ] **Track 2 — The command and the tool.** Adds the `status` subcommand and the `sandbox_status`
       tool, and corrects the `sandbox_run` description. At the end, `explosive-sandbox status` prints a
       document that validates; `sandbox_status` answers while four `sandbox_run` calls are in flight,
@@ -178,7 +180,7 @@ Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Trac
 - `explosive-sandbox schema status` prints a JSON Schema, and `tests/fixtures/run-state/status.json`
   validates against it.
 - With `explosive-sandbox queue-hold` holding the only slot, `explosive-sandbox status` prints one holder
-  whose `ref` carries `by=ref:pkg:cargo/explosive-sandbox@`, and its `elapsedMs` grows between two calls.
+  whose envelope's `id` carries `by=ref:pkg:cargo/explosive-sandbox@`, and its `elapsedMs` grows between two calls.
 - `claude plugin test .` passes, and in a live session the pane shows a waiting run move to the holders
   and then to the recent runs.
 - `./scripts/check.sh; echo $?` prints `0`.
@@ -199,7 +201,7 @@ Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Trac
   format would be noise.
   Date / Author: 2026-12-17 / Danilo Borges
 
-- Decision: the status document carries `project` and `elapsedMs` derived from each `ref` by the binary.
+- Decision: the status document carries `project` and `elapsedMs` derived from each envelope's `id` by the binary.
   Rationale: a hooks module can import only the plugin's own files and `claude-code`, so it cannot use
   the scheme's package, and Plan-003 refuses a second parser of the identifier. The document is a view
   computed per call, so the derived fields duplicate nothing stored.

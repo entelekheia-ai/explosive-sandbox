@@ -38,9 +38,9 @@ the surfaces after it can be built in parallel against a contract that already h
 
 ## Goals
 
-1. Every run, from the moment its caller hands over a spec, has one identifier in the `ref:` scheme,
-   built and checked only through the `ref-id` crate, and the same identifier appears in the queue, the
-   journal and names the stage directory.
+1. Every run, from the moment its spec has been read, has one identifier in the `ref:` scheme, minted,
+   built and checked only through the `ref-id` crate, and the same identifier appears in the queue and
+   the journal.
 2. While a run holds a slot, its slot file describes it (identifier, pid, start time, backend, memory
    ceiling, entry point); while a run waits, a file under `queue/waiting/` describes it; and a reader can
    tell a held slot from a stale one without disturbing admission.
@@ -81,8 +81,8 @@ A run's identifier today is `r<pid>-<nanos hex>-<counter>`, minted by `run_id()`
 (lines 137-148) only after the run holds a slot (line 285). A waiting run therefore has no name, and a
 refusal before the queue has none either. This plan moves the minting to the two entry points — the
 CLI's `run` dispatch in `src/main.rs` (lines 291-302) and `sandbox_run` in `src/mcp.rs`
-(lines 84-105) — into a `RunContext { id, entry }` that `run_text` receives. `entry` is `cli` or
-`mcp`.
+(lines 84-105) — into a `RunContext { id, entry }` that `run_text` receives, minted as soon as the
+spec has been read and before it is validated or queued. `entry` is `cli` or `mcp`.
 
 The identifier is a `ref:` identifier: a published scheme that names anything a format declared, with
 its grammar, its qualifiers and its conformance vectors shipped as data. The binary builds, parses and
@@ -95,23 +95,50 @@ into the scheme's own qualifiers — the ones it defines to tell two readings of
 
 ```text
 ref:folder:my-project;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T14:03:11.123456789Z
-    └─ what was read: the project, by the last segment of the spec's `project`
+    └─ what was read: the project, by the name it declares
                       └─ by: the instrument, a bare pointer to this binary and its version
                                                               └─ when: the moment the run was handed over
 ```
 
-- **The locator is the project's name**, the last segment of the spec's `project` path — a name the
-  `folder` type lets whoever writes the identifier claim. No machine path enters the identifier. A
-  segment that does not fit the type's pattern is not rewritten to fit; Track 1 decides that case with
-  the case of a spec that carries only inline `files` and no `project` (see Open questions).
+- **The locator is the name the project declares**, not where its directory sits, so every clone and
+  every worktree of one project get the same locator and no machine path enters the identifier. The
+  `ref-id` crate's next release exports `locate`, a pure function with no IO and no precedence of its
+  own: the caller declares the facts it collected — a package (ecosystem, name, version, whether it is
+  published), a folder name and its `origin`, a subpath — and says which one to use; `locate` returns the
+  type, the locator and the `origin=` qualifier in the shape `build` takes, with stable observation codes
+  (`package-unpublished`, `package-declared`, `folder-without-origin`), or a refusal. The binary collects
+  the facts itself, offline — the project's root manifest and its git configuration — adds `by=` and
+  `when=` to the parts `locate` returned, and calls `build`; it never passes `locate`'s result to
+  `build` untouched, and it holds no copy of the scheme's minting rule. Which fact the binary chooses to
+  use, which manifests it reads, and whether the observations travel with the run are settled in Track 1
+  once that release exists (see Open questions).
 - **`by=` is the instrument**, a nested identifier that is a bare pointer:
   `ref:pkg:cargo/explosive-sandbox@<version>`. A run of another version is another instrument.
-- **`when=` is the start**, RFC 3339 in UTC to the nanosecond, the form the scheme fixes. It is the run's
-  only wall-clock start: the verdict carries only durations (`durationMs`, `queuedMs`), and no entry
-  repeats the time in a field of its own.
+- **`when=` is the start**, RFC 3339 in UTC to the nanosecond, the form the scheme fixes. The system
+  clock here advances in microseconds, and consecutive reads repeat a value (measured 2026-12-17), so
+  `RunContext` keeps `when=` strictly increasing within a process; two processes minting for one project
+  in the same microsecond remain possible, and the journal keeps both lines, told apart by their pid.
+  It is the run's only wall-clock start: the verdict carries only durations (`durationMs`, `queuedMs`),
+  and no entry repeats the time in a field of its own.
 - **What the run found is not in the name.** The verdict, its kind, the peak memory, the pid, the
   backend and the entry point are attributes; they are fields of the queue entry and the journal line
   beside the identifier.
+- **`state=none` is declared.** The scheme's `state=` freezes the content that was read, and this plan
+  does not yet know it: the identifier says so with the declared level `none`, which differs from saying
+  nothing. Hashing the files that ran, and replacing `none` with that hash, is
+  [Plan-006](./006-run-provenance.md).
+
+### The envelope
+
+Every record this plan writes — a queue entry, a waiting file, a journal line — is an envelope in the
+scheme's own sense: `{ "id": …, "sets": …, "data": … }`, where `id` is the run's `ref:` identifier,
+`sets` holds the members of any qualifier whose value is a digest (none yet, so it is absent), and
+`data` is ours and opaque to the scheme. The `ref:` is the identifier a run is shared by, outside this
+repository; inside it, `data.localName` carries `RunContext::local_name`, the name the stage directory,
+the container and the waiting file use. Before a record is written, `ref_id::validate_envelope` checks
+it, so a record the scheme would refuse at ingestion is never stored. Read whole, a journal envelope is
+a weak certificate of the run — this project, read by this binary at this moment, under these limits,
+gave this verdict — weak because nothing signs it yet.
 
 That form parses with status `ok`, and two runs of one project that differ only in `when` are not the
 same identifier. Checked on 2026-12-17 against the scheme's TypeScript implementation; the form the
@@ -132,16 +159,16 @@ writes into the slot only the ceiling in MiB as text (lines 218-220). The slot f
 after release it still holds the last ceiling, so only a failed `try_lock` proves a slot is held. A
 waiting run polls with backoff and holds nothing between attempts (lines 173-191).
 
-The slot file becomes one JSON object, the queue entry:
+The slot file becomes one envelope, the queue entry:
 
 ```json
-{ "formatVersion": 1,
-  "ref": "ref:folder:my-project;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T14:03:11.123456789Z",
-  "pid": 4242, "entry": "mcp", "backend": "apple-container", "ceilingMiB": 512,
-  "heldSince": "2026-12-10T14:03:12Z" }
+{ "id": "ref:folder:my-project;state=none;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T14:03:11.123456789Z",
+  "data": { "formatVersion": 1, "localName": "r4242-0-20261210T140311123456789Z", "pid": 4242,
+            "entry": "mcp", "backend": "apple-container", "ceilingMiB": 512,
+            "heldSince": "2026-12-10T14:03:12Z" } }
 ```
 
-Admission reads `ceilingMiB` from it; a held slot whose content does not parse still counts as the whole
+Admission reads `data.ceilingMiB` from it; a held slot whose content does not parse still counts as the whole
 budget, as today. A waiting run writes the same object, without `heldSince`, to
 `queue/waiting/<local name>.json` before its first attempt, by writing a temporary file and renaming it,
 and removes it when it gets a slot, times out or is cancelled. A waiter that dies leaves its file; the
@@ -174,9 +201,10 @@ Nothing in the data directory records a run after it ends. Today's layout is `po
 The journal lives at `journal/runs.jsonl` — mode 0700 directory, mode 0600 file, outside `work/` for the
 same reason the queue is: a native workload can write under `work/`.
 
-Each line is one journal entry, a JSON object: `formatVersion`, `ref` (whose `when` is the start), `entry`, `endedAt`,
-`backend` (absent when the refusal came before a backend was chosen), the spec's full `argv`, its
-project path, the limits requested, and the complete verdict, `enforced` included. The append happens at
+Each line is one journal entry, an envelope whose `id` is the run's identifier (its `when=` is the
+start) and whose `data` holds `formatVersion`, `localName`, `entry`, `endedAt`, `backend` (absent when
+the refusal came before a backend was chosen), the spec's full `argv`, its project path, the limits
+requested, and the complete verdict, `enforced` included. The append happens at
 the two entry points, after the verdict exists, because `src/run.rs` has no single return and two
 refusals never reach it: the MCP pending-call cap (`src/mcp.rs`, lines 85-91) and the CLI's spec read
 (`src/main.rs`, lines 292-301). A `journal::record` function owns the write: it opens the file with
@@ -223,8 +251,8 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
       `queue-entry` and `journal-entry` to `explosive-sandbox schema`, and fixtures under
       `tests/fixtures/run-state/` — a held slot, a waiter, and a journal line for each verdict kind,
       refusals before and after the queue included. At the end, the fixtures validate against the printed
-      schemas in a round-trip test, every fixture's `ref` parses with status `ok`, and the stage
-      directory of a real run is the `local_name` of its `ref`.
+      schemas in a round-trip test, every fixture is an envelope `validate_envelope` admits, and the
+      stage directory of a real run is its `data.localName`.
 - [ ] **Track 2 — The queue entry.** Changes `src/queue.rs` to write and read the queue entry, adds the
       waiting files and their sweep, and adds `queue::snapshot`. At the end, the hidden `queue-hold`
       subcommand holding a slot leaves a parsing entry in `slot-0`; a second process waiting for it has
@@ -232,7 +260,7 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
       `snapshot` taken during that wait returns one holder and one waiter; and a killed holder shows as no
       holder. The existing tests in `src/queue.rs` and `tests/queue.rs` keep passing.
 - [ ] **Track 3 — The journal.** Adds `src/journal.rs` with `record`, the rotation and `recent`, and the
-      calls at both entry points. At the end, a CLI run, an MCP run, a run refused for a malformed spec
+      calls at both entry points. At the end, a CLI run, an MCP run, a run refused for an invalid spec
       and a run refused by the pending-call cap each add one line that validates against the schema; two
       processes appending at once interleave whole lines; the 1001st line rotates the file; and an
       unwritable journal leaves the verdict unchanged. Every test that asserts a journaled verdict also
@@ -256,7 +284,7 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
 - `explosive-sandbox schema queue-entry` and `explosive-sandbox schema journal-entry` each print a JSON
   Schema, and every file under `tests/fixtures/run-state/` validates against the matching one.
 - With `explosive-sandbox queue-hold` holding the only slot, `cat <data>/queue/slot-0` prints a JSON
-  object whose `ref` carries `by=ref:pkg:cargo/explosive-sandbox@` and a `when=`, and a second run started meanwhile
+  envelope whose `id` carries `by=ref:pkg:cargo/explosive-sandbox@` and a `when=`, and a second run started meanwhile
   shows as one file under `<data>/queue/waiting/` until it is admitted.
 - After a CLI run with no `--data` and a `sandbox_run` through the plugin, both lines are in
   `~/Library/Application Support/explosive-sandbox/journal/runs.jsonl`, and
@@ -288,13 +316,13 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
   Date / Author: 2026-12-10 / Danilo Borges
 
 - Decision: a run is named by a `ref:` identifier, built and parsed only through the `ref-id` crate, and
-  minted at the entry point, before validation and before the queue.
+  minted at the entry point as soon as the spec has been read, before validation and before the queue.
   Rationale: the maintainer asked that runs carry the same identifier scheme the maintainer's other tools
   use, so a store outside this repository can point at a run. Minting it at the entry point is what lets a
   waiting run and an early refusal be named at all.
   Date / Author: 2026-12-10 / Danilo Borges
 
-- Decision: a run is named as a reading: the locator is the project's name under `folder`, `by=` is a
+- Decision: a run is named as a reading: the locator is the name the project declares, `by=` is a
   bare pointer to this binary at its version, `when=` is the start; what the run found, its pid, backend
   and entry point are fields beside the identifier, never part of it. This replaces the form recorded
   earlier on 2026-12-17, which put `when=` on the binary's own `pkg` locator with `#r<pid>-<counter>` as
@@ -304,6 +332,28 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
   a reading is told apart by `by=`, `over=` and `when=`, and what it found is an attribute — gives this
   form; the maintainer's other proposal, the conditions after the `#`, is refused by the parser. Checked
   on 2026-12-17: the chosen form parses `ok`, and two runs differing only in `when` are distinct.
+  Date / Author: 2026-12-17 / Danilo Borges
+
+- Decision: the project's name is located through the `ref-id` crate's `locate`, which arrives in the
+  crate's next release; Track 1 waits for that release, and until then no copy of the scheme's minting
+  rule is written into this repository, not even provisionally.
+  Rationale: the plan first took the last segment of the `project` path, which names one project
+  differently in each worktree; the scheme's minting script, run on this repository's worktree on
+  2026-12-17, gave `ref:pkg:cargo/explosive-sandbox` where that rule gave the worktree's directory name.
+  The maintainer ruled that the crate gains a pure `locate` — the caller declares the facts and chooses,
+  the crate applies no default and no precedence — and that collecting the facts stays with the caller.
+  Until the release, this plan diverges from the scheme's minting skill on purpose: the skill's script
+  collects and chooses with a precedence of its own (nearest manifest, then the `origin` remote, then a
+  refusal), and the binary will choose explicitly instead.
+  Date / Author: 2026-12-17 / Danilo Borges
+
+- Decision: every record is an envelope of the `ref:` scheme — `id`, `sets` when a qualifier carries a
+  digest, and our `data` — checked with `validate_envelope` before it is written; the identifier
+  declares `state=none` until Plan-006 hashes what ran; `data.localName` is the internal name.
+  Rationale: the maintainer wants the scheme used as the base of the record, not as an identifier glued
+  to it: the `ref:` is what a run is shared by, and the envelope makes a journal line a weak certificate
+  of the run — this project, read by this binary at this moment, under these conditions, gave this
+  verdict. Declaring `state=none` keeps an unknown content distinct from an unstated one.
   Date / Author: 2026-12-17 / Danilo Borges
 
 - Decision: the journal is JSON Lines at `journal/runs.jsonl`, one line per run, with the full `argv`
@@ -330,12 +380,12 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
   Date / Author: 2026-12-10 / Danilo Borges
 
 - Decision: the plan is run with `/orchestration:run-plan`, and its pre-flight reads this entry. Track 1
-  is `main loop` (it freezes the contract, and settles the two cases under Open questions with the
-  maintainer); Track 2 is `implementer`, depends on Track 1; Track 3 is `implementer`, depends on
-  Track 1, and its security review on the strongest model is reserved to the main loop; Track 4 is
-  `implementer` and depends on Track 3, because both add to `src/main.rs` (the entry-point append and
-  the `setup` flag). No track is `lead`: each of Tracks 2–4 is one change in one subsystem whose
-  acceptance is the gate.
+  is `main loop`: it freezes the contract, settles the cases under Open questions with the maintainer,
+  and cannot start before the `ref-id` release that exports `locate`. Track 2 is `implementer`, depends
+  on Track 1. Track 3 is `implementer`, depends on Track 1, and its security review on the strongest
+  model is reserved to the main loop. Track 4 is `implementer` and depends on Track 3, because both add
+  to `src/main.rs` (the entry-point append and the `setup` flag). No track is `lead`: each of Tracks 2–4
+  is one change in one subsystem whose acceptance is the gate.
   Rationale: the maintainer chose to drive the plan with that skill and left the split to this analysis.
   Tracks 2 and 3 touch disjoint files — `src/queue.rs`; `src/journal.rs`, `src/main.rs` and
   `src/mcp.rs` — and run at once after the contract commit; Track 4 adds `.claude-plugin/plugin.json`,
@@ -350,13 +400,20 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
 
 ## Open questions
 
+- The exact form of a run's `ref:` — which fact the binary passes to `locate` as the one to use (the
+  package its manifest declares, or the folder its `origin` names), which manifests it reads beyond a
+  root `Cargo.toml`, and whether `locate`'s observations are kept beside the identifier in the queue
+  entry and the journal. It depends on the `ref-id` release that exports `locate`; Track 1 brings it to
+  the maintainer with a recommendation once that release exists.
 - Whether a journal line should keep the verdict's `stdout`, `stderr` and changed-file contents, or only
   their sizes. The plan keeps the complete verdict, as agreed; Track 3 measures the size of a line at the
   verdict's truncation limits and brings the number back if it is large.
-- What a run reads when its spec has no `project` — only inline `files` — and what the locator is when
-  the project's last segment does not fit the `folder` pattern. The scheme offers `over=` with a
+- What a run reads when its spec has no `project` — only inline `files` — and what it is named when
+  `locate` refuses the project because it declares no name. The scheme offers `over=` with a
   `sha256` digest of members for a population, and refuses rewriting a name to slip past a pattern;
-  Track 1 brings both cases to the maintainer with a recommendation before it writes a fixture for them.
+  Track 1 brings both cases to the maintainer with a recommendation before it writes a fixture for them,
+  together with a third: a spec the CLI cannot read at all (`src/main.rs`, lines 292-301) has no project
+  to name, yet its refusal is journaled.
 
 ## Related
 
