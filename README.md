@@ -22,6 +22,7 @@
   <a href="#install">Install</a> ·
   <a href="#usage">Usage</a> ·
   <a href="#data-directory">Data directory</a> ·
+  <a href="#journal">Journal</a> ·
   <a href="https://github.com/entelekheia-ai/explosive-sandbox/releases">Releases</a>
 </p>
 
@@ -141,9 +142,9 @@ explosive-sandbox [--data <dir>] <command>
   schema <run-spec|verdict|policy|queue-entry|journal-entry>
                                      print a document's JSON Schema
   validate --spec <file|->           check a run spec against the policy without running it
-  run --spec <file|->                run a spec and print the verdict as JSON
+  run --spec <file|-> [--secure]     run a spec and print the verdict as JSON
   setup [--launchers <dir>] [--pull] prepare this machine
-  mcp                                serve the sandbox tools over MCP on stdin/stdout
+  mcp [--secure]                     serve the sandbox tools over MCP on stdin/stdout
 ```
 
 `explosive-sandbox schema run-spec` prints the shape of a spec. `run` exits 0 whatever the verdict says;
@@ -184,6 +185,35 @@ survives plugin updates.
 | `launchers/` | The launchers signed by `setup` for this machine. |
 | `work/native/`, `work/container/` | Per-run working directories. |
 | `queue/` | Runs waiting for the memory budget. |
+| `journal/` | One line for each run that ended; see [Journal](#journal). |
+
+### Journal
+
+**By default, the command of every run, its output and the files it changed are written to your disk**, the
+output and contents up to the run's `outputBytes` limit.
+Each verdict from `run` or `sandbox_run`, refusals included, adds one line of JSON to
+`journal/runs.jsonl` in the data directory. The files are readable by your user only, and nothing is
+redacted: a password on a command line or a token a program prints is stored as it is.
+
+A line holds the run's identifier and start and end times, the entrance (`cli` or `mcp`), the command
+(`argv`), the project's path, the limits the spec asked for, and the whole verdict: `stdout`, `stderr`,
+the paths and contents of changed files, and the reason of a refusal.
+`explosive-sandbox schema journal-entry` prints its shape.
+
+Lines are kept by count and size, not by age. When `runs.jsonl` holds 1000 lines, or the next line would
+take it past 64 MiB, it becomes `runs.1.jsonl`, replacing the one before. A single line larger than
+64 MiB, which a run that asks for a large `outputBytes` can produce even under the default policy, has a
+file to itself. Delete the `journal/`
+directory to erase what is stored.
+
+With `--secure`, on `run` or on `mcp` for every run that server takes, a line keeps none of the text: no
+command, no output, no changed paths or contents, and a refusal keeps the policy key but not its reason.
+It keeps the sizes of what was left out (`omitted`), and also the identifier, which names the project, the
+project's path, the limits, and how the run ended: verdict kind, exit code, durations, peaks and
+`enforced`. The verdict you receive is complete either way, and `--secure` does not rewrite earlier
+lines. The Claude Code plugin does not pass `--secure`.
+
+A run that cannot be recorded says so on standard error; its verdict and exit code do not change.
 
 ## Requirements
 

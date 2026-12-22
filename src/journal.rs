@@ -1,0 +1,523 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The journal: one line per ended run in `<data>/journal/runs.jsonl`, a [`JournalEntry`], in at most
+//! two files: `runs.jsonl` and the one before it, `runs.1.jsonl`.
+
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, FileExt};
+use std::path::Path;
+
+use crate::context::RunContext;
+use crate::data;
+use crate::queue::{self, QueueError};
+use crate::spec::RunSpec;
+use crate::state::{JournalEntry, StoredEntry};
+use crate::verdict::Verdict;
+
+const FILE: &str = "runs.jsonl";
+const PREVIOUS: &str = "runs.1.jsonl";
+const LOCK: &str = "journal.lock";
+
+/// The most lines a journal file holds.
+const MAX_LINES: u64 = 1000;
+
+/// The size a journal file does not pass, unless a single line does.
+const MAX_BYTES: u64 = 64 << 20;
+
+/// Records that `run` ended with `verdict` in the journal of this process's data directory; `spec` is
+/// `None` when it could not be read, and `secure` keeps sizes in place of text
+/// ([`JournalEntry::ended_without_text`]). Never fails: why a run was not recorded goes to standard
+/// error. May block while another process records.
+pub fn record_ended(run: &RunContext, spec: Option<&RunSpec>, verdict: &Verdict, secure: bool) {
+    let entry = if secure {
+        JournalEntry::ended_without_text(run, spec, verdict)
+    } else {
+        JournalEntry::ended(run, spec, verdict.clone())
+    };
+    let recorded = data::data_dir()
+        .map_err(|refusal| refusal.reason)
+        .and_then(|dir| {
+            record_within(&dir, &entry, MAX_LINES, MAX_BYTES).map_err(|e| e.to_string())
+        });
+    if let Err(why) = recorded {
+        // Not `eprintln!`: it panics when standard error is closed, which would lose the verdict.
+        let _ = writeln!(io::stderr(), "journal: the run is not recorded: {why}");
+    }
+}
+
+/// Opens the journal directory with the check the queue directory has.
+fn open_journal(dir: &Path) -> io::Result<OwnedFd> {
+    queue::open_queue_dir(dir).map_err(|e| match e {
+        QueueError::Io(e) => e,
+        other => io::Error::other(other),
+    })
+}
+
+/// Opens `name` in `dir` to write, creating it. "No such file" is tried again, a bounded number of
+/// times: macOS answers that to one of several processes creating one name at once.
+fn create(dir: &OwnedFd, name: &str) -> io::Result<File> {
+    let mut left = 100;
+    loop {
+        match queue::open(dir, name, true) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && left > 0 => left -= 1,
+            done => return done,
+        }
+    }
+}
+
+/// Appends `entry` to the journal under `data`, rotating first when the file holds `max_lines` lines
+/// or the line would take it past `max_bytes`. Errors, writing nothing, when the data directory or
+/// the journal is one another user can change, or a part of the journal is a link.
+fn record_within(
+    data: &Path,
+    entry: &JournalEntry,
+    max_lines: u64,
+    max_bytes: u64,
+) -> io::Result<()> {
+    let line = entry.to_line().map_err(io::Error::other)?;
+    data::check_private(&data::canonical(data))
+        .map_err(|refusal| io::Error::other(refusal.reason))?;
+    let path = data::journal_dir(data);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&path)?;
+    let dir = open_journal(&path)?;
+    let lock = create(&dir, LOCK)?;
+    lock.lock()?;
+
+    let mut file = create(&dir, FILE)?;
+    let len = file.metadata()?.len();
+    let mut last = [b'\n'];
+    if len > 0 {
+        file.read_exact_at(&mut last, len - 1)?;
+    }
+    let mut cut = last != [b'\n'];
+    let added = u64::from(cut) + line.len() as u64 + 1;
+    // An empty file is never rotated: it would replace the previous one with nothing.
+    if len > 0 && (len.saturating_add(added) > max_bytes || holds_lines(&file, cut, max_lines)?) {
+        rename(&dir, FILE, PREVIOUS)?;
+        file = create(&dir, FILE)?;
+        cut = false;
+    }
+    let mut bytes = Vec::with_capacity(line.len() + 2);
+    if cut {
+        bytes.push(b'\n');
+    }
+    bytes.extend_from_slice(line.as_bytes());
+    bytes.push(b'\n');
+    append_only(&file)?;
+    file.write_all(&bytes)
+}
+
+/// Whether `file` has at least `max` lines, a last one without its newline (`cut`) included.
+fn holds_lines(file: &File, cut: bool, max: u64) -> io::Result<bool> {
+    let mut lines = u64::from(cut);
+    let mut chunk = [0u8; 64 * 1024];
+    let mut at = 0;
+    while lines < max {
+        let read = file.read_at(&mut chunk, at)?;
+        if read == 0 {
+            break;
+        }
+        lines += chunk[..read].iter().filter(|b| **b == b'\n').count() as u64;
+        at += read as u64;
+    }
+    Ok(lines >= max)
+}
+
+fn rename(dir: &OwnedFd, from: &str, to: &str) -> io::Result<()> {
+    let (from, to) = (std::ffi::CString::new(from)?, std::ffi::CString::new(to)?);
+    // SAFETY: a valid descriptor and two C strings that outlive the call.
+    let done =
+        unsafe { libc::renameat(dir.as_raw_fd(), from.as_ptr(), dir.as_raw_fd(), to.as_ptr()) };
+    if done != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Sets `O_APPEND` on `file`, so a write lands at the end whatever the descriptor's offset.
+fn append_only(file: &File) -> io::Result<()> {
+    // SAFETY: a valid descriptor; `F_SETFL` takes an int.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_APPEND) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// `None` for a file that is not there.
+fn absent_is_none<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The newest `n` entries of the journal under `data`, newest first, across both files. A line that
+/// is not an envelope is passed over. A journal that does not exist is empty, and nothing is created.
+/// Errors when the journal directory is not private to the user, or a file of it cannot be read.
+#[cfg_attr(not(test), expect(dead_code, reason = "Plan-004 reads it"))]
+pub fn recent(data: &Path, n: usize) -> io::Result<Vec<StoredEntry>> {
+    let mut found = Vec::new();
+    let Some(dir) = absent_is_none(open_journal(&data::journal_dir(data)))? else {
+        return Ok(found);
+    };
+    let Some(lock) = absent_is_none(queue::open(&dir, LOCK, false))? else {
+        return Ok(found);
+    };
+    // Both files are opened under the lock, so a rotation cannot show one of them twice.
+    lock.lock_shared()?;
+    let files = [
+        absent_is_none(queue::open(&dir, FILE, false))?,
+        absent_is_none(queue::open(&dir, PREVIOUS, false))?,
+    ];
+    drop(lock);
+    for file in files.into_iter().flatten() {
+        let wanted = n - found.len();
+        if wanted == 0 {
+            break;
+        }
+        found.extend(last_entries(file, wanted)?.into_iter().rev());
+    }
+    Ok(found)
+}
+
+/// The last `n` envelopes of `file`, oldest first, holding one line and `n` entries at a time.
+fn last_entries(file: File, n: usize) -> io::Result<VecDeque<StoredEntry>> {
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut last = VecDeque::new();
+    while reader.read_until(b'\n', &mut line)? > 0 {
+        if let Ok(entry) = serde_json::from_slice(&line) {
+            if last.len() == n {
+                last.pop_front();
+            }
+            last.push_back(entry);
+        }
+        line.clear();
+    }
+    Ok(last)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::policy::{Policy, Refusal};
+    use crate::spec::{BackendId, Limits};
+    use crate::state::{Entry, OMITTED_REASON, Omitted};
+    use crate::verdict::*;
+
+    const ENFORCED: Enforced = Enforced {
+        memory: Strength::Soft,
+        network: NetworkEnforcement::Blocked,
+        filesystem: FilesystemEnforcement::Clone,
+        pids: Strength::None,
+        disk: Strength::None,
+        tree: TreeEnforcement::BestEffort,
+    };
+
+    fn spec(argv: &str) -> RunSpec {
+        RunSpec {
+            argv: vec![argv.to_owned()],
+            project: None,
+            files: Default::default(),
+            cwd: None,
+            env: Default::default(),
+            backend: None,
+            network: None,
+            image: None,
+            limits: Limits::default(),
+        }
+    }
+
+    fn finished(stdout: &str, stderr: &str, changed: Vec<ChangedFile>) -> Verdict {
+        Verdict::finished(
+            &Observations {
+                exit_code: Some(0),
+                ..Default::default()
+            },
+            BackendId::MacosNative,
+            ENFORCED,
+            RunOutcome {
+                peak_mib: Some(1),
+                disk_peak_mib: None,
+                duration_ms: 1,
+                queued_ms: 0,
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+                truncated: false,
+                changed_files: changed,
+            },
+        )
+    }
+
+    /// An entry whose command is `name`.
+    fn entry(name: &str) -> JournalEntry {
+        let run = RunContext::mint(Entry::Cli, None);
+        JournalEntry::ended(&run, Some(&spec(name)), finished("", "", Vec::new()))
+    }
+
+    fn line_bytes(entry: &JournalEntry) -> u64 {
+        entry.to_line().unwrap().len() as u64 + 1
+    }
+
+    fn data() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("data");
+        (t, data)
+    }
+
+    /// The command of each entry, in the order of the file; asserts each `enforced`.
+    fn names(data: &Path, file: &str) -> Vec<String> {
+        let text = std::fs::read_to_string(data.join("journal").join(file)).unwrap_or_default();
+        text.lines()
+            .map(|l| {
+                let e: JournalEntry = serde_json::from_str(l).unwrap();
+                assert_eq!(e.data.verdict.enforced, Some(ENFORCED));
+                e.data.argv.unwrap().remove(0)
+            })
+            .collect()
+    }
+
+    fn recent_names(data: &Path, n: usize) -> Vec<String> {
+        recent(data, n)
+            .unwrap()
+            .into_iter()
+            .map(|e| {
+                assert_eq!(e.data["verdict"]["enforced"]["tree"], "best-effort");
+                e.data["argv"][0].as_str().unwrap().to_owned()
+            })
+            .collect()
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_record_is_one_line_in_a_private_file() {
+        let (_t, data) = data();
+        record_within(&data, &entry("a"), MAX_LINES, MAX_BYTES).unwrap();
+        record_within(&data, &entry("b"), MAX_LINES, MAX_BYTES).unwrap();
+        assert_eq!(names(&data, "runs.jsonl"), ["a", "b"]);
+        assert_eq!(mode(&data), 0o700);
+        assert_eq!(mode(&data.join("journal")), 0o700);
+        assert_eq!(mode(&data.join("journal/runs.jsonl")), 0o600);
+        assert_eq!(mode(&data.join("journal/journal.lock")), 0o600);
+    }
+
+    #[test]
+    fn the_file_past_the_line_limit_rotates_and_one_previous_file_is_kept() {
+        let (_t, data) = data();
+        for name in ["a", "b", "c", "d", "e", "f", "g"] {
+            record_within(&data, &entry(name), 3, MAX_BYTES).unwrap();
+        }
+        assert_eq!(names(&data, "runs.1.jsonl"), ["d", "e", "f"]);
+        assert_eq!(names(&data, "runs.jsonl"), ["g"]);
+    }
+
+    #[test]
+    fn the_line_that_would_pass_the_byte_limit_rotates_first() {
+        let (_t, data) = data();
+        let (a, b, c) = (entry("a"), entry("b"), entry("c"));
+        let two = line_bytes(&a) + line_bytes(&b);
+        record_within(&data, &a, MAX_LINES, two).unwrap();
+        record_within(&data, &b, MAX_LINES, two).unwrap();
+        assert_eq!(names(&data, "runs.jsonl"), ["a", "b"]);
+        record_within(&data, &c, MAX_LINES, two).unwrap();
+        assert_eq!(names(&data, "runs.1.jsonl"), ["a", "b"]);
+        assert_eq!(names(&data, "runs.jsonl"), ["c"]);
+    }
+
+    #[test]
+    fn a_line_over_the_byte_limit_takes_a_file_of_its_own() {
+        let (_t, data) = data();
+        record_within(&data, &entry("a"), MAX_LINES, 1).unwrap();
+        // An empty file is never rotated over the previous one.
+        assert_eq!(names(&data, "runs.jsonl"), ["a"]);
+        assert!(!data.join("journal/runs.1.jsonl").exists());
+        record_within(&data, &entry("b"), MAX_LINES, 1).unwrap();
+        assert_eq!(names(&data, "runs.1.jsonl"), ["a"]);
+        assert_eq!(names(&data, "runs.jsonl"), ["b"]);
+    }
+
+    fn append(data: &Path, bytes: &[u8]) {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(data.join("journal/runs.jsonl"))
+            .unwrap();
+        f.write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn a_line_cut_by_a_crash_is_closed_before_the_next_and_counts() {
+        let (_t, data) = data();
+        record_within(&data, &entry("a"), 3, MAX_BYTES).unwrap();
+        append(&data, b"{\"id\":\"cut");
+        record_within(&data, &entry("b"), 3, MAX_BYTES).unwrap();
+        let text = std::fs::read_to_string(data.join("journal/runs.jsonl")).unwrap();
+        assert_eq!(text.lines().count(), 3);
+        assert_eq!(recent_names(&data, 10), ["b", "a"]);
+        append(&data, b"{\"cut");
+        record_within(&data, &entry("c"), 4, MAX_BYTES).unwrap();
+        assert_eq!(recent_names(&data, 1), ["c"]);
+        assert_eq!(names(&data, "runs.jsonl"), ["c"], "four lines rotated");
+    }
+
+    #[test]
+    fn recent_is_newest_first_across_both_files_and_skips_what_is_no_envelope() {
+        let (_t, data) = data();
+        for name in ["a", "b", "c", "d"] {
+            record_within(&data, &entry(name), 3, MAX_BYTES).unwrap();
+        }
+        append(&data, b"not json\n\xff\xfe\n{\"id\":\"x\"}\n\n");
+        assert_eq!(recent_names(&data, 10), ["d", "c", "b", "a"]);
+        assert_eq!(recent_names(&data, 2), ["d", "c"]);
+        assert_eq!(recent_names(&data, 1), ["d"]);
+        assert!(recent_names(&data, 0).is_empty());
+    }
+
+    #[test]
+    fn recent_creates_nothing() {
+        let (t, data) = data();
+        assert!(recent(&data, 5).unwrap().is_empty());
+        assert!(!data.exists());
+        std::fs::create_dir(t.path().join("data")).unwrap();
+        assert!(recent(&data, 5).unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_journal_others_can_reach_or_a_link_in_it_is_refused() {
+        let (t, data) = data();
+        record_within(&data, &entry("a"), MAX_LINES, MAX_BYTES).unwrap();
+        chmod(&data.join("journal"), 0o750);
+        assert!(record_within(&data, &entry("b"), MAX_LINES, MAX_BYTES).is_err());
+        assert!(recent(&data, 5).is_err());
+        chmod(&data.join("journal"), 0o700);
+        assert_eq!(names(&data, "runs.jsonl"), ["a"]);
+
+        let elsewhere = t.path().join("elsewhere");
+        std::fs::write(&elsewhere, "").unwrap();
+        std::fs::remove_file(data.join("journal/runs.jsonl")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, data.join("journal/runs.jsonl")).unwrap();
+        assert!(record_within(&data, &entry("c"), MAX_LINES, MAX_BYTES).is_err());
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"");
+    }
+
+    /// Several processes can create the lock file at once, and macOS then answers one of them
+    /// "no such file".
+    #[test]
+    fn writers_that_create_the_journal_at_once_all_record() {
+        let entry = entry("a");
+        for round in 0..300 {
+            let (_t, data) = data();
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| {
+                        start.wait();
+                        let recorded = record_within(&data, &entry, MAX_LINES, MAX_BYTES);
+                        assert!(recorded.is_ok(), "round {round}: {recorded:?}");
+                    });
+                }
+            });
+            assert_eq!(names(&data, "runs.jsonl").len(), 8, "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_data_directory_others_can_write_gets_no_journal() {
+        let (_t, data) = data();
+        std::fs::create_dir(&data).unwrap();
+        chmod(&data, 0o770);
+        assert!(record_within(&data, &entry("a"), MAX_LINES, MAX_BYTES).is_err());
+        assert!(!data.join("journal").exists());
+    }
+
+    #[test]
+    fn a_secure_entry_holds_sizes_and_no_text() {
+        let verdict = finished(
+            "MARK-out",
+            "MARK-errors",
+            vec![
+                ChangedFile {
+                    path: "MARK-path".into(),
+                    content: Some("MARK-content".into()),
+                    truncated: false,
+                },
+                ChangedFile {
+                    path: "MARK-binary".into(),
+                    content: None,
+                    truncated: false,
+                },
+            ],
+        );
+        let run = RunContext::mint(Entry::Cli, None);
+        let kept = JournalEntry::ended_without_text(&run, Some(&spec("MARK-argv")), &verdict);
+        assert!(!kept.to_line().unwrap().contains("MARK"));
+        assert_eq!(
+            kept.data.omitted,
+            Some(Omitted {
+                stdout_bytes: 8,
+                stderr_bytes: 11,
+                changed_files: 2,
+                changed_files_bytes: 12,
+            })
+        );
+        assert_eq!(kept.data.verdict.enforced, Some(ENFORCED));
+        assert_eq!(kept.data.verdict.verdict, verdict.verdict);
+        assert!(kept.data.argv.is_none());
+
+        let refused = Verdict::refused(
+            Refusal::keyed("image", "image MARK is not allowed"),
+            None,
+            None,
+        );
+        let kept = JournalEntry::ended_without_text(&run, None, &refused);
+        assert!(!kept.to_line().unwrap().contains("MARK"));
+        let refusal = kept.data.verdict.refusal.unwrap();
+        assert_eq!(refusal.key.as_deref(), Some("image"));
+        assert_eq!(refusal.reason, OMITTED_REASON);
+        assert_eq!(kept.data.verdict.enforced, None);
+    }
+
+    /// The size of a line when each of `stdout`, `stderr` and the changed files is at the output cap,
+    /// filled with one byte value. Plain text costs one byte a byte, a NUL costs six (`\u0000`).
+    #[test]
+    fn a_line_at_the_output_cap_is_bounded() {
+        let bound = Policy::default().output_bytes;
+        for cap in [bound.default, bound.max] {
+            let cap = usize::try_from(cap).unwrap();
+            for (fill, cost) in [("a", 1), ("\0", 6)] {
+                let text = fill.repeat(cap);
+                let verdict = finished(
+                    &text,
+                    &text,
+                    // A changed file's path counts against the cap with its content.
+                    vec![ChangedFile {
+                        path: "f".into(),
+                        content: Some(fill.repeat(cap - 1)),
+                        truncated: true,
+                    }],
+                );
+                let run = RunContext::mint(Entry::Cli, None);
+                let line = line_bytes(&JournalEntry::ended(&run, Some(&spec("sh")), verdict));
+                let texts = (3 * cap - 1) as u64 * cost;
+                assert!(line >= texts && line < texts + 2048, "{cap} {cost}: {line}");
+            }
+        }
+    }
+}

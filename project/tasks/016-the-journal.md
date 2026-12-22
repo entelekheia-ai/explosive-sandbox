@@ -83,10 +83,10 @@ source-of-truth table in `AGENTS.md` gains the journal's row.
 
 ## Implementation order
 
-- [ ] P0 — `src/journal.rs`
-- [ ] P0 — the entrances
-- [ ] P0 — `--secure`
-- [ ] P1 — the measurement and the documents
+- [x] P0 — `src/journal.rs`
+- [x] P0 — the entrances
+- [x] P0 — `--secure`
+- [x] P1 — the measurement and the documents
 
 ## Surprises & Discoveries
 
@@ -95,3 +95,57 @@ source-of-truth table in `AGENTS.md` gains the journal's row.
   run.
 - Ruling: `--secure` keeps the project's path and identifier — they say which project ran, and hold nothing
   the caller typed as a command — cost if wrong: a path that is itself sensitive is recorded.
+- Ruling: `record` and `recent` take the data directory, not the journal directory — `record` needs it for
+  `check_private`, and one meaning serves both — cost if wrong: Plan-004 passes the other path and reads an
+  empty journal.
+- Ruling: `O_APPEND` is set with `fcntl` after `queue::open`, which does not pass it — the queue's opener is
+  reused with only its visibility changed — cost if wrong: one unsafe call more than a flag on the opener.
+- Ruling: `recent` applies the journal directory's ownership and mode check, takes the lock shared only to
+  open both files, and does not call `check_private` — it writes nothing, and a rotation between the two
+  opens would show one file twice — cost if wrong: a journal under a group-writable data directory is read.
+- Ruling: `recent` returns an error for a journal directory others can reach, and an empty list for one
+  that does not exist — the two mean different things to a reader — cost if wrong: Plan-004 must handle an
+  error it could have ignored.
+- Ruling: an empty file is never rotated, and a line cut by a crash counts towards the 1000 — a single
+  oversized line would otherwise replace `runs.1.jsonl` with nothing — cost if wrong: none found.
+- Ruling: each entrance records before it sends the verdict — a closed pipe or a client gone still leaves
+  the line — cost if wrong: a journal lock held by a stuck process delays the verdict.
+- Ruling: a failure is written with `writeln!` to stderr, its result ignored — `eprintln!` panics on a
+  closed stderr and would lose the verdict — cost if wrong: none found.
+- Ruling: `omitted.changedFilesBytes` counts contents and not paths, and `changedFiles` counts binary files
+  too — the paths are what the flag drops, not a size asked for — cost if wrong: a reader underestimates
+  what was left out.
+- Ruling: `create_layout` creates `journal/` as it creates `queue/`; `record` creates it too when `setup`
+  never ran, the data directory included — a refusal before `setup` is still a run — cost if wrong: a first
+  refused run leaves a data directory behind.
+- Ruling: `journal.rs` retries a creating open that answers `ENOENT`, up to 100 times, instead of changing
+  `queue::open` — the queue's file belongs to Track 2 — cost if wrong: a directory removed meanwhile is
+  tried 100 times before the error.
+
+### Measurement
+
+Bytes of one journal line, newline included, with `stdout`, `stderr` and one changed file (path and
+content) each at the output cap. Measured on 2026-12-22 with `line_bytes` of a real `JournalEntry`.
+
+| `outputBytes` | plain ASCII | NUL bytes (`\u0000`) |
+|---|---|---|
+| default, 1 MiB | 3,146,540 (3.0 MiB) | 18,875,175 (18.0 MiB) |
+| maximum, 8 MiB | 25,166,636 (24.0 MiB) | 150,995,751 (144.0 MiB) |
+
+- Observation: at the maximum `outputBytes` one NUL-filled line passes 64 MiB, so it has a file to itself
+  and two such runs in a row leave two files of about 288 MiB together, before `argv` or many small changed
+  files; the plan's Decision Log says the byte limit keeps two files near 128 MiB. A policy that sets a
+  larger maximum raises it further.
+  The test `a_line_at_the_output_cap_is_bounded` asserts the four sizes' bounds.
+- Observation: these are not the largest a line can be. The changed files' cap counts path and content
+  bytes only, so many empty files add JSON around each that no cap counts: with 5-byte paths filling the
+  cap, 10,067,090 bytes at the default and 81,160,523 at the maximum for the changed files alone. `argv`,
+  up to the 16 MiB a spec may be, is not under `outputBytes` either.
+- Observation: on macOS, `openat(O_CREAT | O_NOFOLLOW)` of one new name by several callers at once can
+  answer one of them `ENOENT`. It lost 1 of 24 concurrent records in 2 of 10 test runs, always on
+  `journal.lock`. `journal.rs` retries it; `writers_that_create_the_journal_at_once_all_record` shows it.
+  `queue::open`, which `Queue::acquire` uses for `queue.lock` and the slots, has no retry, so two first
+  runs on a fresh data directory can refuse one with a queue I/O error (inferred from the same call, not
+  reproduced on the queue).
+- Observation: the plugin starts `mcp` without `--secure` (`.claude-plugin/plugin.json`, not a file of
+  this track), so a plugin user cannot turn it on.

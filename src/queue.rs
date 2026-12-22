@@ -72,7 +72,7 @@ impl std::error::Error for QueueError {}
 /// Opens the queue directory without following a symlink and requires it to belong to this user
 /// with no group or other access: a directory anyone else can write to would let them swap a slot
 /// file for a link, and one they can read would let them watch the reservations.
-fn open_queue_dir(dir: &std::path::Path) -> Result<OwnedFd, QueueError> {
+pub(crate) fn open_queue_dir(dir: &std::path::Path) -> Result<OwnedFd, QueueError> {
     let fd = crate::stage::open_dir(dir)?;
     // SAFETY: a valid descriptor; `st` is fully written when the call returns 0.
     let st = unsafe {
@@ -101,7 +101,7 @@ fn open_queue_dir(dir: &std::path::Path) -> Result<OwnedFd, QueueError> {
 
 /// Opens one file of the queue through its directory descriptor, following no symlink; with
 /// `create` it is created mode 0600 and not truncated.
-fn open(dir: &OwnedFd, name: &str, create: bool) -> std::io::Result<File> {
+pub(crate) fn open(dir: &OwnedFd, name: &str, create: bool) -> std::io::Result<File> {
     let c = CString::new(name)?;
     let flags = if create {
         libc::O_RDWR | libc::O_CREAT

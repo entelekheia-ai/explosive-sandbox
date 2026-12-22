@@ -12,6 +12,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::context::{RunContext, Timestamp};
+use crate::policy::Refusal;
 use crate::spec::{BackendId, Limits, RunSpec};
 use crate::verdict::Verdict;
 
@@ -77,10 +78,6 @@ pub struct Envelope<T> {
 impl<T: Serialize> Envelope<T> {
     /// The envelope as one line of JSON, without its newline. Errors with the scheme's reason when it
     /// would refuse the envelope, so such a record is never stored.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the queue and the journal write through it")
-    )]
     pub fn to_line(&self) -> Result<String, String> {
         let value = serde_json::to_value(self).map_err(|e| e.to_string())?;
         let checked = ref_id::validate_envelope(&self.id, &value).map_err(|e| format!("{e:?}"))?;
@@ -93,10 +90,6 @@ impl<T: Serialize> Envelope<T> {
 
 /// An entry as it is on disk, whichever version wrote it: a reader takes from `data` only the fields it
 /// needs. An entry read and passed on keeps every field.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the queue and the journal read it")
-)]
 pub type StoredEntry = Envelope<serde_json::Value>;
 
 /// Drops `additionalProperties: false` everywhere in a schema: the entries embed the verdict and the
@@ -186,7 +179,7 @@ pub struct JournalData {
     /// The backend; absent when the refusal came before one was chosen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<BackendId>,
-    /// The spec's command; absent when the spec could not be read.
+    /// The spec's command; absent when the spec could not be read or the entry has `omitted`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argv: Option<Vec<String>>,
     /// The spec's project path; absent when it has none or could not be read.
@@ -195,16 +188,33 @@ pub struct JournalData {
     /// The limits the spec asked for, before the policy filled the rest; absent when it could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<Limits>,
-    /// The verdict the caller received.
+    /// The verdict the caller received. When the entry has `omitted`, its `stdout`, `stderr` and
+    /// `changedFiles` are empty and a refusal's reason is a fixed sentence.
     pub verdict: Verdict,
+    /// The sizes of what `--secure` left out of the entry; absent when the entry holds the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted: Option<Omitted>,
 }
+
+/// The sizes of the text an entry does not hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Omitted {
+    /// Bytes of the verdict's `stdout`.
+    pub stdout_bytes: u64,
+    /// Bytes of the verdict's `stderr`.
+    pub stderr_bytes: u64,
+    /// The number of changed files.
+    pub changed_files: u64,
+    /// Bytes of the changed files' contents, paths not counted.
+    pub changed_files_bytes: u64,
+}
+
+/// What stands where a refusal's reason was in an entry with [`JournalData::omitted`].
+pub const OMITTED_REASON: &str = "the reason was omitted from the journal by --secure";
 
 impl JournalEntry {
     /// The entry of a run that ended now with `verdict`; `spec` is `None` when it could not be read.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the journal records through it")
-    )]
     pub fn ended(run: &RunContext, spec: Option<&RunSpec>, verdict: Verdict) -> JournalEntry {
         Envelope {
             id: run.id.clone(),
@@ -220,7 +230,55 @@ impl JournalEntry {
                 project: spec.and_then(|s| s.project.clone()),
                 limits: spec.map(|s| s.limits.clone()),
                 verdict,
+                omitted: None,
             },
         }
+    }
+
+    /// [`JournalEntry::ended`] keeping no text the caller or the workload wrote: no `argv`, the
+    /// verdict's `stdout`, `stderr` and `changedFiles` empty, a refusal keeping its `key` with
+    /// [`OMITTED_REASON`] for its reason, and their sizes in `omitted`. The project's path and the
+    /// identifier stay. `verdict` is not changed.
+    pub fn ended_without_text(
+        run: &RunContext,
+        spec: Option<&RunSpec>,
+        verdict: &Verdict,
+    ) -> JournalEntry {
+        let size = |n: usize| n as u64;
+        let omitted = Omitted {
+            stdout_bytes: size(verdict.stdout.len()),
+            stderr_bytes: size(verdict.stderr.len()),
+            changed_files: size(verdict.changed_files.len()),
+            changed_files_bytes: verdict
+                .changed_files
+                .iter()
+                .filter_map(|f| f.content.as_ref())
+                .map(|c| size(c.len()))
+                .sum(),
+        };
+        // Every field is named, so a field added to the verdict has to be judged here.
+        let bare = Verdict {
+            verdict: verdict.verdict,
+            exit_code: verdict.exit_code,
+            signal: verdict.signal,
+            peak_mib: verdict.peak_mib,
+            disk_peak_mib: verdict.disk_peak_mib,
+            duration_ms: verdict.duration_ms,
+            queued_ms: verdict.queued_ms,
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: verdict.truncated,
+            changed_files: Vec::new(),
+            refusal: verdict.refusal.as_ref().map(|r| Refusal {
+                key: r.key.clone(),
+                reason: OMITTED_REASON.to_owned(),
+            }),
+            backend: verdict.backend,
+            enforced: verdict.enforced,
+        };
+        let mut entry = JournalEntry::ended(run, spec, bare);
+        entry.data.argv = None;
+        entry.data.omitted = Some(omitted);
+        entry
     }
 }

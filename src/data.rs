@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The data directory: where the policy, the signed launchers, the run directories and the queue live.
+//! The data directory: where the policy, the signed launchers, the run directories, the queue and the
+//! journal live.
 //!
 //! Layout under the directory, all created mode 0700: `policy.json`, `launchers/`, `work/native/` (the
-//! launchers' read-write exception), `work/container/` and `queue/`. The queue is never under `work/`,
-//! which a native workload can write.
+//! launchers' read-write exception), `work/container/`, `queue/` and `journal/`. The queue and the
+//! journal are never under `work/`, which a native workload can write.
 
 use std::ffi::CString;
 use std::ffi::{OsStr, OsString};
@@ -74,6 +75,11 @@ pub fn queue_dir(data: &Path) -> PathBuf {
     data.join("queue")
 }
 
+/// The journal directory under `data`.
+pub fn journal_dir(data: &Path) -> PathBuf {
+    data.join("journal")
+}
+
 /// The root container runs work under, `<data>/work/container/`.
 pub fn container_root(data: &Path) -> PathBuf {
     data.join("work").join("container")
@@ -95,6 +101,7 @@ pub fn create_layout(data: &Path) -> std::io::Result<PathBuf> {
         crate::backend::native::native_root(&data),
         container_root(&data),
         queue_dir(&data),
+        journal_dir(&data),
     ] {
         dir(&sub)?;
     }
@@ -244,7 +251,14 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let data = create_layout(&t.path().join("d")).unwrap();
         assert_eq!(data, std::fs::canonicalize(t.path()).unwrap().join("d"));
-        for sub in ["", "launchers", "work/native", "work/container", "queue"] {
+        for sub in [
+            "",
+            "launchers",
+            "work/native",
+            "work/container",
+            "queue",
+            "journal",
+        ] {
             let mode = std::fs::metadata(data.join(sub))
                 .unwrap()
                 .permissions()
