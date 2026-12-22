@@ -122,6 +122,16 @@ fields and a custom deserializer (`src/spec.rs`, line 133), which UniFFI does no
 already is the published contract. `write_policy` refuses text that does not validate and writes
 atomically; the policy is the user's, and the app is one of the user's ways to edit it.
 
+**A verdict the app does not know is shown by its name.** The command line and the app are updated apart,
+so the app can read a journal a newer binary wrote, and a new verdict value does not raise
+`formatVersion`. Swift never parses the journal: the core does, and today `VerdictKind` is a closed Rust
+enum whose deserialization fails on a value it lacks (`src/verdict.rs`, lines 12-31). So the reading side
+of the core keeps an unknown value as the text it was, while the writing side stays closed, and the
+binding carries the verdict as that text and not as a UniFFI enum, which would be closed on the Swift
+side too. One unknown value never hides its own line or the lines around it. The peaks cross as optional
+values: a run whose verdict is `interrupted` — one that started and was stopped from outside, which
+Plan-003 adds — may have none, and the app shows them as not measured, never as zero.
+
 The XCFramework is built by a script under `scripts/` that runs `cargo build` for `aarch64-apple-darwin`
 and `x86_64-apple-darwin`, joins them with `lipo`, generates the Swift bindings with UniFFI's bindgen,
 and packages them with `xcodebuild -create-xcframework`. Today's release builds the host architecture
@@ -169,7 +179,9 @@ layout, and nothing from the app.
       portable code into `core` with no behaviour change, adds the `ffi` crate and the XCFramework
       script. At the end, `cargo test` passes for the workspace; `core` uses no Darwin-only symbol, checked
       by `cargo check -p core --target aarch64-unknown-linux-gnu`; the binary's integration tests pass
-      unchanged; and a Swift test package calls `status` and `validate` through the XCFramework. An
+      unchanged; and a Swift test package calls `status` and `validate` through the XCFramework, over a
+      journal that holds a verdict this build does not know and an `interrupted` run with null peaks: all
+      of its lines arrive, the unknown verdict by its name and the peaks as absent. An
       architecture review on the strongest model reads it before it merges.
 - [ ] **Track 3 — The app.** Adds the app under `apps/macos/` with the menu-bar extra and the history
       window over the binding. At the end, `xcodebuild` builds it; with `explosive-sandbox queue-hold`
@@ -177,7 +189,8 @@ layout, and nothing from the app.
       a finished run appears in the recent list and in the history window. With Orchard installed and two
       `apple-container` runs alive, "Open in Orchard" on each selects that run's container and not the
       other's; the action is absent for a `macos-native` run, for a slot held by `queue-hold`, once the
-      VM is gone, and on a machine without Orchard.
+      VM is gone, and on a machine without Orchard. A verdict the app does not know appears by its name
+      with a neutral mark, never as a success, and absent peaks read as not measured.
 - [ ] **Track 4 — Setup, policy and the container system in the app.** Adds the three actions. At the
       end, on a machine with no data directory, the app's setup leaves the same files the CLI's `setup`
       leaves; a policy edit that validates is saved and an invalid one is refused
@@ -288,6 +301,12 @@ layout, and nothing from the app.
   is not part of Plan-003.
   Rationale: the link needs only the container's name, which Plan-003's format already gives, and it is
   worth something only where runs are shown.
+  Date / Author: 2026-12-22 / the coordinating session
+
+- Decision: the app shows a verdict it does not know by its name, and accepts absent peaks.
+  Rationale: Plan-003 gains the verdict `interrupted`, approved by the maintainer and relayed by the
+  coordinating session, without raising `formatVersion`. An app that fails to read a journal over one
+  new word would lose the whole history at the first update of the command line.
   Date / Author: 2026-12-22 / the coordinating session
 
 ## Outcomes & Retrospective
