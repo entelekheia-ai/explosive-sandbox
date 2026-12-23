@@ -126,9 +126,10 @@ package is `explosive-sandbox-core`: one named `core` would shadow Rust's own. `
 core and is the only crate that knows UniFFI.
 
 The binding carries what the app needs and nothing more: `status(data_dir, recent)`, `validate(spec,
-policy_path)`, `read_policy(path)` and `write_policy(path, text)`. It gains one
-more, `run(data_dir, local_name)`, described below. The status crosses as UniFFI records, with each
-entry's `data` as JSON text, since Plan-004 passes it on raw. The spec and the policy cross as JSON text that the core validates
+policy_path)`, `read_policy(path)`, `write_policy(path, text)`, and `data_dir()`, so that the app has no
+resolver of its own. Every path must be absolute. Track 6 adds one more, `run(data_dir, local_name)`, described below. The status crosses as UniFFI records, with each
+entry's `data` as JSON text, since Plan-004 passes it on raw, and beside it, read leniently, every field the
+app shows. The spec and the policy cross as JSON text that the core validates
 against their schemas: their Rust types use a generic `Bound<T>` (`crates/core/src/policy.rs`), `PathBuf`
 fields and a custom deserializer (`crates/core/src/spec.rs`), which UniFFI does not map, and the schema
 already is the published contract. `write_policy` refuses text that does not validate and writes
@@ -169,7 +170,8 @@ and Swift 6.4.2 are what this machine has; the deployment target is no lower tha
   check and Orchard's own reading can still land there; the check narrows the gap and does not close it.
   Known limitation: every link opens one more Orchard window, which is Orchard's own behaviour.
 - **The history window** lists the journal's runs with their verdict, `enforced`, durations and
-  command line, newest first.
+  command line, newest first. A command the status cut (`clipped`) is shown as incomplete, and a run recorded
+  with `--secure` shows the sizes it kept.
 - **A run's own view** opens from any list or from a link, and shows what the run printed, the files it
   changed, and for a live run its remaining time.
 - **The notice of a long run** comes from the menu-bar process, which outlives the window. It watches the
@@ -187,7 +189,10 @@ and Swift 6.4.2 are what this machine has; the deployment target is no lower tha
 - **Setup** runs the binary the app carries with `setup` and shows each step's result as the CLI reports
   it, refusals included.
 - **The policy editor** reads `policy.json` through the binding, shows the keys as a form, and saves only
-  what `write_policy` accepts.
+  what `write_policy` accepts. It reads the file again before it saves, and asks when the text is not the one
+  it opened: `write_policy` replaces whatever is there.
+- **Calls to the core** block, and `status` waits for the queue's lock with no limit, so none runs on the main
+  thread. UniFFI is under MPL-2.0, and the app's notices name it.
 - **Starting the container system** asks first, as the plugin's mod does, then runs
   `container system start`; letting the first start download the kernel is a separate, explicit choice,
   as it is in the mod.
@@ -258,7 +263,7 @@ Tracks 6 and 7 do, so it runs after 6 and before 7.
 
 - [x] **Track 1 — The spike.** A minimal app in `spikes/app-store/` answered what App Sandbox allows, and
       the maintainer ruled on the channel; both are in the Decision Log.
-- [ ] **Track 2 — The core and the binding.** ([the core](../tasks/025-the-core-crate.md),
+- [x] **Track 2 — The core and the binding.** ([the core](../tasks/025-the-core-crate.md),
       [the binding](../tasks/026-the-swift-binding.md)) Splits the package into the three crates, moves the
       portable code into `core` with no behaviour change, adds the `ffi` crate and the XCFramework
       script. At the end, `cargo test` passes for the workspace; `core` uses no Darwin-only symbol, checked
@@ -452,6 +457,13 @@ Tracks 6 and 7 do, so it runs after 6 and before 7.
   run.
   Date / Author: 2026-12-22 / Danilo Borges, relayed by the coordinating session
 
+- Decision: the workspace's root stays the binary's package, the core is `explosive-sandbox-core`, and Track 2
+  was done by the main loop and an `implementer`, not a `lead`.
+  Rationale: `tests/`, the launchers and the release keep their paths; a crate named `core` shadows Rust's
+  own; and the survey had settled the design, with the existing tests as the split's acceptance. The
+  architecture review stayed: no blocker and no major, 161 of 161 answers the same as v0.2.0's.
+  Date / Author: 2026-12-23 / the session running this plan, revertible by the maintainer
+
 ## Outcomes & Retrospective
 
 *Not started.*
@@ -464,6 +476,13 @@ Tracks 6 and 7 do, so it runs after 6 and before 7.
   release in the plan that follows the channel ruling. Claude Code adds a marketplace from a local
   directory (`claude plugin marketplace add <path>`) and installs from it, which is the likely route.
 - The app's deployment target, macOS 13 or later.
+- What the confirmation to stop a run shows, since a queue entry holds no command. Options: Track 6 also writes
+  the command to the entry, except with `--secure`, so it is on disk while the run lives; or the confirmation
+  names the project, the backend and the start. Recommended: write the command, as the journal does once the
+  run ends. Needed before Track 6.
+- How far back the history window goes: `status` gives at most the last 100 runs, and the journal keeps up to
+  2000. Options: the last 100, with the window saying so; or a paged read in the core. Recommended: the last
+  100. Needed before Track 3.
 
 ## Related
 

@@ -176,6 +176,15 @@ final class BindingTests: XCTestCase {
     XCTAssertEqual(refusal(of: try writePolicy(path: policyPath, text: Self.policy)).key, "setup")
   }
 
+  func testADataDirectoryThatIsNotAbsoluteIsRefused() throws {
+    for path in ["", "data"] {
+      XCTAssertThrowsError(try ExplosiveSandboxCore.status(dataDir: path, recent: 1)) { error in
+        guard case CoreError.Refused(let key, _) = error else { return XCTFail("\(error)") }
+        XCTAssertEqual(key, "setup")
+      }
+    }
+  }
+
   func testTheDataDirectoryIsAbsolute() throws {
     XCTAssertTrue(try dataDir().hasPrefix("/"))
   }

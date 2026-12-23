@@ -8,6 +8,7 @@ use explosive_sandbox_core::context::container_name;
 use explosive_sandbox_core::spec::BackendId;
 use explosive_sandbox_core::state;
 use explosive_sandbox_core::status::StatusEntry;
+use serde::Deserialize;
 use serde_json::Value;
 
 /// One run of the queue or the journal. Its text was written by the caller or the workload: show it as
@@ -18,10 +19,14 @@ pub struct Entry {
     pub project: Option<String>,
     /// Milliseconds from the run's start to `taken_at` of the status; not how long a run that ended took.
     pub elapsed_ms: Option<u64>,
-    /// Whether the core cut the entry for its size or removed text it does not know.
+    /// Whether the core cut the entry for its size or removed text it does not know. Any text of the entry
+    /// may then be short, and `argv` may lack items or parts of them: show the command as incomplete.
     pub clipped: bool,
     /// The sizes of the output the status leaves out; only on a run that ended.
     pub omitted: Option<Omitted>,
+    /// The sizes of the output that was never stored, for a run recorded with `--secure`; its command and
+    /// reasons were not stored either, and its project was.
+    pub never_stored: Option<Omitted>,
     /// The run's `ref:` identifier; absent with everything below for a slot whose content cannot be read.
     pub id: Option<String>,
     /// The entry's data as JSON text, with the fields of later versions.
@@ -117,6 +122,9 @@ impl From<StatusEntry> for Entry {
             elapsed_ms: from.elapsed_ms,
             clipped: from.clipped,
             omitted: from.omitted.map(Omitted::from),
+            never_stored: at("/omitted")
+                .and_then(|v| state::Omitted::deserialize(v).ok())
+                .map(Omitted::from),
             container_name: local_name
                 .as_deref()
                 .filter(|_| backend.as_deref() == Some(BackendId::AppleContainer.as_str()))
@@ -205,6 +213,12 @@ mod tests {
             "heldSince": "2026-12-10T14:03:12Z",
             "endedAt": "2026-12-10T14:03:31Z",
             "argv": ["cargo", "test"],
+            "omitted": {
+                "stdoutBytes": 5,
+                "stderrBytes": 6,
+                "changedFiles": 7,
+                "changedFilesBytes": 8
+            },
             "verdict": {
                 "verdict": "ok",
                 "interruption": "why",
@@ -245,6 +259,12 @@ mod tests {
                     stderr_bytes: 2,
                     changed_files: 3,
                     changed_files_bytes: 4,
+                }),
+                never_stored: Some(Omitted {
+                    stdout_bytes: 5,
+                    stderr_bytes: 6,
+                    changed_files: 7,
+                    changed_files_bytes: 8,
                 }),
                 id: Some(ID.into()),
                 data_json: Some(full().to_string()),
@@ -309,6 +329,15 @@ mod tests {
                 // One wrong item makes it another command, so none of it is shown.
                 not(&[json!("cargo test"), json!(["cargo", 1])]),
                 |e| e.argv = None,
+            ),
+            (
+                "/omitted",
+                not(&[
+                    json!("5"),
+                    json!({"stdoutBytes": 5}),
+                    json!({"stdoutBytes": "5", "stderrBytes": 6, "changedFiles": 7, "changedFilesBytes": 8}),
+                ]),
+                |e| e.never_stored = None,
             ),
             ("/verdict/verdict", text(), |e| e.verdict = None),
             ("/verdict/interruption", text(), |e| e.interruption = None),

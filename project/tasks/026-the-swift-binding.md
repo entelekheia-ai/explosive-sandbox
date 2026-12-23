@@ -163,3 +163,17 @@ test` under Commands.
   generated Swift, so the app's notices have to name it.
 - Measured: `target/` is 6.6 GB at the end, 5.8 GB of it `target/debug`; the disk's free space went from 22 GB to
   15 GB during the task. `cargo test --workspace` went from 313 tests to 328; the Swift package has 7.
+- Reviewed: 5c4835b..fb19f00, architecture lens, security lens on the policy write. No blocker and no major.
+  161 of 161 answers of the v0.2.0 binary and of this one were the same.
+- Ruling: every function of the binding refuses a path that is not absolute — an empty data directory skipped
+  the ownership check and read a policy from the working directory — cost if wrong: one function.
+- Ruling: `never_stored` carries the sizes of a `--secure` run, and `clipped` says that the command may be cut —
+  without them the app had to parse the raw data, or showed a cut command as the whole one — cost if wrong:
+  one field.
+- Deferred minor: a process killed between the new policy file and its rename leaves `.policy.json.<pid>.<nanos>`,
+  mode 0600, that nothing removes.
+- Deferred minor: no workflow builds the XCFramework or runs the Swift tests; the plan that releases the app adds
+  it.
+- Observation: the container tests of the final tree passed but for
+  `container_a_deleted_but_open_file_still_counts_against_the_disk_limit`, which samples the whole disk (the
+  idle run had lost 218 MiB too). Alone it passed.

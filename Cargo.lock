@@ -550,6 +550,7 @@ name = "explosive-sandbox-ffi"
 version = "0.2.0"
 dependencies = [
  "explosive-sandbox-core",
+ "serde",
  "serde_json",
  "tempfile",
  "uniffi",

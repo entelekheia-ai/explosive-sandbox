@@ -91,6 +91,19 @@ pub struct Refusal {
     pub reason: String,
 }
 
+/// `path`, refused with key `setup` when it is not absolute: a relative one is read from the working
+/// directory, where another user's policy can be.
+fn absolute(path: &str) -> Result<&Path, CoreError> {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    Err(CoreError::Refused {
+        key: Some("setup".into()),
+        reason: format!("{:?} must be an absolute path", path.display().to_string()),
+    })
+}
+
 /// The path of this process's data directory, whether or not it exists.
 ///
 /// Refuses with key `setup` when the environment names none, or one that is not absolute or not UTF-8.
@@ -107,13 +120,13 @@ pub fn data_dir() -> Result<String, CoreError> {
 
 /// The status of the data directory `data_dir`, with at most `recent` runs that ended.
 ///
-/// Refuses when `recent` is over 100, when another user can change the data directory, the queue or the
+/// Refuses when `data_dir` is not absolute, when `recent` is over 100, when another user can change the data directory, the queue or the
 /// journal, when the policy is missing or invalid, or when the queue or the journal cannot be read.
 #[uniffi::export]
 pub fn status(data_dir: String, recent: u32) -> Result<Status, CoreError> {
     // On every target this is built for, a `u32` fits; what does not is over the limit anyway.
     let recent = usize::try_from(recent).unwrap_or(usize::MAX);
-    let status = core_status::read(Path::new(&data_dir), recent)?;
+    let status = core_status::read(absolute(&data_dir)?, recent)?;
     let entries = |of: Vec<_>| of.into_iter().map(Entry::from).collect();
     Ok(Status {
         format_version: status.format_version,
@@ -132,22 +145,22 @@ pub fn status(data_dir: String, recent: u32) -> Result<Status, CoreError> {
 /// What a run of `spec`, the JSON text of a run spec, resolves to under the policy at `policy_path`, as
 /// JSON text. Starts nothing.
 ///
-/// Refuses a spec that is malformed or asks for more than the policy allows, and a policy that is missing or
+/// Refuses a `policy_path` that is not absolute, a spec that is malformed or asks for more than the policy allows, and a policy that is missing or
 /// invalid, naming the policy key it is about. A run of a spec accepted here can still be refused, for its
 /// data directory or because its backend is not available.
 #[uniffi::export]
 pub fn validate(spec: String, policy_path: String) -> Result<String, CoreError> {
-    let (_, resolved) = document::validate_text(&spec, Path::new(&policy_path))?;
+    let (_, resolved) = document::validate_text(&spec, absolute(&policy_path)?)?;
     Ok(serde_json::to_string(&resolved).expect("a resolved run is always JSON"))
 }
 
 /// The policy file at `path`, to show or edit. One that is not valid is returned with its refusal.
 ///
-/// Refuses with key `setup` when the file does not exist, and with key `policy` when it is a link, is not
+/// Refuses with key `setup` when `path` is not absolute or the file does not exist, and with key `policy` when it is a link, is not
 /// the user's own, can be written by others, is over 1 MiB or is not UTF-8.
 #[uniffi::export]
 pub fn read_policy(path: String) -> Result<PolicyText, CoreError> {
-    let policy = document::read_policy(Path::new(&path))?;
+    let policy = document::read_policy(absolute(&path)?)?;
     Ok(PolicyText {
         text: policy.text,
         refusal: policy.refusal.map(|r| Refusal {
@@ -163,5 +176,36 @@ pub fn read_policy(path: String) -> Result<PolicyText, CoreError> {
 /// a write that fails; the old file is then as it was.
 #[uniffi::export]
 pub fn write_policy(path: String, text: String) -> Result<(), CoreError> {
-    Ok(document::write_policy(Path::new(&path), &text)?)
+    Ok(document::write_policy(absolute(&path)?, &text)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Class: every function that takes a path. A relative one would be read from the working directory,
+    /// where a policy can be planted.
+    #[test]
+    fn a_path_that_is_not_absolute_is_refused() {
+        let spec = r#"{"argv":["true"],"files":{"a":"b"}}"#;
+        for path in ["", ".", "data", "../data", "policy.json"] {
+            let p = || path.to_owned();
+            for (what, refused) in [
+                ("status", status(p(), 1).err()),
+                ("validate", validate(spec.into(), p()).err()),
+                ("read_policy", read_policy(p()).err()),
+                ("write_policy", write_policy(p(), valid_policy()).err()),
+            ] {
+                let Some(CoreError::Refused { key, reason }) = refused else {
+                    panic!("{what} accepted {path:?}");
+                };
+                assert_eq!(key.as_deref(), Some("setup"), "{what} {path:?}: {reason}");
+                assert!(reason.contains("absolute"), "{what} {path:?}: {reason}");
+            }
+        }
+    }
+
+    fn valid_policy() -> String {
+        serde_json::to_string(&policy::Policy::default()).unwrap()
+    }
 }
