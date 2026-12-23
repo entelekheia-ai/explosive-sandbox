@@ -163,24 +163,24 @@ stops the timer and leaves the pane open, so `session.start`, which runs again, 
 
 Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Track 2 adds.
 
-- [x] **Track 1 — The status document.** ([dossier](../tasks/020-the-status-document.md)) Adds `src/status.rs` with `Status` and `status::read`, the
+- [x] **Track 1 — The status document.** (dossier (closed dossier — `git show 0d82bf72a859691d33d37b75da2786b7e0edb561:project/tasks/020-the-status-document.md`)) Adds `src/status.rs` with `Status` and `status::read`, the
       `status` document to `explosive-sandbox schema`, and `tests/fixtures/run-state/status.json`. At
       the end, the fixture validates against the printed schema in the round-trip test, and `read` over
       a data directory holding one `queue-hold` slot and two journal lines returns one holder whose
       `project` and `elapsedMs` agree with its envelope's `id`, no waiter, and both lines newest first.
-- [x] **Track 2 — The command and the tool.** ([dossier](../tasks/021-the-status-command-and-tool.md))
+- [x] **Track 2 — The command and the tool.** (dossier (closed dossier — `git show 0d82bf72a859691d33d37b75da2786b7e0edb561:project/tasks/021-the-status-command-and-tool.md`))
       Adds the `status` subcommand and the `sandbox_status` tool; Plan-003 corrected the `sandbox_run`
       description. At the end, `explosive-sandbox status` prints a
       document that validates; `sandbox_status` answers while four `sandbox_run` calls are in flight,
       checked by an integration test beside `tests/mcp_bounds.rs`; and a data directory with a
       group-writable root gives a refusal and exit code 2.
-- [x] **Track 3 — The pane.** ([dossier](../tasks/022-the-pane.md)) Probes the three open facts in a live session and records them in the
+- [x] **Track 3 — The pane.** (dossier (closed dossier — `git show 0d82bf72a859691d33d37b75da2786b7e0edb561:project/tasks/022-the-pane.md`)) Probes the three open facts in a live session and records them in the
       track's dossier, then adds the command, the render hook and the poll to `hooks/register.ts`, with
       tests in `hooks/pane.test.tsx` that stub both channels. At the end, in a
       desktop and a CLI session with the plugin enabled, the command opens the pane; a `sandbox_run` that
       waits behind a held slot appears under the waiters and then under the holders within two polls of
       each change, and as the newest recent run after it ends. `claude plugin test .` passes.
-- [x] **Track 4 — The pane as an app draws it.** ([dossier](../tasks/023-the-pane-as-an-app-draws-it.md)) Outside
+- [x] **Track 4 — The pane as an app draws it.** (dossier (closed dossier — `git show 0d82bf72a859691d33d37b75da2786b7e0edb561:project/tasks/023-the-pane-as-an-app-draws-it.md`)) Outside
       the terminal the pane shows what runs now first and large, with the burst of the icon, then the slots, the
       waiters and one line for each run that ended; a run in a container opens in Orchard where Orchard is
       installed. The document, the binary and the terminal's drawing do not change. The maintainer
@@ -345,3 +345,9 @@ Demotion check: nothing in `AGENTS.md` or the rules became unnecessary.
 
 - [Plan-002](./shipped/002-milestone-2.md) — the hooks module this pane joins.
 - [Plan-003](./shipped/003-the-run-state-format.md) — the queue entry, the journal and the run identifier.
+
+- Task dossiers closed and removed per the task lifecycle (`Planned → In Progress → Done → file removed, git history is the archive`):
+  - `git show 0d82bf72a859691d33d37b75da2786b7e0edb561:project/tasks/020-the-status-document.md`
+  - `git show 0d82bf72a859691d33d37b75da2786b7e0edb561:project/tasks/021-the-status-command-and-tool.md`
+  - `git show 0d82bf72a859691d33d37b75da2786b7e0edb561:project/tasks/022-the-pane.md`
+  - `git show 0d82bf72a859691d33d37b75da2786b7e0edb561:project/tasks/023-the-pane-as-an-app-draws-it.md`
