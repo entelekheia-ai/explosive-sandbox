@@ -16,10 +16,10 @@ vibe-ops-template: plan@3
 
 | Field | Value |
 |---|---|
-| Status | In Progress |
+| Status | Shipped |
 | Created | 2026-12-17 |
 | Author | Danilo Borges |
-| Depends on | [Plan-003](./shipped/003-the-run-state-format.md) |
+| Depends on | [Plan-003](./003-the-run-state-format.md) |
 
 ---
 
@@ -317,7 +317,7 @@ What turned out different:
 - The drawing of Track 4 had a review of its own, with no blocker. It found the terminal's drawing unchanged, and two
   gaps in the tests: the burst, and the button of each of several runs. Both have tests now.
 
-Carried to [Plan-005](./005-the-app-and-the-store-spike.md), by the maintainer's decision, to be built with the app:
+Carried to [Plan-005](../005-the-app-and-the-store-spike.md), by the maintainer's decision, to be built with the app:
 how much time a run has left, what a run printed, stopping a run, a notice when a long run ends or fails, and its
 memory while it works. The app's own button goes beside "Open in Orchard".
 
@@ -343,8 +343,8 @@ Demotion check: nothing in `AGENTS.md` or the rules became unnecessary.
 
 ## Related
 
-- [Plan-002](./shipped/002-milestone-2.md) — the hooks module this pane joins.
-- [Plan-003](./shipped/003-the-run-state-format.md) — the queue entry, the journal and the run identifier.
+- [Plan-002](./002-milestone-2.md) — the hooks module this pane joins.
+- [Plan-003](./003-the-run-state-format.md) — the queue entry, the journal and the run identifier.
 
 - Task dossiers closed and removed per the task lifecycle (`Planned → In Progress → Done → file removed, git history is the archive`):
   - `git show 0d82bf72a859691d33d37b75da2786b7e0edb561:project/tasks/020-the-status-document.md`
