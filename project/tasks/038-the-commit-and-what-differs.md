@@ -49,3 +49,9 @@ Done means: the acceptance the plan states, each line with a test in `src/compos
 - Ruling: only `package.json` in a `node_modules` names a package; other languages' folders are `kind=dir` — cost if
   wrong: less is said of the same bytes.
 - Observation: members sort by their hash, since `state=` comes before the path in an identifier.
+- Reviewed: c80f8fb, security. Fixed: the folder of the commit in the base member, one reading of each manifest and a
+  deadline, trees out of git's order or with a `.git`, a bound on tracked entries, links inside the repository, the size of
+  a pack's index, and a panic that would have lost the run.
+- Deferred minor: a pack entry that yields nothing is read to the pack's end between two looks at the clock, about a
+  second for each GB.
+- Deferred minor: a repository named `.GIT` on a volume that ignores case is found, and is also in the root.

@@ -288,7 +288,7 @@ pub struct FilesRead {
     /// How long it took to hash them, in milliseconds.
     pub hash_ms: u64,
     /// The hash of the project's own `.git`, a folder's or a file's SWHID; absent when there is none or it was not
-    /// read whole.
+    /// read whole, and, when the entry has `omitted`, when it is a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<String>,
     /// The value `over` would have, when the entry has `omitted`: the members are names of files, and are not kept.
@@ -497,6 +497,8 @@ impl JournalEntry {
         let root = members.as_deref().and_then(|m| ref_id::digest(m).ok());
         if self.data.omitted.is_some() {
             files.root = root;
+            // The `.git` of a linked worktree is a file, and no hash of one file is kept.
+            files.git = files.git.filter(|git| git.starts_with("swh:1:dir:"));
             if let Some(changed) = &mut changed {
                 changed.files = None;
             }

@@ -151,6 +151,7 @@ each later one replaces what the base has at its path, a folder replacing all th
 | What the stage holds | Member |
 |---|---|
 | the tracked files, as the commit has them | `ref:folder:x;state=git:<commit>` |
+| the same, of a project that is a folder of its repository | `ref:folder:x;state=git:<commit>#packages/x;kind=base` |
 | a file that differs from the commit, or that it does not track | `ref:folder:x;state=swh:1:cnt:<hash>#src/main.rs` |
 | the same, executable, or a symlink | the same with `;kind=exec` or `;kind=link`; a link's content is its target's text |
 | a tracked path that is not in the stage, by a mask or a deletion | `ref:folder:x;state=none#.env;kind=absent` |
@@ -176,7 +177,7 @@ reason in `data`. Alternate stores are not followed.
 - **A repository nested in the project**: part of the folder that holds it, or a `kind=dir` member of its own.
 - **`.git`**, a folder or the file of a worktree, is not in the root, although the run can read it: a `git status`
   already changes the index, and the same code would have two roots. Its hash is apart, in `data.files.git`, for a
-  `secure` run too, and `verify` says that the root does not cover it.
+  `secure` run too unless it is a worktree's file, and `verify` says that the root does not cover it.
 - **A filtered file**, by line endings or large-file storage, differs from its blob: a member with the hash of what ran.
 - **A folder committed later without a change** has the hash its member has, and `verify` recognises it.
 - **A package** is named by the `name` and `version` of its `package.json`, which it claims; the hash fixes the content
@@ -361,6 +362,21 @@ composition.
   Rationale: `gix` opens a repository by its configuration and its alternate stores, which a hostile one writes; this
   reads `HEAD`, a reference, loose objects and packs, and nothing else. Each delta's size is known before it is unpacked. It
   brings 36 packages in place of some 150, and 0.77 asks for Rust 1.88.
+  Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: the member of the commit says which folder of it the project is, when it is not the root, as
+  `#packages/x;kind=base`, and `verify` refuses another folder.
+  Rationale: two folders of one commit had the same root, and a run of one was verified as the other. Found by both
+  security reviews. Accepted by the coordination, reversible by the maintainer.
+  Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: a `secure` run keeps the hash of `.git` only when it is a folder.
+  Rationale: in a linked worktree it is a file, and a `secure` run keeps no hash of a single file. Accepted by the
+  coordination, reversible by the maintainer.
+  Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: a list that cannot be composed in five seconds is `over=unknown`, never a shorter list.
+  Rationale: a list that depended on the time would give the same files two roots.
   Date / Author: 2026-12-23 / ruling of the run
 
 - Decision: the cache is keyed by path, device, inode, size, mtime **and ctime of the original file**, read after the

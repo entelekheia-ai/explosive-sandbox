@@ -48,3 +48,5 @@ Done means: `tests/provenance.rs` passes on both backends, and every example und
 - Ruling: the status still shows `inline-files` as the project of such a run, without the prefix — the app and the pane
   see no change — cost if wrong: none.
 - Observation: the binary of 0.2.0 reads the new lines, the unnamed form included.
+- Reviewed: cf942a0, security and product claims. Fixed: the hash of a worktree's `.git` file in a `secure` line, and names a
+  later version could add to `files` and `changed` in the status.

@@ -60,7 +60,7 @@ pub struct Stage {
     /// How long it took.
     built: Duration,
     read: OnceLock<Contents>,
-    members: OnceLock<Option<Members>>,
+    members: OnceLock<Result<Members, Gap>>,
     changes: OnceLock<FilesChanged>,
     /// Set when a process of the run may still be writing.
     unsettled: OnceLock<()>,
@@ -97,6 +97,8 @@ pub(crate) struct Contents {
     pub took: Duration,
 }
 
+/// How long composing the members of a stage may take.
+const COMPOSING: Duration = Duration::from_secs(5);
 /// The most bytes [`FilesChanged::files`] has as JSON.
 const MAX_CHANGES: usize = 64 * 1024;
 /// What a change takes there beside its path.
@@ -374,6 +376,11 @@ impl Stage {
         descend(&self.root_fd, &self.project_path, false)
     }
 
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> &tree::Entries {
+        &self.before
+    }
+
     /// How long the stage took to make, its hashing not counted.
     pub(crate) fn built(&self) -> Duration {
         self.built
@@ -454,26 +461,40 @@ impl Stage {
     }
 
     /// The members that fix what the run starts from, composed once, for a run whose identifier has the type and
-    /// locator `subject`. `None` when [`Stage::hash`] was not called or did not read `project/` whole. Called before
-    /// the run: the project's repository and the stage's manifests are read.
+    /// locator `subject`. `None` when [`Stage::hash`] was not called or did not read `project/` whole, and when they
+    /// could not be composed in [`COMPOSING`] or before `cancelled()`. Called before the run: the project's
+    /// repository and the stage's manifests are read.
     pub(crate) fn members(
         &self,
         subject: (&str, &str),
         project: Option<&Path>,
+        cancelled: &dyn Fn() -> bool,
     ) -> Option<&Members> {
+        let deadline = Instant::now() + COMPOSING;
+        let late = || Instant::now() >= deadline || cancelled();
         let compose = || {
-            let contents = self.read.get().filter(|c| c.gap.is_none())?;
+            let contents = self.read.get().ok_or(Gap::Unreadable)?;
+            if let Some(gap) = contents.gap {
+                return Err(gap);
+            }
             let repo = project.map_or(Err(NoCommit::NoRepository), |p| Repo::of(p, repo::BUDGET));
             let text = |path: &str| self.text(path);
-            compose::compose(subject, &self.before, contents, repo, &text)
+            compose::compose(subject, &self.before, contents, repo, &text, &late)
         };
-        self.members.get_or_init(compose).as_ref()
+        // The repository is hostile and others' code reads it: a panic there must not lose the run.
+        let guarded = || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(compose))
+                .unwrap_or(Err(Gap::Unreadable))
+        };
+        self.members.get_or_init(guarded).as_ref().ok()
     }
 
     /// What the journal says of the content the run started from and left; `None` when [`Stage::hash`] was not called.
     pub(crate) fn provenance(&self) -> Option<Provenance> {
         let contents = self.read.get()?;
-        let members = self.members.get().and_then(Option::as_ref);
+        let composed = self.members.get();
+        let members = composed.and_then(|m| m.as_ref().ok());
+        let missed = composed.map_or(Some(Gap::Unreadable), |m| m.as_ref().err().copied());
         let git = self.before.get(tree::GIT).zip(contents.ids.get(tree::GIT));
         Some(Provenance {
             stage_ms: millis(self.built),
@@ -485,9 +506,7 @@ impl Stage {
                 root: None,
                 no_commit: members.and_then(|m| m.no_commit),
                 coarse: members.is_some_and(|m| m.coarse),
-                incomplete: contents
-                    .gap
-                    .or_else(|| members.is_none().then_some(Gap::Unreadable)),
+                incomplete: contents.gap.or(missed),
             },
             members: members.map(|m| m.list.clone()),
             changed: self.changes.get().cloned(),

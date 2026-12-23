@@ -181,7 +181,9 @@ explosive-sandbox verify --run <localName> --repo <project> --commit HEAD
 `--run` takes the `localName` that `status` shows, or the run's identifier; `--commit` takes `HEAD`, a branch, a tag or
 an object name. The answer is JSON: how many tracked files ran with the commit's content, and which differ, were
 missing, or ran without being tracked. It exits 0 when every tracked file matches, 1 when one does not, and 2 when it
-cannot tell. The checkout needs both the commit asked for and the one the project was at when it ran.
+cannot tell. `--repo` is
+the folder that ran, in a checkout with both the commit asked for and the one the project was at. A submodule is another repository and is
+never compared, so a project with one does not verify.
 
 It runs no `git`, checks nothing out and obeys no configuration, so a file that git converts on checkout, by line
 endings or large-file storage, is one that differs. A folder in which nothing was tracked, and an installed package, is
@@ -262,12 +264,12 @@ To keep the text out, ask for it in any of these ways; one is enough, and none t
 - the environment variable `EXPLOSIVE_SANDBOX_SECURE` set to anything but `false` or nothing.
 
 A line then keeps none of the text: no
-command, no output, no name or hash of a file, no commit, a refusal keeps the policy key but not its reason, and an
+command, no output, no name of a file or hash of a single one, no commit, a refusal keeps the policy key but not its reason, and an
 interrupted run keeps the kind but not what interrupted it.
 It keeps the sizes of what was left out (`omitted`), one hash over all the files, by which two runs can be told
-equal, how many files there were and changed, and also the identifier, which names the project, the
+equal, the hash of the project's `.git` folder, how many files there were and changed, and also the identifier, which names the project, the
 project's path, the limits, and how the run ended: verdict kind, exit code, durations, peaks and
-`enforced`. The verdict you receive is complete either way, and earlier
+`enforced`. Who has the project can compute the same hash from a clean checkout, and so tell which commit ran. The verdict you receive is complete either way, and earlier
 lines are not rewritten. A spec that cannot be read is still heard when it holds the word `secure`.
 
 A run that cannot be recorded says so on standard error, once per reason in an MCP server; its verdict and

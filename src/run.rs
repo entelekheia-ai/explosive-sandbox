@@ -167,7 +167,7 @@ fn hash_stage(
         secure: context.secure,
         cancelled,
     });
-    stage.members(context.subject(), run.project.as_deref());
+    stage.members(context.subject(), run.project.as_deref(), cancelled);
 }
 
 /// Removes every run directory under `root` whose host is gone ([`owner_alive`] is `Some(false)`):

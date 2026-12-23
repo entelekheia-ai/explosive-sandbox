@@ -57,3 +57,10 @@ Done means: the acceptance the plan states for the track, each line with a test 
   — the plan leaves the verdict as it is — cost if wrong: a field's meaning changes later.
 - Ruling: `queuedMs` of a native run no longer counts the making of the stage, which its document never said it did — cost
   if wrong: smaller numbers than before for the same wait.
+- Reviewed: 0e2cd6e, security. Fixed: an unbounded listing, a cut list that did not say so, a `readdir` error taken for
+  the end of a folder, survivors of a native run. The three findings on the cache wait for the maintainer.
+- Observation: a write through a live mapping moves neither the size, the `mtime` nor the `ctime`, so no metadata tells
+  that a cached hash is stale.
+- Observation: what a run adds outside its command, release build, version 0.2.0 against this one with and without the cache:
+  about 12 s, 1 s and 3.5 s for 29,600 files of 6.4 GB; 12 s, 3.2 s and 4.2 s for 61,600 files of 1 GB; 28 s, 6.7 s and
+  9.4 s for 152,000 files of 2.9 GB. The machine was in use. 0.2.0 read on one thread, twice.

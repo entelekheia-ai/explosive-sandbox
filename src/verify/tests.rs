@@ -7,7 +7,7 @@ use super::*;
 use crate::compose::tests::{Rig, git};
 use crate::context::RunContext;
 use crate::state::{Entry, FilesRead, JournalEntry, Provenance};
-use crate::verdict::Verdict;
+use crate::verdict::{Verdict, VerdictKind};
 
 const FILES: &[(&str, &str)] = &[
     ("a", "1"),
@@ -19,17 +19,26 @@ const FILES: &[(&str, &str)] = &[
 
 /// Records a run over `p` as it is now, and gives its identifier.
 fn record(rig: &Rig, masks: &[&str], secure: bool) -> String {
-    let members = rig.members_of(&rig.at("p"), masks);
+    let members = rig.members_of(&rig.at("p"), masks).list;
+    record_members(rig, members, secure)
+}
+
+/// Records a run with `members`, whatever they say.
+fn record_members(rig: &Rig, members: Vec<String>, secure: bool) -> String {
     let run = RunContext::mint(Entry::Cli, None, secure);
-    let refused = Verdict::refused(Refusal::unkeyed("x"), None, None);
+    let ended = Verdict {
+        verdict: VerdictKind::Ok,
+        refusal: None,
+        ..Verdict::refused(Refusal::unkeyed("x"), None, None)
+    };
     let entry = if secure {
-        JournalEntry::ended_without_text(&run, None, &refused)
+        JournalEntry::ended_without_text(&run, None, &ended)
     } else {
-        JournalEntry::ended(&run, None, refused)
+        JournalEntry::ended(&run, None, ended)
     };
     let entry = entry.with_provenance(Provenance {
         stage_ms: 0,
-        members: Some(members.list),
+        members: Some(members),
         files: FilesRead::default(),
         changed: None,
     });
@@ -56,6 +65,7 @@ fn check(rig: &Rig, run: &str, commit: &str) -> Result<Report, Refusal> {
 
 /// The report's lists: differing, missing, folders and untracked.
 fn lists(report: &Report) -> [Vec<&str>; 4] {
+    assert_eq!(report.submodules.count, 0);
     [
         &report.differing,
         &report.missing,
@@ -229,4 +239,112 @@ fn a_commit_nested_without_end_is_refused() {
     assert!(child.wait().unwrap().success());
     let reason = check(&rig, &run, "deep").unwrap_err().reason;
     assert!(reason.contains("a folder of the repository"), "{reason}");
+}
+
+/// Class: a folder of a repository taken for another one.
+#[test]
+fn a_run_of_one_folder_is_not_verified_as_another() {
+    let rig = Rig::new(&[("top", "0"), ("x/a", "1"), ("y/a", "2"), ("z;k=v/a", "1")]);
+    let of = |folder: &str| rig.members_of(&rig.at("p").join(folder), &[]);
+    let (whole, x, y, z) = (of(""), of("x"), of("y"), of("z;k=v"));
+    assert_ne!(x.root, y.root);
+    assert!(x.list[0].ends_with("#x;kind=base") && z.list[0].ends_with("#z%3Bk=v;kind=base"));
+    let folders = ["", "x", "y", "z;k=v"];
+    for (members, of) in [whole, x, y, z].into_iter().zip(folders) {
+        let run = record_members(&rig, members.list, false);
+        for at in folders {
+            let got = verify(&rig.at("data"), &run, &rig.at("p").join(at), "HEAD");
+            match got {
+                Ok(report) => assert!(at == of && report.verified, "{of:?} at {at:?}"),
+                Err(e) => assert!(at != of && e.reason.contains("the folder"), "{e:?}"),
+            }
+        }
+    }
+}
+
+/// Class: a line that says two things of one path, or that this version cannot be sure to read.
+#[test]
+fn a_line_that_can_be_read_two_ways_is_refused() {
+    let rig = Rig::new(&[("a", "1"), ("d/x", "2")]);
+    let head = rig.head();
+    let hash = |rev: &str| git(&rig.at("p"), &["rev-parse", rev]);
+    let dir = |rev: &str, end: &str| format!("ref:folder:x;state=swh:1:dir:{}{end}", hash(rev));
+    let absent = |path: &str| format!("ref:folder:x;state=none#{path};kind=absent");
+    let good = record_members(&rig, vec![head.clone()], false);
+    assert!(check(&rig, &good, "HEAD").unwrap().verified);
+    for members in [
+        vec![dir("HEAD^{tree}", ""), absent("a")],
+        vec![head.clone(), dir("HEAD:d", "#d;kind=dir"), absent("d/x")],
+        vec![head.clone(), absent("a"), absent("a")],
+        vec![absent("a"), head.clone()],
+        vec![
+            head.clone(),
+            "ref:folder:x;state=none#a;kind=later".to_owned(),
+        ],
+    ] {
+        let run = record_members(&rig, members.clone(), false);
+        assert!(check(&rig, &run, "HEAD").is_err(), "{members:?}");
+    }
+    let path = rig.at("data/journal/runs.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap();
+    for (from, to) in [
+        (r#""formatVersion":1"#, r#""formatVersion":2"#),
+        (r#""verdict":"ok""#, r#""verdict":"refused""#),
+        (r#""hashMs":0"#, r#""hashMs":0,"incomplete":"unreadable""#),
+        (";over=sha256:", ";other=sha256:"),
+    ] {
+        let changed = text.replace(from, to);
+        assert_ne!(changed, text);
+        std::fs::write(&path, changed).unwrap();
+        assert!(check(&rig, &good, "HEAD").is_err(), "{to}");
+    }
+}
+
+/// Class: a name in the repository that leads to another object than it says.
+#[test]
+fn an_object_name_is_the_object_whatever_a_branch_is_called() {
+    let rig = Rig::new(&[("a", "1")]);
+    let run = record(&rig, &[], false);
+    let ran = git(&rig.at("p"), &["rev-parse", "HEAD"]);
+    rig.write(&[("a", "2")]);
+    rig.commit();
+    let other = git(&rig.at("p"), &["rev-parse", "HEAD"]);
+    std::fs::write(rig.at("p/.git/refs/heads").join(&other), format!("{ran}\n")).unwrap();
+    let report = check(&rig, &run, &other).unwrap();
+    assert_eq!((report.commit, report.verified), (other, false));
+}
+
+#[test]
+fn a_submodule_is_said_not_to_be_compared() {
+    let inner = Rig::new(&[("i", "1")]);
+    let rig = Rig::new(&[("a", "1")]);
+    let from = inner.at("p");
+    git(
+        &rig.at("p"),
+        &["submodule", "--quiet", "add", from.to_str().unwrap(), "mod"],
+    );
+    rig.commit();
+    let run = record(&rig, &[], false);
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert_eq!((report.matched, report.verified), (2, false));
+    assert_eq!(report.submodules.paths, ["mod"]);
+}
+
+/// Class: a commit with names of any length.
+#[test]
+fn a_commit_with_an_endless_name_is_refused() {
+    let rig = Rig::new(&[("a", "1")]);
+    let run = record(&rig, &[], false);
+    let blob = git(&rig.at("p"), &["rev-parse", "HEAD:a"]);
+    let tree = format!("100644 blob {blob}\t{}\n", "n".repeat(MAX_PATH + 1));
+    std::fs::write(rig.at("tree"), tree).unwrap();
+    let make = format!("git mktree < {}", rig.at("tree").display());
+    let out = std::process::Command::new("sh")
+        .args(["-c", &make])
+        .current_dir(rig.at("p"))
+        .output()
+        .unwrap();
+    let tree = String::from_utf8(out.stdout).unwrap();
+    let commit = git(&rig.at("p"), &["commit-tree", tree.trim(), "-m", "x"]);
+    assert!(check(&rig, &run, &commit).is_err());
 }

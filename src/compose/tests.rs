@@ -50,7 +50,7 @@ impl Rig {
         git(&self.at("p"), &["commit", "-q", "--allow-empty", "-m", "x"]);
     }
 
-    fn head(&self) -> String {
+    pub(crate) fn head(&self) -> String {
         format!(
             "ref:folder:x;state=git:{}",
             git(&self.at("p"), &["rev-parse", "HEAD"])
@@ -72,7 +72,9 @@ impl Rig {
             secure: false,
             cancelled: &|| false,
         });
-        let members = stage.members(("folder", "x"), Some(project)).unwrap();
+        let members = stage
+            .members(("folder", "x"), Some(project), &|| false)
+            .unwrap();
         assert_eq!(members.root, ref_id::digest(&members.list).unwrap());
         members.clone()
     }
@@ -395,7 +397,7 @@ fn worktrees_submodules_subfolders_and_nested_repositories() {
     assert_eq!(side.list, [format!("ref:folder:x;state=git:{at_side}")]);
     // A project that is a folder of its repository.
     let below = rig.members_of(&rig.at("p/sub"), &[]);
-    assert_eq!(below.list, [rig.head()]);
+    assert_eq!(below.list, [format!("{}#sub;kind=base", rig.head())]);
     std::fs::create_dir(rig.at("p/other")).unwrap();
     let untracked = rig.members_of(&rig.at("p/other"), &[]);
     assert_eq!(
@@ -471,6 +473,120 @@ fn the_members_have_a_bound_and_folders_stand_for_the_rest() {
     assert_eq!(root.list.len(), 1);
     assert!(root.list[0].starts_with("ref:folder:x;state=swh:1:dir:"));
     assert_ne!(root.root, coarse.root);
+}
+
+/// Class: a project that makes the host work on its list as long as it likes. Each package's manifest is read once,
+/// however deep the list has to be cut, and a list that is late is none.
+#[test]
+fn a_list_that_has_to_be_cut_reads_each_manifest_once() {
+    let rig = Rig::bare();
+    let deep = "d/".repeat(40);
+    rig.write(&[(&format!("{deep}f"), "x")]);
+    for n in 0..1500 {
+        let manifest = format!(r#"{{"name":"package-{n}","version":"1.0.0"}}"#);
+        rig.write(&[(&format!("node_modules/package-{n}/package.json"), &manifest)]);
+        std::fs::write(rig.at("p").join(format!("{n}-{}", "n".repeat(100))), "x").unwrap();
+    }
+    let project = rig.at("p");
+    let stage = Stage::create(&rig.at("w"), "r", Some(&project), &BTreeMap::new(), None).unwrap();
+    let contents = stage.hash(&Reading {
+        project: Some(&project),
+        cache: &rig.at("cache"),
+        secure: false,
+        cancelled: &|| false,
+    });
+    let read = std::cell::Cell::new(0);
+    let manifest = |path: &str| {
+        read.set(read.get() + 1);
+        std::fs::read_to_string(project.join(path)).ok()
+    };
+    let compose = |late: &dyn Fn() -> bool| {
+        let none = Err(NoCommit::NoRepository);
+        let entries = stage.entries();
+        super::compose(("folder", "x"), entries, contents, none, &manifest, late)
+    };
+    assert!(compose(&|| false).unwrap().coarse);
+    assert_eq!(read.get(), 1500);
+    assert_eq!(compose(&|| true), Err(Incomplete::OutOfTime));
+}
+
+/// Class: a repository that sends the reader elsewhere on the disk.
+#[test]
+fn a_link_inside_a_repository_is_not_followed() {
+    for part in ["objects", "refs", "refs/heads"] {
+        let (rig, other) = (Rig::new(&[("a", "1")]), Rig::new(&[("a", "2")]));
+        let path = rig.at("p/.git").join(part);
+        std::fs::remove_dir_all(&path).unwrap();
+        symlink(other.at("p/.git").join(part), &path).unwrap();
+        assert!(rig.members().no_commit.is_some(), "{part}");
+    }
+}
+
+/// The reader gives what git does, for every commit and tree of a repository with merges, tags and packs.
+#[test]
+fn commits_and_trees_read_as_git_reads_them() {
+    let rig = Rig::new(&[("a", "1"), ("d/é", "2"), ("d/e/f", "3")]);
+    let p = rig.at("p");
+    let run = |args: &[&str]| git(&p, args);
+    symlink("a", p.join("l")).unwrap();
+    for n in 0..20 {
+        run(&["checkout", "-q", "-b", &format!("b{n}"), "main"]);
+        rig.write(&[(&format!("d/n{n}"), "x")]);
+        rig.commit();
+        run(&["checkout", "-q", "main"]);
+        run(&["merge", "-q", "--no-ff", "-m", "m", &format!("b{n}")]);
+    }
+    let check = || {
+        let repo = Repo::of(&p, crate::repo::BUDGET * 10).unwrap();
+        let mut read = 0;
+        for line in run(&["rev-list", "--all", "--format=%T", "--no-commit-header"]).lines() {
+            read += 1;
+            for tree in run(&["ls-tree", "-r", "-d", "--object-only", line])
+                .lines()
+                .chain([line])
+            {
+                let ours: Vec<String> = repo
+                    .tree(crate::repo::id_of(tree).unwrap())
+                    .unwrap()
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "{:?} {} {}",
+                            e.mode,
+                            hex(&e.id),
+                            String::from_utf8_lossy(&e.name)
+                        )
+                    })
+                    .collect();
+                let git: Vec<String> = run(&["ls-tree", "-z", tree])
+                    .split_terminator('\0')
+                    .map(|line| {
+                        let (kind, name) = line.split_once('\t').unwrap();
+                        let mut kind = kind.split(' ');
+                        let mode = match kind.next().unwrap() {
+                            "040000" => Mode::Dir,
+                            "120000" => Mode::Link,
+                            mode => Mode::File {
+                                exec: mode == "100755",
+                            },
+                        };
+                        format!("{mode:?} {} {name}", kind.nth(1).unwrap())
+                    })
+                    .collect();
+                assert_eq!(ours, git);
+            }
+        }
+        for name in run(&["rev-list", "--all"]).lines().chain(["b3", "main"]) {
+            let id = repo.resolve(name).unwrap();
+            assert_eq!(hex(&id), run(&["rev-parse", &format!("{name}^{{commit}}")]));
+            let tree = run(&["rev-parse", &format!("{name}^{{tree}}")]);
+            assert_eq!(hex(&repo.tree_of(id).unwrap()), tree);
+        }
+        read
+    };
+    assert_eq!(check(), 41);
+    run(&["gc", "-q", "--aggressive", "--prune=now"]);
+    assert_eq!(check(), 41);
 }
 
 /// Class: a file's name that reads as another member.

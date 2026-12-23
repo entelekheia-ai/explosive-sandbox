@@ -181,6 +181,16 @@ fn a_run_is_verified_against_its_commit_and_nothing_the_repository_names_runs() 
         report["untracked"],
         json!({"count": 1, "paths": ["target"]})
     );
+    // A run no command of which started has nothing to verify.
+    let mut refused = spec.clone();
+    refused["argv"] = json!(["no-such-program"]);
+    assert_eq!(rig.run_cli(&refused)["verdict"], "refused");
+    let line = lines(&rig).pop().unwrap();
+    let mut verify = rig.cmd();
+    verify.args(["verify", "--commit", "HEAD", "--run"]);
+    verify.arg(line["data"]["localName"].as_str().unwrap());
+    let out = verify.arg("--repo").arg(&project).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
     std::fs::write(project.join("b"), "edited").unwrap();
     let (code, report) = check(&rig);
     assert_eq!(code, Some(1));

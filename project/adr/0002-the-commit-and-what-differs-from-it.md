@@ -16,7 +16,7 @@ vibe-ops-template: adr@2
 
 | Field | Value |
 |---|---|
-| Status | Accepted |
+| Status | Proposed |
 | Date | 2026-12-23 |
 | Deciders | Danilo Borges |
 

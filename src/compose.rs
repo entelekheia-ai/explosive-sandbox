@@ -9,9 +9,15 @@ use ref_id::{BuildParts, FragmentParts, Pair, QualifierValue};
 use crate::repo::{Mode, NoCommit, Repo, hex};
 use crate::stage::tree::{Entries, Id, Kind, in_git, split};
 use crate::stage::{Contents, json_len, swhid};
+use crate::state::Incomplete;
 
-/// The most bytes the members have together as JSON. With it 250 runs stay in the journal just after it was rotated.
+/// The most bytes the members have together as JSON. With as many and a full list of changes, some 200 runs stay in the
+/// journal just after it was rotated.
 const MAX_BYTES: usize = 256 << 10;
+/// The most entries of the commit's trees that are looked at, and the longest path of one: those the stage lacks are
+/// held in memory.
+const MAX_TRACKED: usize = 1_000_000;
+const MAX_PATH: usize = 4096;
 /// The most bytes of a package's name, and of its version.
 const MAX_CLAIM: usize = 256;
 
@@ -33,6 +39,13 @@ enum What {
     Link(Id),
     Dir(Id),
     Absent,
+}
+
+/// What the other members replace parts of.
+struct Base {
+    state: String,
+    /// The project's folder in the commit, when it is not the root.
+    inside: Option<String>,
 }
 
 /// A path from the project's root, as the bytes git has it in, and what is there.
@@ -95,10 +108,15 @@ impl<'a> Tree<'a> {
         repo: &Repo,
         tree: Id,
         path: &str,
+        left: &mut usize,
         out: &mut Vec<Difference>,
     ) -> Result<(), NoCommit> {
         let mut tracked = HashSet::new();
         for entry in repo.tree(tree)? {
+            *left = left.checked_sub(1).ok_or(NoCommit::Unreadable)?;
+            if path.len() + 1 + entry.name.len() > MAX_PATH {
+                return Err(NoCommit::Unreadable);
+            }
             let mut bytes = path.as_bytes().to_vec();
             if !path.is_empty() {
                 bytes.push(b'/');
@@ -115,7 +133,7 @@ impl<'a> Tree<'a> {
                 _ => false,
             };
             if !same && entry.mode == Mode::Dir && matches!(what, What::Dir(_)) {
-                self.compare(repo, entry.id, &here, out)?;
+                self.compare(repo, entry.id, &here, left, out)?;
             } else if !same {
                 self.add(here, out);
             }
@@ -166,20 +184,33 @@ fn holds_packages(path: &str) -> bool {
 /// Composes the members of a stage read whole. `subject` is the type and the locator of the run's identifier,
 /// `repo` the project's repository, and `manifest` gives the text of a file of the stage.
 ///
-/// `None` when the scheme refuses a member, which no path or name can bring about.
+/// Gives up once `late()` is true, asked between steps: a list that depended on the time would give the same files
+/// two roots. The scheme refuses no member, whatever a path or a name is; one it did would count as unread.
 pub(crate) fn compose(
     subject: (&str, &str),
     entries: &Entries,
     contents: &Contents,
     repo: Result<Repo, NoCommit>,
     manifest: &dyn Fn(&str) -> Option<String>,
-) -> Option<Members> {
+    late: &dyn Fn() -> bool,
+) -> Result<Members, Incomplete> {
     let tree = Tree::new(entries, &contents.ids);
     let from_commit = repo.and_then(|repo| {
         let commit = repo.head()?;
         let mut differences = Vec::new();
-        tree.compare(&repo, repo.tree_of(commit)?, "", &mut differences)?;
-        Ok((format!("git:{}", hex(&commit)), differences))
+        let mut left = MAX_TRACKED;
+        tree.compare(
+            &repo,
+            repo.tree_of(commit)?,
+            "",
+            &mut left,
+            &mut differences,
+        )?;
+        let base = Base {
+            state: format!("git:{}", hex(&commit)),
+            inside: Some(repo.inside().to_owned()).filter(|inside| !inside.is_empty()),
+        };
+        Ok((base, differences))
     });
     let (mut base, mut differences, no_commit) = match from_commit {
         Ok((commit, differences)) => (Some(commit), differences, None),
@@ -191,16 +222,32 @@ pub(crate) fn compose(
             (None, differences, Some(why))
         }
     };
-    let write = |base: &Option<String>, differences: &[Difference]| -> Option<Vec<String>> {
-        let mut list = differences
-            .iter()
-            .map(|d| member(subject, d, manifest))
-            .collect::<Option<Vec<_>>>()?;
-        list.sort_unstable();
-        if let Some(state) = base {
-            list.insert(0, build(subject, state, None, None)?);
+    // A path has one difference, so a member is written once however often the list is.
+    let mut written: HashMap<Vec<u8>, String> = HashMap::new();
+    let mut write = |base: &Option<Base>, differences: &[Difference]| {
+        let mut list = Vec::with_capacity(differences.len() + 1);
+        for difference in differences {
+            if late() {
+                return Err(Incomplete::OutOfTime);
+            }
+            let member = match written.get(&difference.0) {
+                Some(member) => member.clone(),
+                None => member(subject, difference, manifest).ok_or(Incomplete::Unreadable)?,
+            };
+            written
+                .entry(difference.0.clone())
+                .or_insert_with(|| member.clone());
+            list.push(member);
         }
-        Some(list)
+        list.sort_unstable();
+        if let Some(Base { state, inside }) = base {
+            // Which folder of the commit it is, or two folders of one repository would read alike.
+            let inside = inside.as_deref().map(|path| encode(path.as_bytes()));
+            let kind = inside.is_some().then_some("base");
+            let base = build(subject, state, inside.as_deref(), kind);
+            list.insert(0, base.ok_or(Incomplete::Unreadable)?);
+        }
+        Ok(list)
     };
     let fits = |list: &[String]| list.iter().map(|m| json_len(m) + 1).sum::<usize>() <= MAX_BYTES;
     // A member takes over 64 bytes, so more than this are not written only to be thrown away.
@@ -212,6 +259,9 @@ pub(crate) fn compose(
         .max();
     let mut list = Vec::new();
     for depth in (1..=deepest.unwrap_or(0) + 1).rev() {
+        if late() {
+            return Err(Incomplete::OutOfTime);
+        }
         tree.coarsen(&mut differences, depth);
         coarse = depth <= deepest.unwrap_or(0);
         if may_fit(&differences) {
@@ -222,14 +272,20 @@ pub(crate) fn compose(
         }
         if depth == 1 {
             // The root folder alone has too many: one member for all of it.
-            base = Some(swhid(Kind::Dir, contents.ids.get("")?));
+            base = Some(Base {
+                state: swhid(
+                    Kind::Dir,
+                    contents.ids.get("").ok_or(Incomplete::Unreadable)?,
+                ),
+                inside: None,
+            });
             differences.clear();
             list = write(&base, &differences)?;
             coarse = true;
         }
     }
-    Some(Members {
-        root: ref_id::digest(&list).ok()?,
+    Ok(Members {
+        root: ref_id::digest(&list).map_err(|_| Incomplete::Unreadable)?,
         list,
         no_commit,
         coarse,

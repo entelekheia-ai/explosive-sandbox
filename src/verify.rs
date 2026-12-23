@@ -13,12 +13,14 @@ use crate::journal;
 use crate::policy::Refusal;
 use crate::repo::{Mode, NoCommit, Repo, hex};
 use crate::stage::tree::Id;
-use crate::state::StoredEntry;
+use crate::state::{FORMAT_VERSION, StoredEntry};
 
 /// How long the reading of the repository may take.
 const BUDGET: Duration = Duration::from_secs(60);
 /// The deepest folder of a commit that is read: a repository can nest them without end.
 const MAX_DEPTH: usize = 256;
+/// The longest path of a commit that is read, as the system's own bound is lower.
+const MAX_PATH: usize = 4096;
 /// The most paths one list has.
 const MAX_LISTED: usize = 1000;
 
@@ -42,8 +44,10 @@ pub(crate) struct Report {
     /// Tracked, and not there when it ran.
     pub missing: Paths,
     /// Folders recorded as one, which differ from the commit's: a file in them differs, is missing or is not
-    /// tracked. A submodule is one, whatever it holds.
+    /// tracked.
     pub folders: Paths,
+    /// The commit's submodules: each names a commit of another repository, which is not read, so none is verified.
+    pub submodules: Paths,
     /// There when it ran, and not tracked by the commit. A folder stands for all in it.
     pub untracked: Paths,
 }
@@ -75,8 +79,8 @@ enum Had {
 /// What a run started from, as its members say.
 #[derive(Debug, Default)]
 struct Content {
-    /// The commit under the rest.
-    commit: Option<Id>,
+    /// The commit under the rest, and the project's folder in it.
+    commit: Option<(Id, Vec<u8>)>,
     /// The hash of all of it, when that is the only member.
     root: Option<Id>,
     /// What replaces the commit's, or is all there is, by path.
@@ -86,7 +90,7 @@ struct Content {
 /// Compares the run `name` of the data directory `data`, by its local name or its identifier, with the commit `rev`
 /// of the repository that holds `project`, at that folder of it.
 ///
-/// Refuses a run that is not in the journal, one of which no list of files was kept, a commit that cannot be read, and
+/// Refuses a run that is not in the journal, one no command of which ran, one of another folder of the repository, one of which no list of files was kept, a commit that cannot be read, and
 /// a repository that lacks the commit the run started from.
 pub(crate) fn verify(
     data: &Path,
@@ -101,6 +105,15 @@ pub(crate) fn verify(
         .ok_or_else(|| refuse("the journal has no such run; it keeps the latest ones"))?;
     let content = content_of(&entry).map_err(refuse)?;
     let repo = Repo::of(project, BUDGET).map_err(|e| unread("the repository", e))?;
+    if let Some((_, inside)) = &content.commit
+        && inside != repo.inside().as_bytes()
+    {
+        return Err(Refusal::unkeyed(format!(
+            "the run was of the folder {:?} of its repository, and --repo is {:?}",
+            String::from_utf8_lossy(inside),
+            repo.inside()
+        )));
+    }
     let commit = repo
         .resolve(rev)
         .map_err(|e| unread("the commit asked for", e))?;
@@ -108,13 +121,14 @@ pub(crate) fn verify(
     let target = tree(commit).map_err(|e| unread("the commit asked for", e))?;
     let base = content
         .commit
-        .map(tree)
+        .as_ref()
+        .map(|(commit, _)| tree(*commit))
         .transpose()
         .map_err(|e| unread("the commit the run started from", e))?;
     let mut report = Report {
         run: entry.id.clone(),
         commit: hex(&commit),
-        run_commit: content.commit.map(|c| hex(&c)),
+        run_commit: content.commit.as_ref().map(|(c, _)| hex(c)),
         ..Default::default()
     };
     let mut compare = Compare {
@@ -131,14 +145,18 @@ pub(crate) fn verify(
         None => compare.folder(Some(target), base, b""),
     };
     done.map_err(|e| unread("a folder of the repository", e))?;
-    let bad = report.differing.count + report.missing.count + report.folders.count;
+    let bad = report.differing.count
+        + report.missing.count
+        + report.folders.count
+        + report.submodules.count;
     report.verified = bad == 0;
     report.summary = format!(
-        "{} tracked files ran with the commit's content, {} differ, {} are missing, {} folders differ, {} paths are not tracked; the project's .git is not covered",
+        "{} tracked files ran with the commit's content, {} differ, {} are missing, {} folders differ, {} submodules cannot be compared, {} paths are not tracked; the project's .git is not covered",
         report.matched,
         report.differing.count,
         report.missing.count,
         report.folders.count,
+        report.submodules.count,
         report.untracked.count,
     );
     Ok(report)
@@ -155,7 +173,11 @@ fn unread(what: &str, why: NoCommit) -> Refusal {
 
 /// What the members of `entry` say, or why they say nothing.
 fn content_of(entry: &StoredEntry) -> Result<Content, &'static str> {
-    if entry.data.pointer("/files/root").is_some() {
+    let data = &entry.data;
+    if data.pointer("/verdict/verdict").and_then(|v| v.as_str()) == Some("refused") {
+        return Err("the run was refused: no command ran on any file");
+    }
+    if data.pointer("/files/root").is_some() {
         return Err(
             "the run was secure: only one hash over all its files was kept, and no list of them",
         );
@@ -166,6 +188,10 @@ fn content_of(entry: &StoredEntry) -> Result<Content, &'static str> {
             "no list of files was kept for the run: it was refused before it had them, they were not read whole, or an earlier version recorded it",
         );
     };
+    let ours = data.get("formatVersion").and_then(|v| v.as_u64()) == Some(FORMAT_VERSION.into());
+    if !ours || !entry.id.contains(";over=sha256:") || data.pointer("/files/incomplete").is_some() {
+        return Err(broken);
+    }
     let line = serde_json::to_value(entry).map_err(|_| broken)?;
     if !ref_id::validate_envelope(&entry.id, &line).is_ok_and(|v| v.admissible) {
         return Err("the run's list of files is not the one its identifier was made from");
@@ -173,6 +199,14 @@ fn content_of(entry: &StoredEntry) -> Result<Content, &'static str> {
     let mut content = Content::default();
     for (n, member) in members.iter().enumerate() {
         read_member(member, n == 0, &mut content).ok_or(broken)?;
+    }
+    // A folder that is one member says all there is in it, and the root of all says everything.
+    let above = |path: &[u8]| {
+        let mut ends = (0..path.len()).filter(|i| path[*i] == b'/');
+        ends.any(|end| content.at.contains_key(&path[..end]))
+    };
+    if content.root.is_some() && members.len() > 1 || content.at.keys().any(|p| above(p)) {
+        return Err(broken);
     }
     Ok(content)
 }
@@ -197,11 +231,15 @@ fn read_member(member: &str, first: bool, content: &mut Content) -> Option<()> {
             Some("link") => Had::At(Mode::Link, id("swh:1:cnt:")?),
             Some("dir") => Had::At(Mode::Dir, id("swh:1:dir:")?),
             Some("absent") => Had::Absent,
+            Some("base") if first => {
+                content.commit = Some((id("git:")?, decode(&fragment.path)?));
+                return Some(());
+            }
             _ => return None,
         };
         (decode(&fragment.path)?, had)
     } else if first && state.starts_with("git:") {
-        content.commit = Some(id("git:")?);
+        content.commit = Some((id("git:")?, Vec::new()));
         return Some(());
     } else {
         content.root = Some(id("swh:1:dir:").filter(|_| first)?);
@@ -210,8 +248,10 @@ fn read_member(member: &str, first: bool, content: &mut Content) -> Option<()> {
     content.at.insert(path, had).is_none().then_some(())
 }
 
-fn in_depth(prefix: &[u8]) -> Result<(), NoCommit> {
-    if prefix.iter().filter(|b| **b == b'/').count() > MAX_DEPTH {
+/// An error for a path over the bounds.
+fn within(path: &[u8]) -> Result<(), NoCommit> {
+    let depth = path.iter().filter(|b| **b == b'/').count();
+    if depth > MAX_DEPTH || path.len() > MAX_PATH {
         return Err(NoCommit::Unreadable);
     }
     Ok(())
@@ -233,7 +273,7 @@ impl Compare<'_> {
         prefix: &[u8],
     ) -> Result<(), NoCommit> {
         // Each name with what the commit has at it, and what the run had by its own commit.
-        in_depth(prefix)?;
+        within(prefix)?;
         let mut names: BTreeMap<Vec<u8>, [Option<(Mode, Id)>; 2]> = BTreeMap::new();
         for (side, tree) in [target, base].into_iter().enumerate() {
             for entry in tree.map_or(Ok(Vec::new()), |tree| self.repo.tree(tree))? {
@@ -246,6 +286,8 @@ impl Compare<'_> {
             names.entry(name.to_vec()).or_default();
         }
         for (name, [want, base]) in names {
+            self.repo.in_time()?;
+            within(&name)?;
             let path = [prefix, &name].concat();
             let had = match self.content.at.get(&path) {
                 Some(had) => *had,
@@ -275,7 +317,7 @@ impl Compare<'_> {
             match (want, is) {
                 (None, None) => {}
                 (None, Some(_)) => self.report.untracked.add(&path),
-                (Some((Mode::Submodule, _)), _) => self.report.folders.add(&path),
+                (Some((Mode::Submodule, _)), _) => self.report.submodules.add(&path),
                 (Some((Mode::Dir, id)), None) => self.each(id, &inside, false)?,
                 (Some(_), None) => self.report.missing.add(&path),
                 (Some((Mode::Dir, a)), Some((Mode::Dir, b))) if a == b => self.all_match(a)?,
@@ -310,12 +352,14 @@ impl Compare<'_> {
     /// Counts every file of `tree`, which is at `prefix`, as matched or adds it as missing. A submodule in it is a
     /// folder that cannot be compared.
     fn each(&mut self, tree: Id, prefix: &[u8], matched: bool) -> Result<(), NoCommit> {
-        in_depth(prefix)?;
+        within(prefix)?;
         for entry in self.repo.tree(tree)? {
+            self.repo.in_time()?;
+            within(&entry.name)?;
             let path = [prefix, &entry.name].concat();
             match entry.mode {
                 Mode::Dir => self.each(entry.id, &[&path[..], b"/"].concat(), matched)?,
-                Mode::Submodule => self.report.folders.add(&path),
+                Mode::Submodule => self.report.submodules.add(&path),
                 _ if matched => self.report.matched += 1,
                 _ => self.report.missing.add(&path),
             }

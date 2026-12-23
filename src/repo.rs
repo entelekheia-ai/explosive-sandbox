@@ -25,6 +25,8 @@ pub(crate) const BUDGET: Duration = Duration::from_secs(2);
 const MAX_OBJECT: usize = 32 << 20;
 /// The longest chain of deltas; git writes none over 4095.
 const MAX_CHAIN: usize = 4096;
+/// The largest index of a pack read: it is looked through whole when opened.
+const MAX_INDEX: u64 = 1 << 30;
 /// The most packs looked at.
 const MAX_PACKS: usize = 1024;
 /// The most bytes read of `packed-refs`.
@@ -69,6 +71,17 @@ impl Repo {
         })
     }
 
+    /// The folder at `path` in the repository, `None` when a link is on the way to it: what the repository holds is read,
+    /// and not what it points at.
+    fn folder(&self, path: &str) -> Option<PathBuf> {
+        let mut at = self.at.common.clone();
+        for step in path.split('/') {
+            at.push(step);
+            at.symlink_metadata().ok().filter(|m| m.is_dir())?;
+        }
+        Some(at)
+    }
+
     /// The commit the checkout is at.
     pub fn head(&self) -> Got<Id> {
         let head = read_text(&self.at.own.join("HEAD")).ok_or(NoCommit::NoSuchCommit)?;
@@ -80,10 +93,12 @@ impl Repo {
         if name == "HEAD" {
             return self.head();
         }
+        // A full object name is that object, whatever a branch is called.
+        let full = id_of(&name.to_ascii_lowercase());
         let known = ["", "refs/heads/", "refs/tags/", "refs/remotes/"]
             .iter()
             .find_map(|under| self.reference(&format!("{under}{name}")).ok());
-        let mut id = match known {
+        let mut id = match full.or(known) {
             Some(id) => id,
             None => self.abbreviated(name)?,
         };
@@ -106,8 +121,13 @@ impl Repo {
             return Err(NoCommit::NoSuchCommit);
         }
         let mut found = std::collections::BTreeSet::new();
-        let loose = std::fs::read_dir(self.at.common.join("objects").join(&text[..2]));
-        for file in loose.into_iter().flatten().flatten() {
+        let loose = self.folder(&format!("objects/{}", &text[..2]));
+        for file in loose
+            .and_then(|dir| std::fs::read_dir(dir).ok())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             self.in_time()?;
             let rest = file.file_name();
             let id = rest
@@ -143,7 +163,11 @@ impl Repo {
         if !name.starts_with("refs/") || !name.split('/').all(plain) {
             return Err(NoCommit::NoSuchCommit);
         }
-        if let Some(text) = read_text(&self.at.common.join(name)) {
+        let (folder, leaf) = name.rsplit_once('/').ok_or(NoCommit::NoSuchCommit)?;
+        let loose = self
+            .folder(folder)
+            .and_then(|dir| read_text(&dir.join(leaf)));
+        if let Some(text) = loose {
             return id_of(text.trim_end()).ok_or(NoCommit::NoSuchCommit);
         }
         let file = open(&self.at.common.join("packed-refs")).ok_or(NoCommit::NoSuchCommit)?;
@@ -160,6 +184,11 @@ impl Repo {
             line.clear();
         }
         Err(NoCommit::NoSuchCommit)
+    }
+
+    /// The project's folder in the checkout; empty at its root.
+    pub fn inside(&self) -> &str {
+        &self.at.inside
     }
 
     /// The tree of `commit` at the project's folder in the checkout.
@@ -196,7 +225,7 @@ impl Repo {
 
     fn loose(&self, id: Id, kind: &str) -> Option<Vec<u8>> {
         let hex = hex(&id);
-        let path = self.at.common.join("objects").join(&hex[..2]);
+        let path = self.folder(&format!("objects/{}", &hex[..2]))?;
         let mut packed = Vec::new();
         open(&path.join(&hex[2..]))?
             .take(MAX_OBJECT as u64)
@@ -299,11 +328,20 @@ impl Repo {
             return Ok(packs);
         }
         let mut packs = Vec::new();
-        let dir = std::fs::read_dir(self.at.common.join("objects/pack"));
-        for file in dir.into_iter().flatten().flatten() {
+        let dir = self.folder("objects/pack");
+        for file in dir
+            .and_then(|dir| std::fs::read_dir(dir).ok())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             self.in_time()?;
             let path = file.path();
-            if path.extension().is_none_or(|e| e != "idx") || regular(&path).is_none() {
+            let small = |path: &Path| path.symlink_metadata().is_ok_and(|m| m.len() <= MAX_INDEX);
+            if path.extension().is_none_or(|e| e != "idx")
+                || regular(&path).is_none()
+                || !small(&path)
+            {
                 continue;
             }
             if packs.len() == MAX_PACKS {
@@ -316,7 +354,8 @@ impl Repo {
         Ok(self.packs.get_or_init(|| packs))
     }
 
-    fn in_time(&self) -> Got<()> {
+    /// An error once the time is out.
+    pub fn in_time(&self) -> Got<()> {
         if Instant::now() >= self.deadline {
             return Err(NoCommit::OutOfTime);
         }
@@ -370,6 +409,8 @@ pub(crate) fn id_of(text: &str) -> Option<Id> {
 /// The entries of the content of a tree object; `None` when it is not one.
 fn entries(mut content: &[u8]) -> Option<Vec<TreeEntry>> {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut last = Vec::new();
     while !content.is_empty() {
         let space = content.iter().position(|b| *b == b' ')?;
         let mode = match &content[..space] {
@@ -387,6 +428,16 @@ fn entries(mut content: &[u8]) -> Option<Vec<TreeEntry>> {
         if matches!(&name[..], b"" | b"." | b"..") || name.contains(&b'/') {
             return None;
         }
+        // Git writes each name once and in this order, a folder's as if it ended in a slash, and none for a
+        // repository. With two of one name, what is at it depends on who reads.
+        let mut key = name.clone();
+        if mode == Mode::Dir {
+            key.push(b'/');
+        }
+        if key <= last || !seen.insert(name.clone()) || name.eq_ignore_ascii_case(b".git") {
+            return None;
+        }
+        last = key;
         let (id, rest) = content[end + 1..].split_first_chunk::<20>()?;
         out.push(TreeEntry {
             mode,
@@ -478,7 +529,16 @@ mod tests {
         }
         let entry = |mode: &str, name: &str| [mode, " ", name, "\0", &"i".repeat(20)].concat();
         assert_eq!(entries(entry("40000", "d").as_bytes()).unwrap().len(), 1);
-        for bad in ["..", ".", "", "a/b"] {
+        let two = |a: String, b: String| entries(&[a, b].concat().into_bytes()).is_some();
+        let (file, dir) = ("100644", "40000");
+        assert!(
+            two(entry(file, "a.b"), entry(dir, "a")),
+            "a folder sorts as `a/`"
+        );
+        assert!(!two(entry(file, "a"), entry(file, "a")));
+        assert!(!two(entry(file, "a"), entry(dir, "a")));
+        assert!(!two(entry(file, "b"), entry(file, "a")));
+        for bad in ["..", ".", "", "a/b", ".git", ".GIT"] {
             assert_eq!(entries(entry("100644", bad).as_bytes()), None, "{bad:?}");
         }
         assert_eq!(entries(entry("100600", "a").as_bytes()), None);

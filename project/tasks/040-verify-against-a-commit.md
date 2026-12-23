@@ -46,3 +46,7 @@ Done means: the acceptance the plan states, each line with a test in `src/verify
   exits 0 whatever happened, so the two differ.
 - Ruling: `--commit` takes names and object names, no expression such as `HEAD~1` — cost if wrong: one `git rev-parse`.
 - Ruling: a list shows its first 1,000 paths and counts them all — cost if wrong: a longer answer.
+- Reviewed: c80f8fb, security and product claims. Fixed: another folder of the repository, a refused run, a branch named
+  as an object, lines that say two things, long names, and submodules counted apart.
+- Ruling: a run whose project was at no commit is compared by its content with the folder it is given — the hashes are
+  all there is — cost if wrong: such a run is refused in place of compared.
