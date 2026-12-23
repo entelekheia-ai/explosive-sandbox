@@ -321,6 +321,21 @@ fn package(path: &str, state: &str, manifest: &dyn Fn(&str) -> Option<String>) -
     (corpus.value == file).then_some(built)
 }
 
+/// The path [`encode`] wrote as `text`; `None` when it wrote no such text.
+pub(crate) fn decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut bytes = text.bytes();
+    while let Some(b) = bytes.next() {
+        if b != b'%' {
+            out.push(b);
+            continue;
+        }
+        let mut digit = || char::from(bytes.next()?).to_digit(16);
+        out.push((digit()? << 4 | digit()?) as u8);
+    }
+    (encode(&out) == text).then_some(out)
+}
+
 /// A path as a member's fragment holds it: `%`, `;`, control characters and bytes that are not UTF-8 as `%XX`, so two
 /// paths never read alike.
 pub(crate) fn encode(path: &[u8]) -> String {
@@ -344,4 +359,4 @@ pub(crate) fn encode(path: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

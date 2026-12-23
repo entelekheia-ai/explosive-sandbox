@@ -10,6 +10,7 @@ mod setup;
 mod stage;
 #[cfg(all(test, feature = "integration"))]
 mod testkit;
+mod verify;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -86,6 +87,19 @@ enum Command {
         /// How many ended runs to show, 100 at most.
         #[arg(long, default_value_t = status::DEFAULT_RECENT)]
         recent: usize,
+    },
+    /// Compare the files a recorded run started from with a git commit, running no git, and print a report as JSON. The
+    /// exit code is 0 when every file the commit tracks ran with its content, 1 when not, 2 when it cannot be told.
+    Verify {
+        /// The run: its local name, as `status` shows it, or its identifier.
+        #[arg(long)]
+        run: String,
+        /// The project's folder in a checkout that has the commit, and the one the run started from.
+        #[arg(long)]
+        repo: PathBuf,
+        /// The commit: `HEAD`, a branch, a tag, or an object name of at least seven digits.
+        #[arg(long)]
+        commit: String,
     },
     /// Serve the `sandbox_run`, `sandbox_validate` and `sandbox_status` tools over MCP on standard input
     /// and output.
@@ -281,6 +295,22 @@ fn main() -> ExitCode {
                 (true, true) => ExitCode::SUCCESS,
                 (true, false) => ExitCode::from(2),
                 (false, _) => ExitCode::FAILURE,
+            }
+        }
+        Command::Verify { run, repo, commit } => {
+            let report =
+                data::data_dir().and_then(|dir| verify::verify(&dir, &run, &repo, &commit));
+            let (out, code) = match report {
+                Ok(report) => (
+                    serde_json::to_value(&report).expect("a report is always JSON"),
+                    u8::from(!report.verified),
+                ),
+                Err(refusal) => (status::refused(&refusal), 2),
+            };
+            if print_line(&out.to_string()) {
+                ExitCode::from(code)
+            } else {
+                ExitCode::FAILURE
             }
         }
         Command::Mcp { secure } => {

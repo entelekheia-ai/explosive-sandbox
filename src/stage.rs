@@ -26,7 +26,7 @@ use crate::compose::{self, Members};
 use crate::dirs::{list_names, own};
 pub(crate) use crate::dirs::{names_in, open_dir};
 use crate::policy::Refusal;
-use crate::repo::{NoCommit, Repo, hex};
+use crate::repo::{self, NoCommit, Repo, hex};
 use crate::state::{ChangeKind, FileChange, FilesChanged, FilesRead, Provenance};
 use crate::verdict::ChangedFile;
 
@@ -463,7 +463,7 @@ impl Stage {
     ) -> Option<&Members> {
         let compose = || {
             let contents = self.read.get().filter(|c| c.gap.is_none())?;
-            let repo = project.map_or(Err(NoCommit::NoRepository), Repo::of);
+            let repo = project.map_or(Err(NoCommit::NoRepository), |p| Repo::of(p, repo::BUDGET));
             let text = |path: &str| self.text(path);
             compose::compose(subject, &self.before, contents, repo, &text)
         };

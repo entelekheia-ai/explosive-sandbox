@@ -147,6 +147,8 @@ explosive-sandbox [--data <dir>] <command>
   validate --spec <file|->           check a run spec against the policy without running it
   run --spec <file|-> [--secure]     run a spec and print the verdict as JSON
   status [--recent <n>]              print the queue and the last ended runs as JSON
+  verify --run <run> --repo <dir> --commit <rev>
+                                     compare the files a run started from with a git commit
   setup [--launchers <dir>] [--pull] [--adopt-policy-from <dir>]
                                      prepare this machine
   mcp [--secure]                     serve the sandbox tools over MCP on stdin/stdout
@@ -167,6 +169,24 @@ chat, read again every two seconds until you close it. Outside the terminal, a r
 opens it in [Orchard](https://github.com/andrew-waters/orchard), if you have that app in `/Applications`.
 `explosive-sandbox schema status` prints the document's shape. When the state cannot be read, the answer is
 `{"ok": false, "refusal": …}` and the command exits 2.
+
+### Which files a run read
+
+Each line of the journal fixes the content of the files its run started from. To compare it with a commit:
+
+```sh
+explosive-sandbox verify --run <localName> --repo <project> --commit HEAD
+```
+
+`--run` takes the `localName` that `status` shows, or the run's identifier; `--commit` takes `HEAD`, a branch, a tag or
+an object name. The answer is JSON: how many tracked files ran with the commit's content, and which differ, were
+missing, or ran without being tracked. It exits 0 when every tracked file matches, 1 when one does not, and 2 when it
+cannot tell. The checkout needs both the commit asked for and the one the project was at when it ran.
+
+It runs no `git`, checks nothing out and obeys no configuration, so a file that git converts on checkout, by line
+endings or large-file storage, is one that differs. A folder in which nothing was tracked, and an installed package, is
+recorded as one: the answer says that it differs, not which file does. The project's own `.git` is not covered,
+although the run could read it, and nothing signs the record.
 
 ### Disk ceiling
 

@@ -213,7 +213,7 @@ in-process with the reader the composition uses, and never through a `git`
 process. The run's own commit, read in the same repository, and the members that replace parts of it give the run's
 content at each path the commit tracks. The report lists the files that match, differ, are missing and ran without
 being tracked, the folders the run recorded as one that differ from the commit's, and a summary line. When the
-repository lacks the run's commit, only the members can be compared, and it says so. It never checks out, never
+repository lacks the run's commit, it refuses and says so. It never checks out, never
 updates submodules and never runs a filter.
 
 ## Tracks
@@ -241,7 +241,7 @@ composition.
       record with deletions, and `hashMs` and `stageMs` to `data`. At the end, every journal line of a
       staged run passes `validate_envelope`, its root recomputes from its members, a deleted file appears
       in `data.changed`, and the queue entry's identifier covers the journal's.
-- [ ] **Track 4 — Verify against a commit.** Adds the `verify` command. At the end, a run of a
+- [x] **Track 4 — Verify against a commit.** ([dossier](../tasks/040-verify-against-a-commit.md)) Adds the `verify` command. At the end, a run of a
       clean checkout verifies with every tracked file matched; one edited file before the run shows as
       differing; an ignored build directory shows as one folder that is not tracked; and a repository
       whose `.git/config` sets `core.fsmonitor` and a hook to a command that writes a marker file is

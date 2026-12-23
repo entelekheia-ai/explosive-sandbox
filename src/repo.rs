@@ -19,8 +19,8 @@ use crate::project_name::{Checkout, checkout, read_text};
 use crate::stage::tree::{Id, object};
 pub(crate) use crate::state::NoCommit;
 
-/// How long one reading of a repository may take.
-const BUDGET: Duration = Duration::from_secs(2);
+/// How long the reading of a repository may hold a run back.
+pub(crate) const BUDGET: Duration = Duration::from_secs(2);
 /// The largest object read, and the largest any object it is a delta of may be.
 const MAX_OBJECT: usize = 32 << 20;
 /// The longest chain of deltas; git writes none over 4095.
@@ -60,12 +60,12 @@ pub(crate) struct Repo {
 }
 
 impl Repo {
-    /// The repository that holds `project`.
-    pub fn of(project: &Path) -> Got<Repo> {
+    /// The repository that holds `project`, to be read within `budget` from now.
+    pub fn of(project: &Path, budget: Duration) -> Got<Repo> {
         Ok(Repo {
             at: checkout(project).ok_or(NoCommit::NoRepository)?,
             packs: OnceCell::new(),
-            deadline: Instant::now() + BUDGET,
+            deadline: Instant::now() + budget,
         })
     }
 
@@ -73,6 +73,60 @@ impl Repo {
     pub fn head(&self) -> Got<Id> {
         let head = read_text(&self.at.own.join("HEAD")).ok_or(NoCommit::NoSuchCommit)?;
         self.follow(head.trim_end())
+    }
+
+    /// The commit `name` is: `HEAD`, a branch, a tag, a full reference, or an object name of at least seven digits.
+    pub fn resolve(&self, name: &str) -> Got<Id> {
+        if name == "HEAD" {
+            return self.head();
+        }
+        let known = ["", "refs/heads/", "refs/tags/", "refs/remotes/"]
+            .iter()
+            .find_map(|under| self.reference(&format!("{under}{name}")).ok());
+        let mut id = match known {
+            Some(id) => id,
+            None => self.abbreviated(name)?,
+        };
+        // An annotated tag is an object that names another; tags of tags are rare and short.
+        for _ in 0..8 {
+            let Ok(content) = self.object(id, "tag") else {
+                break;
+            };
+            id = named(&content, "object ").ok_or(NoCommit::NoSuchCommit)?;
+        }
+        self.object(id, "commit")
+            .map(|_| id)
+            .map_err(|_| NoCommit::NoSuchCommit)
+    }
+
+    /// The one object whose name starts with `text`.
+    fn abbreviated(&self, text: &str) -> Got<Id> {
+        let text = text.to_ascii_lowercase();
+        if !(7..=40).contains(&text.len()) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(NoCommit::NoSuchCommit);
+        }
+        let mut found = std::collections::BTreeSet::new();
+        let loose = std::fs::read_dir(self.at.common.join("objects").join(&text[..2]));
+        for file in loose.into_iter().flatten().flatten() {
+            self.in_time()?;
+            let rest = file.file_name();
+            let id = rest
+                .to_str()
+                .and_then(|rest| id_of(&format!("{}{rest}", &text[..2])));
+            found.extend(id.filter(|id| hex(id).starts_with(&text)));
+        }
+        let prefix = gix_hash::Prefix::from_hex(&text).map_err(|_| NoCommit::NoSuchCommit)?;
+        for (index, _) in self.packs()? {
+            match index.lookup_prefix(prefix, None) {
+                Some(Ok(at)) => {
+                    found.extend(<[u8; 20]>::try_from(index.oid_at_index(at).as_bytes()).ok());
+                }
+                Some(Err(())) => return Err(NoCommit::NoSuchCommit),
+                None => {}
+            }
+        }
+        let one = found.pop_first().filter(|_| found.is_empty());
+        one.ok_or(NoCommit::NoSuchCommit)
     }
 
     /// The commit `text`, the content of a reference, leads to.
@@ -111,13 +165,7 @@ impl Repo {
     /// The tree of `commit` at the project's folder in the checkout.
     pub fn tree_of(&self, commit: Id) -> Got<Id> {
         let content = self.object(commit, "commit")?;
-        let first = content
-            .split(|b| *b == b'\n')
-            .next()
-            .and_then(|line| std::str::from_utf8(line).ok());
-        let mut tree = first
-            .and_then(|line| id_of(line.strip_prefix("tree ")?))
-            .ok_or(NoCommit::Unreadable)?;
+        let mut tree = named(&content, "tree ").ok_or(NoCommit::Unreadable)?;
         for step in self.at.inside.split('/').filter(|step| !step.is_empty()) {
             let below = self
                 .tree(tree)?
@@ -135,6 +183,7 @@ impl Repo {
 
     /// The content of the object `id` of type `kind`, which it is by its hash.
     fn object(&self, id: Id, kind: &str) -> Got<Vec<u8>> {
+        self.in_time()?;
         let content = match self.loose(id, kind) {
             Some(content) => content,
             None => self.packed(id, kind)?,
@@ -218,6 +267,7 @@ impl Repo {
                 (Header::OfsDelta { .. } | Header::RefDelta { .. }, Some(base)) => offset = base,
                 (Header::Commit, _) if kind == "commit" => break,
                 (Header::Tree, _) if kind == "tree" => break,
+                (Header::Tag, _) if kind == "tag" => break,
                 _ => return Ok(None),
             }
         }
@@ -293,8 +343,14 @@ pub(crate) fn hex(id: &Id) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The object the first line of a commit or a tag names after `key`.
+fn named(content: &[u8], key: &str) -> Option<Id> {
+    let line = content.split(|b| *b == b'\n').next()?;
+    id_of(std::str::from_utf8(line).ok()?.strip_prefix(key)?)
+}
+
 /// The object name `text` is in full, in lowercase.
-fn id_of(text: &str) -> Option<Id> {
+pub(crate) fn id_of(text: &str) -> Option<Id> {
     let mut id = [0; 20];
     let digit = |b: u8| {
         char::from(b)

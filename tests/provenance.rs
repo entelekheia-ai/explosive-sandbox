@@ -131,3 +131,62 @@ fn a_container_run_is_recorded_with_its_files() {
     }
     on("apple-container");
 }
+
+/// A run and its check through the binary, over a repository that asks git to run commands.
+#[test]
+fn a_run_is_verified_against_its_commit_and_nothing_the_repository_names_runs() {
+    let rig = Rig::new();
+    rig.setup_launchers();
+    rig.write_policy(&policy(&rig.root, &[], "alpine"));
+    let project = rig.project("p", &[("a", "1"), ("b", "2"), (".gitignore", "target\n")]);
+    let marker = rig.root.join("marker");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&project)
+            .args(["-c", "user.name=x", "-c", "user.email=x@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "x"]);
+    let command = format!("touch {}", marker.display());
+    git(&["config", "core.fsmonitor", &command]);
+    let hook = project.join(".git/hooks/post-index-change");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, format!("#!/bin/sh\n{command}\n")).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&hook, mode).unwrap();
+    std::fs::create_dir(project.join("target")).unwrap();
+    std::fs::write(project.join("target/out"), "o").unwrap();
+
+    let spec = json!({
+        "argv": ["/bin/sh", "-c", "true"], "project": project, "backend": "macos-native",
+    });
+    let check = |rig: &Rig| {
+        assert_eq!(rig.run_cli(&spec)["enforced"]["memory"], "soft");
+        let line = lines(rig).pop().unwrap();
+        let run = line["data"]["localName"].as_str().unwrap().to_owned();
+        let mut verify = rig.cmd();
+        verify.args(["verify", "--run", &run, "--commit", "HEAD", "--repo"]);
+        let out = verify.arg(&project).output().unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code(), report)
+    };
+    let (code, report) = check(&rig);
+    assert_eq!((code, &report["matched"]), (Some(0), &json!(3)), "{report}");
+    assert_eq!(
+        report["untracked"],
+        json!({"count": 1, "paths": ["target"]})
+    );
+    std::fs::write(project.join("b"), "edited").unwrap();
+    let (code, report) = check(&rig);
+    assert_eq!(code, Some(1));
+    assert_eq!(report["differing"], json!({"count": 1, "paths": ["b"]}));
+    assert!(!marker.exists());
+    let mut none = rig.cmd();
+    none.args(["verify", "--run", "none", "--commit", "HEAD", "--repo"]);
+    assert_eq!(none.arg(&project).status().unwrap().code(), Some(2));
+}

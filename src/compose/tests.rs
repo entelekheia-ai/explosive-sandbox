@@ -10,14 +10,14 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::stage::{Reading, Stage};
 
-struct Rig {
+pub(crate) struct Rig {
     _temp: tempfile::TempDir,
     root: PathBuf,
 }
 
 impl Rig {
     /// A repository `p` with one commit of `files`.
-    fn new(files: &[(&str, &str)]) -> Rig {
+    pub(crate) fn new(files: &[(&str, &str)]) -> Rig {
         let rig = Rig::bare();
         git(&rig.at("p"), &["init", "-q", "-b", "main"]);
         rig.write(files);
@@ -26,18 +26,18 @@ impl Rig {
     }
 
     /// A folder `p` that is no repository.
-    fn bare() -> Rig {
+    pub(crate) fn bare() -> Rig {
         let temp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
         std::fs::create_dir(root.join("p")).unwrap();
         Rig { _temp: temp, root }
     }
 
-    fn at(&self, path: &str) -> PathBuf {
+    pub(crate) fn at(&self, path: &str) -> PathBuf {
         self.root.join(path)
     }
 
-    fn write(&self, files: &[(&str, &str)]) {
+    pub(crate) fn write(&self, files: &[(&str, &str)]) {
         for (path, content) in files {
             let path = self.at("p").join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -45,7 +45,7 @@ impl Rig {
         }
     }
 
-    fn commit(&self) {
+    pub(crate) fn commit(&self) {
         git(&self.at("p"), &["add", "-A", "-f"]);
         git(&self.at("p"), &["commit", "-q", "--allow-empty", "-m", "x"]);
     }
@@ -61,7 +61,7 @@ impl Rig {
         self.members_of(&self.at("p"), &[])
     }
 
-    fn members_of(&self, project: &Path, masks: &[&str]) -> Members {
+    pub(crate) fn members_of(&self, project: &Path, masks: &[&str]) -> Members {
         let masks: Vec<_> = masks.iter().map(|m| (*m).to_owned()).collect();
         let none = BTreeMap::new();
         let work = self.at("w");
@@ -87,7 +87,7 @@ impl Rig {
 }
 
 /// Runs git with none of the machine's configuration, and gives what it printed.
-fn git(at: &Path, args: &[&str]) -> String {
+pub(crate) fn git(at: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(at)
         .args(["-c", "user.name=x", "-c", "user.email=x@example.com"])
@@ -334,7 +334,7 @@ fn pipes_and_loops_in_a_repository_end_with_no_commit() {
     let read = |spoil: &dyn Fn(&Path)| {
         let rig = Rig::new(&[("a", "1")]);
         spoil(&rig.at("p/.git"));
-        let repo = Repo::of(&rig.at("p")).unwrap();
+        let repo = Repo::of(&rig.at("p"), crate::repo::BUDGET).unwrap();
         repo.head().and_then(|head| repo.tree_of(head))
     };
     let head_object = |git_dir: &Path| {
@@ -504,7 +504,7 @@ fn every_path_gives_a_member_of_its_own_that_reads_back() {
                 let member = member(("folder", "x"), &(path.clone(), what), &|_| None).unwrap();
                 let fragment = ref_id::parse(&member).unwrap().fragment.unwrap();
                 assert!(fragment.refinements.is_empty(), "{member}");
-                assert_eq!(fragment.path, encode(&path));
+                assert_eq!(decode(&fragment.path).as_deref(), Some(&path[..]));
                 if let Some(other) = seen.insert(member, path.clone()) {
                     assert_eq!(other, path);
                 }

@@ -247,13 +247,15 @@ pub fn recent(data: &Path, n: usize) -> io::Result<Vec<StoredEntry>> {
     Ok(found)
 }
 
-/// The entry of the journal under `data` whose `data.localName` is `local_name`, from either file, holding one
+/// The entry of the journal under `data` for the run `name`: its `data.localName`, or its identifier with or without the
+/// `over=` the entry added to it. From either file, holding one
 /// line at a time; `None` when there is none, as for a run that was rotated out. A line that is not an
 /// envelope is passed over. Creates nothing, and errors as [`recent`] does.
-pub fn find(data: &Path, local_name: &str) -> io::Result<Option<StoredEntry>> {
+pub fn find(data: &Path, name: &str) -> io::Result<Option<StoredEntry>> {
     /// The one field looked at: the rest of a line, megabytes of output in some, is only skipped.
     #[derive(Deserialize)]
     struct Named {
+        id: String,
         data: LocalName,
     }
     #[derive(Deserialize)]
@@ -265,7 +267,12 @@ pub fn find(data: &Path, local_name: &str) -> io::Result<Option<StoredEntry>> {
         let mut reader = BufReader::new(file);
         let mut line = Vec::new();
         while reader.read_until(b'\n', &mut line)? > 0 {
-            if serde_json::from_slice::<Named>(&line).is_ok_and(|n| n.data.local_name == local_name)
+            let is_it = |n: Named| {
+                let rest = n.id.strip_prefix(name);
+                n.data.local_name == name
+                    || rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(";over="))
+            };
+            if serde_json::from_slice::<Named>(&line).is_ok_and(is_it)
                 && let Ok(entry) = serde_json::from_slice(&line)
             {
                 return Ok(Some(entry));

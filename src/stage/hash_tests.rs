@@ -377,7 +377,7 @@ fn whatever_was_not_seen_after_a_run_is_said() {
     let shut = left(&|dir| {
         std::fs::create_dir(dir.join("shut")).unwrap();
         std::fs::write(dir.join("shut/f"), "x").unwrap();
-        std::fs::set_permissions(dir.join("shut"), PermissionsExt::from_mode(0)).unwrap();
+        std::fs::set_permissions(dir.join("shut"), PermissionsExt::from_mode(0o000)).unwrap();
     });
     assert_eq!(shut, (true, Some(Gap::Unreadable), 0));
 
