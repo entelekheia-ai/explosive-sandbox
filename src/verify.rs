@@ -10,9 +10,10 @@ use serde::Serialize;
 
 use crate::compose::decode;
 use crate::journal;
-use crate::packages::led_to;
+use crate::packages::{Package, led_to};
 use crate::policy::Refusal;
 use crate::repo::{Mode, NoCommit, Repo, TreeEntry, hex};
+use crate::signed::{self, Proof, Unproven};
 use crate::stage::tree::{Id, object, split};
 use crate::state::{FORMAT_VERSION, PackagesFound, StoredEntry};
 
@@ -35,9 +36,9 @@ pub(crate) enum Outcome {
     #[default]
     Differs,
     /// Nothing differs, and there was nothing to compare a part with: a file that is neither the commit's nor a
-    /// published package's, an installed package, or a submodule.
+    /// published package's, an installed package that no signature speaks for, or a submodule.
     Unconfirmed,
-    /// Every file the run had is the commit's or a published package's, and every one the commit tracks was there. Only
+    /// Every file the run had is the commit's or of a package npm signed, and every one the commit tracks was there. Only
     /// what npm itself writes beside the packages is neither: its own list, and the links to their commands.
     Verified,
 }
@@ -74,10 +75,26 @@ pub(crate) struct Report {
     /// was none. The names are what the packages declare.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub packages: Option<serde_json::Value>,
+    /// What npm's signatures say of the packages that were as this machine's cache had them and are not the commit's own.
+    pub signatures: Signatures,
     /// Of the untracked, those let through for what they are: `.DS_Store` files as Finder writes them.
     pub tolerated: Paths,
     /// There when it ran, and not tracked by the commit. A folder stands for all in it.
     pub untracked: Paths,
+}
+
+/// What is known of packages by npm's signatures.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct Signatures {
+    /// How many are the archive npm signed for their name and version.
+    pub signed: u64,
+    /// The folders of those that are another archive, which npm's cache has in the place of the signed one.
+    pub other: Paths,
+    /// How many could not be told, by why.
+    pub unproven: BTreeMap<Unproven, u64>,
+    /// The folders of those.
+    #[serde(rename = "unprovenPaths")]
+    pub unproven_paths: Paths,
 }
 
 /// One reason for a result.
@@ -98,7 +115,7 @@ pub(crate) struct At {
     pub count: u64,
 }
 
-/// What a reason counts. The first four make a run differ, and the others leave it unconfirmed.
+/// What a reason counts. The first five make a run differ, and the others leave it unconfirmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Why {
@@ -106,25 +123,27 @@ pub(crate) enum Why {
     TrackedMissing,
     FoldersDiffer,
     PackagesAltered,
+    /// Installed from an archive that is not the one npm signed: it was already in npm's cache.
+    PackagesNotSigned,
     /// Neither the commit's nor a package's. A folder with nothing tracked counts as one.
     OtherFiles,
-    /// With no published archive on this machine to compare them with.
-    PackagesUnconfirmed,
+    /// With no signature of npm's to tell them by, or no archive that is signed on this machine.
+    PackagesUnproven,
     /// Files and links in a `node_modules` that are no package.
     BesidePackages,
     /// Links to a folder of the project that is not known to be the commit's.
     WorkspacesUnknown,
     Submodules,
-    /// Settings in a `.npmrc` of the project by which npm can have been given other archives.
-    NpmSettings,
 }
 
 impl Why {
     fn differs(self) -> bool {
-        use Why::{FoldersDiffer, PackagesAltered, TrackedDiffer, TrackedMissing};
+        use Why::{
+            FoldersDiffer, PackagesAltered, PackagesNotSigned, TrackedDiffer, TrackedMissing,
+        };
         matches!(
             self,
-            TrackedDiffer | TrackedMissing | FoldersDiffer | PackagesAltered
+            TrackedDiffer | TrackedMissing | FoldersDiffer | PackagesAltered | PackagesNotSigned
         )
     }
 
@@ -135,13 +154,17 @@ impl Why {
             Why::TrackedMissing => ("tracked file was missing", "tracked files were missing"),
             Why::FoldersDiffer => ("folder differs", "folders differ"),
             Why::PackagesAltered => ("npm package was altered", "npm packages were altered"),
+            Why::PackagesNotSigned => (
+                "npm package is not the one npm signed, and came so from npm's cache",
+                "npm packages are not the ones npm signed, and came so from npm's cache",
+            ),
             Why::OtherFiles => (
                 "path is neither the commit's nor a package's",
                 "paths are neither the commit's nor a package's",
             ),
-            Why::PackagesUnconfirmed => (
-                "npm package has no original here to compare it with",
-                "npm packages have no original here to compare them with",
+            Why::PackagesUnproven => (
+                "npm package has no proof of being the published one",
+                "npm packages have no proof of being the published ones",
             ),
             Why::BesidePackages => (
                 "path in a node_modules is no package",
@@ -152,10 +175,6 @@ impl Why {
                 "workspaces are not known to be the commit's",
             ),
             Why::Submodules => ("submodule is not compared", "submodules are not compared"),
-            Why::NpmSettings => (
-                "setting in the project's .npmrc can have given npm other packages",
-                "settings in the project's .npmrc can have given npm other packages",
-            ),
         };
         format!("{count} {}", if count == 1 { one } else { more })
     }
@@ -201,10 +220,20 @@ struct Content {
     altered: u64,
     /// And of one that nothing confirms.
     unconfirmed: u64,
+    /// The packages that were as npm's cache had them, by their folder.
+    intact: BTreeMap<Vec<u8>, (Package, Id)>,
     /// The files that were let through for what they are.
     tolerated: BTreeSet<Vec<u8>>,
     /// What replaces the commit's, or is all there is, by path.
     at: BTreeMap<Vec<u8>, Had>,
+}
+
+/// Where npm's signatures and archives are to be had: its cache, and its registry unless that is not to be asked.
+#[derive(Clone, Copy)]
+pub(crate) struct Npm<'a> {
+    pub cache: Option<&'a Path>,
+    pub ask: Option<signed::Ask<'a>>,
+    pub keys: &'a [(&'a str, &'a str)],
 }
 
 /// Compares the run `name` of the data directory `data`, by its local name or its identifier, with the commit `rev`
@@ -217,6 +246,7 @@ pub(crate) fn verify(
     name: &str,
     project: &Path,
     rev: &str,
+    npm: Npm,
 ) -> Result<Report, Refusal> {
     crate::data::check_private(&crate::data::canonical(data))?;
     let refuse = |why: &str| Refusal::unkeyed(why.to_owned());
@@ -258,8 +288,10 @@ pub(crate) fn verify(
         ..Default::default()
     };
     let mut unknown = BTreeMap::new();
+    let mut to_prove = Vec::new();
     let mut compare = Compare {
         unknown: &mut unknown,
+        to_prove: &mut to_prove,
         repo: &repo,
         content: &content,
         report: &mut report,
@@ -283,20 +315,35 @@ pub(crate) fn verify(
         .map_err(|e| unread("a folder of the repository", e))?;
     let of = |count: fn(&PackagesFound) -> u64| packages.as_ref().map_or(0, count);
     report.packages = entry.data.get("packages").cloned();
+    let (at, asked): (Vec<_>, Vec<_>) = to_prove.into_iter().unzip();
+    for (path, proof) in at
+        .iter()
+        .zip(signed::prove(&asked, npm.cache, npm.ask, npm.keys))
+    {
+        match proof {
+            Proof::Signed => report.signatures.signed += 1,
+            Proof::Other => report.signatures.other.add(path),
+            Proof::Unproven(why) => {
+                *report.signatures.unproven.entry(why).or_default() += 1;
+                report.signatures.unproven_paths.add(path);
+            }
+        }
+    }
     report.reasons = [
         (Why::TrackedDiffer, report.differing.count),
         (Why::TrackedMissing, report.missing.count),
         (Why::FoldersDiffer, report.folders.count),
         (Why::PackagesAltered, altered),
+        (Why::PackagesNotSigned, report.signatures.other.count),
         (Why::OtherFiles, unknown.values().sum()),
         (
-            Why::PackagesUnconfirmed,
-            of(|p| p.unconfirmed).max(content.unconfirmed),
+            Why::PackagesUnproven,
+            // Those in a folder that is one member are counted with that folder.
+            content.unconfirmed + report.signatures.unproven_paths.count,
         ),
         (Why::BesidePackages, of(|p| p.loose)),
         (Why::WorkspacesUnknown, links),
         (Why::Submodules, report.submodules.count),
-        (Why::NpmSettings, of(|p| p.npmrc.len() as u64)),
     ]
     .into_iter()
     .filter(|(_, count)| *count > 0)
@@ -348,10 +395,10 @@ fn summary(report: &Report, all: usize, packages: Option<&PackagesFound>) -> Str
             says
         })
         .collect();
-    let intact = packages.map_or(0, |p| p.intact);
+    let signed = report.signatures.signed;
     let result = match report.result {
-        Outcome::Verified if intact > 0 => {
-            "verified; packages checked against this machine's npm cache: every file is the commit's or a published package's"
+        Outcome::Verified if signed > 0 => {
+            "verified: every file is the commit's or of a package npm signed"
         }
         Outcome::Verified => "verified: every file is the commit's",
         Outcome::Unconfirmed => "unconfirmed: nothing differs, and ",
@@ -362,8 +409,13 @@ fn summary(report: &Report, all: usize, packages: Option<&PackagesFound>) -> Str
         " Tracked files with the commit's content: {}.",
         report.matched
     );
-    if intact > 0 {
-        says += &format!(" npm packages as this machine's npm cache has them: {intact}.");
+    if signed > 0 {
+        says += &format!(" npm packages with npm's signature: {signed}.");
+    }
+    if !report.signatures.unproven.is_empty() {
+        let each = report.signatures.unproven.iter();
+        let each: Vec<_> = each.map(|(why, n)| format!("{n} {}", why.says())).collect();
+        says += &format!(" Without proof: {}.", each.join(", "));
     }
     if report.tolerated.count > 0 {
         says += &format!(" .DS_Store files let through: {}.", report.tolerated.count);
@@ -439,6 +491,16 @@ fn content_of(entry: &StoredEntry) -> Result<Content, &'static str> {
     Ok(content)
 }
 
+fn package_of(named: &str) -> Option<Package> {
+    let (name, version) = named
+        .rsplit_once('@')
+        .filter(|(name, _)| !name.is_empty())?;
+    Some(Package {
+        name: name.to_owned(),
+        version: version.to_owned(),
+    })
+}
+
 /// Adds what `member` says to `content`; `None` when it has another form than the composition writes.
 fn read_member(member: &str, first: bool, content: &mut Content) -> Option<()> {
     let parsed = ref_id::parse(member).ok().filter(|p| p.status == "ok")?;
@@ -450,8 +512,12 @@ fn read_member(member: &str, first: bool, content: &mut Content) -> Option<()> {
     let id = |form: &str| crate::repo::id_of(state.strip_prefix(form)?);
     let (path, had) = if let Some(file) = qualifier("corpus") {
         let path = file.strip_suffix("/package.json")?.as_bytes().to_vec();
-        let had = Had::Package(id("swh:1:dir:")?);
-        (path, had)
+        let content_id = id("swh:1:dir:")?;
+        let named = member.strip_prefix("ref:pkg:npm/")?.split(';').next()?;
+        let named = named.replacen("%40", "@", 1);
+        let package = package_of(&named)?;
+        content.intact.insert(path.clone(), (package, content_id));
+        (path, Had::Package(content_id))
     } else if let Some(fragment) = &parsed.fragment {
         let kind = fragment.refinements.iter().find(|r| r.key == "kind");
         let had = match kind.map(|k| k.value.as_str()) {
@@ -466,7 +532,13 @@ fn read_member(member: &str, first: bool, content: &mut Content) -> Option<()> {
             Some(standing @ ("intact" | "altered" | "unconfirmed")) => {
                 content.altered += u64::from(standing == "altered");
                 content.unconfirmed += u64::from(standing == "unconfirmed");
-                Had::Package(id("swh:1:dir:")?)
+                let content_id = id("swh:1:dir:")?;
+                if standing == "intact" {
+                    let named = String::from_utf8(decode(qualifier("claims")?)?).ok()?;
+                    let at = decode(&fragment.path)?;
+                    content.intact.insert(at, (package_of(&named)?, content_id));
+                }
+                Had::Package(content_id)
             }
             Some("absent") => Had::Absent,
             Some("base") if first => {
@@ -502,6 +574,8 @@ struct Compare<'a> {
     /// How many of the untracked are not known to be anyone's, neither a published package nor npm's own, by the first
     /// step of their path.
     unknown: &'a mut BTreeMap<Vec<u8>, u64>,
+    /// The packages that are not the commit's own, by their folder.
+    to_prove: &'a mut Vec<(Vec<u8>, (Package, Id))>,
     /// The entries of trees that may still be read.
     left: usize,
 }
@@ -558,7 +632,12 @@ impl Compare<'_> {
                         }
                         Some(_) => self.report.folders.add(&path),
                         // Each has been counted by its level.
-                        None => self.report.untracked.add(&path),
+                        None => {
+                            self.report.untracked.add(&path);
+                            if let Some((package, id)) = self.content.intact.get(&path) {
+                                self.to_prove.push((path.clone(), (package.clone(), *id)));
+                            }
+                        }
                     }
                     if apart {
                         self.folder(None, None, &inside)?;

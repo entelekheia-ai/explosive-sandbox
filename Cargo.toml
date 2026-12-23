@@ -47,6 +47,7 @@ gix-zlib = "0.4"
 glob.workspace = true
 libc.workspace = true
 libproc = "0.15"
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8"] }
 ref-id.workspace = true
 rmcp = { version = "3.12", features = ["server", "macros", "transport-io"] }
 schemars.workspace = true
@@ -59,6 +60,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "io-std",
 
 [dev-dependencies]
 jsonschema.workspace = true
+p256 = { version = "0.14", default-features = false, features = ["alloc"] }
 tempfile.workspace = true
 
 [features]

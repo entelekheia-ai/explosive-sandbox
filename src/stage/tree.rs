@@ -65,6 +65,15 @@ pub(crate) struct Stat {
 }
 
 impl Stat {
+    /// Of what is in no file system.
+    pub(crate) const NONE: Stat = Stat {
+        dev: 0,
+        ino: 0,
+        size: 0,
+        mtime_ns: 0,
+        ctime_ns: 0,
+    };
+
     pub(super) fn of(st: &libc::stat) -> Stat {
         let ns = |s: libc::time_t, n: libc::c_long| i128::from(s) * 1_000_000_000 + i128::from(n);
         Stat {

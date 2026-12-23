@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Signatures, one of npm's own and others of a registry made here. None of these tests uses the network.
+
+use p256::ecdsa::SigningKey;
+use p256::ecdsa::signature::Signer;
+use p256::pkcs8::EncodePublicKey;
+
+use super::*;
+use crate::compose::tests::Rig;
+use crate::packages::tests::{archive, integrity};
+
+/// What the registry said of `react@19.0.0` on 2026-12-23.
+const REACT: &str = r#"{"name": "react", "version": "19.0.0", "dist": {"integrity": "sha512-V8AVnmPIICiWpGfm6GLzCR/W5FXLchHop40W4nXBmdlEceh16rCN8O8LNWm5bh5XUX91fh7KpA+W0TgMKmgTpQ==", "signatures": [{"sig": "MEUCIQD6MgQp7aoIJifs55bSi1ltm8adajf82MUSHQnuhdKnoAIgBon/T6FHtXQHG33bRopiZQcqVdQwZW1+KDGJhWKlF/U=", "keyid": "SHA256:jl3bwswu80PjjokCgh0o2w5c2U4LhQAE57gj9cz1kzA"}]}}"#;
+
+const KEY: &str = "SHA256:test";
+
+fn signer() -> SigningKey {
+    SigningKey::from_slice(&[7; 32]).unwrap()
+}
+
+/// The keys of the registry made here.
+pub(crate) fn keys() -> Vec<(&'static str, &'static str)> {
+    static KEYS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let key = KEYS.get_or_init(|| {
+        let der = signer().verifying_key().to_public_key_der().unwrap();
+        STANDARD.encode(der.as_bytes())
+    });
+    vec![(KEY, key)]
+}
+
+fn record(package: &Package, integrity: &str) -> Record {
+    let sig: Signature = signer().sign(format!("{package}:{integrity}").as_bytes());
+    Record {
+        name: package.name.clone(),
+        version: package.version.clone(),
+        dist: Dist {
+            integrity: Some(integrity.to_owned()),
+            signatures: vec![Signed {
+                keyid: KEY.to_owned(),
+                sig: STANDARD.encode(sig.to_der()),
+            }],
+        },
+    }
+}
+
+/// A registry that signed what the cache at `npm` has for each version.
+pub(crate) fn honest(npm: &Path) -> impl Fn(&[&Package]) -> Vec<Answer> {
+    let cache = npm.join("_cacache");
+    move |packages| {
+        let answer = |p: &&Package| match came_as(&cache, &url_of(p)) {
+            Some(hash) => Answer::Record(record(p, &format!("sha512-{}", STANDARD.encode(hash)))),
+            None => Answer::None,
+        };
+        packages.iter().map(answer).collect()
+    }
+}
+
+fn package(name: &str, version: &str) -> Package {
+    Package {
+        name: name.to_owned(),
+        version: version.to_owned(),
+    }
+}
+
+/// The archive of a package whose only file is `text`, and its content's hash.
+fn packed(text: &str) -> (Vec<u8>, Id) {
+    let bytes = archive(&[(
+        "package/index.js",
+        tar::EntryType::Regular,
+        0o644,
+        text.as_bytes(),
+    )]);
+    let content = crate::packages::content_of(&bytes);
+    (bytes, content)
+}
+
+#[test]
+fn the_signature_npm_gave_holds_for_that_name_version_and_hash_alone() {
+    let record: Record = serde_json::from_str(REACT).unwrap();
+    let react = package("react", "19.0.0");
+    let integrity = record.dist.integrity.clone().unwrap();
+    assert_eq!(
+        signed_hash(&react, &record.dist, KEYS),
+        Ok(sha512_of(&integrity).unwrap())
+    );
+    for other in [package("react", "19.0.1"), package("reactt", "19.0.0")] {
+        assert_eq!(
+            signed_hash(&other, &record.dist, KEYS),
+            Err(Unproven::BadSignature)
+        );
+    }
+    let spoilt = |spoil: fn(&mut Dist)| {
+        let mut dist = record.dist.clone();
+        spoil(&mut dist);
+        signed_hash(&react, &dist, KEYS).unwrap_err()
+    };
+    let swap = |dist: &mut Dist| dist.integrity = Some(super::tests::integrity(b"x"));
+    assert_eq!(spoilt(swap), Unproven::BadSignature);
+    assert_eq!(spoilt(|d| d.signatures.clear()), Unproven::NoSignature);
+    assert_eq!(spoilt(|d| d.integrity = None), Unproven::NoSignature);
+    assert_eq!(
+        spoilt(|d| d.signatures[0].keyid = "SHA256:new".into()),
+        Unproven::UnknownKey
+    );
+    assert_eq!(
+        spoilt(|d| d.signatures[0].sig = "eA==".into()),
+        Unproven::BadSignature
+    );
+}
+
+#[test]
+fn a_content_is_proved_by_the_signed_archive_and_by_nothing_else() {
+    let rig = Rig::bare();
+    let npm = crate::packages::tests::Npm::new(&rig);
+    let (good, content) = packed("good");
+    let (bad, bad_content) = packed("bad");
+    let a = package("a", "1.0.0");
+    let keys = keys();
+    let cache = rig.at("npm");
+    let signs_good = |asked: &[&Package]| -> Vec<Answer> {
+        let answer = |p: &&Package| Answer::Record(record(p, &integrity(&good)));
+        asked.iter().map(answer).collect()
+    };
+    let one = |id: Id, ask: Option<Ask>| prove(&[(a.clone(), id)], Some(&cache), ask, &keys)[0];
+    let unproven = Proof::Unproven;
+    assert_eq!(
+        one(content, Some(&signs_good)),
+        unproven(Unproven::NoArchive)
+    );
+    // The cache was given another archive for this address, and what ran came of it.
+    npm.cache(&url_of(&a), &bad);
+    assert_eq!(one(bad_content, Some(&signs_good)), Proof::Other);
+    assert_eq!(
+        one(content, Some(&signs_good)),
+        unproven(Unproven::NoArchive)
+    );
+    npm.cache(&url_of(&a), &good);
+    assert_eq!(one(content, Some(&signs_good)), Proof::Signed);
+    assert_eq!(one(bad_content, Some(&signs_good)), Proof::Other);
+    assert_eq!(one(content, None), unproven(Unproven::Offline));
+    let silent = |asked: &[&Package]| asked.iter().map(|_| Answer::Unreachable).collect();
+    assert_eq!(one(content, Some(&silent)), unproven(Unproven::Unreachable));
+    let none = |asked: &[&Package]| asked.iter().map(|_| Answer::None).collect();
+    assert_eq!(one(content, Some(&none)), unproven(Unproven::NoSignature));
+    // An answer about another version, whose signature holds for that one.
+    let other = |_: &[&Package]| {
+        vec![Answer::Record(record(
+            &package("a", "2.0.0"),
+            &integrity(&good),
+        ))]
+    };
+    assert_eq!(one(content, Some(&other)), unproven(Unproven::NoSignature));
+}
+
+#[test]
+fn a_signature_in_the_cache_is_used_and_no_one_is_asked() {
+    let rig = Rig::bare();
+    let npm = crate::packages::tests::Npm::new(&rig);
+    let (good, content) = packed("good");
+    let scoped = package("@s/a", "1.0.0");
+    npm.cache(&url_of(&scoped), &good);
+    let word = record(&scoped, &integrity(&good));
+    let signed = &word.dist.signatures[0];
+    let all = |sig: &str| {
+        serde_json::json!({"versions": {"1.0.0": {"dist": {
+            "integrity": word.dist.integrity, "signatures": [{"keyid": signed.keyid, "sig": sig}],
+        }}, "0.0.1": "hostile"}})
+        .to_string()
+    };
+    let address = format!("{REGISTRY}/@s%2fa");
+    npm.cache(&address, all(&signed.sig).as_bytes());
+    let asked = Mutex::new(0);
+    let ask = |of: &[&Package]| {
+        *asked.lock().unwrap() += of.len();
+        of.iter().map(|_| Answer::Unreachable).collect::<Vec<_>>()
+    };
+    let cache = rig.at("npm");
+    // Installed twice, it is asked about once.
+    let twice = [(scoped.clone(), content), (scoped.clone(), content)];
+    let proofs = || prove(&twice, Some(&cache), Some(&ask), &keys());
+    assert_eq!(proofs(), [Proof::Signed; 2]);
+    assert_eq!(*asked.lock().unwrap(), 0);
+    npm.cache(&address, all("eA==").as_bytes());
+    assert_eq!(proofs(), [Proof::Unproven(Unproven::Unreachable); 2]);
+    assert_eq!(*asked.lock().unwrap(), 1);
+}
+
+#[test]
+fn no_name_that_is_none_is_asked_about() {
+    let ask = |_: &[&Package]| -> Vec<Answer> { panic!("asked") };
+    let hostile = [
+        package("a\"\nurl = \"file:///etc/passwd", "1.0.0"),
+        package("../x", "1.0.0"),
+        package("a", "1.0.0\"\noutput = \"x"),
+        package("a", "../../b"),
+    ];
+    for one in hostile {
+        let proof = prove(&[(one, [0; 20])], None, Some(&ask), KEYS);
+        assert_eq!(proof, [Proof::Unproven(Unproven::NoSignature)]);
+    }
+    let config = config(&[&package("@s/a", "1.0.0+b")]);
+    assert_eq!(
+        config,
+        "url = \"https://registry.npmjs.org/@s%2fa/1.0.0%2bb\"\n"
+    );
+}
+
+#[test]
+fn each_answer_is_of_the_one_asked_in_its_place() {
+    let text =
+        format!("{REACT}\n200\n\"version not found\"\n404\n\n000\nnot json\n200\n{{}}\n503\n");
+    let answers = answers(&text);
+    let kinds: Vec<_> = answers
+        .iter()
+        .map(|a| match a {
+            Answer::Record(r) => &r.name[..],
+            Answer::None => "none",
+            Answer::Unreachable => "unreachable",
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        ["react", "none", "unreachable", "none", "unreachable"]
+    );
+}

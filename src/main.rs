@@ -8,6 +8,7 @@ mod packages;
 mod repo;
 mod run;
 mod setup;
+mod signed;
 mod stage;
 #[cfg(all(test, feature = "integration"))]
 mod testkit;
@@ -91,7 +92,8 @@ enum Command {
     },
     /// Compare the files a recorded run started from with a git commit, running no git, and print a report as JSON. The
     /// exit code is 0 when it is verified, 1 when something differs, 2 when there is no answer, and 3 when nothing differs
-    /// but an installed package or a submodule could not be compared.
+    /// but something is not known to be the commit's or a published package's. Asks npm's public registry for the
+    /// signatures of the packages that npm's cache has none for.
     Verify {
         /// The run: its local name, as `status` shows it, or its identifier.
         #[arg(long)]
@@ -102,6 +104,10 @@ enum Command {
         /// The commit: `HEAD`, a branch, a tag, or an object name of at least seven digits.
         #[arg(long)]
         commit: String,
+        /// Ask no registry: the names of the packages stay on this machine, and those without a signature in npm's cache
+        /// are not verified.
+        #[arg(long)]
+        offline: bool,
     },
     /// Serve the `sandbox_run`, `sandbox_validate` and `sandbox_status` tools over MCP on standard input
     /// and output.
@@ -299,9 +305,20 @@ fn main() -> ExitCode {
                 (false, _) => ExitCode::FAILURE,
             }
         }
-        Command::Verify { run, repo, commit } => {
+        Command::Verify {
+            run,
+            repo,
+            commit,
+            offline,
+        } => {
+            let cache = packages::npm_cache();
+            let npm = verify::Npm {
+                cache: cache.as_deref(),
+                ask: (!offline).then_some(&signed::ask_registry),
+                keys: signed::KEYS,
+            };
             let report =
-                data::data_dir().and_then(|dir| verify::verify(&dir, &run, &repo, &commit));
+                data::data_dir().and_then(|dir| verify::verify(&dir, &run, &repo, &commit, npm));
             let (out, code) = match report {
                 Ok(report) => (
                     serde_json::to_value(&report).expect("a report is always JSON"),

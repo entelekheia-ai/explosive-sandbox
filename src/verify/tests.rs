@@ -70,7 +70,17 @@ fn record_with(
 }
 
 fn check(rig: &Rig, run: &str, commit: &str) -> Result<Report, Refusal> {
-    verify(&rig.at("data"), run, &rig.at("p"), commit)
+    check_at(rig, run, &rig.at("p"), commit)
+}
+
+fn check_at(rig: &Rig, run: &str, project: &Path, commit: &str) -> Result<Report, Refusal> {
+    let cache = rig.at("npm");
+    let npm = Npm {
+        cache: Some(&cache),
+        ask: Some(&crate::signed::tests::honest(&cache)),
+        keys: &crate::signed::tests::keys(),
+    };
+    verify(&rig.at("data"), run, project, commit, npm)
 }
 
 /// The report's lists: differing, missing, folders and untracked.
@@ -216,7 +226,7 @@ fn what_cannot_be_told_is_refused() {
     // The commit the run started from is not in the repository.
     let other = Rig::new(&[("a", "other")]);
     let away = record(&other, &[], false);
-    let at = |project: &Path| verify(&other.at("data"), &away, project, "HEAD");
+    let at = |project: &Path| check_at(&other, &away, project, "HEAD");
     assert!(
         at(&rig.at("p"))
             .unwrap_err()
@@ -272,7 +282,7 @@ fn a_run_of_one_folder_is_not_verified_as_another() {
     for (members, of) in [whole, x, y, z].into_iter().zip(folders) {
         let run = record_members(&rig, members.list, false);
         for at in folders {
-            let got = verify(&rig.at("data"), &run, &rig.at("p").join(at), "HEAD");
+            let got = check_at(&rig, &run, &rig.at("p").join(at), "HEAD");
             match got {
                 Ok(report) => assert!(
                     at == of && report.result == Outcome::Verified,
@@ -400,12 +410,12 @@ fn an_altered_package_never_verifies_and_one_not_confirmed_is_told() {
     let report = check(&rig, &run, "HEAD").unwrap();
     assert_eq!(report.result, Outcome::Unconfirmed, "{report:?}");
     let says =
-        "unconfirmed: nothing differs, and 1 npm package has no original here to compare it with. ";
+        "unconfirmed: nothing differs, and 1 npm package has no proof of being the published one. ";
     assert!(report.summary.starts_with(says), "{}", report.summary);
     assert!(
         report
             .summary
-            .contains("npm packages as this machine's npm cache has them: 1.")
+            .contains("npm packages with npm's signature: 1.")
     );
     // With only the confirmed one there, there is nothing left to doubt.
     std::fs::rename(rig.at("p/node_modules/b"), rig.at("b")).unwrap();
@@ -670,7 +680,7 @@ fn a_ds_store_as_finder_writes_it_is_let_through_and_listed() {
         check(&rig, &run, "HEAD").unwrap()
     };
     let report = of();
-    let says = "verified; packages checked against this machine's npm cache: ";
+    let says = "verified: every file is the commit's or of a package npm signed.";
     assert!(report.summary.starts_with(says), "{}", report.summary);
     assert_eq!(report.result, Outcome::Verified);
     let both = [".DS_Store", "node_modules/a/.DS_Store"];

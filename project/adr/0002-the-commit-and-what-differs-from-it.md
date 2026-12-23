@@ -86,8 +86,9 @@ differs from it, and put the list's digest in the identifier as `over=sha256:`, 
 - What a package was compared with is npm's cache on this machine: without the archive it is "unconfirmed", so the root can
   change while the files do not. `data.files.tree` changes only with them.
 - An intact package is what npm on this machine was given for the registry's address. A project can have led npm to another
-  archive before, by its `.npmrc`, if it was installed outside the sandbox. npm's signatures would close that.
-- `verify` answers `verified` only when every file of the run is the commit's or a published package's, so a project with
+  archive before, by its `.npmrc`, if it was installed outside the sandbox. So `verify` goes by npm's signature, checked with keys in
+  the binary, and asks the public registry for one the cache does not have. A run asks nothing of the network.
+- `verify` answers `verified` only when every file of the run is the commit's or of a package npm signed, so a project with
   build output is `unconfirmed`.
 - `verify` answers `differs` for an altered package and `unconfirmed` for one with nothing to compare with, never `verified`.
 - In a folder or a package that is one member, a later comparison says that it changed and not which file did.

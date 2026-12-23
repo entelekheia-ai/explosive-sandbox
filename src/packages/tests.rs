@@ -18,7 +18,7 @@ pub(crate) struct Npm<'a> {
 }
 
 /// An archive as npm publishes it.
-fn archive(entries: &[(&str, tar::EntryType, u32, &[u8])]) -> Vec<u8> {
+pub(crate) fn archive(entries: &[(&str, tar::EntryType, u32, &[u8])]) -> Vec<u8> {
     let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     let mut tar = tar::Builder::new(gzip);
     for (path, kind, mode, content) in entries {
@@ -34,7 +34,7 @@ fn archive(entries: &[(&str, tar::EntryType, u32, &[u8])]) -> Vec<u8> {
     tar.into_inner().unwrap().finish().unwrap()
 }
 
-fn integrity(bytes: &[u8]) -> String {
+pub(crate) fn integrity(bytes: &[u8]) -> String {
     let hash = Sha512::digest(bytes);
     let hash = base64::engine::general_purpose::STANDARD.encode(hash);
     format!("sha512-{hash}")
@@ -89,7 +89,7 @@ impl<'a> Npm<'a> {
     }
 
     /// Puts `bytes` in the cache as the answer to `url`.
-    fn cache(&self, url: &str, bytes: &[u8]) {
+    pub(crate) fn cache(&self, url: &str, bytes: &[u8]) {
         let cache = self.rig.at("npm/_cacache");
         let put = |path: PathBuf, content: &[u8]| {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -862,4 +862,42 @@ fn a_ds_store_file_alters_no_package_and_is_recorded_apart() {
         }
         rig.write(&[("node_modules/a/.DS_Store", FINDER)]);
     }
+}
+
+/// Class: a file of the archive that is let through too.
+#[test]
+fn a_package_published_with_a_ds_store_is_intact_as_it_is_installed() {
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    let files = [("lib/.DS_Store", FINDER), ("lib/x", "x")];
+    let files = files.map(|(p, c)| (p.to_owned(), c.to_owned()));
+    npm.install("node_modules/a", "a", "1.0.0", &files, true);
+    assert_eq!(counts(&npm.found()), [1, 0, 0, 0]);
+    // Finder writes it anew.
+    let other = format!("{FINDER}x");
+    rig.write(&[("node_modules/a/lib/.DS_Store", &other)]);
+    assert_eq!(counts(&npm.found()), [1, 0, 0, 0]);
+}
+
+/// Class: a `.npmrc` that npm reads and a simpler reader does not.
+#[test]
+fn a_setting_is_found_however_npm_would_read_it() {
+    for (path, text) in [
+        (".npmrc", "fund=false\rproxy=http://x\rloglevel=warn"),
+        (".npmrc", "\u{feff}proxy=http://x"),
+        (".NPMRC", "proxy=http://x"),
+    ] {
+        let rig = Rig::bare();
+        let npm = Npm::new(&rig);
+        npm.install("node_modules/a", "a", "1.0.0", &index(), true);
+        rig.write(&[(path, text)]);
+        assert_eq!(npm.found().npmrc, [NpmSetting::Proxy], "{text:?}");
+    }
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    npm.install("node_modules/a", "a", "1.0.0", &index(), true);
+    npm.write_lock();
+    rig.write(&[(".npmrc", "proxy=http://x")]);
+    let found = rig.composed(&rig.at("p"), &[".npmrc"]).1.unwrap();
+    assert_eq!(found.npmrc, [NpmSetting::Unread]);
 }

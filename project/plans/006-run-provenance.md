@@ -95,8 +95,7 @@ adopted; the comparison shows nothing is missing.
 
 - Comparing two runs, what passed with what failed. The record holds what it takes: the tree, a member for each path and the
   differences of each altered package. A plan of its own.
-- Anything asked of the network. Checking a package with the registry, by npm's signature or its provenance attestation,
-  belongs to the plan of the `signed` state.
+- npm's provenance attestations, which say from which repository a package was built, and signatures of other registries.
 - Signing the envelope. Until then the certificate is the binary's own statement, and says so.
 - The queue entry's identifier keeps Plan-003's form, without `over=`: the queue entry is written before
   the stage exists. The journal's identifier is the same identifier with `over=` added, and the short
@@ -198,7 +197,7 @@ reason in `data`; a repository that is not read in five seconds means `over=unkn
 - **A workspace**, a link that the lockfile has as one to a folder of the project whose manifest has the link's name, is counted as `linked` with its
   target. `verify` takes it as confirmed when the list of files has that target and the commit has that folder.
 - **A `.npmrc`** of the project that sets a registry, a proxy or how certificates are checked is recorded by the setting's
-  name, never its value, and leaves the answer `unconfirmed`. Its absence proves nothing.
+  name, never its value. Its absence proves nothing, and `verify` does not go by it: a signature does.
 - **Doubts** about who a package is are recorded whatever its files are: it is not in the lockfile, the lockfile has it from
   elsewhere than the registry, or its manifest declares another name or version.
 - **`data.files.tree`** is the hash of the project's folder. The root changes when npm's cache gets or loses an archive, or
@@ -229,10 +228,24 @@ did not move is not read again: they are the copy's, and no process that could h
 
 ### Verifying a run against a commit
 
-A run is `verified` only when every file it had is the commit's or a published package's. Whatever is neither leaves it
+A run is `verified` only when every file it had is the commit's or of a package npm signed. Whatever is neither leaves it
 `unconfirmed`, wherever it is and whatever it is called: Node, npm and the file system give a meaning to names in more ways
 than a list of them holds. Only npm's own list, its links to the commands of the packages, and the links of workspaces are
 let through, each judged when the run is recorded.
+
+The run compares a package with what npm's cache has, offline, and calls it `intact`; that proves nothing of the cache. `verify` does
+not go by it. For each package the list names as the registry's it takes npm's signature over the name, the version and the SHA-512 of
+the archive, from the cache or else from `registry.npmjs.org`, checks it with the keys in the binary, unpacks the archive with that hash
+from the cache, and compares its content's hash with the one the list has. So the journal needs no field for it, and a run
+recorded before is checked too. When the content is that of the archive the cache has under this version's address and that is not the
+signed one, the answer is `differs`, and says that it came so from the cache.
+
+- The registry's address is fixed, over HTTPS alone, with no redirect, proxy or setting of the project or the user. Names and
+  versions are checked before they are in an address. The number, the size of an answer and the time in all are bounded.
+- A key that has ended still speaks for what it signed: what is signed has no date. A key the binary does not have, no answer, no
+  signature or no archive leave the package without proof, never different.
+- Only a package the run found to be the archive of the public registry is asked about; any other could be private.
+- `--offline` asks nothing.
 
 `explosive-sandbox verify --run <id or local name> --repo <dir> --commit <rev>` reads the commit's tree
 in-process with the reader the composition uses, and never through a `git`
@@ -267,6 +280,10 @@ composition.
       says what it claims and what differs; one with nothing to compare with says so; a project cannot confirm its own
       package by what it writes; and `verify` tells the three apart in its answer. A security review on the
       strongest model reads it before it merges.
+- [ ] **Signatures — npm's word on a package.** ([dossier](../tasks/042-the-signatures-of-npm.md)) `verify` proves a package by npm's
+      signature. At the end, only the content of a signed archive counts as a package's; one that came changed from the
+      cache differs and says so; whatever cannot be checked says why; hostile names reach no address; and nothing but
+      `verify` uses the network. A security review on the strongest model reads it before it merges.
 - [x] **Track 3 — The certificate.** ([dossier](../tasks/039-the-certificate.md)) Adds `over=` and `sets.over` to the journal envelope, the change
       record with deletions, and `hashMs` and `stageMs` to `data`. At the end, every journal line of a
       staged run passes `validate_envelope`, its root recomputes from its members, a deleted file appears
@@ -449,6 +466,24 @@ composition.
   clean checkout the tree's hash is a name anyone can look up. Found by the final review.
   Date / Author: 2026-12-23 / ruling of the run
 
+- Decision: npm's signature is checked in this plan, and `verify` may ask the public registry for it. "As npm's cache has it" is no
+  answer any more: a package is signed, different or without proof. Replaces "nothing is asked of the network".
+  Rationale: the maintainer's words: if what npm signed is what reached the sandbox, whether the cache is right does not matter; if
+  something was done in between, the cache is where to say it. Of 812 archives in one cache 647 had no record of the
+  package beside them, since npm with a lockfile asks only for the archive, so the cache alone proves few.
+  Date / Author: 2026-12-23 / Danilo Borges
+
+- Decision: the content is hashed again from the signed archive, and the journal gets no hash of archives.
+  Rationale: a hash for each package is some 100 bytes, over 100 KB a line for a project with a thousand.
+  Cost if wrong: once the archive has left the cache, the package is without proof.
+  Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: `curl` of the system asks, and the keys are in the binary.
+  Rationale: no TLS library in a binary that asks one address; an answer needs no trust, since the signature is checked. Keys
+  asked of the network would be of whoever answers.
+  Cost if wrong: a new key of npm needs a new version; until then what it signs is without proof.
+  Date / Author: 2026-12-23 / ruling of the run
+
 - Decision: the record's form, with `verified`, `differs` and `unconfirmed`; and a `.DS_Store` alters nothing, the package
   stays intact.
   Rationale: confirmed by the maintainer over the real example.
@@ -456,8 +491,8 @@ composition.
 
 - Decision: a `.DS_Store` is let through by its first bytes, not by its name alone.
   Rationale: a loader that requires all there is in a folder ran one that held text, with nobody naming it. With
-  Finder's first bytes Node, `sh`, `bash`, Python and Perl refuse the file; `zsh` goes on to its next line, so a script that
-  sources every hidden file could still run one.
+  Finder's first bytes Node, Python and Perl refuse the file, and so do macOS's `sh` and `bash`; `zsh`, and the `sh` of Alpine and
+  Debian, go on to its next line, so a script that sources every hidden file could still run one.
   Date / Author: 2026-12-23 / ruling of the run
 
 - Decision: `verified` means that no file of the run is of unknown origin, in place of the tracked files and the packages
@@ -512,14 +547,11 @@ composition.
 
 ## Open questions
 
-1. **What a package was compared with** (Packages). `intact` rests on npm's cache on this machine, which npm can have been led
-   to fill with another archive, and which can have been changed since. npm also signs each version with the registry's key;
-   of the packages with an archive at hand in three projects, 15%, 36% and 34% had the signature in the cache.
-   - (a) Keep the three words, write no source, and let the plan that checks signatures add a field in `data.packages` for how
-     the archive's origin was proved. No field means npm's cache. *Recommended.*
-   - (b) Write that field now, with npm's cache as its only value.
-   - (c) One list of levels, `signed`, `local`, `unconfirmed` and `altered`. It does not say what an altered package was
-     compared with.
+1. **What `verified` lets through** (Track 4). npm's own `node_modules/.package-lock.json` was let through by its name, whatever it held,
+   and a `.DS_Store` in a `.bin` without being named; both ran as code in a run called `verified`.
+   - (a) `verified` promises that all is proved but for the files its first line names: a `.DS_Store` as Finder writes it and npm's own
+     list, neither executable. *Recommended.*
+   - (b) A `.DS_Store` leaves the run `unconfirmed`; only npm's own list is named and let through.
 
 The others asked on 2026-12-23 are answered in the Decision Log.
 

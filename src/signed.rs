@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Whether npm signed the content an installed package had: its registry signs the name, the version and the hash of the
+//! archive of each. The signature is taken from the user's cache, else asked of the registry, and the archive from the
+//! cache. Neither is trusted: what counts is a signature by a key held here, and the archive it is over.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use p256::ecdsa::signature::Verifier;
+use p256::ecdsa::{Signature, VerifyingKey};
+use p256::pkcs8::DecodePublicKey;
+use serde::{Deserialize, Serialize};
+
+use crate::packages::{Hash, Package, REGISTRY, cached, came_as, is_name, is_version, sha512_of};
+use crate::packages::{unpacked, url_of};
+use crate::stage::tree::Id;
+
+/// The keys of npm's registry, by their identifier, as <https://registry.npmjs.org/-/npm/v1/keys> had them on
+/// 2026-12-23. They are asked of no one: who can change an answer could change the key with it. The first ended on
+/// 2025-01-29 and signed all that is older; what is signed has no date, so the end of a key says nothing of an archive.
+pub(crate) const KEYS: &[(&str, &str)] = &[
+    (
+        "SHA256:jl3bwswu80PjjokCgh0o2w5c2U4LhQAE57gj9cz1kzA",
+        "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE1Olb3zMAFFxXKHiIkQO5cJ3Yhl5i6UPp+IhuteBJbuHcA5UogKo0EWtlWwW6KSaKoTNEYL7JlCQiVnkhBktUgg==",
+    ),
+    (
+        "SHA256:DhQ8wR5APBvFHLF/+Tc+AYvPOdTpcIDqOhxsBHRwC7U",
+        "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEY6Ya7W++7aUPzvMTrezH6Ycx3c+HOKYCcNGybJZSCJq/fd7Qa8uuAKtdIkUQtQiEKERhAmE5lMMJhP8OkDOa2g==",
+    ),
+];
+
+/// The most packages asked about, and how long the asking and the reading of archives may each take.
+const MAX_ASKED: usize = 10_000;
+const ASKING: Duration = Duration::from_secs(60);
+const READING: Duration = Duration::from_secs(60);
+/// The most bytes of the registry's word on one version, and on every version of a package as the cache has it.
+const MAX_RECORD: u64 = 1 << 20;
+const MAX_RECORDS: u64 = 64 << 20;
+const MAX_THREADS: usize = 8;
+const CURL: &str = "/usr/bin/curl";
+
+/// What is known of the content of a package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Proof {
+    /// It is that of the archive npm signed for this name and version.
+    Signed,
+    /// It is that of another archive, which the cache has in the place of the signed one.
+    Other,
+    Unproven(Unproven),
+}
+
+/// Why nothing is known: it speaks neither for the package nor against it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Unproven {
+    /// The registry was not to be asked, and the cache has no signature.
+    Offline,
+    /// The registry gave no answer.
+    Unreachable,
+    /// It has no such version, or no signature for it.
+    NoSignature,
+    /// Signed with a key this version does not have.
+    UnknownKey,
+    /// The signature is not over this name, version and hash.
+    BadSignature,
+    /// The cache does not have the archive that is signed.
+    NoArchive,
+    /// There was no time left, or there were too many packages.
+    OutOfTime,
+}
+
+impl Unproven {
+    /// For a sentence, after how many.
+    pub(crate) fn says(self) -> &'static str {
+        match self {
+            Unproven::Offline => "with no signature in npm's cache, and the registry was not asked",
+            Unproven::Unreachable => "of which the registry could not be reached",
+            Unproven::NoSignature => "the registry has no signature for",
+            Unproven::UnknownKey => "signed with a key this version does not know",
+            Unproven::BadSignature => "with a signature that does not hold",
+            Unproven::NoArchive => "whose signed archive is not in npm's cache",
+            Unproven::OutOfTime => "not looked at in the time there is",
+        }
+    }
+}
+
+/// The registry's word on one version of a package.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct Record {
+    name: String,
+    version: String,
+    dist: Dist,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Dist {
+    integrity: Option<String>,
+    #[serde(default)]
+    signatures: Vec<Signed>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Signed {
+    keyid: String,
+    sig: String,
+}
+
+/// The answer of a registry about a version.
+pub(crate) enum Answer {
+    Record(Record),
+    /// It has none.
+    None,
+    Unreachable,
+}
+
+/// Asks a registry about some versions, and gives an answer for each, in their order.
+pub(crate) type Ask<'a> = &'a dyn Fn(&[&Package]) -> Vec<Answer>;
+
+/// The hash that is signed for `package`, by `dist`.
+fn signed_hash(package: &Package, dist: &Dist, keys: &[(&str, &str)]) -> Result<Hash, Unproven> {
+    let integrity = dist.integrity.as_deref().ok_or(Unproven::NoSignature)?;
+    let mut why = Unproven::NoSignature;
+    for signed in &dist.signatures {
+        let Some((_, key)) = keys.iter().find(|(id, _)| *id == signed.keyid) else {
+            why = why.max(Unproven::UnknownKey);
+            continue;
+        };
+        let holds = || {
+            let key = VerifyingKey::from_public_key_der(&STANDARD.decode(key).ok()?).ok()?;
+            let sig = Signature::from_der(&STANDARD.decode(&signed.sig).ok()?).ok()?;
+            key.verify(format!("{package}:{integrity}").as_bytes(), &sig)
+                .ok()
+        };
+        if holds().is_some() {
+            return sha512_of(integrity).ok_or(Unproven::NoSignature);
+        }
+        why = Unproven::BadSignature;
+    }
+    Err(why)
+}
+
+/// The registry's word on `package` in npm's cache, which has it for all versions of a package at once.
+fn in_cache(cache: &Path, package: &Package) -> Option<Dist> {
+    #[derive(Deserialize)]
+    struct Versions {
+        versions: BTreeMap<String, serde_json::Value>,
+    }
+    let url = format!("{REGISTRY}/{}", package.name.replace('/', "%2f"));
+    let mut text = Vec::new();
+    cached(cache, &came_as(cache, &url)?, MAX_RECORDS)?
+        .read_to_end(&mut text)
+        .ok()?;
+    let mut all: Versions = serde_json::from_slice(&text).ok()?;
+    let mut version = all.versions.remove(&package.version)?;
+    serde_json::from_value(version.get_mut("dist")?.take()).ok()
+}
+
+/// What is known of each of `packages`, whose content has the hash beside it. The registry is asked by `ask`, and not at
+/// all without it, only about those of which the cache has no signature that holds by one of `keys`.
+pub(crate) fn prove(
+    packages: &[(Package, Id)],
+    cache: Option<&Path>,
+    ask: Option<Ask>,
+    keys: &[(&str, &str)],
+) -> Vec<Proof> {
+    let cache = cache.map(|cache| cache.join("_cacache"));
+    let cache = cache.as_deref();
+    let end = Instant::now() + READING;
+    let mut hashes: BTreeMap<(&str, &str), Result<Hash, Unproven>> = BTreeMap::new();
+    let mut names: Vec<&Package> = packages.iter().map(|(package, _)| package).collect();
+    names.sort_by_key(|p| (&p.name, &p.version));
+    names.dedup();
+    let from_cache = each(&names, |package| {
+        if Instant::now() >= end {
+            return None;
+        }
+        signed_hash(package, &in_cache(cache?, package)?, keys).ok()
+    });
+    let mut open = Vec::new();
+    for (package, hash) in names.iter().zip(from_cache) {
+        let key = (&package.name[..], &package.version[..]);
+        match hash {
+            Some(hash) => _ = hashes.insert(key, Ok(hash)),
+            None if !is_name(&package.name) || !is_version(&package.version) => {
+                hashes.insert(key, Err(Unproven::NoSignature));
+            }
+            None if ask.is_none() => _ = hashes.insert(key, Err(Unproven::Offline)),
+            None if open.len() == MAX_ASKED => _ = hashes.insert(key, Err(Unproven::OutOfTime)),
+            None => open.push(*package),
+        }
+    }
+    if let Some(ask) = ask.filter(|_| !open.is_empty()) {
+        for (package, answer) in open.iter().zip(ask(&open)) {
+            let hash = match answer {
+                Answer::Record(r) if r.name == package.name && r.version == package.version => {
+                    signed_hash(package, &r.dist, keys)
+                }
+                Answer::Record(_) | Answer::None => Err(Unproven::NoSignature),
+                Answer::Unreachable => Err(Unproven::Unreachable),
+            };
+            hashes.insert((&package.name, &package.version), hash);
+        }
+    }
+    let end = Instant::now() + READING;
+    let late = || Instant::now() >= end;
+    // The content of an archive, once for each: the same package is often installed in many places.
+    let content = |hash: &Hash| unpacked(cache?, hash, &late)?.content();
+    let archives = each(&names, |package| {
+        let key = (&package.name[..], &package.version[..]);
+        let signed = hashes.get(&key).copied();
+        let signed = signed.unwrap_or(Err(Unproven::Unreachable))?;
+        if late() {
+            return Err(Unproven::OutOfTime);
+        }
+        let original = content(&signed);
+        // The one npm was given under the address of this version, when it is another.
+        let given = cache.and_then(|cache| came_as(cache, &url_of(package)));
+        let other = given.filter(|given| *given != signed);
+        let other = other.and_then(|other| content(&other));
+        Ok((original, other))
+    });
+    let archives: BTreeMap<_, _> = names
+        .iter()
+        .map(|p| (&p.name[..], &p.version[..]))
+        .zip(archives)
+        .collect();
+    let prove = |(package, id): &(Package, Id)| match &archives
+        [&(&package.name[..], &package.version[..])]
+    {
+        Err(why) => Proof::Unproven(*why),
+        Ok((Some(original), _)) if original == id => Proof::Signed,
+        Ok((Some(_), _)) => Proof::Other,
+        Ok((None, Some(other))) if other == id => Proof::Other,
+        Ok((None, _)) if late() => Proof::Unproven(Unproven::OutOfTime),
+        Ok((None, _)) => Proof::Unproven(Unproven::NoArchive),
+    };
+    packages.iter().map(prove).collect()
+}
+
+/// What `of` gives for each of `items`, in their order, over a few threads.
+fn each<T: Sync, R: Send>(items: &[T], of: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let done = Mutex::new(Vec::with_capacity(items.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..MAX_THREADS.min(items.len()) {
+            scope.spawn(|| {
+                while let Some((n, item)) = {
+                    let n = next.fetch_add(1, Ordering::Relaxed);
+                    items.get(n).map(|item| (n, item))
+                } {
+                    let one = of(item);
+                    done.lock()
+                        .expect("no thread panics with it")
+                        .push((n, one));
+                }
+            });
+        }
+    });
+    let mut done = done.into_inner().expect("no thread panics with it");
+    done.sort_by_key(|(n, _)| *n);
+    done.into_iter().map(|(_, one)| one).collect()
+}
+
+/// Asks npm's public registry, and no other: the address is this program's, and no setting of the project or the user is
+/// read, a proxy's included. What is sent is the name and the version of each package.
+pub(crate) fn ask_registry(packages: &[&Package]) -> Vec<Answer> {
+    let end = Instant::now() + ASKING;
+    let size = packages.len().div_ceil(MAX_THREADS).max(1);
+    let parts: Vec<_> = packages.chunks(size).collect();
+    each(&parts, |part| ask_some(part, end))
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// One `curl` that asks about each of `packages` in turn over one connection, ended at `end`.
+fn ask_some(packages: &[&Package], end: Instant) -> Vec<Answer> {
+    let mut answers = run_curl(&config(packages), packages.len(), end).unwrap_or_default();
+    answers.resize_with(packages.len(), || Answer::Unreachable);
+    answers
+}
+
+/// The addresses to ask, as `curl` reads them. Names and versions have none of its own characters: [`is_name`] and
+/// [`is_version`] held.
+fn config(packages: &[&Package]) -> String {
+    let line = |package: &&Package| {
+        let name = package.name.replace('/', "%2f");
+        let version = package.version.replace('+', "%2b");
+        format!("url = \"{REGISTRY}/{name}/{version}\"\n")
+    };
+    packages.iter().map(line).collect()
+}
+
+fn run_curl(config: &str, count: usize, end: Instant) -> Option<Vec<Answer>> {
+    // After each answer a line with its status, 000 for none: a body is JSON and has no line break of its own.
+    let mut child = Command::new(CURL)
+        // First, or a file of the user's own is read.
+        .arg("-q")
+        .args([
+            "--silent",
+            "--globoff",
+            "--proto",
+            "=https",
+            "--noproxy",
+            "*",
+        ])
+        .args(["--connect-timeout", "10", "--max-time", "20"])
+        .args(["--max-filesize", &MAX_RECORD.to_string()])
+        .args(["--write-out", "\n%{http_code}\n", "--config", "-"])
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // It reads all of it before it asks.
+    let written = child.stdin.take()?.write_all(config.as_bytes());
+    let out = child.stdout.take()?;
+    let ended = AtomicBool::new(false);
+    let mut text = Vec::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !ended.load(Ordering::Relaxed) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        let most = MAX_RECORD * count as u64;
+        let _ = out.take(most).read_to_end(&mut text);
+        ended.store(true, Ordering::Relaxed);
+    });
+    written.ok()?;
+    Some(answers(&String::from_utf8_lossy(&text)))
+}
+
+/// The answers in what `curl` wrote, in the order asked.
+fn answers(text: &str) -> Vec<Answer> {
+    let mut body = String::new();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.len() != 3 || !line.bytes().all(|b| b.is_ascii_digit()) {
+            body.push_str(line);
+            continue;
+        }
+        out.push(match (line, serde_json::from_str::<Record>(&body)) {
+            ("200", Ok(record)) => Answer::Record(record),
+            // Private and withdrawn versions are said not to be there.
+            ("200" | "404", _) => Answer::None,
+            _ => Answer::Unreachable,
+        });
+        body.clear();
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

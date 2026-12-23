@@ -194,33 +194,38 @@ lists have the paths. Its `result`, and the exit code, is one of:
 
 | `result` | Exit | |
 |---|---|---|
-| `verified` | 0 | every file the run had is the commit's or a published npm package's, and every tracked one was there |
-| `differs` | 1 | a tracked file is missing or not the commit's, or an npm package was altered |
+| `verified` | 0 | every file the run had is the commit's or of a package npm signed, and every tracked one was there |
+| `differs` | 1 | a tracked file is missing or not the commit's, or an npm package was altered or is not the one npm signed |
 | none | 2 | there is no answer: the run or the commit is not there, no command ran, or no list of files was kept |
-| `unconfirmed` | 3 | nothing differs, and some of what the run had could not be compared: built output, a file never committed, a submodule, or a package with nothing to compare it with |
+| `unconfirmed` | 3 | nothing differs, and some of what the run had could not be compared: built output, a file never committed, a submodule, or a package with no proof |
 
 **Tracked files.** `verify` runs no `git`, checks nothing out and obeys no configuration. A file that git converts on checkout,
 by line endings or large-file storage, is one that differs. A folder in which nothing was tracked is recorded as one: the
 answer does not say which file in it is new.
 
-**npm packages.** Each is compared, file by file, with the archive that npm's cache on this machine has from the public
-registry, and is one of three things:
+**npm packages.** npm's registry signs the name, the version and the hash of every archive it publishes. `verify` checks that
+signature with npm's keys, which are in this program, finds the signed archive in npm's cache on this machine, and compares
+its files with those the run had. A package is one of three things:
 
-- *intact*: every file is that of the archive, and there is no other;
-- *altered*: it is not, and the answer has what it claims to be and what differs;
-- *unconfirmed*: there is no archive here to compare it with. Packages of pnpm, yarn and bun always are.
+- *signed*: every file is that of the archive npm signed, and there is no other;
+- *different*: `packages-altered` when files were changed after npm installed them, with what differs; `packages-not-signed` when
+  npm's cache already had another archive in the place of the signed one;
+- *without proof*: `signatures.unproven` says why: no signature, no answer, a key this version does not know, or no signed archive in
+  the cache. Packages of pnpm, yarn and bun always are.
 
-Nothing is downloaded. A `verified` run with packages says in its first line that they were checked against this machine's
-npm cache. Names and versions are what the packages declare. A workspace is as good as its folder in the commit.
+A signature says that npm published the package, not that the package is safe. Names and versions are what the packages
+declare. A workspace is as good as its folder in the commit.
+
+**What is asked of the network.** Runs ask nothing. `verify` asks `registry.npmjs.org` for the signatures the cache does not have, which
+tells npm the names and versions of those packages. It asks only about packages whose archive npm got from there, never about one from
+another registry, a git repository or a folder, and reads no `.npmrc` and no proxy setting. `--offline` asks nothing, and leaves
+those packages without proof.
 
 **`.DS_Store`.** One that starts as Finder writes it alters no package and leaves no run unconfirmed. The answer lists them
 apart. One that holds anything else is a file like any other, since Node can run it.
 
 **What this does not prove:**
 
-- *Intact* is as good as npm's cache: that has what npm was given, and can have been changed since. A project whose `.npmrc` sent npm through a proxy can have had it store another archive
-  under the registry's name, so do not install a project you do not trust outside the sandbox. While such a setting is in
-  the project, the answer is `unconfirmed` and names it; that there is none proves nothing, since it can have been removed.
 - The project's own `.git` is not covered, although the run could read it.
 - Nothing signs the record.
 

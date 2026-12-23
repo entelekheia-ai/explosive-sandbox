@@ -430,10 +430,15 @@ impl Stage {
         let started = Instant::now();
         let mut gaps = self.unlisted;
         let mut packages = packages::Found::default();
+        let late = || started.elapsed() >= budget || cancelled();
         let tolerated: HashSet<String> = self
             .before
             .iter()
-            .filter(|(path, e)| packages::is_tolerated(path, e.kind, || self.first_bytes(path)))
+            .filter(|(path, e)| {
+                // Past the budget the hashing below gives up at once, and says so.
+                let first = || (!late()).then(|| self.first_bytes(path)).flatten();
+                packages::is_tolerated(path, e.kind, first)
+            })
             .map(|(path, _)| path.clone())
             .collect();
         let mut ids = HashMap::new();

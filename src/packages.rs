@@ -20,7 +20,7 @@ use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256, Sha512};
 
-use crate::stage::tree::{Blob, Entries, Id, Kind, in_git, object, split};
+use crate::stage::tree::{Blob, Entries, Entry, Id, Kind, Stat, in_git, object, split, trees_of};
 use crate::state::{
     Incomplete, NpmSetting, PackageAltered, PackageDifference, PackageDoubt, PackageDoubted,
     PackageLinked, PathDifference,
@@ -50,14 +50,15 @@ const MAX_DIFFERENCES: usize = 50;
 const MAX_CLAIM: usize = 256;
 const MAX_THREADS: usize = 8;
 /// The registry that `pkg:npm/` names.
-const REGISTRY: &str = "https://registry.npmjs.org";
+pub(crate) const REGISTRY: &str = "https://registry.npmjs.org";
 const MODULES: &str = "node_modules";
 /// The files that are let through wherever they are, by their exact name and their first bytes: they do not alter a
 /// package, nor leave a run unconfirmed. The bytes are there because the name proves nothing: a loader that requires
 /// all there is in a folder runs a `.DS_Store` that holds text as code. Each has a member of its own, so its content is
 /// recorded all the same. This is the one place that says which.
 const TOLERATED: &[(&str, &[u8])] = &[
-    // What Finder leaves in every folder it shows. With these bytes neither Node, Python nor `sh` runs it.
+    // What Finder leaves in every folder it shows. With these bytes Node and Python refuse it; `zsh`, and the
+    // `sh` of Alpine and Debian, go on to its next line.
     (".DS_Store", b"\0\0\0\x01Bud1"),
 ];
 /// The most bytes [`is_tolerated`] looks at.
@@ -73,6 +74,9 @@ pub(crate) fn is_tolerated(
     kind == Kind::File { exec: false }
         && known.is_some_and(|(_, magic)| first().is_some_and(|first| first.starts_with(magic)))
 }
+
+/// A SHA-512.
+pub(crate) type Hash = [u8; 64];
 
 /// The name and the version a package's manifest declares.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -536,17 +540,30 @@ fn loose(
 /// The settings of [`Found::npmrc`], by name alone: a value can hold a password.
 fn npm_settings(stage: &Stage) -> Vec<NpmSetting> {
     let mut files = stage.entries.iter().filter(|(path, e)| {
-        split(path).1 == ".npmrc" && e.kind != Kind::Dir && !in_git(path) && !is_nested(path)
+        split(path).1.eq_ignore_ascii_case(".npmrc")
+            && e.kind != Kind::Dir
+            && !in_git(path)
+            && !is_nested(path)
     });
     let mut found = HashSet::new();
+    let is_npmrc = |path: &String| split(path).1.eq_ignore_ascii_case(".npmrc");
+    if stage.masked.iter().any(is_npmrc) {
+        found.insert(NpmSetting::Unread);
+    }
     for (path, _) in files.by_ref().take(MAX_LOCKS) {
         let Some(text) = (stage.text)(path, MAX_MANIFEST) else {
             found.insert(NpmSetting::Unread);
             continue;
         };
-        for line in text.lines() {
+        // npm ends a line at a lone CR too, and trims a mark of byte order.
+        for line in text.split(['\n', '\r']) {
             let (key, value) = line.split_once('=').unwrap_or((line, "true"));
-            let plain = |text: &str| text.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+            let blank = |c: char| c.is_whitespace() || c == '\u{feff}';
+            let plain = |text: &str| {
+                text.trim_matches(blank)
+                    .trim_matches(['"', '\''])
+                    .to_ascii_lowercase()
+            };
             let value = plain(value);
             let setting = match plain(key).replace('_', "-").as_str() {
                 "registry" if value.trim_end_matches('/') != REGISTRY => NpmSetting::Registry,
@@ -643,11 +660,11 @@ fn inspect_one(
         if kind == Kind::Dir && (filled.contains(path) || published.folders.contains(*rest)) {
             continue;
         }
+        seen.insert(*rest);
         if stage.tolerated.contains(*path) {
             continue;
         }
         let want = published.files.get(*rest);
-        seen.insert(*rest);
         let same =
             want.is_some_and(|(want, exec)| Some(want) == id && kind == Kind::File { exec: *exec });
         if !same {
@@ -740,13 +757,13 @@ impl Source {
         let name = name.or_else(|| named_by(folder).map(str::to_owned))?;
         let version = locked.version.clone()?;
         let url = locked.resolved.clone()?;
-        let base = name.rsplit('/').next()?;
+        let package = Package { name, version };
         let from_registry = !locked.link
-            && is_name(&name)
-            && is_version(&version)
-            && url == format!("{REGISTRY}/{name}/-/{base}-{version}.tgz");
+            && is_name(&package.name)
+            && is_version(&package.version)
+            && url == url_of(&package);
         Some(Source {
-            package: Package { name, version },
+            package,
             url,
             integrity: locked.integrity.clone().unwrap_or_default(),
             from_registry,
@@ -754,8 +771,15 @@ impl Source {
     }
 }
 
+/// The address the public registry has the archive of `package` at.
+pub(crate) fn url_of(package: &Package) -> String {
+    let Package { name, version } = package;
+    let base = split(name).1;
+    format!("{REGISTRY}/{name}/-/{base}-{version}.tgz")
+}
+
 /// Whether npm takes `name` for a package, or once did: capitals were allowed.
-fn is_name(name: &str) -> bool {
+pub(crate) fn is_name(name: &str) -> bool {
     let part = |part: &str| {
         let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~".contains(&b);
         !part.is_empty() && !part.starts_with(['.', '_']) && part.bytes().all(plain)
@@ -770,7 +794,7 @@ fn is_name(name: &str) -> bool {
 }
 
 /// Whether `version` has only what a version is written with.
-fn is_version(version: &str) -> bool {
+pub(crate) fn is_version(version: &str) -> bool {
     let plain = |b: u8| b.is_ascii_alphanumeric() || b".-+".contains(&b);
     version.len() <= MAX_CLAIM
         && version.starts_with(|c: char| c.is_ascii_digit())
@@ -827,10 +851,40 @@ fn doubt(
 /// What `npm install` makes of an archive. Its files by path, with the hash each has as git's blob, and whether npm makes
 /// it executable.
 #[derive(Default)]
-struct Published {
+pub(crate) struct Published {
     files: BTreeMap<String, (Id, bool)>,
     /// The folders that are entries of their own: npm makes them, also when nothing is in them.
     folders: HashSet<String>,
+    /// Of the files, those let through wherever they are ([`is_tolerated`]).
+    tolerated: HashSet<String>,
+}
+
+impl Published {
+    /// The hash of the package's folder as the composition gives it: the files let through and what is installed in it
+    /// apart.
+    pub(crate) fn content(&self) -> Option<Id> {
+        let mut entries = Entries::new();
+        let entry = |kind| Entry {
+            kind,
+            stat: Stat::NONE,
+        };
+        for path in self.files.keys().chain(&self.folders) {
+            for (end, _) in path.match_indices('/') {
+                entries.insert(path[..end].to_owned(), entry(Kind::Dir));
+            }
+        }
+        for path in &self.folders {
+            entries.insert(path.clone(), entry(Kind::Dir));
+        }
+        let mut ids = HashMap::new();
+        for (path, (id, exec)) in &self.files {
+            if !self.tolerated.contains(path) {
+                entries.insert(path.clone(), entry(Kind::File { exec: *exec }));
+                ids.insert(path.clone(), *id);
+            }
+        }
+        trees_of(&entries, &ids, false).get("").copied()
+    }
 }
 
 /// The files of the archive of `source`; `None` when the cache does not have it as the registry's, or it cannot be read
@@ -841,42 +895,42 @@ fn published(
     late: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<Published>, Incomplete> {
     let cache = cache.join("_cacache");
-    let archive = || {
-        let wanted = sha512_of(&source.integrity)?;
-        if came_as(&cache, &source.url)? != wanted {
+    let wanted = sha512_of(&source.integrity).filter(|w| came_as(&cache, &source.url) == Some(*w));
+    let found = wanted.and_then(|wanted| unpacked(&cache, &wanted, late));
+    match late() {
+        true => Err(Incomplete::OutOfTime),
+        false => Ok(found),
+    }
+}
+
+/// The files of the archive with the hash `wanted`, when npm's cache at `cache` has it.
+pub(crate) fn unpacked(cache: &Path, wanted: &Hash, late: &dyn Fn() -> bool) -> Option<Published> {
+    let mut file = cached(cache, wanted, MAX_ARCHIVE)?;
+    let mut hash = Sha512::new();
+    let mut buf = vec![0; 128 * 1024];
+    loop {
+        match file.read(&mut buf).ok()? {
+            0 => break,
+            n => hash.update(&buf[..n]),
+        }
+        if late() {
             return None;
         }
-        let path = sharded(&cache.join("content-v2/sha512"), &wanted);
-        let mut file = open(&path, MAX_ARCHIVE)?;
-        let mut hash = Sha512::new();
-        let mut buf = vec![0; 128 * 1024];
-        loop {
-            match file.read(&mut buf).ok()? {
-                0 => break,
-                n => hash.update(&buf[..n]),
-            }
-            if late() {
-                return None;
-            }
-        }
-        file.rewind().ok()?;
-        (hash.finalize()[..] == wanted[..]).then(|| BufReader::new(file))
-    };
-    let Some(archive) = archive() else {
-        return match late() {
-            true => Err(Incomplete::OutOfTime),
-            false => Ok(None),
-        };
-    };
-    let unpacked = unpack(archive, late);
-    if late() {
-        return Err(Incomplete::OutOfTime);
     }
-    Ok(unpacked)
+    file.rewind().ok()?;
+    if hash.finalize()[..] != wanted[..] {
+        return None;
+    }
+    unpack(BufReader::new(file), late)
+}
+
+/// What npm's cache at `cache` has under `hash`, when it has at most `most` bytes. That it has this hash is not checked.
+pub(crate) fn cached(cache: &Path, hash: &Hash, most: u64) -> Option<File> {
+    open(&sharded(&cache.join("content-v2/sha512"), hash), most)
 }
 
 /// The SHA-512 that npm's index says the answer to `url` had, by its last word on it.
-fn came_as(cache: &Path, url: &str) -> Option<[u8; 64]> {
+pub(crate) fn came_as(cache: &Path, url: &str) -> Option<Hash> {
     #[derive(Deserialize)]
     struct Line {
         key: String,
@@ -907,7 +961,7 @@ fn sharded(root: &Path, hash: &[u8]) -> PathBuf {
 }
 
 /// The hash in an `integrity` of one SHA-512.
-fn sha512_of(integrity: &str) -> Option<[u8; 64]> {
+pub(crate) fn sha512_of(integrity: &str) -> Option<Hash> {
     use base64::Engine;
     let text = integrity.strip_prefix("sha512-")?;
     let bytes = base64::engine::general_purpose::STANDARD
@@ -942,6 +996,8 @@ struct Unpacked {
     exec: bool,
     /// The hash npm leaves it with as a command: it takes the `\r` off a first line that names an interpreter.
     as_command: Option<Id>,
+    /// Its first bytes, as many as [`is_tolerated`] looks at.
+    first: Vec<u8>,
 }
 
 /// The files `npm install` makes of an archive. `None` for one it would not have installed as it is read here: a path
@@ -1041,17 +1097,19 @@ fn unpack(archive: impl Read, late: &dyn Fn() -> bool) -> Option<Published> {
                 id,
                 exec,
                 as_command: None,
+                first: Vec::new(),
             };
             if content.len() as u64 != size || files.insert(rest, file).is_some() {
                 return None;
             }
             continue;
         }
-        let (id, as_command) = hash_entry(&mut entry, size, late)?;
+        let (id, as_command, first) = hash_entry(&mut entry, size, late)?;
         let file = Unpacked {
             id,
             exec,
             as_command,
+            first,
         };
         if split(&rest).1 == ".gitignore" {
             ignores.push((rest, file));
@@ -1085,8 +1143,15 @@ fn unpack(archive: impl Read, late: &dyn Fn() -> bool) -> Option<Published> {
             }
         }
     }
+    let is_let = |(path, file): &(&String, &Unpacked)| {
+        let kind = Kind::File { exec: file.exec };
+        is_tolerated(path, kind, || Some(file.first.clone()))
+    };
+    let tolerated = files.iter().filter(is_let).map(|(path, _)| path.clone());
+    let tolerated = tolerated.collect();
     let files = files.into_iter().map(|(path, f)| (path, (f.id, f.exec)));
     Some(Published {
+        tolerated,
         files: files.collect(),
         folders,
     })
@@ -1137,12 +1202,13 @@ fn pax_path(mut content: &[u8]) -> Option<Option<Vec<u8>>> {
     Some(path)
 }
 
-/// The hash of an entry of `size` bytes as git's blob, and the one it has as a command when that is another.
+/// The hash of an entry of `size` bytes as git's blob, the one it has as a command when that is another, and its first
+/// bytes.
 fn hash_entry(
     entry: &mut impl Read,
     size: u64,
     late: &dyn Fn() -> bool,
-) -> Option<(Id, Option<Id>)> {
+) -> Option<(Id, Option<Id>, Vec<u8>)> {
     // As much of the first line as npm looks at.
     let mut head = Vec::new();
     entry.by_ref().take(2048).read_to_end(&mut head).ok()?;
@@ -1175,7 +1241,8 @@ fn hash_entry(
         Some(command) => Some(command.done()?),
         None => None,
     };
-    Some((whole.done()?, command))
+    head.truncate(MAX_MAGIC);
+    Some((whole.done()?, command, head))
 }
 
 /// The paths of the files npm makes commands of: those `bin` names, else all in the folder `directories.bin` names.
@@ -1221,6 +1288,12 @@ pub(crate) fn fit<T: serde::Serialize>(items: Vec<T>, left: &mut usize) -> (Vec<
     }
     let cut = kept.len() < all;
     (kept, cut)
+}
+
+/// The hash of the content of an archive in memory.
+#[cfg(test)]
+pub(crate) fn content_of(archive: &[u8]) -> Id {
+    unpack(archive, &|| false).unwrap().content().unwrap()
 }
 
 #[cfg(test)]
