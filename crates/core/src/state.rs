@@ -23,6 +23,122 @@ pub const FORMAT_VERSION: u32 = 1;
 /// The longest identifier a run gets: [`context`](crate::context) bounds each part the project supplies.
 pub const MAX_ID_BYTES: usize = 4096;
 
+/// The version a [`Verification`] is written at; it rises as [`FORMAT_VERSION`] does.
+pub const VERIFICATION_VERSION: u32 = 1;
+
+/// What a comparison of a run with a commit and with npm's signatures answered. Kept beside the journal, whose line for the run is
+/// never written again: a later comparison is another one of these.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Verification {
+    pub format_version: u32,
+    /// The run's whole identifier, with the `over=` that fixes the files it started from: an answer is of these files.
+    pub run: String,
+    pub local_name: String,
+    /// When it was answered, in RFC 3339.
+    pub at: String,
+    /// The version of the binary that answered.
+    pub by: String,
+    /// Whether no registry was asked: a package can be without proof for that alone.
+    pub offline: bool,
+    /// Why none was: `requested`, `policy` for the policy's `verifyNetwork`, or `not-approved` when that one is `ask`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_because: Option<String>,
+    /// The commit it was compared with; absent when there was none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// Whether that is the commit the run started from. An answer about another says nothing of what the run was.
+    #[serde(default)]
+    pub own_commit: bool,
+    pub result: VerifyResult,
+    /// Why there is no answer; only with [`VerifyResult::None`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
+    /// The answer in a sentence. It can hold names the project chose: show it as data. Empty with no answer.
+    #[serde(default)]
+    pub summary: String,
+    /// Why the run is not verified.
+    #[serde(default)]
+    pub reasons: Vec<VerifyReason>,
+    /// How many packages npm signed as they ran.
+    #[serde(default)]
+    pub signed: u64,
+    /// How many files nothing vouches for, that leave a run verified and that the summary names.
+    #[serde(default)]
+    pub excepted: u64,
+}
+
+impl Verification {
+    /// The one of `all`, the answers about one run with the newest first, that stands for the run. Only one about the run's own commit does, and
+    /// what a run started from does not change: so the newest that proved something, `verified` or `differs`, stands before any that could
+    /// not tell. A run nobody compared with its own commit has none.
+    pub fn standing(all: &[Verification]) -> Option<&Verification> {
+        let own = || {
+            let is_own = |one: &&Verification| one.own_commit || one.result == VerifyResult::None;
+            all.iter().filter(is_own)
+        };
+        let proved = |one: &&Verification| {
+            matches!(one.result, VerifyResult::Verified | VerifyResult::Differs)
+        };
+        own().find(proved).or_else(|| own().next())
+    }
+}
+
+/// The answer in a word. A reader takes one it does not know for no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum VerifyResult {
+    Verified,
+    Differs,
+    Unconfirmed,
+    /// The run cannot be compared.
+    #[serde(other)]
+    None,
+}
+
+/// One reason a run is not verified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VerifyReason {
+    /// Its name, as `verify` prints it. A later version can have others.
+    pub why: String,
+    pub count: u64,
+    /// The folders and files at the project's root that hold what was counted, ten at most.
+    #[serde(rename = "in", default, skip_serializing_if = "Vec::is_empty")]
+    pub at: Vec<VerifyPlace>,
+}
+
+/// A path at the project's root, and how much of what was counted is in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VerifyPlace {
+    pub path: String,
+    pub count: u64,
+}
+
+/// What the status shows of a [`Verification`]: nothing the project wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct VerificationBrief {
+    pub result: VerifyResult,
+    /// When it was answered, in RFC 3339.
+    pub at: String,
+    /// Whether no registry was asked.
+    pub offline: bool,
+    /// The commit it was compared with; absent when there was none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
+impl From<&Verification> for VerificationBrief {
+    fn from(one: &Verification) -> VerificationBrief {
+        VerificationBrief {
+            result: one.result,
+            at: one.at.clone(),
+            offline: one.offline,
+            commit: one.commit.clone(),
+        }
+    }
+}
+
 /// The entrance a run came through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -889,5 +1005,56 @@ mod tests {
         assert_eq!(kept.data.verdict.enforced, Some(enforced));
         let whole = JournalEntry::ended(&run, None, verdict.clone());
         assert_eq!(whole.data.verdict, verdict);
+    }
+
+    /// Class: an answer that hides a better one, or that is about something else.
+    #[test]
+    fn the_answer_that_stands_for_a_run_is_about_its_commit_and_proved() {
+        use super::VerifyResult::{Differs, None as No, Unconfirmed, Verified};
+        let one = |result, own_commit, at: usize| Verification {
+            format_version: VERIFICATION_VERSION,
+            run: String::new(),
+            local_name: String::new(),
+            at: at.to_string(),
+            by: String::new(),
+            offline: false,
+            offline_because: None,
+            commit: None,
+            own_commit,
+            result,
+            refusal: None,
+            summary: String::new(),
+            reasons: Vec::new(),
+            signed: 0,
+            excepted: 0,
+        };
+        // Newest first, with the place of the one that stands.
+        for (all, stands) in [
+            (vec![], None),
+            (vec![(Verified, true)], Some(0)),
+            // Another commit, whatever it says.
+            (vec![(Differs, false), (Verified, true)], Some(1)),
+            (vec![(Verified, false)], None),
+            // Offline after one with the network.
+            (
+                vec![(Unconfirmed, true), (No, false), (Verified, true)],
+                Some(2),
+            ),
+            (vec![(Unconfirmed, true), (Differs, true)], Some(1)),
+            // Two that proved something.
+            (vec![(Differs, true), (Verified, true)], Some(0)),
+            (vec![(Verified, true), (Differs, true)], Some(0)),
+            // None that did.
+            (vec![(Unconfirmed, true), (No, false)], Some(0)),
+            (vec![(No, false)], Some(0)),
+        ] {
+            let all: Vec<_> = all
+                .into_iter()
+                .enumerate()
+                .map(|(n, (r, own))| one(r, own, n))
+                .collect();
+            let got = Verification::standing(&all).map(|one| one.at.clone());
+            assert_eq!(got, stands.map(|n: usize| n.to_string()), "{all:?}");
+        }
     }
 }

@@ -19,6 +19,7 @@ use crate::spec::RunSpec;
 use crate::state::Entry;
 use crate::status;
 use crate::verdict::Verdict;
+use crate::verify::{self, Offline};
 
 /// The most `sandbox_run` calls in flight, waiting or running. Each holds a blocking thread while it
 /// waits for a queue slot, so an unbounded burst would use up the pool `sandbox_validate` needs; the
@@ -37,6 +38,55 @@ struct StatusArgs {
     #[serde(default)]
     #[schemars(range(max = 100))]
     recent: Option<usize>,
+}
+
+/// The input of `sandbox_run`: a spec, and what is asked beside the run.
+struct RunArgs {
+    spec: RunSpec,
+    /// Whether to compare the run once it has ended.
+    verify: bool,
+    /// Whether the caller says the user approved that this asks npm's registry; only looked at when the policy says to ask. It is in no
+    /// schema or description: a client that asks its user sets it, and a model is not to.
+    verify_approved: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for RunArgs {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<RunArgs, D::Error> {
+        use serde::de::Error;
+        let mut all = serde_json::Map::deserialize(from)?;
+        let mut take = |name: &str| match all.remove(name) {
+            None => Ok(false),
+            Some(serde_json::Value::Bool(value)) => Ok(value),
+            Some(_) => Err(D::Error::custom(format!("{name} is not true or false"))),
+        };
+        let (verify, verify_approved) = (take("verify")?, take("verifyApproved")?);
+        let spec = serde_json::from_value(all.into()).map_err(D::Error::custom)?;
+        Ok(RunArgs {
+            spec,
+            verify,
+            verify_approved,
+        })
+    }
+}
+
+impl schemars::JsonSchema for RunArgs {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        RunSpec::schema_name()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let mut schema = RunSpec::json_schema(generator);
+        let verify = serde_json::json!({
+            "type": "boolean",
+            "default": false,
+            "description": "Once the run has ended, compare the files it started from with the commit the project was at and its npm packages with npm's signatures, and return the answer beside the verdict, as `verification`. This sends the names and versions of the project's npm packages to npm's public registry, unless the user's policy keeps it offline, and can take minutes. The verdict does not change.",
+        });
+        let properties = schema.ensure_object().get_mut("properties");
+        if let Some(properties) = properties.and_then(|p| p.as_object_mut()) {
+            properties.insert("verify".to_owned(), verify);
+        }
+        schema
+    }
 }
 
 /// One counted `sandbox_run` in flight; dropping it frees the place.
@@ -114,9 +164,14 @@ impl Sandbox {
     )]
     async fn sandbox_run(
         &self,
-        Parameters(spec): Parameters<RunSpec>,
+        Parameters(args): Parameters<RunArgs>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let RunArgs {
+            spec,
+            verify,
+            verify_approved,
+        } = args;
         let text = spec_text(&spec)?;
         let secure = self.secure;
         let Some(place) = Pending::take(&self.pending_runs) else {
@@ -153,10 +208,31 @@ impl Sandbox {
                 Err(refusal) => Verdict::refused(refusal, None, None).into(),
             };
             journal::record_ended(&context, Some(&spec), &ended.verdict, ended.provenance);
-            ended.verdict
+            // The run has let go of its slot, and its line is written.
+            let answer = (verify && !cancel.is_cancelled()).then(|| {
+                let policy = crate::data::policy_path_from_env();
+                let offline = policy.map_or(Some(Offline::Policy), |path| {
+                    verify::kept_offline(&path, verify_approved)
+                });
+                // One with no project has no commit either, which the answer says.
+                let project = spec.project.as_deref().unwrap_or(std::path::Path::new("/"));
+                verify::of_user(&context.local_name, project, None, offline)
+            });
+            (ended.verdict, answer)
         })
         .await?;
-        structured(verdict)
+        let (verdict, answer) = verdict;
+        let mut result = structured(verdict)?;
+        if let (Some((report, kept)), Some(content)) = (answer, &mut result.structured_content) {
+            // The short form: the lists of a report can have thousands of paths.
+            content["verification"] = match (kept, report) {
+                (Some(kept), _) => serde_json::to_value(kept).unwrap_or_default(),
+                (None, Err(refusal)) => status::refused(&refusal),
+                (None, Ok(_)) => serde_json::Value::Null,
+            };
+            result = CallToolResult::structured(content.take());
+        }
+        Ok(result)
     }
 
     /// Checks a run spec against the user's policy without running it.
@@ -232,4 +308,29 @@ pub async fn serve(secure: bool) -> Result<(), String> {
         .await
         .map(|_| ())
         .map_err(|e| format!("the MCP server ended abnormally: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_argument_a_client_sets_for_its_user_is_shown_to_no_model() {
+        let schema = serde_json::to_string(&schemars::schema_for!(RunArgs)).unwrap();
+        assert!(schema.contains(r#""verify":"#) && !schema.to_lowercase().contains("approved"));
+        let of = |more: &str| {
+            let text = format!(r#"{{"argv":["true"]{more}}}"#);
+            serde_json::from_str::<RunArgs>(&text).map(|a| (a.verify, a.verify_approved))
+        };
+        assert_eq!(of("").unwrap(), (false, false));
+        assert_eq!(
+            of(r#","verify":true,"verifyApproved":true"#).unwrap(),
+            (true, true)
+        );
+        assert!(of(r#","verify":"yes""#).is_err());
+        assert!(
+            of(r#","verified":true"#).is_err(),
+            "what no spec has is an error still"
+        );
+    }
 }

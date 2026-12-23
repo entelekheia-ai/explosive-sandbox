@@ -11,7 +11,7 @@ use crate::data;
 use crate::journal;
 use crate::policy::Refusal;
 use crate::queue;
-use crate::state::{StoredEntry, bounded_argv};
+use crate::state::{StoredEntry, Verification, VerificationBrief, bounded_argv};
 use crate::status::{self, StatusEntry, truncate};
 
 /// The most bytes of one text of a run, and of the paths of its changed files together.
@@ -45,6 +45,10 @@ pub struct RunData {
     /// How many changed files are not in `changed_files`, because the contents would pass 4 MiB together or
     /// the paths 1 MiB, each counted as 32 bytes at least.
     pub changed_files_left_out: u64,
+    /// The answer kept that stands for the run ([`Verification::standing`]), whose short form is in the entry too.
+    pub verification: Option<Verification>,
+    /// How many answers are kept about the run, those about other commits too: [`journal::verifications`] gives them.
+    pub verifications: u64,
 }
 
 /// A text a run printed.
@@ -91,7 +95,17 @@ pub fn read(data: &Path, local_name: &str) -> Result<Option<RunData>, Refusal> {
         return Ok(Some(live_run(entry)));
     }
     let ended = journal::find(data, local_name).map_err(status::no_journal)?;
-    Ok(ended.map(ended_run))
+    let Some(ended) = ended else {
+        return Ok(None);
+    };
+    let all = journal::verifications(data, &[&ended.id]).map_err(status::no_journal)?;
+    let all: Vec<_> = all.into_values().flatten().collect();
+    let verification = Verification::standing(&all).cloned();
+    let mut run = ended_run(ended);
+    run.entry.verification = verification.as_ref().map(VerificationBrief::from);
+    run.verification = verification;
+    run.verifications = all.len() as u64;
+    Ok(Some(run))
 }
 
 fn live_run(entry: StoredEntry) -> RunData {
@@ -104,6 +118,8 @@ fn live_run(entry: StoredEntry) -> RunData {
         stderr: None,
         changed_files: Vec::new(),
         changed_files_left_out: 0,
+        verification: None,
+        verifications: 0,
     }
 }
 
@@ -151,6 +167,8 @@ fn ended_run(entry: StoredEntry) -> RunData {
         stderr,
         changed_files,
         changed_files_left_out: left_out,
+        verification: None,
+        verifications: 0,
     }
 }
 

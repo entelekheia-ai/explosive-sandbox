@@ -84,6 +84,13 @@ enum Command {
         /// Keep no text of the run in the journal, only sizes; the printed verdict is complete.
         #[arg(long)]
         secure: bool,
+        /// When the run has ended, compare what it started from with its own commit and with npm's signatures, print the answer as a second
+        /// line, as `verify` does, and keep it. Neither the verdict nor the exit code changes.
+        #[arg(long)]
+        verify: bool,
+        /// With `--verify`, ask no registry.
+        #[arg(long, requires = "verify")]
+        offline: bool,
     },
     /// Print the queue and the last ended runs as JSON; the exit code is 2 when they cannot be read.
     Status {
@@ -102,9 +109,10 @@ enum Command {
         /// The project's folder in a checkout that has the commit, and the one the run started from.
         #[arg(long)]
         repo: PathBuf,
-        /// The commit: `HEAD`, a branch, a tag, or an object name of at least seven digits.
+        /// The commit: `HEAD`, a branch, a tag, or an object name of at least seven digits. Without it, the one the run started
+        /// from.
         #[arg(long)]
-        commit: String,
+        commit: Option<String>,
         /// Ask no registry: the names of the packages stay on this machine, and those whose signature and archive are not
         /// both in npm's cache are not verified.
         #[arg(long)]
@@ -265,6 +273,8 @@ fn main() -> ExitCode {
             spec,
             policy,
             secure,
+            verify,
+            offline,
         } => {
             let text = read_spec(&spec);
             let parsed: Option<RunSpec> = text
@@ -278,6 +288,7 @@ fn main() -> ExitCode {
                         .as_ref()
                         .is_ok_and(|t| journal::unreadable_asks_for_secure(t));
             let context = RunContext::mint(Entry::Cli, parsed.as_ref(), secure);
+            let asked_policy = policy.clone();
             let ended = match text.and_then(|text| {
                 let policy_path = match policy {
                     Some(p) => p,
@@ -292,7 +303,17 @@ fn main() -> ExitCode {
             // Before printing, so a reader that has closed the pipe still leaves a line.
             journal::record_ended(&context, parsed.as_ref(), &verdict, ended.provenance);
             let text = serde_json::to_string(&verdict).expect("a verdict serializes");
-            if print_line(&text) {
+            let printed = print_line(&text);
+            if verify {
+                // The run has ended, and let go of its slot. Its verdict and exit code stay as they are.
+                let project = parsed.as_ref().and_then(|spec| spec.project.as_deref());
+                // One with no project has no commit either, which the answer says.
+                let project = project.unwrap_or(std::path::Path::new("/"));
+                let (answer, _) =
+                    verified(&context.local_name, project, None, offline, asked_policy);
+                print_line(&answer.to_string());
+            }
+            if printed {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
@@ -312,28 +333,7 @@ fn main() -> ExitCode {
             commit,
             offline,
         } => {
-            let cache = packages::npm_cache();
-            let npm = verify::Npm {
-                cache: cache.as_deref(),
-                registry: (!offline).then_some(signed::Registry {
-                    ask: &signed::ask_registry,
-                    fetch: &signed::fetch_from_registry,
-                }),
-                keys: signed::KEYS,
-            };
-            let report =
-                data::data_dir().and_then(|dir| verify::verify(&dir, &run, &repo, &commit, npm));
-            let (out, code) = match report {
-                Ok(report) => (
-                    serde_json::to_value(&report).expect("a report is always JSON"),
-                    match report.result {
-                        verify::Outcome::Verified => 0,
-                        verify::Outcome::Differs => 1,
-                        verify::Outcome::Unconfirmed => 3,
-                    },
-                ),
-                Err(refusal) => (status::refused(&refusal), 2),
-            };
+            let (out, code) = verified(&run, &repo, commit.as_deref(), offline, None);
             if print_line(&out.to_string()) {
                 ExitCode::from(code)
             } else {
@@ -381,5 +381,32 @@ fn main() -> ExitCode {
                 }
             }
         }
+    }
+}
+
+/// Compares the run `name` and gives the answer to print, and its exit code. The policy at `policy` can keep it offline.
+fn verified(
+    name: &str,
+    repo: &std::path::Path,
+    commit: Option<&str>,
+    offline: bool,
+    policy: Option<PathBuf>,
+) -> (serde_json::Value, u8) {
+    let policy = policy.map_or_else(default_policy_path, Ok);
+    let kept_offline = |path: PathBuf| verify::kept_offline(&path, true);
+    let offline = match offline {
+        true => Some(verify::Offline::Requested),
+        false => policy.map_or(Some(verify::Offline::Policy), kept_offline),
+    };
+    match verify::of_user(name, repo, commit, offline).0 {
+        Ok(report) => (
+            serde_json::to_value(&report).expect("a report is always JSON"),
+            match report.result {
+                verify::Outcome::Verified => 0,
+                verify::Outcome::Differs => 1,
+                verify::Outcome::Unconfirmed => 3,
+            },
+        ),
+        Err(refusal) => (status::refused(&refusal), 2),
     }
 }

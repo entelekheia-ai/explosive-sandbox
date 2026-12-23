@@ -10,7 +10,7 @@ shaped for Linux and Windows later.
 |---|---|
 | Why it exists, the approaches considered, the measured platform facts | [`docs/explanation/sandbox-verdict-design.md`](docs/explanation/sandbox-verdict-design.md), and the decisions since in [Plan-001](./project/plans/shipped/001-sandbox-verdict-milestone-1.md) |
 | The run spec and the verdict | the Rust types in `crates/core/src/spec.rs` and `verdict.rs` — the published JSON Schema is generated from them, never hand-edited |
-| The journal of ended runs: what is written, where, rotation and reading back | `crates/core/src/journal.rs`; the line's format is `JournalEntry` in `crates/core/src/state.rs` |
+| The journal of ended runs: what is written, where, rotation and reading back | `crates/core/src/journal.rs`; the line's format is `JournalEntry` in `crates/core/src/state.rs`, and that of the answers of `verify` kept beside it is `Verification` |
 | What a run started from: the hashes of its files, the commit and what differs from it | `src/stage/tree.rs`, `src/repo.rs`, `src/packages.rs`, `src/pnpm.rs` and `src/compose.rs`, compared with a commit in `src/verify.rs` and with npm's signatures in `src/signed.rs`, the one place that uses the network; the fields are `FilesRead` and `FilesChanged` in `crates/core/src/state.rs`, and why is [ADR-0002](project/adr/0002-the-commit-and-what-differs-from-it.md) |
 | The status document: the queue and the last runs as one view, and what of an entry it leaves out | `crates/core/src/status.rs` |
 | One run by its name, with its command and what it printed, which the status leaves out | `crates/core/src/run_data.rs` |

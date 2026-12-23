@@ -201,6 +201,51 @@ fn a_run_is_verified_against_its_commit_and_nothing_the_repository_names_runs() 
     assert_eq!((code, &report["result"]), (Some(1), &json!("differs")));
     assert_eq!(report["differing"], json!({"count": 1, "paths": ["b"]}));
     assert!(!marker.exists());
+    // Asked with the run: the verdict and the exit code are the run's, whatever the answer is.
+    let mut failing = spec.clone();
+    failing["argv"] = json!(["/bin/sh", "-c", "exit 3"]);
+    let spec_file = rig.root.join("failing.json");
+    std::fs::write(&spec_file, failing.to_string()).unwrap();
+    let mut both = rig.cmd();
+    both.args(["run", "--verify", "--offline", "--spec"]);
+    let out = both.arg(&spec_file).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    let said: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(said.len(), 2);
+    assert_eq!(
+        (&said[0]["exitCode"], &said[1]["result"]),
+        (&json!(3), &json!("differs"))
+    );
+    let status = rig
+        .cmd()
+        .args(["status", "--recent", "1"])
+        .output()
+        .unwrap();
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    let kept = &status["recent"][0]["verification"];
+    assert_eq!(
+        (&kept["result"], &kept["offline"]),
+        (&json!("differs"), &json!(true))
+    );
+    // Over MCP, with a policy that keeps the network out.
+    let mut never = policy(&rig.root, &[], "alpine");
+    never["verifyNetwork"] = json!("never");
+    rig.write_policy(&never);
+    let mut asked = failing.clone();
+    asked["verify"] = json!(true);
+    asked["verifyApproved"] = json!(true);
+    let answer = rig.run_mcp(&asked);
+    assert_eq!(answer["exitCode"], 3, "{answer}");
+    let kept = &answer["verification"];
+    assert_eq!(
+        (&kept["result"], &kept["offlineBecause"]),
+        (&json!("differs"), &json!("policy"))
+    );
+    assert!(rig.run_mcp(&failing).get("verification").is_none());
     let mut none = rig.cmd();
     none.args(["verify", "--run", "none", "--commit", "HEAD", "--repo"]);
     assert_eq!(none.arg(&project).status().unwrap().code(), Some(2));

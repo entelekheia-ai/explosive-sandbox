@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The journal: one line per ended run in `<data>/journal/runs.jsonl`, a [`JournalEntry`], in at most
-//! two files: `runs.jsonl` and the one before it, `runs.1.jsonl`.
+//! two files: `runs.jsonl` and the one before it, `runs.1.jsonl`. Beside them, in files of the same kind, one line per
+//! [`Verification`]: a run's own line is never written again.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -18,11 +19,15 @@ use crate::data;
 use crate::dirs::rename;
 use crate::queue::{self, QueueError};
 use crate::spec::RunSpec;
-use crate::state::{JournalEntry, Provenance, StoredEntry};
+use crate::state::{JournalEntry, Provenance, StoredEntry, Verification};
 use crate::verdict::Verdict;
 
 const FILE: &str = "runs.jsonl";
 const PREVIOUS: &str = "runs.1.jsonl";
+/// The file a line goes to, and the one before it.
+type Names = [&'static str; 2];
+const RUNS: Names = [FILE, PREVIOUS];
+const VERIFICATIONS: Names = ["verifications.jsonl", "verifications.1.jsonl"];
 const LOCK: &str = "journal.lock";
 
 /// The most lines a journal file holds.
@@ -158,6 +163,23 @@ fn record_within(
     max_bytes: u64,
 ) -> io::Result<()> {
     let line = entry.to_line().map_err(io::Error::other)?;
+    append(data, RUNS, &line, max_lines, max_bytes)
+}
+
+/// Keeps `one` beside the journal under `data`. The run keeps its line as it is, and earlier answers theirs. Errors as a record of a
+/// run does.
+pub fn record_verification(data: &Path, one: &Verification) -> io::Result<()> {
+    let line = serde_json::to_string(one).map_err(io::Error::other)?;
+    append(data, VERIFICATIONS, &line, MAX_LINES, MAX_BYTES)
+}
+
+fn append(
+    data: &Path,
+    [name, previous]: Names,
+    line: &str,
+    max_lines: u64,
+    max_bytes: u64,
+) -> io::Result<()> {
     data::check_private(&data::canonical(data))
         .map_err(|refusal| io::Error::other(refusal.reason))?;
     let path = data::journal_dir(data);
@@ -169,7 +191,7 @@ fn record_within(
     let mutex = queue::open(&dir, LOCK, true)?;
     lock(&mutex, false)?;
 
-    let mut file = queue::open(&dir, FILE, true)?;
+    let mut file = queue::open(&dir, name, true)?;
     let len = file.metadata()?.len();
     let mut last = [b'\n'];
     if len > 0 {
@@ -179,8 +201,8 @@ fn record_within(
     let added = u64::from(cut) + line.len() as u64 + 1;
     // An empty file is never rotated: it would replace the previous one with nothing.
     if len > 0 && (len.saturating_add(added) > max_bytes || holds_lines(&file, cut, max_lines)?) {
-        rename(&dir, FILE, PREVIOUS)?;
-        file = queue::open(&dir, FILE, true)?;
+        rename(&dir, name, previous)?;
+        file = queue::open(&dir, name, true)?;
         cut = false;
     }
     let mut bytes = Vec::with_capacity(line.len() + 2);
@@ -237,7 +259,7 @@ fn absent_is_none<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 /// Errors when the journal directory is not private to the user, or a file of it cannot be read.
 pub fn recent(data: &Path, n: usize) -> io::Result<Vec<StoredEntry>> {
     let mut found = Vec::new();
-    for file in files(data)? {
+    for file in files(data, RUNS)? {
         let wanted = n - found.len();
         if wanted == 0 {
             break;
@@ -263,7 +285,7 @@ pub fn find(data: &Path, name: &str) -> io::Result<Option<StoredEntry>> {
     struct LocalName {
         local_name: String,
     }
-    for file in files(data)? {
+    for file in files(data, RUNS)? {
         let mut reader = BufReader::new(file);
         let mut line = Vec::new();
         while reader.read_until(b'\n', &mut line)? > 0 {
@@ -283,8 +305,31 @@ pub fn find(data: &Path, name: &str) -> io::Result<Option<StoredEntry>> {
     Ok(None)
 }
 
+/// The answers kept for the runs with the identifiers `runs`, by the identifier, the newest first. None is given for an answer that
+/// was rotated out, nor for a line this version cannot read. Creates nothing, and errors as [`recent`] does.
+pub fn verifications(data: &Path, runs: &[&str]) -> io::Result<HashMap<String, Vec<Verification>>> {
+    let mut found: HashMap<String, Vec<Verification>> = HashMap::new();
+    if runs.is_empty() {
+        return Ok(found);
+    }
+    // The previous file first, so what is met later is newer.
+    for file in files(data, VERIFICATIONS)?.into_iter().rev() {
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        while reader.read_until(b'\n', &mut line)? > 0 {
+            let one = serde_json::from_slice::<Verification>(&line).ok();
+            if let Some(one) = one.filter(|one| runs.contains(&one.run.as_str())) {
+                found.entry(one.run.clone()).or_default().push(one);
+            }
+            line.clear();
+        }
+    }
+    found.values_mut().for_each(|all| all.reverse());
+    Ok(found)
+}
+
 /// The files of the journal under `data`, the current one first; none when there is no journal.
-fn files(data: &Path) -> io::Result<Vec<File>> {
+fn files(data: &Path, [name, previous]: Names) -> io::Result<Vec<File>> {
     let Some(dir) = absent_is_none(open_journal(&data::journal_dir(data)))? else {
         return Ok(Vec::new());
     };
@@ -294,8 +339,8 @@ fn files(data: &Path) -> io::Result<Vec<File>> {
     // Both files are opened under the lock, so a rotation cannot show one of them twice.
     lock(&mutex, true)?;
     let files = [
-        absent_is_none(queue::open(&dir, FILE, false))?,
-        absent_is_none(queue::open(&dir, PREVIOUS, false))?,
+        absent_is_none(queue::open(&dir, name, false))?,
+        absent_is_none(queue::open(&dir, previous, false))?,
     ];
     Ok(files.into_iter().flatten().collect())
 }

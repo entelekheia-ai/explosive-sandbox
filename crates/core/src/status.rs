@@ -13,7 +13,9 @@ use crate::data;
 use crate::journal;
 use crate::policy::{Policy, Refusal};
 use crate::queue::{self, QueueError};
-use crate::state::{MAX_ID_BYTES, NpmSetting, Omitted, StoredEntry};
+use crate::state::{
+    MAX_ID_BYTES, NpmSetting, Omitted, StoredEntry, Verification, VerificationBrief,
+};
 
 /// The version of the document. It rises when a field is removed or changes meaning; a new field keeps
 /// it, and a reader ignores what it does not know.
@@ -114,6 +116,11 @@ pub struct StatusEntry {
     /// too long an `id`, are left out. The stored entry has it all.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clipped: bool,
+    /// The answer kept that stands for the run ([`Verification::standing`]), to whether what ran is its commit's and npm's; absent when
+    /// nobody asked that, or it was rotated out. It says nothing
+    /// of how the run ended. [`run_data::read`](crate::run_data::read) gives it whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationBrief>,
 }
 
 /// The status of the data directory `data`, with at most `recent` runs that ended. Creates nothing in a
@@ -132,7 +139,18 @@ pub fn read(data: &Path, recent: usize) -> Result<Status, Refusal> {
     // The queue first: a run recorded between the two reads is then shown twice, never missed.
     let queue = queue::snapshot(&data::queue_dir(data)).map_err(no_queue)?;
     let last = journal::recent(data, recent).map_err(no_journal)?;
+    let ids: Vec<&str> = last.iter().map(|e| e.id.as_str()).collect();
+    let verified = journal::verifications(data, &ids).map_err(no_journal)?;
     let taken_at = Timestamp::now();
+    let with_answer = |entry: StoredEntry| {
+        let all = verified.get(&entry.id);
+        let brief = all.and_then(|all| Verification::standing(all));
+        let brief = brief.map(VerificationBrief::from);
+        StatusEntry {
+            verification: brief,
+            ..ended(entry, &taken_at)
+        }
+    };
     let ceiling = |entry: &Option<StoredEntry>| entry.as_ref()?.data.get("ceilingMiB")?.as_u64();
     let held_mib = queue
         .holders
@@ -157,7 +175,7 @@ pub fn read(data: &Path, recent: usize) -> Result<Status, Refusal> {
             .into_iter()
             .map(|e| queued(Some(e), &taken_at))
             .collect(),
-        recent: last.into_iter().map(|e| ended(e, &taken_at)).collect(),
+        recent: last.into_iter().map(with_answer).collect(),
     })
 }
 
@@ -290,6 +308,7 @@ fn view(entry: Option<StoredEntry>, taken_at: &Timestamp) -> StatusEntry {
         envelope: entry,
         omitted: None,
         clipped,
+        verification: None,
     }
 }
 
@@ -967,5 +986,83 @@ mod tests {
             let e = read(&data, 20).unwrap_err();
             assert!(e.reason.contains(says), "{part}: {}", e.reason);
         }
+    }
+
+    /// The last answer kept for a run is beside it, with nothing the project wrote.
+    #[test]
+    fn the_last_answer_kept_for_a_run_is_shown_without_its_text() {
+        use crate::context::RunContext;
+        use crate::state::{Entry, JournalEntry, VERIFICATION_VERSION, VerifyResult};
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let data = std::fs::canonicalize(root.path()).unwrap();
+        let policy = serde_json::to_string(&Policy::default()).unwrap();
+        std::fs::write(data.join("policy.json"), policy).unwrap();
+        std::fs::set_permissions(
+            data.join("policy.json"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let journal = data.join("journal");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&journal)
+            .unwrap();
+        let write = |name: &str, text: &str| {
+            std::fs::write(journal.join(name), text).unwrap();
+            let mode = std::fs::Permissions::from_mode(0o600);
+            std::fs::set_permissions(journal.join(name), mode).unwrap();
+        };
+        let run = RunContext::mint(Entry::Cli, None, false);
+        let ended = crate::verdict::Verdict::refused(Refusal::unkeyed("x"), None, None);
+        let entry = JournalEntry::ended(&run, None, ended).to_line().unwrap();
+        write("journal.lock", "");
+        write("runs.jsonl", &format!("{entry}\n"));
+        let shown = || read(&data, 5).unwrap().recent.remove(0);
+        assert_eq!(shown().verification, None);
+        let mut one = Verification {
+            format_version: VERIFICATION_VERSION,
+            run: shown().envelope.unwrap().id,
+            local_name: run.local_name.clone(),
+            at: "2026-12-23T00:00:00Z".into(),
+            by: "0.0.0".into(),
+            offline: true,
+            offline_because: None,
+            own_commit: true,
+            commit: Some("c".into()),
+            result: VerifyResult::Verified,
+            refusal: None,
+            summary: "MARK".into(),
+            reasons: Vec::new(),
+            signed: 1,
+            excepted: 0,
+        };
+        journal::record_verification(&data, &one).unwrap();
+        one.result = VerifyResult::Differs;
+        journal::record_verification(&data, &one).unwrap();
+        one.run = "ref:folder:other".into();
+        journal::record_verification(&data, &one).unwrap();
+        let entry = shown();
+        assert_eq!(
+            entry.verification.as_ref().unwrap().result,
+            VerifyResult::Differs
+        );
+        assert!(!serde_json::to_string(&entry).unwrap().contains("MARK"));
+        let whole = crate::run_data::read(&data, &run.local_name)
+            .unwrap()
+            .unwrap();
+        assert_eq!(whole.verification.unwrap().summary, "MARK");
+        assert_eq!(whole.entry.verification, entry.verification);
+        // A word of a later version is no answer, and never a good one.
+        let path = journal.join("verifications.jsonl");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            text.replace(r#""differs""#, r#""attested""#)
+                .replace(r#""verified""#, r#""attested""#),
+        )
+        .unwrap();
+        assert_eq!(shown().verification.unwrap().result, VerifyResult::None);
     }
 }

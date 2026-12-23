@@ -125,6 +125,10 @@ pub struct Policy {
     /// written before the key existed: `refuse`.
     #[serde(default)]
     pub container_service: ContainerService,
+    /// Whether a comparison of a run with npm's signatures may ask npm's public registry, which tells it the names and versions of the
+    /// packages.
+    #[serde(default)]
+    pub verify_network: VerifyNetwork,
     /// The weakest disk enforcement a run may get: a spec may ask for `hard` under a `soft` floor,
     /// never for `soft` under a `hard` one. Absent in a policy file written before the key existed:
     /// `soft`.
@@ -141,6 +145,20 @@ pub enum ContainerService {
     Refuse,
     /// A stopped system is started with `container system start --disable-kernel-install`.
     Start,
+}
+
+/// Whether a comparison may use the network. One that may not is made all the same, with what npm's cache has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum VerifyNetwork {
+    /// One asked for over MCP may only when its caller says that the user approved it. This program cannot tell who said so:
+    /// what keeps the network out for good is `never`. One asked for on the command line is the user's own.
+    Ask,
+    /// It may.
+    #[default]
+    Allow,
+    /// It may not, whoever asks.
+    Never,
 }
 
 /// The environment variable the plugin sets from its `container_service` setting.
@@ -248,6 +266,7 @@ impl Default for Policy {
                 max_concurrent: 1,
             },
             container_service: ContainerService::Refuse,
+            verify_network: VerifyNetwork::Allow,
             disk: DiskMode::Soft,
         }
     }

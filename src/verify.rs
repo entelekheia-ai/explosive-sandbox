@@ -9,13 +9,17 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::compose::decode;
+use crate::context::Timestamp;
 use crate::journal;
 use crate::packages::{self, Package, is_name, is_version, led_to};
 use crate::policy::Refusal;
 use crate::repo::{Mode, NoCommit, Repo, TreeEntry, hex};
 use crate::signed::{self, Proof, Unproven};
 use crate::stage::tree::{Id, Kind, object, split};
-use crate::state::{FORMAT_VERSION, PackagesFound, StoredEntry};
+use crate::state::{
+    FORMAT_VERSION, PackagesFound, StoredEntry, VERIFICATION_VERSION, Verification, VerifyPlace,
+    VerifyReason, VerifyResult,
+};
 
 /// How long the reading of the repository may take.
 const BUDGET: Duration = Duration::from_secs(60);
@@ -75,6 +79,9 @@ pub(crate) struct Report {
     /// was none. The names are what the packages declare.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub packages: Option<serde_json::Value>,
+    /// Why npm's registry was not asked about the packages; absent when it could be, and when there was none to ask about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offline_because: Option<&'static str>,
     /// What npm's signatures say of the packages that were as this machine's cache had them and are not the commit's own.
     pub signatures: Signatures,
     /// Of the untracked, the files that nothing vouches for and that leave the run verified all the same: `.DS_Store` files as
@@ -112,14 +119,7 @@ pub(crate) struct Reason {
     /// The folders and files at the project's root that hold what was counted, those with most first, ten at most. Only
     /// for `other-files`.
     #[serde(rename = "in", skip_serializing_if = "Vec::is_empty")]
-    pub at: Vec<At>,
-}
-
-/// A path at the project's root, and how much of what was counted is in it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct At {
-    pub path: String,
-    pub count: u64,
+    pub at: Vec<VerifyPlace>,
 }
 
 /// What a reason counts. The first five make a run differ, and the others leave it unconfirmed.
@@ -142,6 +142,12 @@ pub(crate) enum Why {
 }
 
 impl Why {
+    fn name(self) -> String {
+        let name = serde_json::to_value(self).ok();
+        let name = name.as_ref().and_then(|name| name.as_str());
+        name.unwrap_or_default().to_owned()
+    }
+
     fn differs(self) -> bool {
         use Why::{
             FoldersDiffer, PackagesAltered, PackagesNotSigned, TrackedDiffer, TrackedMissing,
@@ -232,16 +238,80 @@ struct Content {
     at: BTreeMap<Vec<u8>, Had>,
 }
 
+/// Why no registry is asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Offline {
+    Requested,
+    Policy,
+    NotApproved,
+}
+
+impl Offline {
+    /// Its name in the answer, and in the sentence.
+    fn says(self) -> (&'static str, &'static str) {
+        match self {
+            Offline::Requested => ("requested", "as was asked"),
+            Offline::Policy => ("policy", "by the policy's `verifyNetwork`"),
+            Offline::NotApproved => (
+                "not-approved",
+                "since the policy's `verifyNetwork` is `ask` and nobody approved it",
+            ),
+        }
+    }
+}
+
+/// Why the user's policy at `path` keeps a comparison offline, if it does. `approved` is whether the user is known to want it: who asks on the
+/// command line does. A policy that is not there says nothing, and one that cannot be read keeps the network out.
+pub(crate) fn kept_offline(path: &Path, approved: bool) -> Option<Offline> {
+    use crate::policy::{Policy, VerifyNetwork};
+    if std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return None;
+    }
+    match Policy::load(path).map(|policy| policy.verify_network) {
+        Ok(VerifyNetwork::Allow) => None,
+        Ok(VerifyNetwork::Ask) if approved => None,
+        Ok(VerifyNetwork::Ask) => Some(Offline::NotApproved),
+        Ok(VerifyNetwork::Never) | Err(_) => Some(Offline::Policy),
+    }
+}
+
+/// Asks about the run `name` of the data directory of this process as [`verify`] does, with the user's npm cache, and asks npm's registry unless
+/// `offline`.
+pub(crate) fn of_user(
+    name: &str,
+    project: &Path,
+    rev: Option<&str>,
+    offline: Option<Offline>,
+) -> (Result<Report, Refusal>, Option<Verification>) {
+    let cache = crate::packages::npm_cache();
+    let npm = Npm {
+        cache: cache.as_deref(),
+        registry: match offline {
+            Some(why) => Err(why),
+            None => Ok(signed::Registry {
+                ask: &signed::ask_registry,
+                fetch: &signed::fetch_from_registry,
+            }),
+        },
+        keys: signed::KEYS,
+    };
+    match crate::data::data_dir() {
+        Ok(data) => verify(&data, name, project, rev, npm),
+        Err(refusal) => (Err(refusal), None),
+    }
+}
+
 /// Where npm's signatures and archives are to be had: its cache, and its registry unless that is not to be asked.
 #[derive(Clone, Copy)]
 pub(crate) struct Npm<'a> {
     pub cache: Option<&'a Path>,
-    pub registry: Option<signed::Registry<'a>>,
+    pub registry: Result<signed::Registry<'a>, Offline>,
     pub keys: &'a [(&'a str, &'a str)],
 }
 
 /// Compares the run `name` of the data directory `data`, by its local name or its identifier, with the commit `rev`
-/// of the repository that holds `project`, at that folder of it.
+/// of the repository that holds `project`, at that folder of it; without a `rev`, with the commit the run started from. The answer is kept
+/// beside the journal, also that there is none when the cause is the run's.
 ///
 /// Refuses a run that is not in the journal, one no command of which ran, one of another folder of the repository, one of which no list of files was kept, a commit that cannot be read, and
 /// a repository that lacks the commit the run started from.
@@ -249,15 +319,98 @@ pub(crate) fn verify(
     data: &Path,
     name: &str,
     project: &Path,
-    rev: &str,
+    rev: Option<&str>,
+    npm: Npm,
+) -> (Result<Report, Refusal>, Option<Verification>) {
+    let entry = || {
+        crate::data::check_private(&crate::data::canonical(data))?;
+        journal::find(data, name)
+            .map_err(|e| Refusal::unkeyed(format!("cannot read the journal: {e}")))?
+            .ok_or_else(|| {
+                Refusal::unkeyed("the journal has no such run; it keeps the latest ones")
+            })
+    };
+    let entry = match entry() {
+        Ok(entry) => entry,
+        Err(refusal) => return (Err(refusal), None),
+    };
+    let answer = compare(&entry, project, rev, npm);
+    // An answer that is about what was asked, a commit that is not there for one, is none about the run.
+    let about_run = answer.is_ok() || rev.is_none() || content_of(&entry).is_err();
+    let kept = about_run.then(|| kept(&entry, &answer, npm.registry.err()));
+    if let Some(kept) = &kept
+        && let Err(e) = journal::record_verification(data, kept)
+    {
+        eprintln!("journal: the answer is not kept: {e}");
+    }
+    (answer, kept)
+}
+
+/// What is kept of `answer` about the run of `entry`.
+fn kept(
+    entry: &StoredEntry,
+    answer: &Result<Report, Refusal>,
+    offline: Option<Offline>,
+) -> Verification {
+    let name = entry.data.get("localName").and_then(|name| name.as_str());
+    let none = Verification {
+        format_version: VERIFICATION_VERSION,
+        run: entry.id.clone(),
+        local_name: name.unwrap_or_default().to_owned(),
+        at: Timestamp::now().rfc3339(),
+        by: env!("CARGO_PKG_VERSION").to_owned(),
+        offline: offline.is_some(),
+        offline_because: offline.map(|why| why.says().0.to_owned()),
+        commit: None,
+        own_commit: false,
+        result: VerifyResult::None,
+        refusal: None,
+        summary: String::new(),
+        reasons: Vec::new(),
+        signed: 0,
+        excepted: 0,
+    };
+    let report = match answer {
+        Ok(report) => report,
+        Err(refusal) => {
+            return Verification {
+                refusal: Some(refusal.reason.clone()),
+                ..none
+            };
+        }
+    };
+    let reason = |reason: &Reason| VerifyReason {
+        why: reason.why.name(),
+        count: reason.count,
+        at: reason.at.clone(),
+    };
+    Verification {
+        commit: Some(report.commit.clone()),
+        own_commit: report.run_commit.as_ref() == Some(&report.commit),
+        result: match report.result {
+            Outcome::Verified => VerifyResult::Verified,
+            Outcome::Differs => VerifyResult::Differs,
+            Outcome::Unconfirmed => VerifyResult::Unconfirmed,
+        },
+        summary: report.summary.clone(),
+        reasons: report.reasons.iter().map(reason).collect(),
+        signed: report.signatures.signed,
+        excepted: report.excepted.count,
+        ..none
+    }
+}
+
+fn compare(
+    entry: &StoredEntry,
+    project: &Path,
+    rev: Option<&str>,
     npm: Npm,
 ) -> Result<Report, Refusal> {
-    crate::data::check_private(&crate::data::canonical(data))?;
     let refuse = |why: &str| Refusal::unkeyed(why.to_owned());
-    let entry = journal::find(data, name)
-        .map_err(|e| Refusal::unkeyed(format!("cannot read the journal: {e}")))?
-        .ok_or_else(|| refuse("the journal has no such run; it keeps the latest ones"))?;
-    let content = content_of(&entry).map_err(refuse)?;
+    let content = content_of(entry).map_err(refuse)?;
+    if rev.is_none() && content.commit.is_none() {
+        return Err(refuse(NO_COMMIT));
+    }
     let repo = Repo::of(project, BUDGET).map_err(|e| unread("the repository", e))?;
     if let Some((_, inside)) = &content.commit
         && inside != repo.inside().as_bytes()
@@ -268,9 +421,13 @@ pub(crate) fn verify(
             repo.inside()
         )));
     }
-    let commit = repo
-        .resolve(rev)
-        .map_err(|e| unread("the commit asked for", e))?;
+    let commit = match (rev, &content.commit) {
+        (Some(rev), _) => repo
+            .resolve(rev)
+            .map_err(|e| unread("the commit asked for", e))?,
+        (None, Some((commit, _))) => *commit,
+        (None, None) => return Err(refuse(NO_COMMIT)),
+    };
     let tree = |commit| repo.tree_of(commit);
     let target = tree(commit).map_err(|e| unread("the commit asked for", e))?;
     let base = content
@@ -291,7 +448,7 @@ pub(crate) fn verify(
         run_commit: content.commit.as_ref().map(|(c, _)| hex(c)),
         ..Default::default()
     };
-    let packages = packages_of(&entry)?;
+    let packages = packages_of(entry)?;
     let linked = packages.iter().flat_map(|p| p.linked_list.iter().flatten());
     let linked = linked.map(|link| link.path.clone().into_bytes()).collect();
     let mut unknown = BTreeMap::new();
@@ -322,7 +479,7 @@ pub(crate) fn verify(
         .map_err(|e| unread("a folder of the repository", e))?;
     report.packages = entry.data.get("packages").cloned();
     let (at, asked): (Vec<_>, Vec<_>) = to_prove.into_iter().unzip();
-    let proofs = signed::prove(&asked, npm.cache, npm.registry, npm.keys);
+    let proofs = signed::prove(&asked, npm.cache, npm.registry.ok(), npm.keys);
     for ((path, (package, _)), proof) in at.iter().zip(&asked).zip(proofs) {
         match proof {
             Proof::Signed => report.signatures.signed += 1,
@@ -381,6 +538,7 @@ pub(crate) fn verify(
         .and_then(|c| c.as_bool())
         == Some(true);
     let excepted = excepted(&report.excepted, &content);
+    let offline = npm.registry.err().filter(|_| !asked.is_empty());
     report.summary = summary(
         &report,
         unknown.len(),
@@ -388,15 +546,20 @@ pub(crate) fn verify(
         (content.unconfirmed, coarse),
         packages.as_ref(),
     );
+    if let Some(why) = offline {
+        let (name, says) = why.says();
+        report.offline_because = Some(name);
+        report.summary += &format!(" npm's registry was not asked, {says}.");
+    }
     Ok(report)
 }
 
 /// Those of `unknown` with most, by name when as many.
-fn places(unknown: &BTreeMap<Vec<u8>, u64>) -> Vec<At> {
+fn places(unknown: &BTreeMap<Vec<u8>, u64>) -> Vec<VerifyPlace> {
     let mut places: Vec<_> = unknown.iter().collect();
     places.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
     let places = places.into_iter().take(MAX_PLACES);
-    let at = |(path, count): (&Vec<u8>, &u64)| At {
+    let at = |(path, count): (&Vec<u8>, &u64)| VerifyPlace {
         path: String::from_utf8_lossy(path).into_owned(),
         count: *count,
     };
@@ -538,6 +701,9 @@ fn packages_of(entry: &StoredEntry) -> Result<Option<PackagesFound>, Refusal> {
         .transpose()
         .map_err(|_| Refusal::unkeyed(UNKNOWN_FORM.to_owned()))
 }
+
+/// Why a run that is to be compared with its own commit has no answer.
+const NO_COMMIT: &str = "the run started from no commit, so there is none to compare it with";
 
 /// Why an entry that says something this version does not know is not judged.
 const UNKNOWN_FORM: &str = "the list of the run's files is not one this version reads";

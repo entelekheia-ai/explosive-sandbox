@@ -207,6 +207,7 @@ mod tests {
                 changed_files_bytes: 4,
             }),
             clipped: true,
+            verification: None,
         })
     }
 
@@ -452,6 +453,7 @@ mod tests {
             envelope: None,
             omitted: None,
             clipped: false,
+            verification: None,
         });
         assert_eq!((&entry.id, &entry.data_json), (&None, &None));
         assert_eq!(entry.local_name, None);

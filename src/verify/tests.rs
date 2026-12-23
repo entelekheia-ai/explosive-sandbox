@@ -77,13 +77,13 @@ fn check_at(rig: &Rig, run: &str, project: &Path, commit: &str) -> Result<Report
     let cache = rig.at("npm");
     let npm = Npm {
         cache: Some(&cache),
-        registry: Some(crate::signed::Registry {
+        registry: Ok(crate::signed::Registry {
             ask: &crate::signed::tests::honest(&cache),
             fetch: &|_| None,
         }),
         keys: &crate::signed::tests::keys(),
     };
-    verify(&rig.at("data"), run, project, commit, npm)
+    verify(&rig.at("data"), run, project, Some(commit), npm).0
 }
 
 /// The report's lists: differing, missing, folders and untracked.
@@ -855,4 +855,111 @@ fn nothing_put_beside_the_packages_goes_unsaid() {
         }
     }
     assert_eq!(of().result, Outcome::Verified);
+}
+
+/// Each answer is kept, and neither the run's line nor an earlier answer is written again.
+#[test]
+fn an_answer_is_kept_beside_the_run_and_the_last_one_counts() {
+    use crate::state::VerifyResult;
+    let rig = Rig::new(&[("a", "1")]);
+    let run = record(&rig, &[], false);
+    let data = rig.at("data");
+    let line = std::fs::read(data.join("journal/runs.jsonl")).unwrap();
+    let full = journal::find(&data, &run).unwrap().unwrap().id;
+    let all = || {
+        journal::verifications(&data, &[&full])
+            .unwrap()
+            .remove(&full)
+            .unwrap_or_default()
+    };
+    assert_eq!(all(), []);
+    // A commit that is not there says nothing of the run.
+    assert!(check(&rig, &run, "none").is_err());
+    assert_eq!(all(), []);
+    check(&rig, &run, "HEAD").unwrap();
+    rig.write(&[("a", "2")]);
+    rig.commit();
+    let report = check(&rig, &run, "HEAD").unwrap();
+    let kept = all();
+    let results: Vec<_> = kept.iter().map(|one| one.result).collect();
+    assert_eq!(results, [VerifyResult::Differs, VerifyResult::Verified]);
+    assert!(kept[0].at > kept[1].at && !kept[0].offline);
+    let last = &kept[0];
+    assert_eq!(
+        (&last.commit, &last.summary),
+        (&Some(report.commit), &report.summary)
+    );
+    assert_eq!(
+        (&last.reasons[0].why[..], last.reasons[0].count),
+        ("tracked-differ", 1)
+    );
+    // With no commit asked for it is the run's own.
+    let none = Npm {
+        cache: None,
+        registry: Err(Offline::Requested),
+        keys: &[],
+    };
+    let report = verify(&data, &run, &rig.at("p"), None, none).0.unwrap();
+    assert_eq!((report.result, all()[0].offline), (Outcome::Verified, true));
+    assert_eq!(
+        std::fs::read(data.join("journal/runs.jsonl")).unwrap(),
+        line
+    );
+}
+
+#[test]
+fn a_run_that_cannot_be_compared_keeps_why_and_no_text_of_a_secure_one() {
+    use crate::state::VerifyResult;
+    let rig = Rig::new(&[("SECRET", "1")]);
+    let run = record(&rig, &[], true);
+    assert!(check(&rig, &run, "HEAD").is_err());
+    let data = rig.at("data");
+    let full = journal::find(&data, &run).unwrap().unwrap().id;
+    let kept = journal::verifications(&data, &[&full])
+        .unwrap()
+        .remove(&full)
+        .unwrap();
+    assert_eq!((kept.len(), kept[0].result), (1, VerifyResult::None));
+    assert!(kept[0].refusal.as_ref().unwrap().contains("secure"));
+    let text = std::fs::read_to_string(data.join("journal/verifications.jsonl")).unwrap();
+    assert!(!text.contains("SECRET"), "{text}");
+    // Outside any repository there is no commit to go by.
+    let bare = Rig::bare();
+    bare.write(&[("a", "1")]);
+    let run = record(&bare, &[], false);
+    let none = Npm {
+        cache: None,
+        registry: Err(Offline::Requested),
+        keys: &[],
+    };
+    let refusal = verify(&bare.at("data"), &run, &bare.at("p"), None, none)
+        .0
+        .unwrap_err();
+    assert!(refusal.reason.contains("no commit"), "{}", refusal.reason);
+    let text = std::fs::read_to_string(bare.at("data/journal/verifications.jsonl")).unwrap();
+    assert!(
+        text.contains(r#""result":"none""#) && text.contains("no commit"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_policy_keeps_the_network_out_and_says_so() {
+    let rig = Rig::bare();
+    let path = rig.at("policy.json");
+    assert_eq!(kept_offline(&path, false), None, "no policy says nothing");
+    let with = |value: Option<&str>| {
+        let mut policy = serde_json::to_value(crate::policy::Policy::default()).unwrap();
+        let all = policy.as_object_mut().unwrap();
+        all.remove("verifyNetwork").unwrap();
+        value.map(|value| all.insert("verifyNetwork".to_owned(), value.into()));
+        std::fs::write(&path, policy.to_string()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        [false, true].map(|approved| kept_offline(&path, approved))
+    };
+    assert_eq!(with(None), [None; 2]);
+    assert_eq!(with(Some("allow")), [None; 2]);
+    assert_eq!(with(Some("ask")), [Some(Offline::NotApproved), None]);
+    assert_eq!(with(Some("never")), [Some(Offline::Policy); 2]);
+    assert_eq!(with(Some("later")), [Some(Offline::Policy); 2]);
 }

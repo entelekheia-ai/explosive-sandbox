@@ -301,6 +301,9 @@ composition.
       project installed by pnpm can be `verified`; a link, a script or a file that pnpm did not write keeps it from that; the name of a
       package of another registry is told to no one; and an archive missing from the cache is fetched, checked and thrown away. A
       security review on the strongest model reads it before it merges.
+- [ ] **Answers — What `verify` said is kept.** ([dossier](../tasks/044-the-answers-that-are-kept.md)) At the end, `run --verify` answers after the
+      run without changing its verdict, exit code or line; every answer about a run is kept beside the journal, and `status` and the core give
+      the last one; and a run with no commit or a `secure` one keeps why it has none, with no text of the project.
 - [x] **Track 3 — The certificate.** ([dossier](../tasks/039-the-certificate.md)) Adds `over=` and `sets.over` to the journal envelope, the change
       record with deletions, and `hashMs` and `stageMs` to `data`. At the end, every journal line of a
       staged run passes `validate_envelope`, its root recomputes from its members, a deleted file appears
@@ -493,6 +496,29 @@ composition.
 - Decision: the list of a run has a bound of 512 KiB in place of 256.
   Rationale: with pnpm, 1,200 packages did not fit, and none could be proved. Cost: a project that large leaves some 100 runs in the
   journal after a rotation, not 200.
+  Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: an answer of `verify` is kept, and `run --verify` asks as the run ends.
+  Rationale: the maintainer's words: "there are runs with --verify and without; those with it save, and [the app] reuses it".
+  Date / Author: 2026-12-23 / Danilo Borges
+
+- Decision: an agent may ask for a comparison, with the network. Its approval by the user is for the plan of the app, by the plugin and a setting.
+  Rationale: the maintainer's words: "an agent can, yes; that can be approved in the mod later".
+  Date / Author: 2026-12-23 / Danilo Borges
+
+- Decision: one policy key, `verifyNetwork`, with `allow`, `ask` and `never`, absent meaning `allow`; under `ask` the approval is an argument that is in no schema.
+  Rationale: the plugin is not there for every client, and the binary is. An argument a model could see it could set.
+  Date / Author: 2026-12-23 / ruling 25 of the coordination, reversible by the maintainer
+
+- Decision: the answer that stands for a run is about the commit it recorded, and one that proved something stands before a later one that could not tell. The rule is
+  `Verification::standing`, in the core alone.
+  Rationale: a `differs` from another commit, or an `unconfirmed` with the network down, would hide what is known, and what a run started from does not change.
+  Date / Author: 2026-12-23 / ruling of the coordination
+
+- Decision: `verify` alone keeps its answer too; the answers are lines of a file of their own beside the journal, with its lock, permissions and
+  rotation, each with the run's whole identifier.
+  Rationale: a journal line is only ever added, and `over=` ties an answer to the files it is about. Cost: an answer can be rotated out before
+  its run, which is then shown as one nobody asked about.
   Date / Author: 2026-12-23 / ruling of the run
 
 - Decision: `esbuild` is taken for signed when its one difference is that `bin/esbuild` is the same file of an installed and signed
