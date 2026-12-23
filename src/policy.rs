@@ -794,6 +794,7 @@ mod tests {
 
     fn spec() -> RunSpec {
         RunSpec {
+            secure: false,
             argv: vec!["true".into()],
             project: None,
             files: BTreeMap::from([("a.txt".to_string(), "x".to_string())]),

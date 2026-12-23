@@ -21,7 +21,9 @@ rm -rf "$OUT"
 mkdir -p "$OUT/.claude-plugin" "$OUT/commands" "$OUT/hooks" "$OUT/bin"
 cp "$ROOT/.claude-plugin/plugin.json" "$OUT/.claude-plugin/plugin.json"
 cp "$ROOT/commands/"*.md "$OUT/commands/"
-cp "$ROOT/hooks/hooks.json" "$ROOT/hooks/register.ts" "$OUT/hooks/"
+# Every module but the tests: one that is imported and left out would keep the whole hooks module from loading.
+cp "$ROOT/hooks/hooks.json" "$OUT/hooks/"
+find "$ROOT/hooks" -maxdepth 1 \( -name '*.ts' -o -name '*.tsx' \) ! -name '*.test.*' -exec cp {} "$OUT/hooks/" \;
 cp "$ROOT/LICENSE" "$ROOT/README.md" "$OUT/"
 # The images the README shows, at the relative paths it names; the icon's sources stay out.
 mkdir -p "$OUT/assets/icon"

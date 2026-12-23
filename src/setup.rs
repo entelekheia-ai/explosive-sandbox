@@ -16,6 +16,9 @@ use crate::policy::Policy;
 /// native backend's `PATH` includes.
 const RUNTIME_PREFIXES: [&str; 1] = ["/opt/homebrew/"];
 
+/// The most bytes of a policy `setup` adopts.
+const MAX_POLICY_BYTES: u64 = 1 << 20;
+
 /// What one `setup` step did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step {
@@ -47,7 +50,12 @@ impl Step {
 /// any is not `ok`.
 ///
 /// 1. Creates the data directory `data` and its layout, mode 0700.
-/// 2. Writes the default `policy.json` only when absent; an existing one is never touched.
+/// 2. Writes the default `policy.json` only when absent; an existing one is never touched. With
+///    `adopt_from`, a directory this program used before, its `policy.json` is copied instead, byte
+///    for byte and mode 0600, when `data` has none; a directory or policy that does not exist there
+///    leaves the default, and a policy there that differs from the one kept is named. The step fails, and no default is written in its place, when `adopt_from`
+///    is relative, or when its policy is a link, is not a regular file of the effective user, is
+///    writable by group or others, is larger than 1 MiB, is not a valid policy, or cannot be copied.
 /// 3. Signs the launchers from `launchers` (the unsigned builds of `scripts/build-launchers.sh`) with
 ///    `sign_launchers`. Without `launchers`, already signed ones are left alone and none is a skipped
 ///    step, not a failure: the default policy allows only the container backend.
@@ -61,7 +69,12 @@ impl Step {
 /// A step that cannot run stops nothing before it; the steps after step 1 are skipped only when the
 /// data directory could not be created, or when it, its `policy.json` or its `launchers/` belongs to
 /// another user or is writable by group or others (the one failed step names the path).
-pub fn setup(data: &Path, launchers: Option<&Path>, pull: bool) -> Vec<Step> {
+pub fn setup(
+    data: &Path,
+    launchers: Option<&Path>,
+    pull: bool,
+    adopt_from: Option<&Path>,
+) -> Vec<Step> {
     let data = match data::create_layout(data) {
         Ok(d) => d,
         Err(e) => {
@@ -77,11 +90,114 @@ pub fn setup(data: &Path, launchers: Option<&Path>, pull: bool) -> Vec<Step> {
         return vec![Step::failed(format!("data directory {}", refusal.reason))];
     }
     let mut steps = vec![Step::ok(format!("data directory {}", data.display()))];
-    steps.push(write_policy(&data));
+    steps.push(policy(&data, adopt_from));
     steps.push(sign(&data, launchers));
     steps.push(container(&data, pull));
     steps.push(init_image(pull));
     steps
+}
+
+/// The policy step: the one adopted from `adopt_from`, else the default, else the one already there.
+fn policy(data: &Path, adopt_from: Option<&Path>) -> Step {
+    match adopt_from.map(|from| adopt_policy(data, from)) {
+        Some(Ok(Some(step))) => step,
+        None => write_policy(data),
+        Some(Ok(None)) => {
+            let mut step = write_policy(data);
+            if let Some(note) = adopt_from.and_then(|from| not_adopted(data, from)) {
+                step.line.push_str(&note);
+            }
+            step
+        }
+        Some(Err(why)) => Step::failed(format!("policy not adopted: {why}")),
+    }
+}
+
+/// Copies `from`'s `policy.json` into `data`. `None` when there is nothing to copy: `data` has a
+/// policy, or `from` has none.
+fn adopt_policy(data: &Path, from: &Path) -> Result<Option<Step>, String> {
+    if !from.is_absolute() {
+        return Err(format!(
+            "--adopt-policy-from {} must be an absolute path",
+            from.display()
+        ));
+    }
+    let dest = data::policy_path(data);
+    // [`not_adopted`] says what is in `from`.
+    if dest.symlink_metadata().is_ok() {
+        return Ok(None);
+    }
+    let source = data::policy_path(from);
+    let refuse = |why: String| {
+        format!(
+            "{} {why}; fix or remove it and run setup again",
+            source.display()
+        )
+    };
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    let Some(bytes) = data::read_private(&source, me, MAX_POLICY_BYTES).map_err(refuse)? else {
+        return Ok(None);
+    };
+    serde_json::from_slice::<Policy>(&bytes)
+        .map_err(|e| e.to_string())
+        .and_then(|p| p.validate().map_err(|r| r.reason))
+        .map_err(|e| refuse(format!("is not a valid policy: {e}")))?;
+    match create_whole(&dest, &bytes) {
+        Ok(()) => Ok(Some(Step::ok(format!(
+            "adopted the policy {} into {}",
+            source.display(),
+            dest.display()
+        )))),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Err(e) => Err(format!("{} cannot be written: {e}", dest.display())),
+    }
+}
+
+/// What the user should know when nothing was copied from `from`: it holds a policy other than the one
+/// in use, whose limits and masks therefore do not apply, or it holds none and a default was written.
+/// `None` when the two are the same.
+fn not_adopted(data: &Path, from: &Path) -> Option<String> {
+    let source = data::policy_path(from);
+    if source.symlink_metadata().is_err() {
+        return Some(format!("; there is no policy in {}", from.display()));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    let read = |path: &Path| {
+        data::read_private(path, me, MAX_POLICY_BYTES)
+            .ok()
+            .flatten()
+    };
+    let same = read(&source).is_some_and(|old| read(&data::policy_path(data)) == Some(old));
+    (!same).then(|| {
+        format!(
+            "; {} is different and is NOT in use: copy by hand what you need from it",
+            source.display()
+        )
+    })
+}
+
+/// Creates `path` holding `bytes`, mode 0600, whole or not at all: it fails with `AlreadyExists`
+/// rather than replace a file, and a failure part way leaves nothing at `path`.
+fn create_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // Written beside it and linked into place: a link, unlike a rename, never replaces its target.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let temp = path.with_file_name(format!(".policy.json.{}.{nanos}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    let linked = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::hard_link(&temp, path));
+    // Best effort: a leftover temporary file is never read as a policy.
+    let _ = std::fs::remove_file(&temp);
+    linked
 }
 
 fn write_policy(data: &Path) -> Step {
@@ -253,6 +369,17 @@ mod tests {
             std::fs::read_to_string(data::policy_path(&data)).unwrap(),
             "mine"
         );
+    }
+
+    #[test]
+    fn a_copy_never_replaces_a_file_and_leaves_no_temporary_one() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("policy.json");
+        create_whole(&path, b"first").unwrap();
+        let e = create_whole(&path, b"second").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 1);
     }
 
     #[test]

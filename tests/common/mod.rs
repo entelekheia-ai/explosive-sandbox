@@ -181,12 +181,18 @@ const REPLY_DEADLINE: Duration = Duration::from_secs(120);
 impl McpClient {
     /// Spawns the server on `data` and completes the initialize handshake.
     pub fn start(data: &Path) -> McpClient {
+        McpClient::start_with(data, &[], Stdio::inherit())
+    }
+
+    /// [`McpClient::start`] with more environment and another standard error.
+    pub fn start_with(data: &Path, env: &[(&str, &str)], stderr: Stdio) -> McpClient {
         let mut child = bin()
             .arg("mcp")
             .env("EXPLOSIVE_SANDBOX_DATA", data)
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(stderr)
             .spawn()
             .unwrap();
         let stdout = child.stdout.take().unwrap();
@@ -261,6 +267,13 @@ impl McpClient {
         self.send_request("tools/call", json!({"name": name, "arguments": arguments}))
     }
 
+    /// The structured content of the next answer to arrive, whichever call it answers.
+    pub fn next_result(&mut self) -> Value {
+        let line = self.lines.recv_timeout(REPLY_DEADLINE).unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        v["result"]["structuredContent"].clone()
+    }
+
     /// Tells the server the client no longer wants the answer to request `id`.
     pub fn cancel(&mut self, id: u64) {
         self.send(&json!({
@@ -268,6 +281,16 @@ impl McpClient {
             "method": "notifications/cancelled",
             "params": {"requestId": id, "reason": "test"}
         }));
+    }
+
+    /// How many threads the server has.
+    pub fn threads(&self) -> usize {
+        let out = Command::new("/bin/ps")
+            .args(["-M", "-p", &self.child.id().to_string()])
+            .output()
+            .unwrap();
+        // One line is the header.
+        String::from_utf8_lossy(&out.stdout).lines().count() - 1
     }
 
     /// Closes the server's input and returns how long it took to exit, or `None` when it was still

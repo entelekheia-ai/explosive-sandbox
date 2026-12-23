@@ -1,0 +1,47 @@
+{
+  "id": "ref:folder:handbook;origin=https://github.com/acme/handbook;state=none;by=ref:pkg:cargo/explosive-sandbox@0.1.2;when=2026-12-10T14:03:02.123456789Z",
+  "data": {
+    "formatVersion": 1,
+    "localName": "r4242-2-20261210T140302123456789Z",
+    "entry": "mcp",
+    "endedAt": "2026-12-10T14:03:32.123456789Z",
+    "backend": "macos-native",
+    "argv": [
+      "cargo",
+      "test"
+    ],
+    "project": "/projects/handbook",
+    "limits": {
+      "memoryMiB": null,
+      "timeoutMs": null,
+      "outputBytes": null,
+      "pids": null,
+      "cpus": null,
+      "diskMiB": null,
+      "disk": null
+    },
+    "verdict": {
+      "verdict": "exit_nonzero",
+      "exitCode": 1,
+      "signal": null,
+      "peakMiB": 20,
+      "diskPeakMiB": null,
+      "durationMs": 300,
+      "queuedMs": 0,
+      "stdout": "",
+      "stderr": "assertion failed\n",
+      "truncated": false,
+      "changedFiles": [],
+      "refusal": null,
+      "backend": "macos-native",
+      "enforced": {
+        "memory": "soft",
+        "network": "best-effort",
+        "filesystem": "best-effort",
+        "pids": "none",
+        "disk": "none",
+        "tree": "best-effort"
+      }
+    }
+  }
+}

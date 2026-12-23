@@ -1,0 +1,17 @@
+[package]
+name = "spike_core"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies]
+uniffi = { version = "=0.33.0", features = ["cli"] }
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bindgen.rs"
+
+[workspace]

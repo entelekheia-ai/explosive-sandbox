@@ -24,6 +24,20 @@ pub enum VerdictKind {
     DiskLimit,
     /// Hit the process-count limit.
     PidLimit,
+    /// Started, or may have started, and the host lost sight of it before it could tell how it ended:
+    /// the sandbox was stopped from outside, or a step after the start failed. `interruption` says
+    /// what happened.
+    ///
+    /// What the run printed and changed is kept as far as it could be read, `exitCode` and `signal`
+    /// are `null`, and `peakMiB` is `null` when nobody could read it. A limit the host had already
+    /// seen hit is reported as that limit instead.
+    ///
+    /// A limit it had not seen is not excluded: when the container's counters were lost, the run may
+    /// have hit the memory or the process limit first, and nothing says whether the workload had a
+    /// part in the loss. No attempt from inside a container to end its VM or to make the counters
+    /// unreadable has worked, but processes that cannot be killed for longer than the host waits would
+    /// do it. Never read this kind as a run that would have been `ok`.
+    Interrupted,
     /// Never ran: the request exceeded the policy or the backend could not honour it.
     Refused,
 }
@@ -115,9 +129,9 @@ pub struct ChangedFile {
 pub struct Verdict {
     /// How the run ended.
     pub verdict: VerdictKind,
-    /// Exit code, if the process exited.
+    /// Exit code, if the process exited; `None` when `verdict` is `interrupted`.
     pub exit_code: Option<i32>,
-    /// Terminating signal, if any.
+    /// Terminating signal, if any; `None` when `verdict` is `interrupted`.
     pub signal: Option<i32>,
     /// Peak memory in MiB, if measured.
     #[serde(rename = "peakMiB")]
@@ -140,6 +154,10 @@ pub struct Verdict {
     pub changed_files: Vec<ChangedFile>,
     /// Set exactly when `verdict` is `refused`.
     pub refusal: Option<Refusal>,
+    /// What interrupted the run, a sentence for a person; set exactly when `verdict` is `interrupted`,
+    /// absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interruption: Option<String>,
     /// The backend that ran it.
     pub backend: Option<BackendId>,
     /// What that backend enforced; `None` only on a refusal before a backend was chosen.
@@ -191,13 +209,16 @@ impl Verdict {
             truncated: false,
             changed_files: Vec::new(),
             refusal: Some(refusal),
+            interruption: None,
             backend,
             enforced,
         }
     }
 
     /// Builds the verdict of a run that started: the kind comes from [`decide`], `refusal` is
-    /// `None`.
+    /// `None`. `interruption` is set exactly when the kind is `interrupted`, and `exit_code` and
+    /// `signal` are then `None`: with the sandbox gone they can be those of the host's own client
+    /// rather than the command's.
     ///
     /// `o.refused` is ignored: a run that started was not refused, and a refusal needs the reason
     /// only [`Verdict::refused`] takes. A backend that observed a refusal calls that instead.
@@ -209,12 +230,13 @@ impl Verdict {
     ) -> Verdict {
         let kind = decide(&Observations {
             refused: false,
-            ..*o
+            ..o.clone()
         });
+        let interrupted = kind == VerdictKind::Interrupted;
         Verdict {
             verdict: kind,
-            exit_code: o.exit_code,
-            signal: o.signal,
+            exit_code: o.exit_code.filter(|_| !interrupted),
+            signal: o.signal.filter(|_| !interrupted),
             peak_mib: run.peak_mib,
             disk_peak_mib: run.disk_peak_mib,
             duration_ms: run.duration_ms,
@@ -224,14 +246,45 @@ impl Verdict {
             truncated: run.truncated,
             changed_files: run.changed_files,
             refusal: None,
+            interruption: o
+                .interruption
+                .as_deref()
+                .filter(|_| interrupted)
+                .map(printable),
             backend: Some(backend),
             enforced: Some(enforced),
         }
     }
 }
 
+/// The most characters of an `interruption`.
+const INTERRUPTION_MAX: usize = 1024;
+
+/// `why` as one line of at most [`INTERRUPTION_MAX`] characters: it can quote what a tool printed. Each run
+/// of white space and control characters becomes one space, and what is too long loses its middle, because
+/// the end is where a reason says what could not be ruled out.
+fn printable(why: &str) -> String {
+    const CUT: &str = " [...] ";
+    let blank = |c: char| c.is_control() || c.is_whitespace();
+    let words: Vec<&str> = why.split(blank).filter(|w| !w.is_empty()).collect();
+    let line: Vec<char> = words.join(" ").chars().collect();
+    if line.is_empty() {
+        return "no reason was given".to_owned();
+    }
+    if line.len() <= INTERRUPTION_MAX {
+        return line.into_iter().collect();
+    }
+    let kept = INTERRUPTION_MAX - CUT.len();
+    let (head, tail) = (kept / 2, kept - kept / 2);
+    let (head, tail) = (&line[..head], &line[line.len() - tail..]);
+    head.iter()
+        .chain(&CUT.chars().collect::<Vec<_>>())
+        .chain(tail)
+        .collect()
+}
+
 /// The facts a backend observed about a run.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Observations {
     /// The request was refused.
     pub refused: bool,
@@ -244,6 +297,8 @@ pub struct Observations {
     pub disk_limit_hit: bool,
     /// The process-count limit was hit.
     pub pid_limit_hit: bool,
+    /// What kept the host from seeing the run to its end, when something did.
+    pub interruption: Option<String>,
     /// The exit code, if the process exited.
     pub exit_code: Option<i32>,
     /// The terminating signal, if any.
@@ -251,7 +306,10 @@ pub struct Observations {
 }
 
 /// Picks the verdict kind. Precedence:
-/// `refused > timeout > oom > disk_limit > pid_limit > exit_nonzero > ok`.
+/// `refused > timeout > oom > disk_limit > pid_limit > interrupted > exit_nonzero > ok`.
+///
+/// A limit somebody observed explains the end better than the interruption that followed it, and an
+/// exit code beside a lost measurement is not the whole story.
 ///
 /// `ok` requires `exit_code == Some(0)` and no signal; anything else with no other condition set,
 /// including a death by signal or no exit code at all, is `exit_nonzero`.
@@ -266,6 +324,8 @@ pub fn decide(o: &Observations) -> VerdictKind {
         VerdictKind::DiskLimit
     } else if o.pid_limit_hit {
         VerdictKind::PidLimit
+    } else if o.interruption.is_some() {
+        VerdictKind::Interrupted
     } else if o.exit_code == Some(0) && o.signal.is_none() {
         VerdictKind::Ok
     } else {
@@ -345,14 +405,91 @@ mod tests {
         assert_eq!(v.exit_code, Some(0));
     }
 
-    fn conditions() -> [(VerdictKind, Set); 5] {
+    fn conditions() -> [(VerdictKind, Set); 6] {
         [
             (VerdictKind::Refused, |o| o.refused = true),
             (VerdictKind::Timeout, |o| o.timed_out = true),
             (VerdictKind::Oom, |o| o.oom_killed = true),
             (VerdictKind::DiskLimit, |o| o.disk_limit_hit = true),
             (VerdictKind::PidLimit, |o| o.pid_limit_hit = true),
+            (VerdictKind::Interrupted, |o| {
+                o.interruption = Some("the VM is gone".into())
+            }),
         ]
+    }
+
+    /// The reason can quote a tool: no control character of it reaches a terminal or a line of the
+    /// journal, and its size is bounded with both ends kept, since the last words say what is unknown.
+    #[test]
+    fn an_interruption_is_one_bounded_line_of_printable_text() {
+        let told = |why: String| {
+            let o = Observations {
+                interruption: Some(why),
+                ..Default::default()
+            };
+            let run = RunOutcome::default();
+            Verdict::finished(&o, BackendId::AppleContainer, enforced(), run)
+                .interruption
+                .unwrap()
+        };
+        assert_eq!(
+            told("a\u{1b}[31mb\r\n\tc\u{0}\u{9b}d".into()),
+            "a [31mb c d"
+        );
+        assert_eq!(
+            told("é".repeat(INTERRUPTION_MAX)),
+            "é".repeat(INTERRUPTION_MAX)
+        );
+        let long = told(format!("first {} last", "é".repeat(70_000)));
+        assert_eq!(long.chars().count(), INTERRUPTION_MAX, "{long}");
+        assert!(long.starts_with("first é") && long.ends_with("é last"));
+        assert!(long.contains(" [...] "));
+        assert!(!told("\n".into()).is_empty(), "a reason is never blank");
+    }
+
+    /// `interruption` stands beside `interrupted` and nothing else, and the exit code and signal of a
+    /// run nobody saw end are never passed on; a limit the host saw keeps them.
+    #[test]
+    fn an_interruption_is_told_only_when_nothing_explains_the_end_better() {
+        let lost = Observations {
+            interruption: Some("the VM is gone".into()),
+            exit_code: Some(137),
+            signal: Some(9),
+            ..Default::default()
+        };
+        let verdict = |o: &Observations| {
+            Verdict::finished(
+                o,
+                BackendId::AppleContainer,
+                enforced(),
+                RunOutcome {
+                    stdout: "partial".into(),
+                    duration_ms: 37_000,
+                    ..Default::default()
+                },
+            )
+        };
+        let v = verdict(&lost);
+        assert_eq!(v.verdict, VerdictKind::Interrupted);
+        assert_eq!(v.interruption.as_deref(), Some("the VM is gone"));
+        assert_eq!((v.exit_code, v.signal, v.peak_mib), (None, None, None));
+        assert_eq!((v.stdout.as_str(), v.duration_ms), ("partial", 37_000));
+        assert_eq!(v.enforced, Some(enforced()));
+        let json = serde_json::to_value(&v).unwrap();
+        assert_eq!(json["verdict"], "interrupted");
+        assert_eq!(json["interruption"], "the VM is gone");
+
+        let v = verdict(&Observations {
+            timed_out: true,
+            ..lost
+        });
+        assert_eq!(v.verdict, VerdictKind::Timeout);
+        assert_eq!(v.interruption, None);
+        assert_eq!((v.exit_code, v.signal), (Some(137), Some(9)));
+        assert_eq!(v.enforced, Some(enforced()));
+        let json = serde_json::to_value(&v).unwrap();
+        assert!(json.get("interruption").is_none(), "{json}");
+        assert!(json["peakMiB"].is_null(), "{json}");
     }
 
     #[test]

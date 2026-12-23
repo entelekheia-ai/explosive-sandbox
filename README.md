@@ -22,6 +22,7 @@
   <a href="#install">Install</a> ·
   <a href="#usage">Usage</a> ·
   <a href="#data-directory">Data directory</a> ·
+  <a href="#journal">Journal</a> ·
   <a href="https://github.com/entelekheia-ai/explosive-sandbox/releases">Releases</a>
 </p>
 
@@ -60,7 +61,8 @@ Security tests, fuzzers and code a model just wrote can exhaust memory, fill the
 network, and a crashed host tells you nothing about which one happened. This tool runs them in a
 throwaway environment — an Apple `container` VM with a hard memory ceiling, or a native App Sandbox for
 code that needs macOS binaries — and answers with a verdict a caller can branch on: `ok`,
-`exit_nonzero`, `oom`, `timeout`, `disk_limit`, `pid_limit` or `refused`. Every verdict carries
+`exit_nonzero`, `oom`, `timeout`, `disk_limit`, `pid_limit`, `interrupted` (it started, or may have,
+and its end was not seen: stopped from outside, for one) or `refused` (it never ran). Every verdict carries
 `enforced`, what the sandbox actually guaranteed for that run, so a `soft` ceiling is never mistaken for a
 hard one.
 
@@ -78,8 +80,8 @@ default policy, signs the native launchers for this machine and checks that Appl
 binary and refuses it unless its sha256 is pinned in the repository and macOS accepts its Developer ID
 signature and notarization; that first check needs a network.
 
-The Claude Code plugin, from the `entelekheia` marketplace — it serves the MCP tools `sandbox_run` and
-`sandbox_validate` and adds a `/explosive-sandbox:setup` command:
+The Claude Code plugin, from the `entelekheia` marketplace — it serves the MCP tools `sandbox_run`,
+`sandbox_validate` and `sandbox_status` and adds a `/explosive-sandbox:setup` command:
 
 ```text
 claude plugin marketplace add entelekheia-ai/skills
@@ -87,7 +89,10 @@ claude plugin install explosive-sandbox@entelekheia
 ```
 
 Then run `/explosive-sandbox:setup` once, before the first sandbox call: a first download inside the MCP
-server's startup can outlast the client's timeout.
+server's startup can outlast the client's timeout. Run it again after an update from a plugin version
+that had a data directory of its own: until then the shared directory may hold no policy, launchers or
+release, and runs are refused. It copies the policy you edited in the old directory, if the shared one
+has none.
 
 When a run is refused with a refusal naming `containerService` — the container system is stopped and
 the policy or the plugin's `container_service` setting does not allow starting it — the plugin asks in the session whether to start it; on yes it runs
@@ -97,8 +102,7 @@ arrives as it is, naming the command.
 
 The default policy admits no project directory: until you list one under `projectPaths` in the data
 directory's `policy.json` (see [Data directory](#data-directory)), a run whose spec names a `project` is
-`refused`, and only code passed inline in the spec's `files` runs. For the plugin that file is
-`~/.claude/plugins/data/explosive-sandbox-entelekheia/policy.json`.
+`refused`, and only code passed inline in the spec's `files` runs.
 
 The default backend needs Apple's container system running, and it stops at every logout and restart.
 Start it once per login session:
@@ -138,16 +142,31 @@ target/release/explosive-sandbox --data "$HOME/sandbox-data" setup --launchers t
 ```text
 explosive-sandbox [--data <dir>] <command>
 
-  schema <run-spec|verdict|policy>   print a document's JSON Schema
+  schema <run-spec|verdict|policy|queue-entry|journal-entry|status>
+                                     print a document's JSON Schema
   validate --spec <file|->           check a run spec against the policy without running it
-  run --spec <file|->                run a spec and print the verdict as JSON
-  setup [--launchers <dir>] [--pull] prepare this machine
-  mcp                                serve the sandbox tools over MCP on stdin/stdout
+  run --spec <file|-> [--secure]     run a spec and print the verdict as JSON
+  status [--recent <n>]              print the queue and the last ended runs as JSON
+  setup [--launchers <dir>] [--pull] [--adopt-policy-from <dir>]
+                                     prepare this machine
+  mcp [--secure]                     serve the sandbox tools over MCP on stdin/stdout
 ```
 
 `explosive-sandbox schema run-spec` prints the shape of a spec. `run` exits 0 whatever the verdict says;
 read the verdict, not the exit code. A request can only tighten the policy: a looser one comes back as
 `refused`, naming the policy key.
+
+### Queue and last runs
+
+`explosive-sandbox status`, and the MCP tool `sandbox_status`, answer with one JSON document: the memory
+budget and slots, the runs that hold a slot, the runs that wait, and the last ended runs, newest first (20,
+or `--recent <n>` up to 100). It covers every run that shares the data directory, whichever project or session started it.
+What a run printed and changed is left out and its sizes are given; the [journal](#journal) has the text, unless it was kept out.
+In Claude Code the plugin's `/sandbox-status` command shows the queue and the last 10 runs in a pane beside the
+chat, read again every two seconds until you close it. Outside the terminal, a run in a container has a button that
+opens it in [Orchard](https://github.com/andrew-waters/orchard), if you have that app in `/Applications`.
+`explosive-sandbox schema status` prints the document's shape. When the state cannot be read, the answer is
+`{"ok": false, "refusal": …}` and the command exits 2.
 
 ### Disk ceiling
 
@@ -173,8 +192,15 @@ keeps them open.
 ### Data directory
 
 All state lives in one directory: `--data <dir>`, else `EXPLOSIVE_SANDBOX_DATA`, else
-`~/Library/Application Support/explosive-sandbox`. The plugin points it at `${CLAUDE_PLUGIN_DATA}`, which
-survives plugin updates.
+`~/Library/Application Support/explosive-sandbox`. The CLI and the plugin use that same directory, so they
+share one policy, queue and journal. If you set `EXPLOSIVE_SANDBOX_DATA`, set it where both see it: an app
+opened from the Dock does not read your shell's profile.
+
+`setup --adopt-policy-from <dir>` copies `<dir>/policy.json` when the data directory has none, and never
+changes one that is there: it names the old one when the two differ, and copying from it is then up to
+you. A plain `setup` run first writes the default policy, so it leaves nothing to adopt. `<dir>` must be absolute. The source must be a regular file of yours, not a
+link, writable by nobody else, at most 1 MiB and a valid policy; otherwise `setup` fails that step and
+writes no default in its place.
 
 | Path | Holds |
 |---|---|
@@ -183,6 +209,46 @@ survives plugin updates.
 | `launchers/` | The launchers signed by `setup` for this machine. |
 | `work/native/`, `work/container/` | Per-run working directories. |
 | `queue/` | Runs waiting for the memory budget. |
+| `journal/` | One line for each run that ended; see [Journal](#journal). |
+
+### Journal
+
+**By default, the command of every run, its output and the files it changed are written to your disk**, the
+output and contents up to the run's `outputBytes` limit.
+Each verdict from `run` or `sandbox_run`, refusals included, adds one line of JSON to
+`journal/runs.jsonl` in the data directory. The files are readable by your user only (unless the directory you
+chose for the data passes an access control list on to them), and nothing is
+redacted: a password on a command line or a token a program prints is stored as it is.
+
+A line holds the run's identifier and start and end times, the entrance (`cli` or `mcp`), the command
+(`argv`), the project's path, the limits the spec asked for, and the whole verdict: `stdout`, `stderr`,
+the paths and contents of changed files, and the reason of a refusal.
+`explosive-sandbox schema journal-entry` prints its shape.
+
+Lines are kept by count and size, not by age. When `runs.jsonl` holds 1000 lines, or the next line would
+take it past 64 MiB, it becomes `runs.1.jsonl`, replacing the one before. A single line larger than
+64 MiB, which a run that asks for a large `outputBytes` can produce even under the default policy, has a
+file to itself. Delete the `journal/`
+directory to erase what is stored.
+
+To keep the text out, ask for it in any of these ways; one is enough, and none turns off another:
+
+- `"secure": true` in the spec, which is also a parameter of `sandbox_run`, for that run;
+- `--secure`, on `run`, or on `mcp` for every run that server takes;
+- the plugin's `secure` setting (`false` or `true`, default `false`), for every run the plugin takes;
+- the environment variable `EXPLOSIVE_SANDBOX_SECURE` set to anything but `false` or nothing.
+
+A line then keeps none of the text: no
+command, no output, no changed paths or contents, a refusal keeps the policy key but not its reason, and an
+interrupted run keeps the kind but not what interrupted it.
+It keeps the sizes of what was left out (`omitted`), and also the identifier, which names the project, the
+project's path, the limits, and how the run ended: verdict kind, exit code, durations, peaks and
+`enforced`. The verdict you receive is complete either way, and earlier
+lines are not rewritten. A spec that cannot be read is still heard when it holds the word `secure`.
+
+A run that cannot be recorded says so on standard error, once per reason in an MCP server; its verdict and
+exit code do not change. A run waits at most two seconds for another process that is writing the journal, and
+a call refused because too many are pending, at most four.
 
 ## Requirements
 

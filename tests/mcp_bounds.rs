@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! What a burst of `sandbox_run` calls cannot do to the MCP server: run after being cancelled, starve
-//! `sandbox_validate`, or keep the process alive after the client left. Each test holds the only queue
+//! `sandbox_validate` and `sandbox_status`, or keep the process alive after the client left. Each test holds the only queue
 //! slot with `queue-hold`, so the calls under test stand in the queue. They reach it only on a backend
 //! that probes, so they need signed launchers (built and signed here through `setup --launchers`).
 #![cfg(feature = "integration")]
@@ -49,12 +49,11 @@ fn hold_slot(rig: &Rig, hold_ms: u64) -> Child {
     child
 }
 
-/// The ceiling last written to the queue's only slot file.
-fn slot_text(rig: &Rig) -> String {
-    std::fs::read_to_string(rig.data.join("queue/slot-0"))
-        .unwrap()
-        .trim()
-        .to_owned()
+/// The ceiling of the entry last written to the queue's only slot; `None` before there is one.
+fn slot_ceiling(rig: &Rig) -> Option<u64> {
+    let text = std::fs::read_to_string(rig.data.join("queue/slot-0")).ok()?;
+    let entry: Value = serde_json::from_str(&text).ok()?;
+    entry["data"]["ceilingMiB"].as_u64()
 }
 
 #[test]
@@ -68,13 +67,17 @@ fn a_cancelled_run_queued_behind_a_held_slot_never_takes_it() {
     std::thread::sleep(Duration::from_millis(400));
     // Leave the client open past the holder: the slot is then free for a run that still wanted it.
     std::thread::sleep(Duration::from_millis(3000));
-    assert_eq!(slot_text(&rig), "1", "the cancelled run took the slot");
+    assert_eq!(
+        slot_ceiling(&rig),
+        Some(1),
+        "the cancelled run took the slot"
+    );
     assert!(client.close_and_wait(Duration::from_secs(6)).is_some());
     holder.wait().unwrap();
 }
 
 #[test]
-fn with_the_pending_cap_full_validate_answers_and_the_extra_run_is_refused() {
+fn with_the_pending_cap_full_validate_and_status_answer_and_the_extra_run_is_refused() {
     let (rig, spec) = rig_with_one_slot();
     let mut holder = hold_slot(&rig, 20_000);
     let mut client = McpClient::start(&rig.data);
@@ -100,6 +103,13 @@ fn with_the_pending_cap_full_validate_answers_and_the_extra_run_is_refused() {
         .reply_within(validate, Duration::from_secs(2))
         .expect("sandbox_validate was answered while runs were queued");
     assert_eq!(reply["result"]["structuredContent"]["ok"], true, "{reply}");
+    let status = client.send_call("sandbox_status", &json!({}));
+    let reply = client
+        .reply_within(status, Duration::from_secs(2))
+        .expect("sandbox_status was answered while runs were queued");
+    let document = &reply["result"]["structuredContent"];
+    assert_eq!(document["holders"].as_array().unwrap().len(), 1, "{reply}");
+    assert_eq!(document["waiters"].as_array().unwrap().len(), 4, "{reply}");
     assert!(client.close_and_wait(Duration::from_secs(8)).is_some());
     holder.kill().unwrap();
     holder.wait().unwrap();
@@ -128,7 +138,7 @@ fn the_server_exits_soon_after_its_input_closes_with_a_run_in_progress() {
     client.send_call("sandbox_run", &spec);
     // The run is past the queue once its slot file records the ceiling.
     let end = std::time::Instant::now() + Duration::from_secs(20);
-    while slot_text_or_empty(&rig) != "77" {
+    while slot_ceiling(&rig) != Some(77) {
         assert!(
             std::time::Instant::now() < end,
             "the run never took the slot"
@@ -140,11 +150,4 @@ fn the_server_exits_soon_after_its_input_closes_with_a_run_in_progress() {
         .close_and_wait(Duration::from_secs(10))
         .expect("the server waited for the run it could not stop");
     assert!(took < Duration::from_secs(7), "{took:?}");
-}
-
-fn slot_text_or_empty(rig: &Rig) -> String {
-    std::fs::read_to_string(rig.data.join("queue/slot-0"))
-        .unwrap_or_default()
-        .trim()
-        .to_owned()
 }

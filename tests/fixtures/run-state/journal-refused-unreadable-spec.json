@@ -1,0 +1,29 @@
+{
+  "id": "ref:folder:unreadable-spec;state=none;by=ref:pkg:cargo/explosive-sandbox@0.1.2;when=2026-12-10T14:03:09.123456789Z",
+  "data": {
+    "formatVersion": 1,
+    "localName": "r4242-9-20261210T140309123456789Z",
+    "entry": "cli",
+    "unnamed": "unreadable-spec",
+    "endedAt": "2026-12-10T14:03:39.123456789Z",
+    "verdict": {
+      "verdict": "refused",
+      "exitCode": null,
+      "signal": null,
+      "peakMiB": null,
+      "diskPeakMiB": null,
+      "durationMs": 0,
+      "queuedMs": 0,
+      "stdout": "",
+      "stderr": "",
+      "truncated": false,
+      "changedFiles": [],
+      "refusal": {
+        "key": null,
+        "reason": "spec is not valid JSON: expected value at line 1 column 1"
+      },
+      "backend": null,
+      "enforced": null
+    }
+  }
+}
