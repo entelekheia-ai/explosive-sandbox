@@ -1,0 +1,30 @@
+# Apple's container system
+
+The default backend, `apple-container`, needs Apple's container system running, and it stops at every logout and restart.
+Start it once per login session:
+
+```bash
+container system start
+```
+
+Or let a run do it: set `"containerService": "start"` in `policy.json` (the default is `"refuse"`, and
+a stopped system then comes back as `refused`, naming `containerService`). A run then starts a stopped
+system with `container system start --disable-kernel-install` and never downloads the kernel: on a
+machine without one the run is `refused`, naming `setup`. The plugin mirrors the key as its
+`container_service` setting (`refuse` or `start`, default `refuse`), passed to the server as
+`EXPLOSIVE_SANDBOX_CONTAINER_SERVICE`; the stricter of the two wins, so `start` needs both, and any other
+value in the variable is refused naming it.
+
+The first start on an account asks to install a Linux kernel: the download is about 680 MB, of which
+about 15 MB stays in `~/Library/Application Support/com.apple.container/kernels/`. Then run
+`explosive-sandbox setup --pull` to fetch the `alpine` image and the init image the VMs boot from. Until
+the system runs, every run on that backend is `refused`: naming `containerService` when the system is
+stopped, and `setup` when the kernel or the image is missing.
+
+## In Claude Code
+
+When a run is refused with a refusal naming `containerService` — the container system is stopped and
+the policy or the plugin's `container_service` setting does not allow starting it — the plugin asks in the session whether to start it; on yes it runs
+`container system start` (which installs a missing kernel, about 680 MB) and repeats the run once. In a
+session that cannot ask — `claude -p`, or a client that does not load plugin modules — the refusal
+arrives as it is, naming the command.
