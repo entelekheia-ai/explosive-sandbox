@@ -75,7 +75,8 @@ export function understand(text: unknown): Answer {
   }
   if (v?.ok === false && typeof v.refusal?.reason === 'string') return { problem: plain(v.refusal.reason, 300) }
   const lists = [v?.holders, v?.waiters, v?.recent]
-  if (typeof v?.budget?.memoryBudgetMiB !== 'number' || !lists.every(Array.isArray)) return undefined
+  const numbers = [v?.budget?.memoryBudgetMiB, v?.budget?.maxConcurrent, v?.budget?.heldMiB]
+  if (!numbers.every(Number.isFinite) || !lists.every(Array.isArray)) return undefined
   return { status: v }
 }
 
@@ -147,8 +148,8 @@ function between(from: unknown, to: unknown): number | undefined {
 /** How long a run has held its slot and how long it waited for it; all of it counts as held when not told apart. */
 export function times(e: Entry, takenAt: unknown): { held: string; waited: string } {
   const held = between(e?.envelope?.data?.heldSince, takenAt)
-  if (held === undefined || typeof e?.elapsedMs !== 'number') return { held: duration(e?.elapsedMs), waited: '' }
-  const before = e.elapsedMs - held
+  if (held === undefined) return { held: duration(e?.elapsedMs), waited: '' }
+  const before = typeof e?.elapsedMs === 'number' ? e.elapsedMs - held : 0
   return { held: duration(held), waited: before >= 1000 ? `waited ${duration(before)}` : '' }
 }
 
@@ -288,6 +289,7 @@ function drawApp(
           const kind = plain(verdict?.verdict) || 'unknown'
           const since = duration(between(data?.endedAt, status.takenAt))
           const ago = since && `${since} ago`
+          const ran = duration(verdict?.durationMs)
           // A run that ended well needs no more than its line; what went wrong has a second one, which also
           // leaves the name its room in a narrow pane.
           const why =
@@ -295,7 +297,7 @@ function drawApp(
               ? ''
               : kind === 'refused'
                 ? plain(verdict?.refusal?.key)
-                : join(verdict?.durationMs === undefined ? '' : `ran ${duration(verdict.durationMs)}`, mib(verdict?.peakMiB))
+                : join(ran && `ran ${ran}`, mib(verdict?.peakMiB))
           return (
             <Box flexDirection="column">
               {line(

@@ -299,7 +299,8 @@ Against the success criteria:
   except `tests/container_service.rs`, which was not run here because it stops every container of the machine. It
   has to be run on what is released.
 - One full integration run failed `a_project_on_another_volume_is_refused_not_copied`: `hdiutil` did not create the
-  test's disk image. The test then passed three times alone and in the next full run. The cause was not found.
+  test's disk image. The test then passed three times alone and in the next full run. Plan-003 had recorded the same command
+  failing now and then in tests; why it does was not found.
 - `queue-hold` with `status` was run as the criterion says. The holder is named `unreadable-spec`, since that
   command has no spec.
 

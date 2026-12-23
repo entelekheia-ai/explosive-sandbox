@@ -68,3 +68,10 @@ waiters, longest wait first; a line for each run that ended, and a second one wh
   wrong: an Orchard installed elsewhere has no button.
 - Ruling: the burst is a constant in the module, drawn again as vectors, and not the icon's picture — the picture is
   over 100 KB and has its own ground — cost if wrong: a change of the icon has to be repeated here.
+- Reviewed: ecb0b54, with the security lens on the text of a run. No BLOCKER, two SHOULD-FIX, four NOTE; the
+  terminal's drawing was found unchanged. Fixed: tests for the burst, for the button of each of several runs and for
+  the level past twelve slots; a duration that is null; a held time shown without `elapsedMs`; a budget that is no
+  number is no document.
+- Deferred minor: for a moment after a run takes its slot its container is not created yet, and the button then leads
+  Orchard to an address it does not know.
+- Deferred minor: a native run that waits for the lock of native runs shows that wait as running time.

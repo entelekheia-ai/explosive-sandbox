@@ -102,7 +102,7 @@ test('durations are short, and what is none is empty', async () => {
 test('an answer is a document, a refusal or nothing', async () => {
   expect(understand(JSON.stringify(empty))).toEqual({ status: empty })
   expect(understand('{"ok":false,"refusal":{"key":"setup","reason":"no\\npolicy"}}')).toEqual({ problem: 'no policy' })
-  for (const odd of [undefined, 'x', 'null', '7', '{}', '{"budget":{},"holders":[]}', '{"budget":[],"holders":[],"waiters":[],"recent":[]}']) expect(understand(odd)).toBe(undefined)
+  for (const odd of [undefined, 'x', 'null', '7', '{}', '{"budget":{},"holders":[]}', '{"budget":{"memoryBudgetMiB":1,"maxConcurrent":"x","heldMiB":0},"holders":[],"waiters":[],"recent":[]}', '{"budget":[],"holders":[],"waiters":[],"recent":[]}']) expect(understand(odd)).toBe(undefined)
 })
 
 test('an entry with missing or unknown parts is still drawn', async () => {
@@ -319,6 +319,7 @@ const held = { ...slot, localName: 'r42-0-20261222T100000000000000Z', heldSince:
 test('the time a run waited is told apart from the time it holds its slot', async () => {
   expect(times(run('p', held, 60_000), at)).toEqual({ held: '42 s', waited: 'waited 17 s' })
   expect(times(run('p', held, 42_300), at)).toEqual({ held: '42 s', waited: '' })
+  expect(times({ envelope: { data: held } }, at)).toEqual({ held: '42 s', waited: '' })
   for (const odd of [slot, { heldSince: 7 }, { heldSince: 'x' }, { heldSince: '2027-01-01T00:00:00Z' }]) {
     expect(times(run('p', odd, 60_000), at)).toEqual({ held: '1 min', waited: '' })
   }
@@ -341,7 +342,7 @@ test('in an app the slots are drawn one by one, a mark stands beside its word an
       run('fine', { ...ok, endedAt: '2026-12-22T10:00:00Z' }),
       run('stopped', { verdict: { verdict: 'refused', refusal: { key: 'memoryMiB.max' } } }),
       run('full', { endedAt: '2026-12-22T09:00:00Z', verdict: { verdict: 'oom', durationMs: 4100, peakMiB: 512 } }),
-      run('later', { verdict: { verdict: 'a-later-kind' } }),
+      run('later', { verdict: { verdict: 'a-later-kind', durationMs: null } }),
     ],
   })
   await openPane($)
@@ -365,7 +366,7 @@ test('in an app the slots are drawn one by one, a mark stands beside its word an
 })
 
 test('a run is shown in Orchard where it is installed, and a failure is said', async ($, on) => {
-  const { seen, clock } = engine(on, { ...empty, takenAt: at, budget, holders: [run('p', held, 60_000)] })
+  const { seen, clock } = engine(on, { ...empty, takenAt: at, budget, holders: [run('p', held, 60_000), run('q', { ...held, localName: 'r43-0-1' }), null] })
   seen.orchard = true
   await openPane($)
   await clock.advance(0)
@@ -374,6 +375,10 @@ test('a run is shown in Orchard where it is installed, and a failure is said', a
   const address = 'orchard://container/es-r42-0-20261222T100000000000000Z'
   expect(seen.links).toEqual([['/usr/bin/open', '-a', '/Applications/Orchard.app', address]])
   expect(seen.toasts).toEqual([])
+  seen.links.length = 0
+  await ui.press({ key: 'orchard-1' })
+  expect(seen.links[0]![3]).toBe('orchard://container/es-r43-0-1')
+  expect(await ui.find({ key: 'orchard-2' })).toBe(undefined)
   seen.opened = 1
   await ui.press({ key: 'orchard-0' })
   expect(seen.toasts).toEqual(['Orchard could not be opened.'])
@@ -391,4 +396,33 @@ test('an app draws nothing running, many slots, a refusal and a slot that cannot
   seen.binary = { ok: false, refusal: { key: 'setup', reason: 'no policy file' } }
   await clock.advance(2000)
   expect(await words($, 'desktop')).toBe('The queue cannot be read.\nno policy file')
+})
+
+test('the burst is lit for a run alone, dull for none, and gives its room to the names of several', async ($, on) => {
+  const { seen, clock } = engine(on, { ...empty, holders: [run('p', slot)] })
+  await openPane($)
+  const drawn: unknown[] = []
+  for (const count of [1, 0, 2]) {
+    seen.binary = { ...empty, holders: Array.from({ length: count }, () => run('p', slot)) }
+    await clock.advance(2000)
+    const ui = await $.ui.mount({ ...site, surface: 'desktop' })
+    drawn.push((await ui.findAll({ type: 'Svg' })).map((s: any) => [s.props.alt, s.props.source.includes('class="on"')]))
+    await ui.unmount()
+  }
+  expect(drawn).toEqual([[['Running', true]], [['Idle', false]], []])
+})
+
+test('twelve slots are drawn one by one, and more as one level', async ($, on) => {
+  const { seen, clock } = engine(on, empty)
+  await openPane($)
+  const drawn: unknown[] = []
+  for (const maxConcurrent of [12, 13, 0]) {
+    seen.binary = { ...empty, budget: { ...budget, maxConcurrent }, holders: Array.from({ length: 6 }, () => run('p', slot)) }
+    await clock.advance(2000)
+    const ui = await $.ui.mount({ ...site, surface: 'desktop' })
+    const bars = (await ui.findAll({ type: 'Box' })).filter((b: any) => b.props.backgroundColor)
+    drawn.push([bars.length, bars.at(-1)!.props.width])
+    await ui.unmount()
+  }
+  expect(drawn).toEqual([[12, undefined], [2, '46%'], [2, '100%']])
 })
