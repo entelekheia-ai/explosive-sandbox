@@ -257,7 +257,9 @@ process of the run. There is no file to plant and nothing to poll. The app uses 
   one took, or less: at once when the last measure plus what was written since would pass the limit, and never
   more than ten seconds. The limit is thus watched as closely as today. The files the machine holds open are
   asked as today. FSEvents was tried and does not serve: a file held open raises an event when it is created and
-  when it is closed, and none while it grows.
+  when it is closed, and none while it grows. When the kernel does not answer for a machine that is alive, the
+  run goes back to walking 100 ms after each walk, as today, until its end. This rule is built ahead of this
+  plan, as a fix of its own (ruling 22).
 - **The journal is read from its end.** The status reads the whole file at every change, and with Plan-006 a
   line can have 190 KB.
 
@@ -416,12 +418,12 @@ after the other, after Track 2. Tracks 5 and 6 are the app's and can run beside 
       queue or the journal; and with a session and its pane open and no run, no process of the product exists.
       It writes ADR-0003: no process at rest, and one for each run. A security review on the strongest model
       reads it before it merges.
-- [ ] **Track 3 — What a run costs.** The trash, the single probe, the disk watch, the journal read from its
-      end. At the end, on a project of some 17,000 files, a run answers in half the time of before, measured on
-      the same machine; an idle run uses at most 5% of a core; a deletion that was killed is finished by the
-      next run; a link planted in a stage is not followed by the deletion; a fast writer, one that holds its
-      file open and one that reserves space without writing pass the soft limit by no more than today. A
-      security review on the strongest model reads it before it merges.
+- [ ] **Track 3 — What a run costs.** The trash, the single probe, the journal read from its end. The disk watch
+      is fixed before this plan starts, by the rule under "The cost of a run". At the end, on a project of some
+      17,000 files, a run answers in half the time of before, measured on the same machine; an idle run uses at
+      most 5% of a core, with that fix in; a deletion that was killed is finished by the next run; and a link
+      planted in a stage is not followed by the deletion. A security review on the strongest model reads it
+      before it merges.
 - [ ] **Track 4 — Admission and usage.** The rule, the optional `maxConcurrent`, the published sample, the
       status document. At the end, with room, four runs work at once and a fifth waits; under simulated pressure
       a second waits and says so; an existing policy with `maxConcurrent: 1` still means one; and the usage
@@ -520,6 +522,13 @@ after the other, after Track 2. Tracks 5 and 6 are the app's and can run beside 
   (its Track 5) and stopping a run with its live memory (its Track 7) come here. Plans 005 and 006 are merged
   together, and this plan starts from there. The shim leaves the default branch only with the app's release.
   Rationale: what moved needs the executable in the bundle, the app's release, or one process per run.
+  Date / Author: 2026-12-23 / the coordinating session
+
+- Decision: coordinator ruling 22, revertible by the maintainer. The disk watch is fixed ahead of this plan,
+  once Plan-006 is in the default branch, as a change of its own. Its tests are a fast writer, a file held open
+  while it grows and space reserved without writing, none of which passes the limit by more than today, and a
+  security review reads it.
+  Rationale: version 0.2.0 has the cost too, and the fix is small and touches no format, policy or queue.
   Date / Author: 2026-12-23 / the coordinating session
 
 ## Outcomes & Retrospective
