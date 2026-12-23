@@ -105,3 +105,12 @@ Then, in the session:
   drawing of hostile text and five behaviours had no test (3, 4); a pane opened again showed the old state (5); a
   close another plugin refuses stopped the poll (6); odd entries, inherited keys and more invisible characters
   (7, 8, 9); the README's words (10).
+- Reviewed: f134959..fbadbe8, a second pass. No BLOCKER, three SHOULD-FIX, five NOTE. Fixed: the binary's rest was
+  counted in reads, so a slow server stretched thirty seconds to over two minutes; the tests now pin that the binary
+  is the plugin's own, its time limit and the rest; a server call that hangs is the only one there is; a pane opened
+  again while a poll asks for the panes stays alive; the status view shows text of a verdict, its refusal and its
+  `enforced` only as plain strings of known members.
+- Deferred minor: no test covers that nothing is asked after a close, because the kit cannot raise `ui.close`; it
+  was seen in a live session.
+- Deferred minor: a first download cut at ten seconds may leave `.stage.*` files in the plugin's `release/`, if the
+  host ends the shim with SIGKILL. Which signal it sends is not established.

@@ -73,3 +73,5 @@ suite: `tests/container_service.rs` stops the container system for every process
   members describe the run; output belongs to the verdict.
 - Deferred minor: the number of waiters has no limit in the document. One server adds at most four, and only a
   process of the same user can add more.
+- Observation: `the_mcp_server_lists_both_tools_with_the_spec_schema` in `tests/refusals.rs` expected two tools and
+  failed from 7e04e8d until 357f5f0, unseen because the test output was filtered and the commit did not depend on it.

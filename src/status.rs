@@ -32,9 +32,12 @@ const MAX_DATA_BYTES: usize = 8 * 1024;
 /// each next one only while the entry is over [`MAX_DATA_BYTES`].
 const CUTS: [(usize, usize); 3] = [(1024, 32), (256, 16), (64, 8)];
 
-/// The members of a verdict that may hold text and are shown. Text in any other one, which a later
-/// version may have added, could be the run's output.
-const SHOWN_TEXT: [&str; 5] = ["verdict", "refusal", "interruption", "backend", "enforced"];
+/// The members of a verdict, of its refusal and of its `enforced` that are text and are shown. Text
+/// anywhere else in a verdict, or in one of these when it is no plain string, could be the run's output in
+/// the form of a later version.
+const VERDICT_TEXT: [&str; 3] = ["verdict", "interruption", "backend"];
+const REFUSAL_TEXT: [&str; 2] = ["key", "reason"];
+const ENFORCED_TEXT: [&str; 6] = ["memory", "network", "filesystem", "pids", "disk", "tree"];
 
 /// The queue and the last runs at one moment. The two are read one after the other: a run that is ending
 /// can be in `holders` and `recent` at once, or for an instant in neither, as its slot is freed before its
@@ -100,8 +103,8 @@ pub struct StatusEntry {
     pub omitted: Option<Omitted>,
     /// Whether the entry is not whole for its size or for a form this version does not know: strings over
     /// 1024 bytes and lists over 32 items are cut, and shorter ones too while `data` is over 8 KiB, and
-    /// `data` is null when that is not enough; text in a member of the verdict or of its refusal that is
-    /// unknown here is removed, as is output in another form than `omitted` can count; `sets` over 8 KiB, and an envelope with
+    /// `data` is null when that is not enough; text in a member of the verdict, of its refusal or of its
+    /// `enforced` that is unknown here is removed, as is output in another form than `omitted` can count; `sets` over 8 KiB, and an envelope with
     /// too long an `id`, are left out. The stored entry has it all.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clipped: bool,
@@ -242,6 +245,12 @@ fn take_text(data: &mut Value) -> (Option<Omitted>, bool) {
         && known(&stderr, stderr.is_string())
         && known(&files, files.is_array());
     let files = files.as_array().map_or(&[][..], Vec::as_slice);
+    let counted = counted
+        && files.iter().all(|f| {
+            f.is_object()
+                && f.get("content")
+                    .is_none_or(|c| c.is_null() || c.is_string())
+        });
     let omitted = Omitted {
         stdout_bytes: size(&stdout),
         stderr_bytes: size(&stderr),
@@ -252,10 +261,20 @@ fn take_text(data: &mut Value) -> (Option<Omitted>, bool) {
             .map(size)
             .sum(),
     };
-    let mut unknown = drop_unknown_text(members, &SHOWN_TEXT);
-    if let Some(refusal) = members.get_mut("refusal").and_then(Value::as_object_mut) {
-        unknown |= drop_unknown_text(refusal, &["key", "reason"]);
+    let mut nested = Vec::new();
+    let mut unknown = false;
+    for (name, shown) in [
+        ("refusal", &REFUSAL_TEXT[..]),
+        ("enforced", &ENFORCED_TEXT[..]),
+    ] {
+        if members.get(name).is_some_and(Value::is_object) {
+            let mut value = members.remove(name).expect("it is there");
+            unknown |= drop_unknown_text(value.as_object_mut().expect("it is one"), shown);
+            nested.push((name.to_owned(), value));
+        }
     }
+    unknown |= drop_unknown_text(members, &VERDICT_TEXT);
+    members.extend(nested);
     // An entry stored without its text has none to take: `data.omitted` does not count what is found.
     let odd =
         stored_without && omitted.stdout_bytes + omitted.stderr_bytes + omitted.changed_files > 0;
@@ -265,10 +284,10 @@ fn take_text(data: &mut Value) -> (Option<Omitted>, bool) {
     )
 }
 
-/// Removes the members of `map` that hold text and are not in `shown`, and says whether there was one.
+/// Removes the members of `map` that hold text, except the strings in `shown`, and says whether there was one.
 fn drop_unknown_text(map: &mut serde_json::Map<String, Value>, shown: &[&str]) -> bool {
     let before = map.len();
-    map.retain(|name, v| shown.contains(&name.as_str()) || !holds_text(v));
+    map.retain(|name, v| (v.is_string() && shown.contains(&name.as_str())) || !holds_text(v));
     map.len() < before
 }
 
@@ -598,6 +617,20 @@ mod tests {
     }
 
     /// Class: output under a name this version does not know.
+    /// Every member this version writes is shown: a new one that is text goes in the lists too.
+    #[test]
+    fn a_verdict_of_this_version_loses_nothing_but_its_output() {
+        for name in ["journal-ok.json", "journal-refused-before-a-backend.json"] {
+            let mut data = fixture(name)["data"].clone();
+            let before = data.clone();
+            let (_, removed) = take_text(&mut data);
+            assert!(!removed, "{name}");
+            for member in ["verdict", "refusal", "interruption", "backend", "enforced"] {
+                assert_eq!(data["verdict"][member], before["verdict"][member], "{name}");
+            }
+        }
+    }
+
     #[test]
     fn unknown_text_in_a_verdict_is_removed_and_the_entry_stays() {
         let (_t, data) = data();
@@ -613,7 +646,35 @@ mod tests {
         secure["data"]["verdict"]["stdout"] = json!("SECRET");
         let mut listed = fixture("journal-ok.json");
         listed["data"]["verdict"] = json!([{"stdout": "SECRET"}]);
-        write_journal(&data, &[refused, odd, secure, named, listed]);
+        let mut entries = vec![refused, odd, secure, named, listed];
+        let ok = || fixture("journal-ok.json");
+        for (at, value) in [
+            ("/data/verdict/backend", json!({"x": "SECRET"})),
+            ("/data/verdict/enforced", json!(["SECRET"])),
+            ("/data/verdict/enforced/memory", json!(["SECRET"])),
+            ("/data/verdict/changedFiles", json!(["SECRET"])),
+            (
+                "/data/verdict/changedFiles",
+                json!([{"path": "a", "content": {"x": "SECRET"}}]),
+            ),
+        ] {
+            let mut entry = ok();
+            *entry.pointer_mut(at).expect(at) = value;
+            entries.insert(0, entry);
+        }
+        for (name, value) in [
+            ("interruption", json!({"x": "SECRET"})),
+            ("refusal", json!(["SECRET"])),
+            ("refusal", json!({"key": null, "reason": {"x": "SECRET"}})),
+        ] {
+            let mut entry = ok();
+            entry["data"]["verdict"][name] = value;
+            entries.insert(0, entry);
+        }
+        let mut entry = ok();
+        entry["data"]["verdict"]["enforced"]["output"] = json!("SECRET");
+        entries.insert(0, entry);
+        write_journal(&data, &entries);
         let status = read_valid(&data);
         assert!(!serde_json::to_string(&status).unwrap().contains("SECRET"));
         assert!(status.recent.iter().all(|e| e.clipped));

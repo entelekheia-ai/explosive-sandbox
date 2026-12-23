@@ -21,8 +21,8 @@ const BINARY_MS = 10_000
 /** How long the server has. A call has no limit of its own, and one that never ends would end the polling. */
 const SERVER_MS = 10_000
 
-/** How many ticks ask only the server after the binary did not answer. */
-const REST_TICKS = 15
+/** How long only the server is asked after the binary did not answer. */
+const REST_MS = 30_000
 
 /** An entry of the status document, with the fields the pane reads. Any of them can be missing or odd. */
 type Entry = {
@@ -133,10 +133,13 @@ async function askBinary($: EngineInterface): Promise<Answer> {
 
 async function askServer($: EngineInterface): Promise<Answer> {
   try {
-    const got = await Promise.race([
-      $.mcp.call(SERVER, 'sandbox_status', { recent: RECENT }),
-      $.clock.sleep(SERVER_MS).then(() => undefined),
-    ])
+    // The time limit ends the wait and not the call, so a call that hangs is the only one there is.
+    if (calling) return undefined
+    calling = true
+    const call = $.mcp.call(SERVER, 'sandbox_status', { recent: RECENT }).finally(() => {
+      calling = false
+    })
+    const got = await Promise.race([call, $.clock.sleep(SERVER_MS).then(() => undefined)])
     if (!got) return undefined
     const texts = got.content.map(block => (block as { text?: unknown }).text)
     return got.isError ? undefined : understand(texts.at(-1))
@@ -150,7 +153,8 @@ let answer: Answer
 let asked = false
 let timer: { cancel: () => void } | undefined
 let busy = false
-let rest = 0
+let calling = false
+let restUntil = 0
 
 function stop(): void {
   timer?.cancel()
@@ -163,21 +167,25 @@ function stop(): void {
 async function tick($: EngineInterface): Promise<void> {
   if (busy) return
   busy = true
+  const mine = timer
   try {
     const pane = (await $.ui.panes()).find(p => p.id === PANE)
     // The close event stops the timer; this is for a close no event told of.
-    if (!pane) return stop()
+    if (!pane) {
+      // Not when it was opened again while the question was asked.
+      if (timer === mine) stop()
+      return
+    }
     if (!pane.isPlaced) return
     let got: Answer
-    if (rest > 0) rest -= 1
-    else {
+    if ((await $.clock.now()) >= restUntil) {
       got = await askBinary($)
-      if (!got) rest = REST_TICKS
+      if (!got) restUntil = (await $.clock.now()) + REST_MS
     }
     // Closed meanwhile: nothing more is asked, and what was read is not kept.
-    if (!timer) return
+    if (timer !== mine) return
     got ??= await askServer($)
-    if (!timer) return
+    if (timer !== mine) return
     answer = got
     asked = true
     $.ui.invalidate('ui.render')
@@ -189,7 +197,9 @@ async function tick($: EngineInterface): Promise<void> {
 }
 
 function start($: EngineInterface): void {
-  timer ??= $.clock.every(PERIOD_MS, () => void tick($))
+  // Always a new one, so a tick that began under the old one ends without touching it.
+  timer?.cancel()
+  timer = $.clock.every(PERIOD_MS, () => void tick($))
   void tick($)
 }
 

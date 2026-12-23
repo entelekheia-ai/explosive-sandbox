@@ -27,7 +27,7 @@ const site = {
 /** What stands beneath the plugin: a surface with panes, a clock the test moves, the binary's answer and the server's. */
 function engine(on: any, first: unknown) {
   const clock = mock.clock(on)
-  const seen = { calls: [] as unknown[][], runs: [] as string[][], open: false, placed: true, binary: first, server: undefined as unknown, commands: 0, redraws: 0, hang: false, failed: false }
+  const seen = { calls: [] as unknown[][], runs: [] as string[][], limits: [] as unknown[], open: false, placed: true, binary: first, server: undefined as unknown, commands: 0, redraws: 0, hang: false, failed: false, panes: undefined as Promise<void> | undefined }
   on('command.register', () => {
     seen.commands += 1
     return { value: { command: COMMAND } }
@@ -45,9 +45,11 @@ function engine(on: any, first: unknown) {
     seen.open = false
     return { value: undefined }
   })
-  on('ui.panes', () => ({
-    value: seen.open ? [{ id: PANE, title: 'Sandbox', isShown: true, isFocused: false, isPlaced: seen.placed }] : [],
-  }))
+  on('ui.panes', async () => {
+    const value = seen.open ? [{ id: PANE, title: 'Sandbox', isShown: true, isFocused: false, isPlaced: seen.placed }] : []
+    await seen.panes
+    return { value }
+  })
   on('mcp.call', (_: unknown, e: any) => {
     seen.calls.push([e.server, e.tool, e.args])
     if (seen.hang) return new Promise(() => {})
@@ -56,6 +58,7 @@ function engine(on: any, first: unknown) {
   })
   on('process.run', (_: unknown, e: any) => {
     seen.runs.push([...e.argv])
+    seen.limits.push(e.init?.timeoutMs)
     return { value: { exitCode: 0, stdout: seen.binary === undefined ? '' : JSON.stringify(seen.binary), stderr: '' } }
   })
   return { seen, clock }
@@ -106,7 +109,8 @@ test('a run moves from the waiters to the holders to the last runs, one poll aft
   await openPane($)
   await clock.advance(0)
   expect(seen.runs[0]!.slice(1)).toEqual(['status', '--recent', '10'])
-  expect(seen.runs[0]![0]!.endsWith('/bin/explosive-sandbox')).toBe(true)
+  expect(seen.runs[0]![0]).toBe(decodeURIComponent(new URL('../bin/explosive-sandbox', (import.meta as any).url).pathname))
+  expect(seen.limits[0]).toBe(10_000)
   for (const surface of SURFACES) {
     const text = await words($, surface)
     expect(text).toContain('1 of 1 slots · 512 of 4096 MiB')
@@ -189,11 +193,31 @@ test('a server that never answers holds one read for ten seconds, not the pane',
   await clock.advance(9000)
   expect(seen.calls.length).toBe(1)
   await clock.advance(5000)
-  expect(seen.calls.length).toBe(2)
   expect(await words($)).toContain('The sandbox does not answer.')
+  // The call still hangs, so no other is made beside it, and the binary's thirty seconds do not stretch.
   seen.binary = empty
-  await clock.advance(400_000)
+  await clock.advance(14_000)
+  expect([seen.runs.length, seen.calls.length]).toEqual([1, 1])
+  await clock.advance(4000)
   expect(await words($)).toContain('Nothing is running.')
+})
+
+test('a pane opened again while the poll asks for the panes is polled', async ($, on) => {
+  const { seen, clock } = engine(on, empty)
+  await openPane($)
+  await clock.advance(0)
+  let answered = () => {}
+  seen.open = false
+  seen.panes = new Promise(resolve => {
+    answered = resolve
+  })
+  await clock.advance(2000)
+  await openPane($)
+  answered()
+  seen.panes = undefined
+  const before = seen.runs.length
+  await clock.advance(6000)
+  expect(seen.runs.length).toBeGreaterThan(before)
 })
 
 test('an answer the server marks as failed is not read', async ($, on) => {
@@ -227,13 +251,14 @@ test('when the binary does not answer the server is asked, and the binary only e
   const { seen, clock } = engine(on, undefined)
   seen.server = { ...empty, recent: [run('p', ok)] }
   await openPane($)
-  await clock.advance(28_000)
+  await clock.advance(29_000)
   expect(seen.runs.length).toBe(1)
   expect(seen.calls.length).toBeGreaterThan(10)
   expect(seen.calls[0]).toEqual([SERVER, 'sandbox_status', { recent: 10 }])
   expect(await words($)).toContain('Last runs\nok\np')
   seen.server = undefined
-  await clock.advance(2000)
+  await clock.advance(3000)
+  expect(seen.runs.length).toBe(2)
   expect(await words($)).toContain('The sandbox does not answer.')
   seen.binary = empty
   await clock.advance(60_000)
