@@ -67,6 +67,7 @@ memory. Runs work with the app closed.
 - Reusing or keeping warm a virtual machine, and keeping hashes between runs. Both are rejected below.
 - Intel Macs. Apple's `container` needs Apple silicon, and no release was ever built for another processor.
 - Homebrew. A cask can come later: its `binary` stanza links the command.
+- `run --verify` and keeping its answer, which Plan-006 does. The types come from there.
 - Launch at login.
 
 ## Design
@@ -364,9 +365,13 @@ WHAT RAN        commit 2d00fbf and 3 files that differ
 - Names come from the project and are drawn as the app draws all untrusted text.
 - A `secure` run, one that never reached a stage, one with no commit and one whose files were not read whole say
   why they cannot be verified.
-- **Verify** runs `explosive-sandbox verify` against the run's own commit in the project's folder. Beside the
-  button, before its first use, the app says that names and versions of packages go to `registry.npmjs.org` and
-  that missing archives are downloaded from there, with a choice to stay offline.
+- **An answer that exists is shown** with its date and commit, and the button then reads "Verify again".
+  Plan-006 keeps the answers of `verify` and adds `run --verify`; the app reads what it keeps, and has no store
+  of its own.
+- **Verify** runs `explosive-sandbox verify` against the run's own commit in the project's folder, so its answer
+  is kept the same way. Beside the button, before its first use, the app says that names and versions of
+  packages go to `registry.npmjs.org` and that missing archives are downloaded from there, with a choice to stay
+  offline.
 - The answer is `verified`, `unconfirmed` or `differs`, with its reasons first, then the files that are the
   same, differ or are missing, and the packages signed, different and without proof. What a verified run lets
   through is named in the first line, as `verify` does.
@@ -433,9 +438,9 @@ after the other, after Track 2. Tracks 5 and 6 are the app's and can run beside 
       history and options; the other plugins of the public marketplace still load; after an interactive session
       `codesign --verify --deep --strict` accepts the bundle; and a moved app is repaired from the app.
 - [ ] **Track 6 — The certificate, and the app's memory.** The screen, the button, and what the 46 MB are. At
-      the end, a run of each kind reads as the design says; "verified" is on screen only after `verify` answered
-      it; nothing is asked of the network before the notice was seen; and the app's memory with no window open
-      is recorded against the aim.
+      the end, a run verified from the terminal shows its answer in the app without a click; a run of each kind
+      reads as the design says; "verified" is on screen only after `verify` answered it; nothing is asked of the
+      network before the notice was seen; and the app's memory with no window open is recorded against the aim.
 - [ ] **Track 7 — The release.** Launchers signed in advance, notarisation, the disk image, Sparkle, the notice
       in the public marketplace, the removal of the shim, `README.md` and `AGENTS.md`. At the end, a notarised
       build runs on a clean account a command of each backend without `codesign` having been called there to
@@ -503,6 +508,10 @@ after the other, after Track 2. Tracks 5 and 6 are the app's and can run beside 
   minutes.
   Date / Author: 2026-12-23 / Danilo Borges
 
+- Decision: `run --verify`, and the answer kept, belong to Plan-006; this plan reads it.
+  Rationale: the maintainer's ruling, so that there is one path and one store.
+  Date / Author: 2026-12-23 / Danilo Borges, relayed by the coordinating session
+
 - Decision: Apple silicon only.
   Rationale: `container` needs it, `README.md` says it and no release was built for another processor. The app
   stops carrying the second half of its executable.
@@ -539,11 +548,7 @@ after the other, after Track 2. Tracks 5 and 6 are the app's and can run beside 
 
 ## Open questions
 
-1. **`run --verify`, with its answer kept.** Proposed to the maintainer, not answered yet. The run ends,
-   `verify` follows, and the answer is kept beside the journal and shown in the app, which would keep the
-   answers of its button there too. Asked by an agent, it would stay offline unless the policy allows the
-   registry. Without it, an answer is shown and lost.
-2. **How the plan is run**: which tracks go to a subagent.
+1. **How the plan is run**: which tracks go to a subagent.
 
 ## Related
 
