@@ -74,7 +74,7 @@ impl Rig {
         });
         let members = stage.members(("folder", "x"), Some(project)).unwrap();
         assert_eq!(members.root, ref_id::digest(&members.list).unwrap());
-        members
+        members.clone()
     }
 
     /// The members after the commit, which must be the first.
@@ -177,8 +177,8 @@ fn a_packed_repository_reads_as_a_loose_one() {
     let files: Vec<_> = names.iter().map(|n| (n.as_str(), "x")).collect();
     rig.write(&files);
     rig.commit();
-    for n in 0..5 {
-        rig.write(&[(&names[n], "y")]);
+    for name in &names[..5] {
+        rig.write(&[(name, "y")]);
         rig.commit();
     }
     let loose = rig.members();
@@ -460,7 +460,7 @@ fn the_members_have_a_bound_and_folders_stand_for_the_rest() {
         }
     };
     many("d/e");
-    let bytes = |members: &Members| members.list.iter().map(|m| m.len() + 3).sum::<usize>();
+    let bytes = |members: &Members| members.list.iter().map(|m| json_len(m) + 1).sum::<usize>();
     let coarse = rig.members();
     assert!(coarse.coarse && coarse.no_commit.is_none());
     assert_eq!(coarse.list.len(), 2, "{:?}", coarse.list);

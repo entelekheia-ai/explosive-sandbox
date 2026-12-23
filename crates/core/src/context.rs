@@ -11,6 +11,9 @@ use crate::project_name::{Repository, manifest_name, repository};
 use crate::spec::RunSpec;
 use crate::state::{Entry, Unnamed};
 
+/// What the name in an identifier of type `unknown` starts with when this tool gave it.
+pub(crate) const UNNAMED_PREFIX: &str = "explosive-sandbox:";
+
 /// The identity of one run, minted by an entrance as soon as it has read the spec.
 #[derive(Debug, Clone)]
 pub struct RunContext {
@@ -57,6 +60,13 @@ impl RunContext {
             unnamed,
             secure: secure || spec.is_some_and(|s| s.secure),
         }
+    }
+
+    /// The type and the locator of [`id`](RunContext::id): what the run is a reading of.
+    pub fn subject(&self) -> (&str, &str) {
+        let subject = self.id.split(';').next().unwrap_or_default();
+        let subject = subject.strip_prefix("ref:").unwrap_or(subject);
+        subject.split_once(':').unwrap_or((subject, ""))
     }
 
     /// The project's name, and its path inside its repository when it is not the root: the locator of
@@ -120,8 +130,13 @@ fn folder(name: String, origin: Option<String>, subpath: Option<String>) -> Opti
     .map(|named| named.parts)
 }
 
+/// The parts for a run with no project name: a type no folder has, and a name under this tool's.
 fn unnamed_parts(case: Unnamed) -> (BuildParts, Option<Unnamed>) {
-    let parts = folder(case.as_str().to_owned(), None, None).expect("the cases are valid names");
+    let parts = BuildParts {
+        r#type: "unknown".into(),
+        locator: format!("{UNNAMED_PREFIX}{}", case.as_str()),
+        ..Default::default()
+    };
     (parts, Some(case))
 }
 
@@ -332,17 +347,23 @@ mod tests {
         assert_eq!(head(&mint(t.path())), "ref:folder:my-project");
         std::fs::write(&manifest, r#"{"name": "@acme/x"}"#).unwrap();
         let scoped = mint(t.path());
-        assert_eq!(head(&scoped), "ref:folder:unnamed-project");
+        assert_eq!(
+            head(&scoped),
+            "ref:unknown:explosive-sandbox:unnamed-project"
+        );
         assert_eq!(scoped.unnamed, Some(Unnamed::UnnamedProject));
     }
 
     #[test]
     fn a_run_with_no_project_says_which_case_it_is() {
         let inline = RunContext::mint(Entry::Mcp, Some(&spec(None)), false);
-        assert_eq!(head(&inline), "ref:folder:inline-files");
+        assert_eq!(head(&inline), "ref:unknown:explosive-sandbox:inline-files");
         assert_eq!(inline.unnamed, Some(Unnamed::InlineFiles));
         let unread = RunContext::mint(Entry::Cli, None, false);
-        assert_eq!(head(&unread), "ref:folder:unreadable-spec");
+        assert_eq!(
+            head(&unread),
+            "ref:unknown:explosive-sandbox:unreadable-spec"
+        );
         assert_eq!(unread.unnamed, Some(Unnamed::UnreadableSpec));
         for refused in ["relative/path", "/tmp/../tmp"] {
             assert_eq!(

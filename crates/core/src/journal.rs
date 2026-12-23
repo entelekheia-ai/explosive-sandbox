@@ -18,7 +18,7 @@ use crate::data;
 use crate::dirs::rename;
 use crate::queue::{self, QueueError};
 use crate::spec::RunSpec;
-use crate::state::{JournalEntry, StoredEntry};
+use crate::state::{JournalEntry, Provenance, StoredEntry};
 use crate::verdict::Verdict;
 
 const FILE: &str = "runs.jsonl";
@@ -67,15 +67,23 @@ pub fn unreadable_asks_for_secure(text: &str) -> bool {
 }
 
 /// Records that `run` ended with `verdict` in the journal of this process's data directory; `spec` is
-/// `None` when it could not be read. For a [`secure`](RunContext::secure) run sizes are kept in place of
+/// `None` when it could not be read, and `provenance` when the run ended before it had a stage. For a [`secure`](RunContext::secure) run sizes are kept in place of
 /// text ([`JournalEntry::ended_without_text`]). Never fails: why a run was not recorded goes to
 /// standard error. Waits at most [`LOCK_WAIT`] while another process records.
-pub fn record_ended(run: &RunContext, spec: Option<&RunSpec>, verdict: &Verdict) {
-    let entry = if run.secure {
+pub fn record_ended(
+    run: &RunContext,
+    spec: Option<&RunSpec>,
+    verdict: &Verdict,
+    provenance: Option<Provenance>,
+) {
+    let mut entry = if run.secure {
         JournalEntry::ended_without_text(run, spec, verdict)
     } else {
         JournalEntry::ended(run, spec, verdict.clone())
     };
+    if let Some(provenance) = provenance {
+        entry = entry.with_provenance(provenance);
+    }
     let recorded = data::data_dir()
         .map_err(|refusal| refusal.reason)
         .and_then(|dir| {

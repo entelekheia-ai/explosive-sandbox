@@ -4,6 +4,7 @@
 
 use crate::policy::{Refusal, ResolvedRun};
 use crate::spec::BackendId;
+use crate::state::Provenance;
 use crate::verdict::{Enforced, Observations, RunOutcome};
 
 /// What one run produced: the facts `decide()` reads, and the outcome the verdict carries.
@@ -36,4 +37,9 @@ pub trait Backend {
         stage: &Self::Stage,
         started: &dyn Fn(),
     ) -> Result<RunReport, Refusal>;
+    /// What is known of the content `stage` held before its run and holds after it, asked once the run ended or was
+    /// refused; `None` for a backend that does not say.
+    fn provenance(&self, _stage: &Self::Stage) -> Option<Provenance> {
+        None
+    }
 }

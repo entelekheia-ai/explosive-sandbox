@@ -33,8 +33,8 @@ pub enum Entry {
     Mcp,
 }
 
-/// Why a run's identifier names no project. The identifier is then `ref:folder:<case>`, which can equal
-/// a real folder's name: read this field, never the name.
+/// Why a run's identifier names no project. The identifier is then `ref:unknown:explosive-sandbox:<case>`; versions
+/// up to 0.2.0 wrote `ref:folder:<case>`, which can equal a real folder's name: read this field, never the name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Unnamed {
@@ -47,7 +47,7 @@ pub enum Unnamed {
 }
 
 impl Unnamed {
-    /// The wire name, which is also the folder name in the identifier.
+    /// The wire name, which is also the name in the identifier.
     pub fn as_str(self) -> &'static str {
         match self {
             Unnamed::InlineFiles => "inline-files",
@@ -257,12 +257,135 @@ pub struct JournalData {
     /// The limits the spec asked for, before the policy filled the rest; absent when it could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<Limits>,
+    /// How long the run's working copy took to make, in milliseconds, its hashing not counted; absent when the run
+    /// ended before it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_ms: Option<u64>,
+    /// The project's files as the run started from them; absent when the run ended before it had a working copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<FilesRead>,
+    /// What the run did to the files; absent when no command ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<FilesChanged>,
     /// The verdict the caller received. When the entry has `omitted`, its `stdout`, `stderr` and
     /// `changedFiles` are empty, and a refusal's reason and an `interruption` are a fixed sentence.
     pub verdict: Verdict,
     /// The sizes of what `--secure` left out of the entry; absent when the entry holds the text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omitted: Option<Omitted>,
+}
+
+/// The files a run started from. Their content is fixed by the `over` of the entry's `id`, the digest of the members
+/// in `sets.over`. It covers the project's files, inline ones included, and not the project's own `.git`, which the
+/// run could read too.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FilesRead {
+    /// The files and symlinks, those of the project's own `.git` not counted.
+    pub count: u64,
+    /// Their size in bytes.
+    pub bytes: u64,
+    /// How long it took to hash them, in milliseconds.
+    pub hash_ms: u64,
+    /// The hash of the project's own `.git`, a folder's or a file's SWHID; absent when there is none or it was not
+    /// read whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<String>,
+    /// The value `over` would have, when the entry has `omitted`: the members are names of files, and are not kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    /// Why the members do not start from a commit; absent when they do, and when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_commit: Option<NoCommit>,
+    /// Whether a member stands for a folder because the members in it did not fit; absent when none does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub coarse: bool,
+    /// Why the files were not read whole; `over` is then `unknown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<Incomplete>,
+}
+
+/// Why a project's repository gives no commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum NoCommit {
+    /// The project is in no repository, or the run has no project.
+    NoRepository,
+    /// The name asked for, `HEAD` for a run, leads to no commit, or the commit has no such folder.
+    NoSuchCommit,
+    /// An object is missing, broken, over a bound, or in a format this does not read.
+    Unreadable,
+    /// The time ran out.
+    OutOfTime,
+}
+
+/// Why files were not read whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Incomplete {
+    /// The time ran out, or the run was cancelled.
+    OutOfTime,
+    /// A folder is nested deeper than the walk goes.
+    TooDeep,
+    /// An entry cannot be read, or is no file, symlink or folder of the project's volume.
+    Unreadable,
+    /// The bytes of a file are made to collide with others under SHA-1.
+    Collision,
+}
+
+/// The files and symlinks a run changed, by content, kind or executable bit. Beside the verdict's `changedFiles`,
+/// which has contents and no deletions, this has hashes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FilesChanged {
+    pub created: u64,
+    pub modified: u64,
+    pub deleted: u64,
+    /// The changes, sorted by path, at most some 64 KiB of them; absent when the entry has `omitted`. The workload
+    /// chose the paths of what it created: show them as data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<FileChange>>,
+    /// Whether changes are counted and not in `files`; absent when none is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+    /// Why the files were not read whole: a change may not be counted, one in `files` may have no `state`, and a
+    /// file counted as modified may have the content it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<Incomplete>,
+}
+
+/// One file or symlink a run changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChange {
+    /// The path from the project's root.
+    pub path: String,
+    pub kind: ChangeKind,
+    /// The SWHID of what the run left, a symlink's being its target's text; absent when it was deleted or not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Its size in bytes; absent when it was deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
+
+/// How a run changed a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangeKind {
+    Created,
+    Modified,
+    Deleted,
+}
+
+/// What is known of the content a run started from and left, for its journal entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Provenance {
+    pub stage_ms: u64,
+    /// The members that fix the project's files; `None` when `files.incomplete` says why there are none.
+    pub members: Option<Vec<String>>,
+    pub files: FilesRead,
+    pub changed: Option<FilesChanged>,
 }
 
 /// The sizes of the text an entry does not hold.
@@ -299,6 +422,9 @@ impl JournalEntry {
                 argv: spec.map(|s| s.argv.clone()),
                 project: spec.and_then(|s| s.project.clone()),
                 limits: spec.map(|s| s.limits.clone()),
+                stage_ms: None,
+                files: None,
+                changed: None,
                 verdict,
                 omitted: None,
             },
@@ -354,6 +480,34 @@ impl JournalEntry {
         entry.data.argv = None;
         entry.data.omitted = Some(omitted);
         entry
+    }
+
+    /// The entry with `provenance`: the digest of the members as `over` in the identifier, and the members in `sets`. An
+    /// entry with `omitted` gets the digest in its data and no name of a file. The identifier still opens as the queue
+    /// entry's, and covers it in the scheme's sense.
+    pub fn with_provenance(mut self, provenance: Provenance) -> JournalEntry {
+        let Provenance {
+            stage_ms,
+            members,
+            mut files,
+            mut changed,
+        } = provenance;
+        let root = members.as_deref().and_then(|m| ref_id::digest(m).ok());
+        if self.data.omitted.is_some() {
+            files.root = root;
+            if let Some(changed) = &mut changed {
+                changed.files = None;
+            }
+        } else if let (Some(root), Some(members)) = (root, members) {
+            self.id.push_str(&format!(";over={root}"));
+            self.sets = Some(BTreeMap::from([("over".to_owned(), members)]));
+        } else {
+            self.id.push_str(";over=unknown");
+        }
+        self.data.stage_ms = Some(stage_ms);
+        self.data.files = Some(files);
+        self.data.changed = changed;
+        self
     }
 }
 
@@ -452,6 +606,76 @@ mod tests {
             assert_eq!(entry.to_line().unwrap().contains("MARK"), !run.secure);
         }
         assert!(RunContext::mint(Entry::Cli, None, true).secure);
+    }
+
+    fn provenance(members: Option<Vec<String>>) -> Provenance {
+        Provenance {
+            stage_ms: 5,
+            files: FilesRead {
+                count: 2,
+                incomplete: members.is_none().then_some(Incomplete::OutOfTime),
+                ..Default::default()
+            },
+            members,
+            changed: Some(FilesChanged {
+                created: 1,
+                files: Some(vec![FileChange {
+                    path: "MARK-made".into(),
+                    kind: ChangeKind::Created,
+                    state: None,
+                    size: Some(3),
+                }]),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// The journal's identifier is the queue's with the content added, and the queue's covers it, whether or not the
+    /// run has a project.
+    #[test]
+    fn an_entrys_identifier_gains_the_digest_of_its_members() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("package.json"), r#"{"name":"named"}"#).unwrap();
+        let named = serde_json::json!({"argv": ["x"], "project": t.path()});
+        let inline = serde_json::json!({"argv": ["x"], "files": {"a": "b"}});
+        for (spec, subject) in [
+            (named, ("folder", "named")),
+            (inline, ("unknown", "explosive-sandbox:inline-files")),
+        ] {
+            let run = RunContext::mint(
+                Entry::Cli,
+                Some(&serde_json::from_value(spec).unwrap()),
+                false,
+            );
+            assert_eq!(run.subject(), subject);
+            let members = ["#MARK-a", "#MARK-b"]
+                .map(|f| format!("ref:{}:{};state=none{f}", subject.0, subject.1))
+                .to_vec();
+            let refused = Verdict::refused(Refusal::unkeyed("x"), None, None);
+            let ended = |provenance: Provenance| {
+                JournalEntry::ended(&run, None, refused.clone()).with_provenance(provenance)
+            };
+            let entry = ended(provenance(Some(members.clone())));
+            let root = ref_id::digest(&members).unwrap();
+            assert_eq!(entry.id, format!("{};over={root}", run.id));
+            assert_eq!(entry.sets.as_ref().unwrap()["over"], members);
+            assert!(ref_id::covers(&run.id, &entry.id));
+            entry.to_line().unwrap();
+
+            let unread = ended(provenance(None));
+            assert_eq!(unread.id, format!("{};over=unknown", run.id));
+            assert_eq!(unread.sets, None);
+            assert!(ref_id::covers(&run.id, &unread.id));
+            unread.to_line().unwrap();
+
+            let secure = JournalEntry::ended_without_text(&run, None, &refused)
+                .with_provenance(provenance(Some(members)));
+            assert_eq!((&secure.id, &secure.sets), (&run.id, &None));
+            let line = secure.to_line().unwrap();
+            assert!(!line.contains("MARK"), "{line}");
+            assert_eq!(secure.data.files.unwrap().root, Some(root));
+            assert_eq!(secure.data.changed.unwrap().created, 1);
+        }
     }
 
     /// An interruption quotes what a tool of the host printed, so `--secure` replaces it as it does a

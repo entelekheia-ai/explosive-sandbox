@@ -17,6 +17,7 @@ use sha1_checked::{Digest, Sha1};
 use super::cache::Record;
 use super::{MAX_DEPTH, descend, file_type, fstat_dev, open_regular, stat_at, step_dir};
 use crate::dirs::list_names;
+pub(crate) use crate::state::Incomplete as Gap;
 
 /// The hash of a git object.
 pub(crate) type Id = [u8; 20];
@@ -39,19 +40,6 @@ const BATCH: usize = 256;
 pub(crate) fn in_git(path: &str) -> bool {
     path.strip_prefix(GIT)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-}
-
-/// Why something of a stage was not read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Gap {
-    /// The time ran out, or the run was cancelled.
-    OutOfTime,
-    /// A folder is nested deeper than the walk goes.
-    TooDeep,
-    /// An entry that cannot be read, or is no file, link or folder of the project's volume.
-    Unreadable,
-    /// The bytes are made to collide with others under SHA-1.
-    Collision,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

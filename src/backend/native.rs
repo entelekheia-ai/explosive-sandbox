@@ -31,6 +31,7 @@ use crate::data::native_root;
 use crate::policy::{Refusal, ResolvedRun};
 use crate::spec::{BackendId, NetworkProfile};
 use crate::stage::Stage;
+use crate::state::Provenance;
 use crate::verdict::{
     Enforced, FilesystemEnforcement, NetworkEnforcement, Observations, RunOutcome, Strength,
     TreeEnforcement,
@@ -896,6 +897,10 @@ fn held() -> std::sync::MutexGuard<'static, Option<Held>> {
 
 impl Backend for NativeBackend {
     type Stage = Stage;
+
+    fn provenance(&self, stage: &Stage) -> Option<Provenance> {
+        stage.provenance()
+    }
 
     fn id(&self) -> BackendId {
         BackendId::MacosNative

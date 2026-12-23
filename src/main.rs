@@ -255,18 +255,19 @@ fn main() -> ExitCode {
                         .as_ref()
                         .is_ok_and(|t| journal::unreadable_asks_for_secure(t));
             let context = RunContext::mint(Entry::Cli, parsed.as_ref(), secure);
-            let verdict = match text.and_then(|text| {
+            let ended = match text.and_then(|text| {
                 let policy_path = match policy {
                     Some(p) => p,
                     None => default_policy_path()?,
                 };
                 Ok(run::run_text(&text, &policy_path, &context))
             }) {
-                Ok(verdict) => verdict,
-                Err(refusal) => Verdict::refused(refusal, None, None),
+                Ok(ended) => ended,
+                Err(refusal) => Verdict::refused(refusal, None, None).into(),
             };
+            let verdict = ended.verdict;
             // Before printing, so a reader that has closed the pipe still leaves a line.
-            journal::record_ended(&context, parsed.as_ref(), &verdict);
+            journal::record_ended(&context, parsed.as_ref(), &verdict, ended.provenance);
             let text = serde_json::to_string(&verdict).expect("a verdict serializes");
             if print_line(&text) {
                 ExitCode::SUCCESS

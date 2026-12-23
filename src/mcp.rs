@@ -135,7 +135,7 @@ impl Sandbox {
             let verdict = blocking(move || {
                 let _turn = turn;
                 let run = RunContext::mint(Entry::Mcp, Some(&spec), secure);
-                journal::record_ended(&run, Some(&spec), &verdict);
+                journal::record_ended(&run, Some(&spec), &verdict, None);
                 verdict
             })
             .await?;
@@ -146,14 +146,14 @@ impl Sandbox {
         let verdict = blocking(move || {
             let _place = place;
             let context = RunContext::mint(Entry::Mcp, Some(&spec), secure);
-            let verdict = match crate::data::policy_path_from_env() {
+            let ended = match crate::data::policy_path_from_env() {
                 Ok(policy) => {
                     crate::run::run_text_unless(&text, &policy, &context, &|| cancel.is_cancelled())
                 }
-                Err(refusal) => Verdict::refused(refusal, None, None),
+                Err(refusal) => Verdict::refused(refusal, None, None).into(),
             };
-            journal::record_ended(&context, Some(&spec), &verdict);
-            verdict
+            journal::record_ended(&context, Some(&spec), &ended.verdict, ended.provenance);
+            ended.verdict
         })
         .await?;
         structured(verdict)

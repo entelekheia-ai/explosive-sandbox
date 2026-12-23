@@ -237,7 +237,7 @@ composition.
       `alternates` or hooks compose alike with nothing run; a repository that serves another tree under a commit's name
       gets no commit member; a submodule, a git worktree and a nested repository give what the design says; and no list
       passes its bound. A security review on the strongest model reads it before it merges.
-- [ ] **Track 3 — The certificate.** Adds `over=` and `sets.over` to the journal envelope, the change
+- [x] **Track 3 — The certificate.** ([dossier](../tasks/039-the-certificate.md)) Adds `over=` and `sets.over` to the journal envelope, the change
       record with deletions, and `hashMs` and `stageMs` to `data`. At the end, every journal line of a
       staged run passes `validate_envelope`, its root recomputes from its members, a deleted file appears
       in `data.changed`, and the queue entry's identifier covers the journal's.
@@ -247,7 +247,7 @@ composition.
       whose `.git/config` sets `core.fsmonitor` and a hook to a command that writes a marker file is
       verified without that file appearing. A security review on the strongest model reads it before it
       merges.
-- [ ] **The runs with no project name.** Plan-003 names them, provisionally, `ref:folder:inline-files`,
+- [x] **The runs with no project name.** ([dossier](../tasks/039-the-certificate.md)) Plan-003 names them, provisionally, `ref:folder:inline-files`,
       `ref:folder:unnamed-project` and `ref:folder:unreadable-spec`, which can equal the name of a real
       folder, and keeps the case in `data.unnamed`. Replaces that form with one that says what was read:
       for inline files, their content through `over=sha256:` and its members. It lands with Track 3, which

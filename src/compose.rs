@@ -7,10 +7,10 @@ use std::collections::{HashMap, HashSet};
 use ref_id::{BuildParts, FragmentParts, Pair, QualifierValue};
 
 use crate::repo::{Mode, NoCommit, Repo, hex};
-use crate::stage::Contents;
 use crate::stage::tree::{Entries, Id, Kind, in_git, split};
+use crate::stage::{Contents, json_len, swhid};
 
-/// The most bytes the members have together. With it 250 runs stay in the journal just after it was rotated.
+/// The most bytes the members have together as JSON. With it 250 runs stay in the journal just after it was rotated.
 const MAX_BYTES: usize = 256 << 10;
 /// The most bytes of a package's name, and of its version.
 const MAX_CLAIM: usize = 256;
@@ -202,7 +202,7 @@ pub(crate) fn compose(
         }
         Some(list)
     };
-    let fits = |list: &[String]| list.iter().map(|m| m.len() + 3).sum::<usize>() <= MAX_BYTES;
+    let fits = |list: &[String]| list.iter().map(|m| json_len(m) + 1).sum::<usize>() <= MAX_BYTES;
     // A member takes over 64 bytes, so more than this are not written only to be thrown away.
     let may_fit = |differences: &[Difference]| differences.len() <= MAX_BYTES / 64;
     let mut coarse = false;
@@ -222,7 +222,7 @@ pub(crate) fn compose(
         }
         if depth == 1 {
             // The root folder alone has too many: one member for all of it.
-            base = Some(format!("swh:1:dir:{}", hex(contents.ids.get("")?)));
+            base = Some(swhid(Kind::Dir, contents.ids.get("")?));
             differences.clear();
             list = write(&base, &differences)?;
             coarse = true;
@@ -242,10 +242,12 @@ fn member(
     manifest: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
     let (state, kind) = match what {
-        What::File { id, exec: false } => (format!("swh:1:cnt:{}", hex(id)), None),
-        What::File { id, exec: true } => (format!("swh:1:cnt:{}", hex(id)), Some("exec")),
-        What::Link(id) => (format!("swh:1:cnt:{}", hex(id)), Some("link")),
-        What::Dir(id) => (format!("swh:1:dir:{}", hex(id)), Some("dir")),
+        What::File { id, exec } => (
+            swhid(Kind::File { exec: *exec }, id),
+            exec.then_some("exec"),
+        ),
+        What::Link(id) => (swhid(Kind::Link, id), Some("link")),
+        What::Dir(id) => (swhid(Kind::Dir, id), Some("dir")),
         What::Absent => ("none".to_owned(), Some("absent")),
     };
     if matches!(what, What::Dir(_))

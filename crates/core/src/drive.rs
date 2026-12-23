@@ -5,13 +5,30 @@ use std::ops::Deref;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::backend::Backend;
+use crate::backend::{Backend, RunReport};
 use crate::context::RunContext;
 use crate::data;
 use crate::policy::{Policy, Refusal, ResolvedRun};
 use crate::queue::{Queue, QueueError};
-use crate::state::QueueEntry;
+use crate::state::{Provenance, QueueEntry};
 use crate::verdict::Verdict;
+
+/// How a run ended.
+#[derive(Debug)]
+pub struct Ended {
+    pub verdict: Verdict,
+    /// `None` when the run ended before it had a stage.
+    pub provenance: Option<Provenance>,
+}
+
+impl From<Verdict> for Ended {
+    fn from(verdict: Verdict) -> Ended {
+        Ended {
+            verdict,
+            provenance: None,
+        }
+    }
+}
 
 /// Probes, queues, stages and runs; a failure before the run starts is a refused verdict. `make_stage` returns the stage
 /// and the milliseconds it spent waiting for a lock, which count as queue time.
@@ -25,13 +42,13 @@ pub fn drive<B, S>(
     wait: Duration,
     cancelled: &dyn Fn() -> bool,
     make_stage: impl FnOnce(&str) -> Result<(S, u64), Refusal>,
-) -> Verdict
+) -> Ended
 where
     B: Backend,
     S: Deref<Target = B::Stage>,
 {
     let enforced = backend.enforced(run);
-    let refused = |r: Refusal| Verdict::refused(r, Some(backend.id()), Some(enforced));
+    let refused = |r: Refusal| Ended::from(Verdict::refused(r, Some(backend.id()), Some(enforced)));
     // Before the queue and the stage: a backend that cannot run must not wait, take the native lock,
     // or clone a project.
     if let Err(r) = backend.probe() {
@@ -61,15 +78,24 @@ where
         Ok(got) => got,
         Err(r) => return refused(r),
     };
-    if cancelled() {
-        return refused(Refusal::unkeyed("cancelled before the run"));
-    }
-    match backend.run(run, &stage, &|| slot.started()) {
-        Ok(mut report) => {
-            report.outcome.queued_ms = queue_ms.saturating_add(lock_ms);
-            Verdict::finished(&report.observations, backend.id(), enforced, report.outcome)
+    let ended = if cancelled() {
+        refused(Refusal::unkeyed("cancelled before the run"))
+    } else {
+        match backend.run(run, &stage, &|| slot.started()) {
+            Ok(mut report) => {
+                report.outcome.queued_ms = queue_ms.saturating_add(lock_ms);
+                let RunReport {
+                    observations,
+                    outcome,
+                } = report;
+                Verdict::finished(&observations, backend.id(), enforced, outcome).into()
+            }
+            Err(r) => refused(r),
         }
-        Err(r) => refused(r),
+    };
+    Ended {
+        provenance: backend.provenance(&stage),
+        ..ended
     }
 }
 
@@ -151,7 +177,8 @@ mod tests {
             Duration::from_secs(1),
             &|| false,
             |_| -> Result<(Box<()>, u64), Refusal> { panic!("a stage was built") },
-        );
+        )
+        .verdict;
         assert_eq!(v.verdict, VerdictKind::Refused);
         assert_eq!(v.refusal.unwrap().key.as_deref(), Some("setup"));
         assert_eq!(v.backend, Some(BackendId::AppleContainer));
@@ -213,7 +240,8 @@ mod tests {
                 got.replace(id.to_owned());
                 Err(Refusal::unkeyed("enough"))
             },
-        );
+        )
+        .verdict;
         assert_eq!(v.enforced.unwrap().memory, Strength::Hard);
         assert_eq!(got.into_inner(), context.local_name);
     }
@@ -278,7 +306,8 @@ mod tests {
                 backend.look();
                 Ok((Box::new(()), 0))
             },
-        );
+        )
+        .verdict;
         assert_eq!(v.verdict, VerdictKind::Ok);
         assert_eq!(v.enforced.unwrap().memory, Strength::Hard);
         let seen = backend.seen.into_inner();
@@ -353,7 +382,8 @@ mod tests {
             Duration::from_secs(1),
             &|| false,
             |_| Ok((Box::new(()), 0)),
-        );
+        )
+        .verdict;
         let took = at.elapsed();
         assert!(took < Duration::from_secs(3), "{took:?}");
         assert_eq!((v.verdict, v.exit_code), (VerdictKind::Ok, Some(0)));
@@ -393,7 +423,8 @@ mod tests {
             Duration::from_millis(300),
             &|| false,
             no_stage,
-        );
+        )
+        .verdict;
         assert_eq!(v.verdict, VerdictKind::Refused);
         assert!(v.refusal.unwrap().reason.contains("queue"));
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -416,6 +447,7 @@ mod tests {
                     &|| flag.load(Ordering::Relaxed),
                     no_stage,
                 )
+                .verdict
             });
             std::thread::sleep(Duration::from_millis(300));
             flag.store(true, Ordering::Relaxed);

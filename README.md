@@ -210,6 +210,7 @@ writes no default in its place.
 | `work/native/`, `work/container/` | Per-run working directories. |
 | `queue/` | Runs waiting for the memory budget. |
 | `journal/` | One line for each run that ended; see [Journal](#journal). |
+| `provenance/` | The paths and hashes of the files of the last 64 projects, so that an unchanged file is not read again; not written by a `secure` run. |
 
 ### Journal
 
@@ -222,7 +223,9 @@ redacted: a password on a command line or a token a program prints is stored as 
 
 A line holds the run's identifier and start and end times, the entrance (`cli` or `mcp`), the command
 (`argv`), the project's path, the limits the spec asked for, and the whole verdict: `stdout`, `stderr`,
-the paths and contents of changed files, and the reason of a refusal.
+the paths and contents of changed files, and the reason of a refusal. It says which files the run started
+from too: the commit the project is at and what differs from it, each with its hash, and the names and hashes of the files the run
+created, changed or deleted. Nothing signs it, and it does not cover the project's own `.git`, whose hash is apart.
 `explosive-sandbox schema journal-entry` prints its shape.
 
 Lines are kept by count and size, not by age. When `runs.jsonl` holds 1000 lines, or the next line would
@@ -239,9 +242,10 @@ To keep the text out, ask for it in any of these ways; one is enough, and none t
 - the environment variable `EXPLOSIVE_SANDBOX_SECURE` set to anything but `false` or nothing.
 
 A line then keeps none of the text: no
-command, no output, no changed paths or contents, a refusal keeps the policy key but not its reason, and an
+command, no output, no name or hash of a file, no commit, a refusal keeps the policy key but not its reason, and an
 interrupted run keeps the kind but not what interrupted it.
-It keeps the sizes of what was left out (`omitted`), and also the identifier, which names the project, the
+It keeps the sizes of what was left out (`omitted`), one hash over all the files, by which two runs can be told
+equal, how many files there were and changed, and also the identifier, which names the project, the
 project's path, the limits, and how the run ended: verdict kind, exit code, durations, peaks and
 `enforced`. The verdict you receive is complete either way, and earlier
 lines are not rewritten. A spec that cannot be read is still heard when it holds the word `secure`.

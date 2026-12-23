@@ -61,16 +61,21 @@ impl Rig {
         let stage = self.stage(&[]);
         let (contents, read) = self.hash(&stage, false);
         assert_eq!(contents.gap, None);
-        (hex(contents.ids[""]), read)
+        (hex(&contents.ids[""]), read)
     }
+}
+
+fn changes(stage: &Stage) -> FilesChanged {
+    stage.provenance().unwrap().changed.unwrap()
+}
+
+fn content(bytes: &[u8]) -> Option<String> {
+    let id = tree::object("blob", bytes).unwrap();
+    Some(format!("swh:1:cnt:{}", hex(&id)))
 }
 
 fn reads() -> usize {
     tree::READS.with(|r| r.load(Ordering::Relaxed))
-}
-
-fn hex(id: Id) -> String {
-    id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Until what was just written can be cached: its `ctime` must be a second older than the copy.
@@ -100,7 +105,7 @@ fn files_links_and_folders_hash_as_gits_objects() {
     rig.write(".git/HEAD", "x");
     let stage = rig.stage(&[]);
     let (contents, _) = rig.hash(&stage, false);
-    let id = |path: &str| hex(contents.ids[path]);
+    let id = |path: &str| hex(&contents.ids[path]);
     for (path, want) in [
         ("", "50cf8454121205831a5ce81f0f26a0cd7160526b"),
         ("a", "e31a96220fbfbe7601ecc086a36b96dc27a8867e"),
@@ -127,11 +132,17 @@ fn only_what_changed_since_the_last_run_is_read() {
     assert_eq!(read, 4);
     let stage = rig.stage(&[]);
     let (contents, read) = rig.hash(&stage, false);
-    assert_eq!((hex(contents.ids[""]), read), (first.clone(), 0));
+    assert_eq!((hex(&contents.ids[""]), read), (first.clone(), 0));
     // Nor is anything read to say that the run changed nothing.
     let before = reads();
     assert_eq!(stage.changed_files(1024), (vec![], false));
-    assert_eq!(stage.changes(), Some(&Changes::default()));
+    assert_eq!(
+        changes(&stage),
+        FilesChanged {
+            files: Some(vec![]),
+            ..Default::default()
+        }
+    );
     assert_eq!(reads(), before);
     drop(stage);
 
@@ -284,12 +295,9 @@ fn a_runs_changes_are_told_by_content_mode_and_target() {
     let (listed, cut) = stage.changed_files(1024);
     let paths: Vec<_> = listed.iter().map(|c| c.path.as_str()).collect();
     assert_eq!((paths, cut), (vec!["made", "mapped", "turned"], false));
-    let changes = stage.changes().unwrap();
-    let got: Vec<_> = changes
-        .files
-        .iter()
-        .map(|c| (c.path.as_str(), c.kind))
-        .collect();
+    let changes = changes(&stage);
+    let files = changes.files.unwrap();
+    let got: Vec<_> = files.iter().map(|c| (c.path.as_str(), c.kind)).collect();
     assert_eq!(
         got,
         [
@@ -305,13 +313,13 @@ fn a_runs_changes_are_told_by_content_mode_and_target() {
         (changes.created, changes.modified, changes.deleted),
         (1, 4, 1)
     );
-    assert_eq!((changes.cut, changes.gap), (false, None));
-    assert_eq!(changes.files[0].id, None);
-    assert_eq!(changes.files[1].id, tree::object("blob", b"mode").ok());
-    assert_eq!(changes.files[3].id, tree::object("blob", b"baaa").ok());
+    assert_eq!((changes.cut, changes.incomplete), (false, None));
+    assert_eq!(files[0].state, None);
+    assert_eq!(files[1].state, content(b"mode"));
+    assert_eq!(files[3].state, content(b"baaa"));
     assert_eq!(
-        (changes.files[2].id, changes.files[2].size),
-        (tree::object("blob", b"new").ok(), Some(3))
+        (&files[2].state, files[2].size),
+        (&content(b"new"), Some(3))
     );
 }
 
@@ -325,12 +333,9 @@ fn the_changes_are_all_counted_and_listed_up_to_a_bound() {
         std::fs::write(stage.dir().join(format!("{n:03}")), "x").unwrap();
     }
     stage.changed_files(10);
-    let changes = stage.changes().unwrap();
+    let changes = changes(&stage);
+    let files = changes.files.unwrap();
     assert_eq!((changes.created, changes.cut), (600, true));
-    let bytes: usize = changes
-        .files
-        .iter()
-        .map(|c| c.path.len() + CHANGE_BYTES)
-        .sum();
-    assert!(changes.files.len() > 400 && bytes <= MAX_CHANGED_PATHS);
+    let bytes: usize = files.iter().map(|c| json_len(&c.path) + CHANGE_BYTES).sum();
+    assert!(files.len() > 400 && bytes <= MAX_CHANGES);
 }

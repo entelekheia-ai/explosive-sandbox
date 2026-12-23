@@ -9,11 +9,11 @@ use crate::backend::container::{self, ContainerBackend};
 use crate::backend::native::NativeBackend;
 use crate::context::{RunContext, owner_alive};
 use crate::data;
-use crate::drive::drive;
+use crate::drive::{Ended, drive};
 use crate::policy::{ContainerService, Policy, Refusal, ResolvedRun};
 use crate::spec::{BackendId, DiskMode};
 use crate::stage::image;
-use crate::stage::{Reading, Stage};
+use crate::stage::{Reading, Stage, millis};
 use crate::verdict::Verdict;
 
 /// The shortest a run waits for a queue slot, whatever its own timeout: a short timeout bounds the
@@ -25,7 +25,7 @@ fn queue_wait(timeout_ms: u64) -> Duration {
     Duration::from_millis(timeout_ms).max(MIN_QUEUE_WAIT)
 }
 
-/// Takes spec text to a verdict: reads it, checks it against the policy at `policy_path`, waits for a
+/// Takes spec text to a verdict, and to what is known of the files it ran on: reads it, checks it against the policy at `policy_path`, waits for a
 /// queue slot, stages the run, probes the backend, runs it, and builds the verdict.
 ///
 /// Never fails: every way a request can end without running is a `refused` verdict whose refusal
@@ -35,7 +35,7 @@ fn queue_wait(timeout_ms: u64) -> Duration {
 /// queue wait is bounded by the run's timeout (at least 60 s) and past it the run is refused naming the
 /// queue. A data directory, `policy.json` or `launchers/` that another user owns or that group or
 /// others can write to is refused naming the path. `context` names the run in the queue and names its stage.
-pub fn run_text(text: &str, policy_path: &Path, context: &RunContext) -> Verdict {
+pub fn run_text(text: &str, policy_path: &Path, context: &RunContext) -> Ended {
     run_text_unless(text, policy_path, context, &|| false)
 }
 
@@ -47,21 +47,21 @@ pub fn run_text_unless(
     policy_path: &Path,
     context: &RunContext,
     cancelled: &dyn Fn() -> bool,
-) -> Verdict {
+) -> Ended {
     // Before the policy is parsed: a file another user can write is not read at all.
     if let Ok(d) = data::data_dir()
         && let Err(refusal) = data::check_private(&data::canonical(&d))
     {
-        return Verdict::refused(refusal, None, None);
+        return Verdict::refused(refusal, None, None).into();
     }
     let (policy, run) = match crate::document::validate_text(text, policy_path) {
         Ok(ok) => ok,
-        Err(refusal) => return Verdict::refused(refusal, None, None),
+        Err(refusal) => return Verdict::refused(refusal, None, None).into(),
     };
     let wait = queue_wait(run.limits.timeout_ms);
     let data = match data::data_dir() {
         Ok(d) => data::canonical(&d),
-        Err(refusal) => return Verdict::refused(refusal, None, None),
+        Err(refusal) => return Verdict::refused(refusal, None, None).into(),
     };
     match run.backend {
         BackendId::MacosNative => {
@@ -153,7 +153,7 @@ fn container_stage(
     )
 }
 
-/// Hashes what `stage` holds, before the run changes it.
+/// Hashes what `stage` holds and composes the members that fix it, before the run changes it.
 fn hash_stage(
     stage: &Stage,
     run: &ResolvedRun,
@@ -167,10 +167,7 @@ fn hash_stage(
         secure: context.secure,
         cancelled,
     });
-}
-
-fn millis(of: Duration) -> u64 {
-    u64::try_from(of.as_millis()).unwrap_or(u64::MAX)
+    stage.members(context.subject(), run.project.as_deref());
 }
 
 /// Removes every run directory under `root` whose host is gone ([`owner_alive`] is `Some(false)`):
@@ -338,7 +335,8 @@ mod tests {
             r#"{"argv":["true"],"files":{"a":"b"}}"#,
             &t.path().join("policy.json"),
             &context(),
-        );
+        )
+        .verdict;
         assert_eq!(v.verdict, VerdictKind::Refused);
         assert_eq!(v.refusal.unwrap().key.as_deref(), Some("setup"));
         assert_eq!(v.backend, None);

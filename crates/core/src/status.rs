@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::context::Timestamp;
+use crate::context::{Timestamp, UNNAMED_PREFIX};
 use crate::data;
 use crate::journal;
 use crate::policy::{Policy, Refusal};
@@ -58,8 +58,8 @@ pub struct Status {
     pub holders: Vec<StatusEntry>,
     /// The runs that wait for a slot, in no meaningful order.
     pub waiters: Vec<StatusEntry>,
-    /// The last runs that ended, newest first, without the text they produced: see
-    /// [`StatusEntry::omitted`].
+    /// The last runs that ended, newest first, without the text they produced, see [`StatusEntry::omitted`], and
+    /// without the names of files: `sets` and the `files` of `data.changed` are left out, which `clipped` does not say.
     pub recent: Vec<StatusEntry>,
 }
 
@@ -107,7 +107,7 @@ pub struct StatusEntry {
     /// Whether the entry is not whole for its size or for a form this version does not know: strings over
     /// 1024 bytes and lists over 32 items are cut, and shorter ones too while `data` is over 8 KiB, and
     /// `data` is null when that is not enough; text in a member of the verdict, of its refusal or of its
-    /// `enforced` that is unknown here is removed, as is output in another form than `omitted` can count; `sets` over 8 KiB, and an envelope with
+    /// `enforced` that is unknown here is removed, as is output in another form than `omitted` can count; `sets` over 8 KiB of a run in the queue, and an envelope with
     /// too long an `id`, are left out. The stored entry has it all.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clipped: bool,
@@ -190,6 +190,11 @@ pub(crate) fn queued(mut entry: Option<StoredEntry>, taken_at: &Timestamp) -> St
 /// The view of a run that ended, with the sizes of what it printed in place of the text.
 pub(crate) fn ended(mut entry: StoredEntry, taken_at: &Timestamp) -> StatusEntry {
     let (omitted, removed) = take_text(&mut entry.data);
+    // The names of files are text of the project and of the workload, and the view is read by a model too.
+    entry.sets = None;
+    if let Some(changed) = entry.data.get_mut("changed").and_then(Value::as_object_mut) {
+        changed.remove("files");
+    }
     let shown = view(Some(entry), taken_at);
     StatusEntry {
         omitted,
@@ -254,7 +259,11 @@ fn derived(id: &str, taken_at: &Timestamp) -> (Option<String>, Option<u64>) {
         .find(|q| q.key == "when")
         .and_then(|q| Timestamp::parse(&q.value))
         .map(|when| taken_at.millis_since(&when));
-    (Some(parsed.locator), elapsed)
+    let name = match parsed.locator.strip_prefix(UNNAMED_PREFIX) {
+        Some(case) if parsed.r#type == "unknown" => case.to_owned(),
+        _ => parsed.locator,
+    };
+    (Some(name), elapsed)
 }
 
 /// Empties the text a run produced in a journal entry's `data`, as `--secure` does, and returns its
@@ -802,6 +811,33 @@ mod tests {
         assert_eq!(shown["argv"][0], format!("a{}", "é".repeat(511)));
     }
 
+    /// Class: a file's name, which the workload chooses, in a view a model reads.
+    #[test]
+    fn no_name_of_a_file_is_shown_and_the_counts_are() {
+        let (_t, data) = data();
+        let mut line = fixture("journal-ok.json");
+        line["id"] = json!(format!("{};over=unknown", line["id"].as_str().unwrap()));
+        line["sets"] = json!({"over": ["ref:folder:x;state=none#MARK"]});
+        line["data"]["files"] = json!({"count": 7, "bytes": 1, "hashMs": 1});
+        line["data"]["changed"] = json!({"created": 1, "modified": 0, "deleted": 0, "files": [
+            {"path": "MARK", "kind": "created", "size": 1},
+        ]});
+        let mut unnamed = fixture("journal-refused-unnamed-project.json");
+        let id = unnamed["id"].as_str().unwrap();
+        unnamed["id"] = json!(id.replace("ref:folder:", "ref:unknown:explosive-sandbox:"));
+        write_journal(&data, &[unnamed, line]);
+        let status = read_valid(&data);
+        assert!(!serde_json::to_string(&status).unwrap().contains("MARK"));
+        let shown = &status.recent[0];
+        assert!(!shown.clipped);
+        let data = &shown.envelope.as_ref().unwrap().data;
+        assert_eq!(
+            (&data["files"]["count"], &data["changed"]["created"]),
+            (&json!(7), &json!(1))
+        );
+        assert_eq!(status.recent[1].project.as_deref(), Some("unnamed-project"));
+    }
+
     /// Class: an entry of any size, in any member, known or not.
     #[test]
     fn no_entry_makes_the_document_large() {
@@ -822,14 +858,22 @@ mod tests {
                     l["data"][format!("key-{i}")] = json!(i);
                 }
             }),
-            with(&|l| l["sets"] = json!({"over": vec!["m".repeat(5000); 10]})),
+            with(&|l| {
+                l["id"] = json!(format!("{};over=unknown", l["id"].as_str().unwrap()));
+                l["sets"] = json!({"over": vec!["m".repeat(5000); 10]});
+            }),
             with(&|l| l["id"] = json!(format!("ref:folder:{}", "n".repeat(20_000)))),
         ];
         write_journal(&data, &lines);
         let status = read_valid(&data);
         assert_eq!(status.recent.len(), lines.len());
         for entry in &status.recent {
-            assert!(entry.clipped);
+            // The members of a run that ended are left out at any size.
+            let members = entry
+                .envelope
+                .as_ref()
+                .is_some_and(|e| e.id.contains(";over="));
+            assert_eq!(entry.clipped, !members);
             let size = serde_json::to_vec(entry).unwrap().len();
             assert!(size < 2 * MAX_DATA_BYTES, "{size}");
         }

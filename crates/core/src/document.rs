@@ -344,6 +344,10 @@ mod tests {
                 seen.insert(format!("{:?}", v.verdict));
                 seen.extend(e.data.unnamed.map(|u| u.as_str().to_owned()));
                 seen.extend(e.data.omitted.map(|_| "omitted".to_owned()));
+                seen.extend(e.sets.map(|_| "members".to_owned()));
+                let files = e.data.files.unwrap_or_default();
+                seen.extend(files.root.map(|_| "root".to_owned()));
+                seen.extend(files.incomplete.map(|_| "incomplete".to_owned()));
             }
         }
         for want in [
@@ -361,6 +365,9 @@ mod tests {
             "unnamed-project",
             "unreadable-spec",
             "omitted",
+            "members",
+            "root",
+            "incomplete",
         ] {
             assert!(seen.contains(want), "no fixture shows {want}");
         }

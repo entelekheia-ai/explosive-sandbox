@@ -24,6 +24,7 @@ use crate::context::{RunContext, container_name};
 use crate::policy::{ContainerService, Refusal, ResolvedRun};
 use crate::spec::{BackendId, DiskMode, NetworkProfile};
 use crate::stage::Stage;
+use crate::state::Provenance;
 use crate::verdict::{
     Enforced, FilesystemEnforcement, NetworkEnforcement, Observations, RunOutcome, Strength,
     TreeEnforcement,
@@ -1226,6 +1227,10 @@ impl Gated<'_> {
 
 impl Backend for ContainerBackend {
     type Stage = Stage;
+
+    fn provenance(&self, stage: &Stage) -> Option<Provenance> {
+        stage.provenance()
+    }
 
     fn id(&self) -> BackendId {
         BackendId::AppleContainer

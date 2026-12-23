@@ -22,11 +22,12 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::compose;
+use crate::compose::{self, Members};
 use crate::dirs::{list_names, own};
 pub(crate) use crate::dirs::{names_in, open_dir};
 use crate::policy::Refusal;
-use crate::repo::{NoCommit, Repo};
+use crate::repo::{NoCommit, Repo, hex};
+use crate::state::{ChangeKind, FileChange, FilesChanged, FilesRead, Provenance};
 use crate::verdict::ChangedFile;
 
 mod cache;
@@ -59,7 +60,8 @@ pub struct Stage {
     /// How long it took.
     built: Duration,
     read: OnceLock<Contents>,
-    changes: OnceLock<Changes>,
+    members: OnceLock<Option<Members>>,
+    changes: OnceLock<FilesChanged>,
     /// The directories from the run directory down to `project/`: one on the clone path, two (the
     /// mount point, then `project`) on the image path.
     project_path: Vec<CString>,
@@ -93,59 +95,58 @@ pub(crate) struct Contents {
     pub took: Duration,
 }
 
-/// How a run changed a path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ChangeKind {
-    Created,
-    Modified,
-    Deleted,
-}
-
-/// A file or symlink a run changed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Change {
-    pub path: String,
-    pub kind: ChangeKind,
-    /// The hash of what the run left; `None` when it was deleted or could not be read.
-    pub id: Option<Id>,
-    /// Its size after the run; `None` when it was deleted.
-    pub size: Option<u64>,
-}
-
-/// The files and symlinks a run changed, by content, kind or executable bit.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Changes {
-    pub created: u64,
-    pub modified: u64,
-    pub deleted: u64,
-    /// The changes, sorted by path, while their paths fit [`MAX_CHANGED_PATHS`].
-    pub files: Vec<Change>,
-    /// Whether changes are missing from `files`.
-    pub cut: bool,
-    /// Why the tree could not be read whole: the counts are then what was seen.
-    pub gap: Option<Gap>,
-}
-
-/// The most bytes the paths of [`Changes::files`] have together, each counted with [`CHANGE_BYTES`] more.
-const MAX_CHANGED_PATHS: usize = 64 * 1024;
-/// What a change takes beside its path.
+/// The most bytes [`FilesChanged::files`] has as JSON.
+const MAX_CHANGES: usize = 64 * 1024;
+/// What a change takes there beside its path.
 const CHANGE_BYTES: usize = 128;
 
+/// The changes of a run as they are found.
+struct Changes {
+    found: FilesChanged,
+    files: Vec<FileChange>,
+    left: usize,
+}
+
 impl Changes {
-    fn add(&mut self, left: &mut usize, change: Change) {
-        match change.kind {
-            ChangeKind::Created => self.created += 1,
-            ChangeKind::Modified => self.modified += 1,
-            ChangeKind::Deleted => self.deleted += 1,
-        }
-        match left.checked_sub(change.path.len() + CHANGE_BYTES) {
-            Some(rest) => {
-                *left = rest;
-                self.files.push(change);
-            }
-            None => self.cut = true,
+    fn new() -> Changes {
+        Changes {
+            found: FilesChanged::default(),
+            files: Vec::new(),
+            left: MAX_CHANGES,
         }
     }
+
+    fn add(&mut self, change: FileChange) {
+        match change.kind {
+            ChangeKind::Created => self.found.created += 1,
+            ChangeKind::Modified => self.found.modified += 1,
+            ChangeKind::Deleted => self.found.deleted += 1,
+        }
+        match self.left.checked_sub(json_len(&change.path) + CHANGE_BYTES) {
+            Some(rest) => {
+                self.left = rest;
+                self.files.push(change);
+            }
+            None => self.found.cut = true,
+        }
+    }
+
+    fn done(mut self) -> FilesChanged {
+        self.files.sort_by(|a, b| a.path.cmp(&b.path));
+        self.found.files = Some(self.files);
+        self.found
+    }
+}
+
+/// The bytes `text` takes as JSON, its quotes included.
+pub(crate) fn json_len(text: &str) -> usize {
+    serde_json::to_string(text).map_or(usize::MAX, |json| json.len())
+}
+
+/// The SWHID of the content whose hash is `id`.
+pub(crate) fn swhid(kind: Kind, id: &Id) -> String {
+    let name = if kind == Kind::Dir { "dir" } else { "cnt" };
+    format!("swh:1:{name}:{}", hex(id))
 }
 
 impl Stage {
@@ -224,6 +225,7 @@ impl Stage {
             begun,
             built: Duration::ZERO,
             read: OnceLock::new(),
+            members: OnceLock::new(),
             changes: OnceLock::new(),
             project_path: project_path
                 .iter()
@@ -448,17 +450,45 @@ impl Stage {
         }
     }
 
-    /// The members that fix what the run starts from, for a run whose identifier has the type and locator
-    /// `subject`. `None` when [`Stage::hash`] was not called or did not read `project/` whole.
+    /// The members that fix what the run starts from, composed once, for a run whose identifier has the type and
+    /// locator `subject`. `None` when [`Stage::hash`] was not called or did not read `project/` whole. Called before
+    /// the run: the project's repository and the stage's manifests are read.
     pub(crate) fn members(
         &self,
         subject: (&str, &str),
         project: Option<&Path>,
-    ) -> Option<compose::Members> {
-        let contents = self.read.get().filter(|c| c.gap.is_none())?;
-        let repo = project.map_or(Err(NoCommit::NoRepository), Repo::of);
-        let text = |path: &str| self.text(path);
-        compose::compose(subject, &self.before, contents, repo, &text)
+    ) -> Option<&Members> {
+        let compose = || {
+            let contents = self.read.get().filter(|c| c.gap.is_none())?;
+            let repo = project.map_or(Err(NoCommit::NoRepository), Repo::of);
+            let text = |path: &str| self.text(path);
+            compose::compose(subject, &self.before, contents, repo, &text)
+        };
+        self.members.get_or_init(compose).as_ref()
+    }
+
+    /// What the journal says of the content the run started from and left; `None` when [`Stage::hash`] was not called.
+    pub(crate) fn provenance(&self) -> Option<Provenance> {
+        let contents = self.read.get()?;
+        let members = self.members.get().and_then(Option::as_ref);
+        let git = self.before.get(tree::GIT).zip(contents.ids.get(tree::GIT));
+        Some(Provenance {
+            stage_ms: millis(self.built),
+            files: FilesRead {
+                count: contents.files,
+                bytes: contents.bytes,
+                hash_ms: millis(contents.took),
+                git: git.map(|(entry, id)| swhid(entry.kind, id)),
+                root: None,
+                no_commit: members.and_then(|m| m.no_commit),
+                coarse: members.is_some_and(|m| m.coarse),
+                incomplete: contents
+                    .gap
+                    .or_else(|| members.is_none().then_some(Gap::Unreadable)),
+            },
+            members: members.map(|m| m.list.clone()),
+            changed: self.changes.get().cloned(),
+        })
     }
 
     /// The text of the file at `path` in `project/`, following no link; `None` when it is not one of at most 1 MiB.
@@ -468,11 +498,6 @@ impl Stage {
         let dir = descend(&self.project_fd().ok()?, dirs, false).ok()?;
         let (bytes, cut) = read_at(&dir, name, 1 << 20)?;
         String::from_utf8(bytes).ok().filter(|_| !cut)
-    }
-
-    /// What the run changed, once [`Stage::changed_files`] was called.
-    pub(crate) fn changes(&self) -> Option<&Changes> {
-        self.changes.get()
     }
 
     /// Whether `project/` lives on an attached disk image ([`Stage::create_masked_on_image`]): the
@@ -513,21 +538,20 @@ impl Stage {
     /// The files created or modified in the clone since the snapshot, sorted by path. Every path's
     /// bytes and every file's content count against `cap`; the list stops at the first path that does
     /// not fit. Returns the list and whether anything was cut (a path, content, a tree that could not be walked
-    /// whole, or a clone the workload replaced). Records [`Stage::changes`] too, for the first call.
+    /// whole, or a clone the workload replaced). Records what [`Stage::provenance`] says of the changes too, for the first call.
     ///
     /// A file whose inode, size, `mtime` and `ctime` are what they were is not read. Another is hashed when
     /// [`Stage::hash`] gave the hash it had, for [`tree::BUDGET_AFTER`] in all, and counts as modified without that.
     pub fn changed_files(&self, cap: u64) -> (Vec<ChangedFile>, bool) {
-        let mut changes = Changes::default();
+        let mut changes = Changes::new();
         let out = self.compare(cap, &mut changes);
-        changes.files.sort_by(|a, b| a.path.cmp(&b.path));
-        let _ = self.changes.set(changes);
+        let _ = self.changes.set(changes.done());
         out
     }
 
     fn compare(&self, cap: u64, changes: &mut Changes) -> (Vec<ChangedFile>, bool) {
         let Ok(project_fd) = self.project_fd() else {
-            changes.gap = Some(Gap::Unreadable);
+            changes.found.incomplete = Some(Gap::Unreadable);
             return (Vec::new(), true);
         };
         let deadline = Instant::now() + tree::BUDGET_AFTER;
@@ -541,7 +565,7 @@ impl Stage {
             .map(|(path, _)| path.as_str())
             .collect();
         let mut out = Vec::new();
-        let (mut left, mut listed) = (cap, MAX_CHANGED_PATHS);
+        let mut left = cap;
         let (mut cut, mut full) = (false, false);
         let gaps = tree::walk(&project_fd, &mut |parent, name, rel, entry| {
             if entry.kind == Kind::Dir {
@@ -557,22 +581,22 @@ impl Stage {
                 _ => tree::hash_file(parent, name, &late),
             };
             if let Err(gap) = id {
-                changes.gap.get_or_insert(gap);
+                changes.found.incomplete.get_or_insert(gap);
             }
             let id = id.ok();
             let same_bytes = id.is_some() && ids.get(rel) == id.as_ref();
             let Entry { kind, stat } = entry;
             if !same_bytes || before.map(|b| b.kind) != Some(kind) {
-                let change = Change {
+                let change = FileChange {
                     path: rel.to_owned(),
                     kind: match before {
                         Some(_) => ChangeKind::Modified,
                         None => ChangeKind::Created,
                     },
-                    id,
+                    state: id.map(|id| swhid(kind, &id)),
                     size: Some(stat.size),
                 };
-                changes.add(&mut listed, change);
+                changes.add(change);
             }
             // The caller's list has contents, so a new mode or a link's new target is not in it.
             let same_text = match (before.map(|b| b.kind), kind) {
@@ -604,19 +628,23 @@ impl Stage {
             }
             out.push(changed);
         });
-        changes.gap = changes.gap.or(gaps.any()).or(self.unlisted.any());
+        changes.found.incomplete = changes
+            .found
+            .incomplete
+            .or(gaps.any())
+            .or(self.unlisted.any());
         // What could not be walked is not known to be gone.
         if gaps.any().is_none() {
             let mut gone: Vec<_> = gone.into_iter().collect();
             gone.sort_unstable();
             for path in gone {
-                let change = Change {
+                let change = FileChange {
                     path: path.to_owned(),
                     kind: ChangeKind::Deleted,
-                    id: None,
+                    state: None,
                     size: None,
                 };
-                changes.add(&mut listed, change);
+                changes.add(change);
             }
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
@@ -676,6 +704,10 @@ impl Drop for Stage {
             );
         }
     }
+}
+
+pub(crate) fn millis(of: Duration) -> u64 {
+    u64::try_from(of.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The project's canonical path, which must be a directory. Canonicalised because a symlink given

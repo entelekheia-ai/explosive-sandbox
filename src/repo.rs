@@ -17,6 +17,7 @@ use gix_pack::data::entry::Header;
 
 use crate::project_name::{Checkout, checkout, read_text};
 use crate::stage::tree::{Id, object};
+pub(crate) use crate::state::NoCommit;
 
 /// How long one reading of a repository may take.
 const BUDGET: Duration = Duration::from_secs(2);
@@ -28,19 +29,6 @@ const MAX_CHAIN: usize = 4096;
 const MAX_PACKS: usize = 1024;
 /// The most bytes read of `packed-refs`.
 const MAX_REFS: u64 = 64 << 20;
-
-/// Why a repository gives no commit, or no object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NoCommit {
-    /// The project is in no repository.
-    NoRepository,
-    /// The name asked for, `HEAD` for one, leads to no commit.
-    NoSuchCommit,
-    /// An object is missing, broken, over a bound, or in a format this does not read.
-    Unreadable,
-    /// The time ran out.
-    OutOfTime,
-}
 
 type Got<T> = Result<T, NoCommit>;
 

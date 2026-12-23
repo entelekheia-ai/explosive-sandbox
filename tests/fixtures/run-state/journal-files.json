@@ -1,0 +1,86 @@
+{
+  "id": "ref:folder:handbook;origin=https://github.com/acme/handbook;state=none;by=ref:pkg:cargo/explosive-sandbox@0.1.2;when=2026-12-10T14:03:01.123456789Z;over=sha256:12843ac0461c510bfdbb323fc43c2d5bfae48afb96d09dc53892b9314aebe0b9",
+  "sets": {
+    "over": [
+      "ref:folder:handbook;state=git:2d00fbf3a62ef2539f255e91d02cf4632e7c9f18",
+      "ref:folder:handbook;state=none#.env;kind=absent",
+      "ref:folder:handbook;state=swh:1:cnt:ce013625030ba8dba906f756967f9e9ca394464a#src/main.rs",
+      "ref:folder:handbook;state=swh:1:dir:6201a65856377a609e01aecf93192e4576c25afc#target;kind=dir",
+      "ref:pkg:npm/%40babel/core@7.29.7;state=swh:1:dir:396ac3a3a1390bda5ecdcd722f960a83da8b5069;corpus=node_modules/@babel/core/package.json"
+    ]
+  },
+  "data": {
+    "formatVersion": 1,
+    "localName": "r4242-1-20261210T140301123456789Z",
+    "entry": "cli",
+    "endedAt": "2026-12-10T14:03:31.123456789Z",
+    "backend": "apple-container",
+    "argv": [
+      "cargo",
+      "test"
+    ],
+    "project": "/projects/handbook",
+    "limits": {
+      "memoryMiB": 512,
+      "timeoutMs": null,
+      "outputBytes": null,
+      "pids": null,
+      "cpus": null,
+      "diskMiB": null,
+      "disk": null
+    },
+    "stageMs": 51,
+    "files": {
+      "count": 14760,
+      "bytes": 3736000000,
+      "hashMs": 95,
+      "git": "swh:1:dir:e19e5ee22b312505eeb62d9ea3a51d066e472472"
+    },
+    "changed": {
+      "created": 1,
+      "modified": 0,
+      "deleted": 1,
+      "files": [
+        {
+          "path": "old.txt",
+          "kind": "deleted"
+        },
+        {
+          "path": "out/report.txt",
+          "kind": "created",
+          "state": "swh:1:cnt:52a5f0ac9e4a6bb4d4b7c4c3f2f8b1c0a9d8e7f6",
+          "size": 10
+        }
+      ]
+    },
+    "verdict": {
+      "verdict": "ok",
+      "exitCode": 0,
+      "signal": null,
+      "peakMiB": 48,
+      "diskPeakMiB": 3,
+      "durationMs": 4100,
+      "queuedMs": 20,
+      "stdout": "test result: ok. 12 passed\n",
+      "stderr": "",
+      "truncated": false,
+      "changedFiles": [
+        {
+          "path": "out/report.txt",
+          "content": "12 passed\n",
+          "truncated": false
+        }
+      ],
+      "refusal": null,
+      "backend": "apple-container",
+      "enforced": {
+        "memory": "hard",
+        "network": "blocked",
+        "filesystem": "clone",
+        "pids": "hard",
+        "disk": "soft",
+        "tree": "contained"
+      }
+    }
+  }
+}
