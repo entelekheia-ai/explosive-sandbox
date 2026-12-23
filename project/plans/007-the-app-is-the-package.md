@@ -593,6 +593,18 @@ after the other, after Track 2. Tracks 5 and 6 are the app's and can run beside 
   Rationale: typing the command is asking, and an approval the model could send would be its own.
   Date / Author: 2026-12-23 / the coordinating session
 
+- Decision: under "ask", where nobody can answer, `verify` stays offline and says so in its answer.
+  Rationale: the maintainer's ruling. Nothing leaves the machine without a yes, and "always allow" opens those
+  cases.
+  Date / Author: 2026-12-23 / Danilo Borges
+
+- Decision: who does the work. The main session does Tracks 1, 2 and 7. A subagent does each of Tracks 3, 4, 5
+  and 6, behind the acceptance of its track. A reviewer of its own, on the strongest model, reads Tracks 2, 3
+  and 7 for security.
+  Rationale: the maintainer's ruling. An error in the first three reaches every other track or the user; the
+  other four have an acceptance that a gate can judge.
+  Date / Author: 2026-12-23 / Danilo Borges
+
 - Decision: Apple silicon only.
   Rationale: `container` needs it, `README.md` says it and no release was built for another processor. The app
   stops carrying the second half of its executable.
@@ -626,10 +638,6 @@ after the other, after Track 2. Tracks 5 and 6 are the app's and can run beside 
 *Not started.*
 
 ---
-
-## Open questions
-
-1. **How the plan is run**: which tracks go to a subagent.
 
 ## Related
 
