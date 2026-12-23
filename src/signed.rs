@@ -20,7 +20,7 @@ use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::packages::{Hash, Package, REGISTRY, cached, came_as, is_name, is_version, sha512_of};
-use crate::packages::{MAX_ARCHIVE, checked, unpacked, url_of};
+use crate::packages::{MAX_ARCHIVE, SWAPS, checked, unpacked, url_of};
 use crate::stage::tree::Id;
 
 /// The keys of npm's registry, by their identifier, as <https://registry.npmjs.org/-/npm/v1/keys> had them on
@@ -57,6 +57,9 @@ const CURL: &str = "/usr/bin/curl";
 pub(crate) enum Proof {
     /// It is that of the archive npm signed for this name and version.
     Signed,
+    /// It is that, but for the one file it is known to take from another package as it is installed, which is signed too: that one's
+    /// place among those asked about.
+    SignedWith(usize),
     /// It is that of another archive, which the cache has in the place of the signed one.
     OtherInCache,
     /// It is not that of the signed archive.
@@ -277,6 +280,12 @@ pub(crate) fn prove(
     // The content of an archive, once for each: the same package is often installed in many places.
     let content = |hash: &Hash| Some(unpacked(cache?, hash, &late)?.contents);
     let fetch = registry.map(|registry| registry.fetch);
+    let original = |package: &Package, signed: &Hash| {
+        let fetched = || checked((fetch?)(package)?, signed, &late);
+        // Once more, since a connection can break.
+        let cached = cache.and_then(|cache| unpacked(cache, signed, &late));
+        cached.or_else(fetched).or_else(fetched)
+    };
     let archives = each(&names, |package| {
         let key = (&package.name[..], &package.version[..]);
         let signed = hashes.get(&key).copied();
@@ -288,13 +297,7 @@ pub(crate) fn prove(
         let given = cache.and_then(|cache| came_as(cache, &url_of(package)));
         let other = given.filter(|given| *given != signed);
         let other = other.and_then(|other| content(&other));
-        let fetched = || {
-            let archive = (fetch?)(package)?;
-            Some(checked(archive, &signed, &late)?.contents)
-        };
-        // Once more, since a connection can break.
-        let fetched = || fetched().or_else(fetched);
-        Ok((content(&signed).or_else(fetched), other))
+        Ok((original(package, &signed).map(|p| p.contents), other))
     });
     let archives: BTreeMap<_, _> = names
         .iter()
@@ -311,7 +314,29 @@ pub(crate) fn prove(
         Ok((None, _)) if late() => Proof::Unproven(Unproven::OutOfTime),
         Ok((None, _)) => Proof::Unproven(Unproven::NoArchive),
     };
-    packages.iter().map(prove).collect()
+    let mut proofs: Vec<_> = packages.iter().map(prove).collect();
+    let (name, _, from) = SWAPS;
+    for n in 0..packages.len() {
+        let (package, id) = &packages[n];
+        if proofs[n] != Proof::Other || package.name != name {
+            continue;
+        }
+        let archive = |package: &Package| {
+            let signed = hashes.get(&(&package.name, &package.version))?.ok()?;
+            original(package, &signed)
+        };
+        let own = archive(package);
+        let with = (0..packages.len()).find(|m| {
+            let (other, _) = &packages[*m];
+            let is_one = other.name.starts_with(from) && other.version == package.version;
+            let swapped = || Some(own.as_ref()?.swapped(&archive(other)?));
+            is_one && proofs[*m] == Proof::Signed && swapped().is_some_and(|ids| ids.contains(id))
+        });
+        if let Some(with) = with {
+            proofs[n] = Proof::SignedWith(with);
+        }
+    }
+    proofs
 }
 
 /// What `of` gives for each of `items`, in their order, over a few threads.

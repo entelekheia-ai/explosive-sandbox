@@ -939,3 +939,43 @@ fn a_setting_is_found_however_npm_would_read_it() {
     let found = rig.composed(&rig.at("p"), &[".npmrc"]).1.unwrap();
     assert_eq!(found.npmrc, [NpmSetting::Unread]);
 }
+
+#[test]
+fn a_file_esbuild_takes_from_its_own_packages_is_left_to_the_signatures() {
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    let own = [
+        ("package.json", r#"{"name":"esbuild","version":"1.0.0"}"#),
+        ("bin/esbuild", "script"),
+    ];
+    npm.install_files("node_modules/esbuild", "esbuild", "1.0.0", &own);
+    let native = [
+        ("package.json", r#"{"name":"@esbuild/x","version":"1.0.0"}"#),
+        ("bin/esbuild", "native"),
+    ];
+    npm.install_files("node_modules/@esbuild/x", "@esbuild/x", "1.0.0", &native);
+    assert_eq!(counts(&npm.found()), [2, 0, 0, 0]);
+    let at = "node_modules/esbuild/bin/esbuild";
+    rig.write(&[(at, "native")]);
+    assert_eq!(counts(&npm.found()), [1, 0, 1, 0]);
+    rig.write(&[(at, "evil")]);
+    assert_eq!(counts(&npm.found()), [1, 1, 0, 0]);
+    rig.write(&[(at, "native"), ("node_modules/esbuild/more", "x")]);
+    assert_eq!(counts(&npm.found()), [1, 1, 0, 0]);
+}
+
+/// Class: the name of a private package told to the public registry.
+#[test]
+fn a_project_that_sends_npm_elsewhere_has_no_package_taken_for_the_public_registrys() {
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    npm.install("node_modules/a", "a", "1.0.0", &index(), false);
+    npm.write_lock();
+    let claimed = || {
+        let (members, _) = rig.composed(&rig.at("p"), &[]);
+        members.list.iter().any(|m| m.contains(";kind=claimed;"))
+    };
+    assert!(claimed());
+    rig.write(&[(".npmrc", "registry=https://x\n")]);
+    assert!(!claimed());
+}

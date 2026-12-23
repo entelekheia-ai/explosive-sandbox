@@ -383,17 +383,20 @@ pub(crate) fn inspect(
             locks.insert(above.to_owned(), lock);
         }
     }
+    let npmrc = npm_settings(stage);
     let locks = Locks {
         npm: locks,
         pnpm: pnpm_locks(stage, &mut left),
         registries: registries(stage),
+        npm_elsewhere: npmrc
+            .iter()
+            .any(|s| matches!(s, NpmSetting::Registry | NpmSetting::OtherFile)),
     };
     let Beside {
         loose,
         linked,
         placed,
     } = beside(stage, &contents, &locks, &|| late() || cancelled())?;
-    let npmrc = npm_settings(stage);
     let (stage_of, folders) = (Shared::of(stage), contents.into_iter().collect::<Vec<_>>());
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let threads = threads.min(MAX_THREADS).min(folders.len());
@@ -453,6 +456,8 @@ struct Locks {
     pnpm: pnpm::Locks,
     /// Where pnpm installed from, by the `node_modules` it installed in.
     registries: BTreeMap<String, Registries>,
+    /// Whether the project sends npm to another registry: the lockfile can then have the public address for a package of that one.
+    npm_elsewhere: bool,
 }
 
 /// The files of the project's own folders with this name, those nearest the root first.
@@ -807,7 +812,7 @@ fn inspect_one(
     });
     let from_registry = source
         .as_ref()
-        .filter(|s| s.from_registry)
+        .filter(|s| s.from_registry && !locks.npm_elsewhere)
         .map(|s| &s.package);
     let from_registry = from_registry.or(by_pnpm.as_ref().map(|(_, package)| package));
     let claimed =
@@ -878,6 +883,31 @@ fn inspect_one(
                 original: Some(original(id)),
             });
         }
+    }
+    // Whether the file is that of the signed package it is taken from is for `verify` to tell.
+    let is_swap = || {
+        let (name, path, from) = SWAPS;
+        let own = differences
+            .first
+            .get(path)
+            .filter(|_| differences.count == 1);
+        let own = own.and(stage.ids.get(&format!("{folder}/{path}")));
+        let of_another = stage.ids.iter().any(|(at, id)| {
+            let at = at.strip_suffix(path).and_then(|at| at.strip_suffix('/'));
+            Some(id) == own
+                && at
+                    .and_then(named_by)
+                    .is_some_and(|name| name.starts_with(from))
+        });
+        source.package.name == name && of_another
+    };
+    if is_swap() {
+        return Ok(Installed {
+            standing: Standing::Claimed,
+            package: Some(source.package),
+            altered: None,
+            doubted,
+        });
     }
     if differences.count == 0 {
         return Ok(Installed {
@@ -1040,6 +1070,30 @@ pub(crate) struct Published {
     /// The hashes the package's folder can have as the composition gives them, when nothing was done to it since: npm and pnpm do
     /// not make the same of an archive.
     pub contents: Vec<Id>,
+    /// What pnpm makes of it, with its commands executable.
+    by_pnpm: BTreeMap<String, Unpacked>,
+    by_npm: BTreeMap<String, Unpacked>,
+}
+
+/// The one package known to put a file of another in the place of its own as it is installed, that file, and how the names of the
+/// packages it is taken from start. These have the same version and the file at the same path.
+pub(crate) const SWAPS: (&str, &str, &str) = ("esbuild", "bin/esbuild", "@esbuild/");
+
+impl Published {
+    /// [`Published::contents`] with the file of [`SWAPS`] as `other` has it.
+    pub(crate) fn swapped(&self, other: &Published) -> Vec<Id> {
+        let path = SWAPS.1;
+        let of = |files: &BTreeMap<String, Unpacked>| {
+            let mut files = files.clone();
+            let file = other.by_npm.get(path)?;
+            files.get_mut(path)?.clone_from(file);
+            // The install script makes it so.
+            files.get_mut(path)?.exec = true;
+            Some(contents_of(&files))
+        };
+        let all = [&self.by_npm, &self.by_pnpm].into_iter().filter_map(of);
+        all.flatten().flatten().collect()
+    }
 }
 
 /// The hashes of a folder with `files`: without those let through wherever they are, and without any other of such a name,
@@ -1347,8 +1401,11 @@ fn unpack(archive: impl Read, late: &dyn Fn() -> bool) -> Option<Published> {
     }
     contents.extend(contents_of(&as_pnpm));
     contents.extend(contents_of(&files));
+    let by_npm = files.clone();
     let files = files.into_iter().map(|(path, f)| (path, (f.id, f.exec)));
     Some(Published {
+        by_npm,
+        by_pnpm: as_pnpm,
         files: files.collect(),
         folders,
         contents: contents.into_iter().flatten().collect(),

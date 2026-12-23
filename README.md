@@ -210,7 +210,9 @@ else from the registry, and compares its files with those the run had. A package
 - *signed*: every file is that of the archive npm signed, and there is no other;
 - *different*: `packages-altered` when the run found files that are not those of the archive in npm's cache, with what differs;
   `packages-not-signed` when they are not those of the signed one. `signatures.otherInCache` counts those that came so from npm's cache.
-  A package that changes itself as it is installed, as `esbuild` does, and one changed by `pnpm patch` are different too;
+  A package that changes itself as it is installed and one changed by `pnpm patch` are different too. `esbuild` is the exception: it puts
+  the program of its package for the machine in the place of a file of its own, and is signed when that file is the one in the signed
+  package, which the `summary` names;
 - *without proof*: the `summary` says why, as no signature, no answer, or a package not known to come from the public registry.
   Packages of yarn and bun always are.
 
@@ -219,8 +221,10 @@ declare. A workspace is as good as its folder in the commit.
 
 **What is asked of the network.** Runs ask nothing. `verify` asks `registry.npmjs.org`, and no other, for the signatures and the archives
 that npm's cache does not have. An archive is read and thrown away: nothing is installed, kept or run. This tells npm the names and
-versions of those packages. It asks only about packages known to come from there: npm's lockfile has the address of each, and pnpm
-writes in `node_modules/.modules.yaml` which registries it installed from. Any other could be private, and is told to no one. It uses
+versions of those packages. It asks only about packages recorded as from there: npm's lockfile has the address of each, and pnpm
+writes in `node_modules/.modules.yaml` the registries of its last install. Any other could be private, and is told to no one. Two
+cases escape: a private package installed by pnpm before its registry was taken out of the settings, and a registry of yours, set outside the project, that gives npm
+public addresses for private packages. Use `--offline` for these. It uses
 no proxy. `--offline` asks nothing, and leaves without proof what npm's cache does not prove.
 
 **What is let through.** What npm and pnpm put beside the packages, links to them and to their commands and the scripts pnpm writes for these,

@@ -89,6 +89,9 @@ pub(crate) struct Report {
 pub(crate) struct Signatures {
     /// How many are the archive npm signed for their name and version.
     pub signed: u64,
+    /// Of these, the packages that have a file from another signed one, which their install script puts there.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<String>,
     /// The folders of those that are not.
     pub other: Paths,
     /// How many of those came so from npm's cache, which has another archive in the place of the signed one.
@@ -319,12 +322,17 @@ pub(crate) fn verify(
         .map_err(|e| unread("a folder of the repository", e))?;
     report.packages = entry.data.get("packages").cloned();
     let (at, asked): (Vec<_>, Vec<_>) = to_prove.into_iter().unzip();
-    for (path, proof) in at
-        .iter()
-        .zip(signed::prove(&asked, npm.cache, npm.registry, npm.keys))
-    {
+    let proofs = signed::prove(&asked, npm.cache, npm.registry, npm.keys);
+    for ((path, (package, _)), proof) in at.iter().zip(&asked).zip(proofs) {
         match proof {
             Proof::Signed => report.signatures.signed += 1,
+            Proof::SignedWith(from) => {
+                report.signatures.signed += 1;
+                let with = format!("{}, with a file from {}", package, asked[from].0);
+                if !report.signatures.with.contains(&with) {
+                    report.signatures.with.push(with);
+                }
+            }
             Proof::Other => report.signatures.other.add(path),
             Proof::OtherInCache => {
                 report.signatures.other.add(path);
@@ -445,6 +453,9 @@ fn summary(
     );
     if signed > 0 {
         says += &format!(" npm packages with npm's signature: {signed}.");
+        for with in &report.signatures.with {
+            says += &format!(" {with}.");
+        }
     }
     if report.signatures.other_in_cache > 0 {
         let n = report.signatures.other_in_cache;

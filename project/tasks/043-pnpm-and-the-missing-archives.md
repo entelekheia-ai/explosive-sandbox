@@ -42,13 +42,17 @@ Done means: the acceptance the plan states, with the tests in `src/pnpm/tests.rs
 
 ## Surprises & Discoveries
 
-- Observation: in five real projects 109 of 109, 100 of 100, 26 of 26 and 225 of 225 packages of pnpm, and 426 of 427 of npm, were signed. The one is
-  `esbuild`, whose install script puts another file in the place of one of its own. `verify` took 2 to 16 s.
+- Observation: in five real projects 109 of 109, 100 of 100, 26 of 26 and 225 of 225 packages of pnpm, and 426 of 427 of npm, were signed. The one was
+  `esbuild`, whose install script puts another file in the place of one of its own; it is told apart now, 427 of 427. `verify` took 2 to 16 s.
 - Observation: all 68 scripts in the `.bin` folders of real projects had the one form that is let through.
 - Observation: some archives have one file twice, as `package/./x` and `package/x`. Evidence: four packages of Rollup's.
 - Observation: a member written for a package was used for the whole folder at its path when the list was made coarser. Evidence:
   reading; the members are now kept by path and kind.
 - Observation: seven spellings and places of a registry's setting were missed by a reader of settings; `node_modules/.modules.yaml` has the
   registries pnpm used. Evidence: a review ran each.
+- Observation: pnpm writes the registries of its last install, not those each package came from, and a mirror can give npm the public
+  address for a package of its own. Evidence: a review ran both. The project's own `registry` setting now keeps npm's packages from being
+  asked about; the rest is said in the README.
+- Observation: 4,207 files and links put at random in 70 projects gave no run that was `verified` and should not be.
 - Deferred minor: a link to another signed version than the lockfile has for that place is `verified`, with no doubt recorded; which link leads
   where is in the root.

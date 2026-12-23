@@ -332,3 +332,64 @@ fn what_an_archive_holds_is_the_same_however_npm_lays_it_out() {
         assert_eq!(of(rig.package(&at)), [Proof::Other], "{at}");
     }
 }
+
+/// `esbuild` puts the program of its package for the machine in the place of a file of its own as it is installed.
+#[test]
+fn a_file_taken_from_another_signed_package_is_told_and_any_other_is_a_difference() {
+    let r = tar::EntryType::Regular;
+    let manifest = br#"{"name":"esbuild","bin":"bin/esbuild"}"#;
+    let esbuild = archive(&[
+        ("package/package.json", r, 0o644, manifest),
+        ("package/bin/esbuild", r, 0o755, b"script"),
+    ]);
+    let native = |text: &[u8]| {
+        archive(&[
+            ("package/package.json", r, 0o644, b"{}"),
+            ("package/bin/esbuild", r, 0o755, text),
+        ])
+    };
+    // What each version of each package is, as the registry has it.
+    let all = [
+        (package("esbuild", "1.0.0"), esbuild),
+        (package("@esbuild/x", "1.0.0"), native(b"native")),
+        (package("@esbuild/x", "2.0.0"), native(b"older")),
+        (package("other", "1.0.0"), native(b"another")),
+    ];
+    let of = |p: &Package| {
+        all.iter()
+            .find(|(package, _)| package == p)
+            .map(|(_, a)| a.clone())
+    };
+    let ask = |asked: &[&Package]| -> Vec<Answer> {
+        let answer = |p: &&Package| Answer::Record(record(p, &integrity(&of(p).unwrap())));
+        asked.iter().map(answer).collect()
+    };
+    let fetch =
+        |p: &Package| -> Option<Box<dyn Read>> { Some(Box::new(std::io::Cursor::new(of(p)?))) };
+    let registry = Registry {
+        ask: &ask,
+        fetch: &fetch,
+    };
+    let installed = |text: &[u8]| {
+        crate::packages::content_of(&archive(&[
+            ("package/package.json", r, 0o644, manifest),
+            ("package/bin/esbuild", r, 0o755, text),
+        ]))
+    };
+    let judge = |text: &[u8], beside: &[(Package, Id)]| {
+        let mut packages = vec![(package("esbuild", "1.0.0"), installed(text))];
+        packages.extend(beside.iter().cloned());
+        prove(&packages, None, Some(registry), &keys())[0]
+    };
+    let content = |n: usize| (all[n].0.clone(), crate::packages::content_of(&all[n].1));
+    let beside = [content(3), content(2), content(1)];
+    assert_eq!(judge(b"script", &[]), Proof::Signed);
+    assert_eq!(judge(b"native", &beside), Proof::SignedWith(3));
+    assert_eq!(judge(b"evil", &beside), Proof::Other);
+    // Of another version, of a package that is not one of its own, or of one that is not there or not as signed.
+    assert_eq!(judge(b"older", &beside), Proof::Other);
+    assert_eq!(judge(b"another", &beside), Proof::Other);
+    assert_eq!(judge(b"native", &beside[..2]), Proof::Other);
+    let changed = (package("@esbuild/x", "1.0.0"), [0; 20]);
+    assert_eq!(judge(b"native", &[changed]), Proof::Other);
+}

@@ -199,8 +199,8 @@ reason in `data`; a repository that is not read in five seconds means `over=unkn
   `.bin` to a command a package declares are left out.
 - **pnpm** keeps every package in `node_modules/.pnpm/<name>/node_modules/<name>` and links to it. The packages are found there. A link is
   let through when it leads to the folder of a package that declares the link's name; these can be three for each package, so one
-  member has the hash of all of them. In `.bin` it writes scripts: one is let through only when it is what pnpm writes, to the last
-  character, and runs a file the package declares under that name. `pnpm-lock.yaml` (versions 6 and 9) says which packages came
+  member has the hash of all of them. In `.bin` it writes scripts: one is let through only when it is what pnpm writes, but for the
+  folder the project was in, and runs a file the package declares under that name. `pnpm-lock.yaml` (versions 6 and 9) says which packages came
   from the registry, not which registry: `node_modules/.modules.yaml` does, and only a name whose registry there is the public one is
   `claimed`. A link under another name than the package's is let through when the lockfile has that name for it. pnpm keeps no archive, so the run has nothing to compare with and `verify` does all of it.
 - **A workspace**, a link that the lockfile has as one to a folder of the project whose manifest has the link's name, is counted as `linked` with its
@@ -494,6 +494,11 @@ composition.
   Rationale: with pnpm, 1,200 packages did not fit, and none could be proved. Cost: a project that large leaves some 100 runs in the
   journal after a rotation, not 200.
   Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: `esbuild` is taken for signed when its one difference is that `bin/esbuild` is the same file of an installed and signed
+  `@esbuild/` package of the same version, and the `summary` says so. For no other package.
+  Rationale: its install script does that in every project that uses Vite, and each would be `differs` for good.
+  Date / Author: 2026-12-23 / Danilo Borges
 
 - Decision: pnpm enters this plan, and `verify` fetches the archives that are not in npm's cache, for npm and pnpm alike: only from the
   public registry, only what is missing, only packages the lockfile has from it, checked in memory and thrown away, within bounds of
