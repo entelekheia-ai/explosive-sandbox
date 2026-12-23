@@ -92,4 +92,4 @@ schema documents; fixtures for every verdict kind and every case with no project
 
 ## Closure
 
-- [ ] Run `/vibe-ops:close-task` — do not just delete this file.
+- [x] Run `/vibe-ops:close-task` — do not just delete this file.

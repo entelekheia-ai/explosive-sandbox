@@ -218,4 +218,4 @@ fixture shows the entry. With `--secure` the interruption's text is omitted, as 
 
 ## Closure
 
-- [ ] Run `/vibe-ops:close-task` — do not just delete this file.
+- [x] Run `/vibe-ops:close-task` — do not just delete this file.

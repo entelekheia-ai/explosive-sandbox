@@ -111,4 +111,4 @@ Ruling: neither the write of a waiting file nor the sweep holds the mutex (renam
 
 ## Closure
 
-- [ ] Run `/vibe-ops:close-task` — do not just delete this file.
+- [x] Run `/vibe-ops:close-task` — do not just delete this file.
