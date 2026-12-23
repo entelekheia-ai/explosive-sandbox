@@ -188,6 +188,13 @@ final class BindingTests: XCTestCase {
     XCTAssertEqual(live.entry.localName, name)
   }
 
+  func testTheNameOfARunHasItsForm() {
+    XCTAssertTrue(isRunName(name: "r4242-0-20261210T140310123456789Z"))
+    for bad in ["", "r1", "r4242-0-20261210T140310123456789Z/", "../journal"] {
+      XCTAssertFalse(isRunName(name: bad), bad)
+    }
+  }
+
   func testTheStatusGives250Runs() throws {
     try write("", to: "journal/journal.lock")
     try write(

@@ -15,6 +15,7 @@ shaped for Linux and Windows later.
 | One run by its name, with its command and what it printed, which the status leaves out | `crates/core/src/run_data.rs` |
 | What is portable and what is macOS's | `crates/core` builds with no Darwin-only API and names no backend; stages, launchers, `container`, `setup`, the CLI and the MCP server are in `src/` |
 | What the macOS app calls of the core, and the shape it gets it in | `crates/ffi/src/`, the one crate that knows UniFFI; the Swift source and the XCFramework under `crates/ffi/swift/generated/` are built from it, never edited or committed |
+| What the macOS app knows and decides: reading the state, untrusted text, its link, the notice, Orchard | the Swift package `apps/macos/SandboxKit`; the app target in `apps/macos/App` only draws |
 | Decisions | [`project/adr/`](project/adr/) |
 | Work in flight | [`project/plans/`](project/plans/) and [`project/tasks/`](project/tasks/) |
 
@@ -71,6 +72,10 @@ shaped for Linux and Windows later.
 - `scripts/build-xcframework.sh`, then `swift test --package-path crates/ffi/swift` — the binding as Swift
   calls it; needs Xcode and the Rust targets `aarch64-apple-darwin` and `x86_64-apple-darwin`. Run the script
   again after any change to `crates/core` or `crates/ffi`: the Swift tests run over what it last built.
+- After that script and `cargo build`, `swift test --package-path apps/macos/SandboxKit`: the tests over the
+  binary skip themselves without it. Then `xcodebuild -project apps/macos/ExplosiveSandbox.xcodeproj -scheme
+  ExplosiveSandbox -destination 'generic/platform=macOS' -derivedDataPath apps/macos/build build`: always with
+  that `-derivedDataPath`. An uncommitted `apps/macos/Local.xcconfig` sets one's own identifier and team.
 - `./scripts/check.sh` — the governance gate; needs the `vibe-ops` CLI on `PATH`.
 
 ## Agent config layout
@@ -88,7 +93,7 @@ Rules live in [`.agents/rules/`](.agents/rules/) and reach Claude Code through r
   // SPDX-License-Identifier: Apache-2.0
   ```
 
-  `./scripts/check.sh` refuses a source file without it.
+  `./scripts/check.sh` refuses a source file without it. Swift files carry it too, and nothing checks them.
 
 ## Keeping this file current
 

@@ -24,3 +24,10 @@ graphify-out/
 # The Swift package's generated half and its build
 /crates/ffi/swift/generated/
 /crates/ffi/swift/.build/
+
+# The macOS app: its one DerivedData, its package's build, and what is one developer's
+/apps/macos/build/
+/apps/macos/SandboxKit/.build/
+/apps/macos/Local.xcconfig
+xcuserdata/
+.swiftpm/

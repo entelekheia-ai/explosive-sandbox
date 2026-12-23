@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Who the app is and how it is signed. The identifier is a placeholder and the signature ad hoc, so anyone can
+// build it. Local.xcconfig, which git ignores, sets one's own: PRODUCT_BUNDLE_IDENTIFIER, DEVELOPMENT_TEAM and
+// CODE_SIGN_IDENTITY. The project sets none of them, since what it sets wins over this file.
+PRODUCT_BUNDLE_IDENTIFIER = local.explosive-sandbox
+CODE_SIGN_STYLE = Manual
+CODE_SIGN_IDENTITY = -
+
+#include? "Local.xcconfig"

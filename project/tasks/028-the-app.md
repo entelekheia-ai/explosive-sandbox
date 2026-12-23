@@ -116,7 +116,7 @@ end, since an app has no shell's `PATH`; the call has a deadline. Tests replace 
 
 ## Implementation order
 
-- [ ] A1 to A6
+- [x] A1 to A6
 - [ ] The maintainer's choice, in the plan's Decision Log
 - [ ] B1 and B2
 - [ ] The acceptance above, and a review
@@ -129,3 +129,60 @@ end, since an app has no shell's `PATH`; the call has a deadline. Tests replace 
   acceptance the other — cost if wrong: one condition.
 - Ruling: the logic is a Swift package and the app target only draws — `swift test` runs it with no signing and no
   window — cost if wrong: one folder moved.
+- Observation: FSEvents tells of `queue/` and `journal/` made after the watch began, the data directory's own
+  creation included, and of a file made in them. It never tells of a path with a link in it, as every one under
+  `/var` has, so the watcher resolves the part that exists. A directory made and left empty is not told of.
+- Observation: a file written in place is told of when it is closed, not at each write. A slot stays open while its
+  run works, so `startedAt` reaches the app with the next event or, with something open, within two seconds.
+- Observation: a read writes one thing, `queue.lock` when a queue has none (`queue::snapshot`). The watcher ignores
+  what its own process writes (`IgnoreSelf`), so no read hears of itself; 20 of 20 writes of another process made
+  beside such a write were still told of. A test that writes from its own process is therefore not heard.
+- Observation: the test that writes elsewhere cause no read first waited for an event of a bare `mkdir queue`, which
+  never comes; its set-up now also makes a file there. What it asserts did not change.
+- Observation: a review of the draft found that the end of a read's patience, waiting for a busy main thread behind
+  the answer, put "does not answer" over that answer. A test failed on it, and the wait now asks if it was
+  cancelled.
+- Observation: "a run that ends shows" is tested with a run the policy refuses, which needs no backend and is
+  recorded as any other. One real `apple-container` run was also seen to end in the last runs.
+- Ruling: with nothing open a read asks for 10 runs — the notice needs the last runs, and the dossier says a number
+  only for the menu and the history — cost if wrong: one number.
+- Ruling: a read that takes over 4 seconds makes the state "does not answer" — the journal's own wait is 2 seconds
+  and then says why — until then, and for the 2 seconds between reads, the last state stands — cost if wrong: one
+  number. Measured: 250 runs of a journal at its cap, two files of 64 MiB, are read in 130 to 154 ms.
+- Ruling: `dataDir()` is called on the main thread — it reads the environment and nothing else, and the comments of
+  the binding now say so — cost if wrong: one call moved.
+- Ruling: the class of a verdict is told from its text as written, where the pane tells it after `plain` — `ok`
+  with an invisible character would be a success — cost if wrong: one line.
+- Ruling: in `visible` a control character is its picture (`␛`), any other hidden one `⟨U+202E⟩`, and a letter's
+  marks after the second are written out, not dropped. A carriage return, the joiner of an emoji and its variation
+  selector are among those shown; spaces wider than one, as the ideographic one, stay — cost if wrong: one
+  condition.
+- Ruling: `timeLeft` gives nothing for a run with no `heldSince` — a run that waits has a timeout and no start, and
+  is not being prepared — cost if wrong: one condition.
+- Ruling: the time left is never more than the timeout, and a start that is no moment gives nothing — cost if
+  wrong: one condition.
+- Ruling: a link is compared by its bytes, so a scheme in capitals is refused — cost if wrong: one comparison.
+- Ruling: a run gives a notice when it took strictly longer than the threshold and ended strictly after the moment;
+  the runs told are known by their identifier — cost if wrong: two comparisons.
+- Ruling: a click in Orchard's action has a third answer, `unavailable`, when `container` fails or does not answer
+  in 5 seconds — "gone" would claim what nobody knows — cost if wrong: one case.
+- Ruling: `localName` must have a run's form before its container goes into Orchard's address, as in the pane —
+  cost if wrong: one condition.
+- Ruling: `container` is looked for in the absolute directories of `PATH`, then as `/usr/local/bin/container` and
+  `/opt/homebrew/bin/container` — the binary relies on `PATH` alone — cost if wrong: one list.
+- Ruling: the app's version is 0.0.0 until the plan that releases it — the version has three copies that must
+  match, and a fourth nobody checks would drift — cost if wrong: one setting.
+- Measured: `visible` over 1 MiB takes 17 ms of plain text and 119 ms of combining marks, in a debug build, and four
+  times less over a quarter. A first form over a view of the string took 20 seconds: it copied at each addition.
+- Measured: `plain` gives what the pane's gives for every code point and for 200,000 random texts, but for 13,007
+  code points that the newer Unicode of the Node used assigns and Swift's does not: the app shows a space there.
+- Measured: with a real `apple-container` run, "Open in Orchard" was offered once the VM ran, gave the address of
+  that run's container, and answered "gone" after it ended. No link was opened.
+- Observation: nobody has seen the menu. That `onAppear` and `onDisappear` of its content follow the opening and the
+  closing is not verified, and a click could not be made from code; without the second the app would read every
+  two seconds for ever. Part B checks it.
+- Observation: the app has no way to quit yet, since Part A's menu is only text.
+- Observation: a build registers the app with LaunchServices as the owner of `explosive-sandbox`; it stays so until
+  the build is deleted or `lsregister -u` is run on it.
+- Observation: the built app holds paths of the machine that built it, from the Rust library and Swift. The plan that
+  releases the app has to deal with them.
