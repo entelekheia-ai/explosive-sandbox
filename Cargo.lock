@@ -1564,16 +1564,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "packageurl"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7719f5f3fc6fbf28f1b6b3d1cddd43958116db8f2e6c97e520757fbb490fcbf"
-dependencies = [
- "percent-encoding",
- "thiserror",
-]
-
-[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1747,11 +1737,10 @@ dependencies = [
 
 [[package]]
 name = "ref-id"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ffc37c89a936540195bfa78ffa2258359a1c20fc3548fa819dea8529c9b161bc"
+checksum = "e4dcc5b99dc013eeff3c36314f4e7cdd69895c8704198ac6adf25811407a5746"
 dependencies = [
- "packageurl",
  "regex",
  "serde_json",
  "sha2 0.10.9",
