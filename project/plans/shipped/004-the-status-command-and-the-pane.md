@@ -296,6 +296,11 @@ Against the success criteria:
 - `cargo test`, `claude plugin test .` and `./scripts/check.sh` pass. Of the integration suite every target passes
   except `tests/container_service.rs`, which was not run here because it stops every container of the machine. It
   has to be run on what is released.
+- At the closure, two full integration runs failed one disk test each: a run under a soft 128 MiB ceiling took 978
+  and 653 MiB of the disk before it was stopped, against the 640 the tests allow. The verdict was `disk_limit` both
+  times. Alone the tests pass. Plan-003 has the same failure on record and nothing here touches that code. In the
+  run of 978 MiB the sandbox itself had counted 922, so it was the run that wrote them: with the tests in parallel
+  the host looks at the disk late. A soft ceiling allows it, and `hard` is the one that does not.
 - One full integration run failed `a_project_on_another_volume_is_refused_not_copied`: `hdiutil` did not create the
   test's disk image. The test then passed three times alone and in the next full run. Plan-003 had recorded the same command
   failing now and then in tests; why it does was not found.
