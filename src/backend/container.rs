@@ -51,6 +51,10 @@ const SUP_PIDS: u32 = 64;
 const SUPERVISOR_SLACK_SECS: u64 = 60;
 /// Seconds the release waits for the workload's uid-1000 process to exist.
 const RELEASE_WAIT_SECS: u32 = 5;
+/// The release script's exit code when it gave up before opening the gate, because no process of the
+/// workload appeared: the command then never ran. No other path of the script ends with it, and it is
+/// none of the codes a shell gives to a failure of its own (1, 2, 126, 127, 128 and a signal).
+const NO_PROCESS_EXIT: i32 = 97;
 /// Seconds the counters read waits for `work` to empty after `cgroup.kill`.
 const EMPTY_WAIT_SECS: u32 = 5;
 /// The directory of the gate, a tmpfs because the rootfs is read-only.
@@ -260,16 +264,17 @@ case \"$1\" in -*) echo \"sh: exec: $1: not found\" >&2; exit 127;; esac; exec \
 }
 
 /// Root, after the workload's process exists: every uid-1000 process into `work`, then the gate opens.
-/// It retries for up to [`RELEASE_WAIT_SECS`] until it has moved at least one process and exits
-/// non-zero, without opening the gate, when none ever appears. A move that fails on a vanished pid
-/// does not count; the workload's own check refuses to run outside `work`.
+/// It retries for up to [`RELEASE_WAIT_SECS`] until it has moved at least one process and exits with
+/// [`NO_PROCESS_EXIT`], without opening the gate, when none ever appears; no other failure ends so. A
+/// move that fails on a vanished pid does not count; the workload's own check refuses to run outside
+/// `work`.
 fn release_script() -> String {
     format!(
         "cd /sys/fs/cgroup; n=0; i=0; while [ $i -lt {} ]; do \
 for d in /proc/[0-9]*; do \
 [ \"$(stat -c %u $d 2>/dev/null)\" = 1000 ] && echo ${{d#/proc/}} > work/cgroup.procs 2>/dev/null && n=$((n+1)); \
 done; [ $n -gt 0 ] && break; i=$((i+1)); sleep 0.1; done; \
-[ $n -gt 0 ] || {{ echo 'no workload process appeared' >&2; exit 1; }}; echo go > {GATE}",
+[ $n -gt 0 ] || {{ echo 'no workload process appeared' >&2; exit {NO_PROCESS_EXIT}; }}; echo go > {GATE}",
         RELEASE_WAIT_SECS * 10
     )
 }
@@ -1080,20 +1085,26 @@ struct Gated<'a> {
 impl Gated<'_> {
     /// Opens the gate, follows the workload to its end, reads what it left and stops the container.
     ///
-    /// The command may run from the first step here, so there is no error to return: a step that fails
-    /// becomes the report's `interruption`, and every later step still runs, each within its own
-    /// deadline. A limit the host had observed by then stays in the report beside it.
-    fn release(mut self) -> RunReport {
+    /// Refuses only when the release says it never opened the gate, having found no process of the
+    /// workload: the command then provably never ran. After any other end of the release it may have, so
+    /// a step that fails becomes the report's `interruption`, and every later step still runs, each
+    /// within its own deadline. A limit the host had observed by then stays in the report beside it.
+    fn release(mut self) -> Result<RunReport, Refusal> {
         let cap = self.run.limits.output_bytes;
         let disk_limit = self.run.limits.disk_mib.saturating_mul(1 << 20);
         let dir = self.stage.dir();
         let out = capped_reader(self.child.stdout.take().expect("piped"), cap);
         let err = capped_reader(self.child.stderr.take().expect("piped"), cap);
 
-        let released = must_succeed(
-            "releasing the workload",
-            ctl(&self.inv[RELEASE], CONTROL_DEADLINE),
-        );
+        let released = ctl(&self.inv[RELEASE], CONTROL_DEADLINE);
+        let never_ran = released
+            .as_ref()
+            .is_ok_and(|d| d.status.code() == Some(NO_PROCESS_EXIT));
+        let released = must_succeed("releasing the workload", released);
+        if never_ran && let Err(r) = released {
+            reap(&mut self.child);
+            return Err(r);
+        }
         let mut disk = DiskWatch::start(dir, disk_limit, self.baseline, self.vm);
         let watched = match released {
             // The host's clock starts when the workload may run, not when the VM booted.
@@ -1129,7 +1140,7 @@ impl Gated<'_> {
         let duration_ms = self.started.elapsed().as_millis() as u64;
         let (changed_files, files_cut) = self.stage.changed_files(cap);
         let read = counters.as_ref().ok();
-        RunReport {
+        Ok(RunReport {
             observations: Observations {
                 refused: false,
                 timed_out: watched.timed_out,
@@ -1154,7 +1165,7 @@ impl Gated<'_> {
                 truncated: out_cut || err_cut || files_cut,
                 changed_files,
             },
-        }
+        })
     }
 }
 
@@ -1205,7 +1216,7 @@ impl Backend for ContainerBackend {
 
 impl ContainerBackend {
     /// Carries out `inv`, the invocations of `run` in the container `name`. Every refusal comes before
-    /// the workload can start; from the release on, [`Gated::release`] has none to give.
+    /// the gate opens, the one [`Gated::release`] can give included.
     fn run_invocations(
         &self,
         run: &ResolvedRun,
@@ -1253,7 +1264,7 @@ impl ContainerBackend {
             baseline,
             stopper,
         };
-        Ok(gated.release())
+        gated.release()
     }
 }
 
@@ -1591,7 +1602,44 @@ mod tests {
         let open = script.find("echo go > /run/es/gate").unwrap();
         assert!(wait < fail && fail < open, "{script}");
         assert!(script.contains("-lt 50"), "5 s of 0.1 s rounds: {script}");
-        assert!(script.contains("exit 1"));
+    }
+
+    /// The release script itself, under `sh`, in a guest made of a directory: `proc` lists the processes
+    /// and `gate` stands for the FIFO. Returns its exit code and whether the gate was opened.
+    fn release_in(processes: &[&str], gate: &str) -> (Option<i32>, bool) {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().to_str().unwrap();
+        std::fs::create_dir_all(t.path().join("cgroup/work")).unwrap();
+        for p in processes {
+            std::fs::create_dir_all(t.path().join("proc").join(p)).unwrap();
+        }
+        let script = release_script()
+            .replace("/sys/fs/cgroup", &format!("{root}/cgroup"))
+            .replace("/proc/", &format!("{root}/proc/"))
+            .replace(GATE, &format!("{root}/{gate}"))
+            .replace("-lt 50", "-lt 2");
+        let out = Command::new("/bin/sh")
+            .args([
+                "-c",
+                &format!("stat() {{ [ -e \"$3\" ] && echo 1000; }}; {script}"),
+            ])
+            .output()
+            .unwrap();
+        (out.status.code(), t.path().join(gate).exists())
+    }
+
+    /// The exit code that turns a run into `refused` comes only from the path that never opens the gate.
+    #[test]
+    fn only_a_release_that_found_no_process_ends_with_its_own_code() {
+        assert_eq!(release_in(&[], "gate"), (Some(NO_PROCESS_EXIT), false));
+        assert_eq!(release_in(&["12"], "gate"), (Some(0), true));
+        // The gate cannot be written: any other failure keeps another code.
+        let (code, opened) = release_in(&["12"], "missing/gate");
+        assert!(!opened);
+        assert!(
+            !matches!(code, None | Some(0 | NO_PROCESS_EXIT)),
+            "{code:?}"
+        );
     }
 
     #[test]
@@ -2904,5 +2952,7 @@ done; sleep 4; echo tried $?",
     }
 }
 
+#[cfg(test)]
+mod fake_run_tests;
 #[cfg(test)]
 mod hard_disk_tests;

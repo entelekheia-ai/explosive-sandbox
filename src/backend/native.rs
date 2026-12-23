@@ -753,7 +753,15 @@ struct Watched {
     status: std::io::Result<std::process::ExitStatus>,
     timed_out: bool,
     oom: bool,
-    peak: u64,
+    /// The largest footprint sampled, in bytes; `None` when the watch ended before its first sample.
+    peak: Option<u64>,
+}
+
+impl Watched {
+    /// The peak in whole MiB, rounded up; `None` when no sample was taken.
+    fn peak_mib(&self) -> Option<u64> {
+        self.peak.map(|bytes| bytes.div_ceil(1024 * 1024))
+    }
 }
 
 /// Waits for the leader, sampling the footprint of every process in the launchers' containers; past
@@ -767,7 +775,7 @@ fn wait_watching(
     timeout: Duration,
 ) -> Watched {
     let start = Instant::now();
-    let mut peak = 0u64;
+    let mut peak = None;
     let (mut timed_out, mut oom) = (false, false);
     loop {
         if let Some(status) = child.try_wait().transpose() {
@@ -782,7 +790,7 @@ fn wait_watching(
             sweep_pass(path_of, ours);
         } else {
             let used = footprint(&container_pids(path_of, ours));
-            peak = peak.max(used);
+            peak = peak.max(Some(used));
             if used > ceiling {
                 oom = true;
             } else if start.elapsed() >= timeout {
@@ -991,25 +999,17 @@ impl Backend for NativeBackend {
         if watched.status.is_err() {
             let _ = child.kill();
         }
-        // The leader is gone; whatever it started and left running is still in a container.
+        // Whatever the leader started and left running is still in a container, and so is the leader
+        // itself when its wait failed and the kill has not ended it yet: the sweep ends both.
         let cleared = clear(path_of, &ours, timeout.max(SWEEP_BUDGET));
         let (stdout, out_cut) = collect(&out);
         let (stderr, err_cut) = collect(&err);
         let duration_ms = started.elapsed().as_millis() as u64;
         let (changed_files, files_cut) = stage.changed_files(cap);
         Ok(RunReport {
-            observations: Observations {
-                refused: false,
-                timed_out: watched.timed_out,
-                oom_killed: watched.oom,
-                pid_limit_hit: false,
-                disk_limit_hit: false,
-                interruption: interruption(&watched, &cleared),
-                exit_code: watched.status.as_ref().ok().and_then(|s| s.code()),
-                signal: watched.status.as_ref().ok().and_then(|s| s.signal()),
-            },
+            observations: observations(&watched, &cleared),
             outcome: RunOutcome {
-                peak_mib: Some(watched.peak.div_ceil(1024 * 1024)),
+                peak_mib: watched.peak_mib(),
                 disk_peak_mib: None,
                 duration_ms,
                 queued_ms: 0,
@@ -1033,6 +1033,22 @@ fn survivors_named(when: &str, pids: &[libc::pid_t], fate: &str) -> String {
         "{} process(es) in the launchers' sandbox containers kept running {when} past the sweep (pids {pids:?}): {fate}",
         pids.len()
     )
+}
+
+/// What a run's verdict is decided from, out of how its leader ended and what the sweep left. The backend
+/// bounds neither processes nor disk, so those two limits are never hit.
+fn observations(watched: &Watched, cleared: &Cleared) -> Observations {
+    let status = watched.status.as_ref().ok();
+    Observations {
+        refused: false,
+        timed_out: watched.timed_out,
+        oom_killed: watched.oom,
+        pid_limit_hit: false,
+        disk_limit_hit: false,
+        interruption: interruption(watched, cleared),
+        exit_code: status.and_then(|s| s.code()),
+        signal: status.and_then(|s| s.signal()),
+    }
 }
 
 /// Why the host did not see the run to its end: a wait for the leader that failed, or processes that
@@ -1161,16 +1177,13 @@ mod tests {
             tree: TreeEnforcement::BestEffort,
         };
         let v = crate::verdict::Verdict::finished(
-            &Observations {
-                timed_out: watched.timed_out,
-                oom_killed: watched.oom,
-                interruption: interruption(watched, cleared),
-                exit_code: watched.status.as_ref().ok().and_then(|s| s.code()),
-                ..Default::default()
-            },
+            &observations(watched, cleared),
             BackendId::MacosNative,
             enforced,
-            RunOutcome::default(),
+            RunOutcome {
+                peak_mib: watched.peak_mib(),
+                ..RunOutcome::default()
+            },
         );
         assert_eq!(v.enforced, Some(enforced));
         v
@@ -1186,7 +1199,7 @@ mod tests {
             status: ended(0),
             timed_out: false,
             oom: false,
-            peak: 1,
+            peak: Some(1),
         };
         assert_eq!(
             verdict_of(&watched, &Cleared::Empty).verdict,
@@ -1224,6 +1237,26 @@ mod tests {
         let why = v.interruption.unwrap();
         assert!(why.contains("waiting for the command failed"), "{why}");
         assert_eq!((v.exit_code, v.signal), (None, None));
+        assert_eq!(v.peak_mib, None, "no sample was taken");
+    }
+
+    /// A limit the host saw, a signal and a measured peak reach the verdict of a run that left nobody.
+    #[test]
+    fn what_the_watch_saw_reaches_the_verdict() {
+        use crate::verdict::VerdictKind;
+        let mut watched = Watched {
+            status: ended(9),
+            timed_out: false,
+            oom: false,
+            peak: Some((3 << 20) + 1),
+        };
+        let v = verdict_of(&watched, &Cleared::Empty);
+        assert_eq!(v.verdict, VerdictKind::ExitNonzero, "{v:?}");
+        assert_eq!((v.exit_code, v.signal), (None, Some(9)));
+        assert_eq!(v.peak_mib, Some(4));
+        watched.oom = true;
+        let v = verdict_of(&watched, &Cleared::Empty);
+        assert_eq!(v.verdict, VerdictKind::Oom, "{v:?}");
     }
 
     /// No native stage is built beside a process an earlier run left, even one the drain then ends;

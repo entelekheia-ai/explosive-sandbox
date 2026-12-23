@@ -61,7 +61,8 @@ is `interrupted`; `Observations` says whether the run was interrupted.
 **What:** from the release of the workload on, no step returns `Err`. The output, the changed files, the
 duration and every measurement that could be made are kept.
 **Change:** a failure of the release itself is `interrupted` too: the command may have run, and `refused`
-claims it did not. When the counters cannot be read, `peakMiB` is `null` and the reason says that an `oom`
+claims it did not. The one exception is a release that says, by an exit code of its own, that it found no
+process of the workload and never opened the gate: that run is `refused`. When the counters cannot be read, `peakMiB` is `null` and the reason says that an `oom`
 or a `pid_limit` could not be ruled out.
 
 ### 3. The native backend — P0
@@ -173,3 +174,31 @@ fixture shows the entry. With `--secure` the interruption's text is omitted, as 
   for one that hides its files — cost if wrong: that ceiling acts up to 500 ms later.
 - Ruling: after a failed release the workload's client is ended at once, not waited for — nothing enforced a
   timeout on it — cost if wrong: a command that was in fact running well is cut short.
+- Ruling: the release script ends with 97 (`NO_PROCESS_EXIT`) when no process of the workload appeared, which
+  it finds out before it opens the gate, and only that code makes a failed release `refused` — the command
+  provably never ran, and every other failure of the release stays `interrupted` — cost if wrong: a
+  `container` client that ended with 97 for a reason of its own would hide a run that happened. This
+  corrects work item 2, which had every failure of the release as `interrupted`; the plan's own text ("once
+  the command started") already agreed and was not changed.
+- Ruling: output read by the deadline is returned and `truncated` is set, even when nothing more was coming
+  — the host cannot know — and the reader then goes on emptying the pipe without keeping anything — cost if
+  wrong: a complete output is called cut.
+- Ruling: a native peak is `null` only when no sample was taken; a sample that found no process still counts
+  as 0, as before — cost if wrong: a command that ends before its processes are visible reports 0 MiB.
+- Ruling: the unit tests of the container's `run()` start the test binary again with a fake `container` first
+  on `PATH`, and the fake VM is a copy of that binary under the VM's name — nothing in the production code
+  changes for them, and no test alters its own environment; a copied `/bin/sleep` is killed at start (137)
+  on this macOS — cost if wrong: two entries in the test list that do nothing on their own.
+- Ruling: the wait of `EXIT_GRACE` is a function of its own (`list_or_gone`), tested with a fake listing — a
+  VM caught between closing its files and leaving cannot be produced on demand — cost if wrong: one more
+  private function.
+
+- Reviewed: `808b338..1f73a53`, for correctness and contract only: two should-fix and three notes, fixed. The
+  security review the plan asks for was started and did not finish, so it is still owed; no release of this
+  track goes out before it.
+- Observation: the real `container exec` (1.8.0) passes an exit code of 97 through, which the `refused` case of
+  the release relies on; checked once by hand, on 2026-12-22.
+- Observation: two disk tests fail on a loaded machine and pass alone: the ones that sample the whole disk's
+  free space count what other programs write, and `hdiutil create`, in a test's setup, fails now and then.
+- Deferred minor: the counters script prints nothing when `work` does not empty in time; printing what it can
+  read, still marked as an interruption, would let a limit already counted win.

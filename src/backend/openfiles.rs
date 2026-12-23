@@ -150,24 +150,35 @@ impl VmProcess {
 
     /// The allocated bytes the VM holds open under the clone that `seen` does not already hold.
     ///
-    /// `Err(ProcError::Gone)` when the process is gone or its pid now belongs to another program;
+    /// `Err(ProcError::Gone)` when the process is gone or its pid now belongs to another program: it
+    /// holds nothing any more, so what a walk of the clone sees is the whole measure.
     /// `Err(ProcError::Failed)` when `libproc` goes on failing for [`EXIT_GRACE`] on a process that is
-    /// still there. Both mean the ceiling cannot be checked.
+    /// still there: what it holds is unknown, and the ceiling cannot be checked.
     pub fn open_bytes(&self, seen: &HashSet<(u32, u64)>) -> Result<u64, ProcError> {
-        let deadline = std::time::Instant::now() + EXIT_GRACE;
-        loop {
-            if !is_own_vm(self.pid) {
-                return Err(ProcError::Gone);
+        let files = list_or_gone(|| is_own_vm(self.pid), || vnode_fds(self.pid))?;
+        Ok(unseen_bytes(&files, &self.clone, seen))
+    }
+}
+
+/// What `list` returns for a process that `alive` says is there, asked again for up to [`EXIT_GRACE`]
+/// while it fails. `Err(ProcError::Gone)` as soon as `alive` says no or `list` finds the process gone;
+/// the last failure when the grace ran out.
+fn list_or_gone(
+    alive: impl Fn() -> bool,
+    mut list: impl FnMut() -> Result<Vec<OpenFile>, ProcError>,
+) -> Result<Vec<OpenFile>, ProcError> {
+    let deadline = std::time::Instant::now() + EXIT_GRACE;
+    loop {
+        if !alive() {
+            return Err(ProcError::Gone);
+        }
+        match list() {
+            // A process on its way out has closed its descriptors before its pid is free: that is a VM
+            // that is going, not one that hides its files.
+            Err(ProcError::Failed(_)) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            match vnode_fds(self.pid) {
-                Ok(files) => return Ok(unseen_bytes(&files, &self.clone, seen)),
-                // A process on its way out has closed its descriptors before its pid is free: that is
-                // a VM that is going, not one that hides its files.
-                Err(ProcError::Failed(_)) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(e) => return Err(e),
-            }
+            done => return done,
         }
     }
 }
@@ -426,6 +437,26 @@ mod tests {
         let got = unseen_bytes(&files, &dir, &HashSet::new());
         assert!(got >= 4 << 20, "{got}");
         drop(f);
+    }
+
+    /// A VM on its way out lists no descriptors for a moment before its pid is free: it is gone, not
+    /// hiding its files. One that stays and never lists them is a failure, within the grace.
+    #[test]
+    fn a_process_that_stops_listing_its_files_gets_a_moment_to_be_gone() {
+        let failed = || Err(ProcError::Failed("no descriptors".into()));
+        let asked = std::cell::Cell::new(0);
+        let got = list_or_gone(
+            || asked.get() < 3,
+            || {
+                asked.set(asked.get() + 1);
+                failed()
+            },
+        );
+        assert_eq!(got, Err(ProcError::Gone));
+
+        let started = std::time::Instant::now();
+        assert_eq!(list_or_gone(|| true, failed), failed());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

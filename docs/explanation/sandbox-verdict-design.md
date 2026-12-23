@@ -167,10 +167,14 @@ A Linux VM cannot run them unchanged; this is why a native macOS backend is in t
 - **Verdict precedence**, one value per run: `refused > timeout > oom > disk_limit > pid_limit >
   interrupted > exit_nonzero > ok`. Output truncation is not a verdict: hitting the output cap stops capture, never kills, and
   sets `truncated: true` beside the verdict.
-- **`interrupted` is a run the host lost sight of**: the container was stopped from outside, a step after
-  the release failed, or a native process outlived the sweep. `refused` stays the proof that nothing ran.
-  The verdict keeps the duration, the output and the changed files, `interruption` says what happened, and
-  `exitCode` and `signal` are `null`, because with the VM gone they are those of the host's own client.
+- **`interrupted` is a run the host lost sight of**: the container was stopped from outside, the
+  release or a step after it failed, or a native process outlived the sweep. `refused` stays the proof that
+  nothing ran, and it is still the verdict when the release reports that it never opened the workload's
+  gate. The verdict keeps the duration, the output and the changed files, `interruption` says what
+  happened, and `exitCode` and `signal` are `null`, because with the VM gone they are those of the host's
+  own client.
+  - A process that outlived the sweep can still hold the run's output open. What the host had read 2 s after
+    the sweep is kept, with `truncated: true`.
   - It guarantees that no limit the host had seen is hidden: a timeout or a disk limit already observed,
     and an `oom` or a `pid_limit` in counters that were read, are the verdict instead.
   - It does not guarantee that no other limit was hit. `oom` and `pid_limit` come only from the guest's
