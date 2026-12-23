@@ -159,6 +159,14 @@ and Swift 6.4.2 are what this machine has; the deployment target is no lower tha
   waiters, and the last runs with their verdict, from `status`. It refreshes when a file under `queue/` or
   `journal/` changes, watched with FSEvents because both are written in place, which a dispatch source on the
   directory does not see, and every two seconds while open as a floor, since a held slot's elapsed time changes without any file changing.
+- **What the menu holds, from the top:** the run at work in a card with the icon's burst, how long it has run and
+  has left; the slots as bars, with the memory held; who waits; a timeline of the last 30 minutes; the last runs. The
+  timeline and the list are absent while no run has ended. A click on a run, in either, opens the window on it.
+- **What the window holds, from the top:** the list, running and then ended, beside the run chosen in it; the
+  timeline of 30 minutes, 2 hours or 24 hours; the line that states the limit. The list and the timeline share
+  one selection.
+- **The timeline** draws a run from its start to its end, or to now, in its verdict's colour, and puts runs that
+  overlap in rows of their own. A row is not a slot: the journal does not record which slot a run held.
 - **Open in Orchard**, on a holder in the menu-bar extra, opens `orchard://container/<name>`. Orchard, a
   graphical client for `container`, declares that link and reads the name from its path. Tested on
   2026-12-22 with Orchard 2.8.0 and a live VM, it selected the right container among twelve. The name is the VM's, `es-` followed by the run's local name (`src/backend/container.rs`), and the core builds it, so the app holds no copy of the rule. The action shows only when all
@@ -493,6 +501,12 @@ numbers are the order of writing, not of work. Track 6 gives Track 3 its data. T
   Plan-006; Tracks 5 and 7 after Plan-006.
   Rationale: Tracks 5, 6 and 7 and Plan-006 all write in `src/backend/`.
   Date / Author: 2026-12-23 / the coordinating session
+
+- Decision: the menu follows the plugin's pane, with a timeline and then the last runs below what is live; the
+  window has the list beside the chosen run, and the timeline under both, above the line with the limit.
+  Rationale: the maintainer's choice, over a table with an inspector and over a timeline of slots, after seeing
+  the three drawn with the same data.
+  Date / Author: 2026-12-23 / Danilo Borges
 
 ## Outcomes & Retrospective
 
