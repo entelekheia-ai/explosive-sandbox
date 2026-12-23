@@ -13,9 +13,9 @@ use crate::stage::tree::{Entries, Id, Kind, folder_of, in_git, split};
 use crate::stage::{Contents, json_len, swhid};
 use crate::state::Incomplete;
 
-/// The most bytes the members have together as JSON. With as many and a full list of changes, some 200 runs stay in the
+/// The most bytes the members have together as JSON. With as many and a full list of changes, some 100 runs stay in the
 /// journal just after it was rotated.
-const MAX_BYTES: usize = 256 << 10;
+const MAX_BYTES: usize = 512 << 10;
 /// The most entries of the commit's trees that are looked at, the most bytes their paths have together, and the longest
 /// path of one: those the stage lacks are held in memory.
 const MAX_TRACKED: (usize, usize) = (1_000_000, 64 << 20);
@@ -45,7 +45,7 @@ enum What {
     Package(Id),
     /// A file that is let through wherever it is.
     Tolerated(Id),
-    /// The links to packages in a `node_modules` and below it, as a folder that has nothing else.
+    /// What npm or pnpm put beside the packages in a `node_modules` and below it, as a folder that has nothing else.
     Links(Id),
     Absent,
 }
@@ -178,8 +178,9 @@ impl<'a> Tree<'a> {
         for path in self.folded.take() {
             let mut ends = path.match_indices('/').map(|(end, _)| end);
             let top = ends.find(|end| split(&path[..*end]).1 == "node_modules");
-            if let Some((top, id)) = top.zip(self.ids.get(&path)) {
-                let one = (path[top + 1..].to_owned(), Kind::Link, *id);
+            let what = self.ids.get(&path).zip(self.entries.get(&path));
+            if let Some((top, (id, entry))) = top.zip(what) {
+                let one = (path[top + 1..].to_owned(), entry.kind, *id);
                 tops.entry(path[..top].to_owned()).or_default().push(one);
             }
         }
@@ -317,12 +318,14 @@ fn join(folder: &str, name: &str) -> String {
     }
 }
 
-/// Whether the folder at `path` has packages in it and is none: a `node_modules`, a scope in one, pnpm's store and each folder in it.
+/// Whether the folder at `path` has packages in it and is none: a `node_modules`, a scope in one, the folder of
+/// commands, pnpm's store and each folder in it.
 fn holds_packages(path: &str) -> bool {
     let (above, name) = split(path);
     let in_modules = split(above).1 == "node_modules";
     let in_store = split(above).1 == ".pnpm" && split(split(above).0).1 == "node_modules";
-    name == "node_modules" || in_modules && (name.starts_with('@') || name == ".pnpm") || in_store
+    let is_open = name.starts_with('@') || matches!(name, ".pnpm" | ".bin");
+    name == "node_modules" || in_modules && is_open || in_store
 }
 
 /// Composes the members of a stage read whole. `subject` is the type and the locator of the run's identifier,

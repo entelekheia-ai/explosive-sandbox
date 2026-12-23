@@ -219,20 +219,22 @@ declare. A workspace is as good as its folder in the commit.
 
 **What is asked of the network.** Runs ask nothing. `verify` asks `registry.npmjs.org`, and no other, for the signatures and the archives
 that npm's cache does not have. An archive is read and thrown away: nothing is installed, kept or run. This tells npm the names and
-versions of those packages. It asks only about packages that the lockfile has from the public registry, and about none for whose name
-your npm or pnpm settings, or the project's, have another registry; of those settings the run looks at the registries' addresses alone. It uses no
-proxy. `--offline` asks nothing, and leaves without proof what npm's cache does not prove.
+versions of those packages. It asks only about packages known to come from there: npm's lockfile has the address of each, and pnpm
+writes in `node_modules/.modules.yaml` which registries it installed from. Any other could be private, and is told to no one. It uses
+no proxy. `--offline` asks nothing, and leaves without proof what npm's cache does not prove.
 
-**What is let through.** Two kinds of file leave a run `verified` with nothing to vouch for them, and the first line names them, as in
+**What is let through.** What npm and pnpm put beside the packages, links to them and to their commands and the scripts pnpm writes for these,
+is checked one by one when it runs, and one that is not theirs is a file like any other. Two kinds of file leave a run `verified` with nothing to vouch for them, and the first line names them, as in
 `verified, except 2 files not checked, react@19.0.0 + .DS_Store, node_modules/.package-lock.json: …`:
 
 - a `.DS_Store` that starts as Finder writes it;
 - what npm and pnpm keep of what they installed, whatever it holds: `.package-lock.json`, `.modules.yaml` and
   `.pnpm-workspace-state-v1.json` in a `node_modules`, and `.pnpm/lock.yaml`.
 
-Neither may be executable, and their hashes are in the run's list. A script that runs every hidden file it finds would run them too. In
-`node_modules/.bin` only links to the commands a package declares are let through, and the scripts pnpm writes for them, which are
-compared to the last character.
+Neither may be executable, and their hashes are in the run's list. A script that runs every hidden file it finds would run them too.
+
+**Large projects.** The list of a run has a bound of 512 KiB, some 2,000 installed packages. Past it whole folders stand for what is in
+them, which `verify` cannot open: such a run is `unconfirmed`, and the `summary` says so.
 
 **What this does not prove:**
 

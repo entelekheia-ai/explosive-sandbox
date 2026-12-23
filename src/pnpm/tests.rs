@@ -14,57 +14,63 @@ fn a_lockfile_gives_the_packages_that_have_no_address_of_their_own() {
         sha512-aa==, tarball: https://x/b.tgz}\n\n  c@https://x/c.tgz:\n    resolution: {tarball: https://x/c.tgz}\n\n  \
         d@3.0.0:\n    resolution: {integrity: sha512-aa==}\n    hasBin: true\n\nsnapshots:\n\n  e@1.0.0:\n    \
         resolution: {integrity: sha512-aa==}\n";
-    let got = locked(nine).unwrap();
+    let got = locked(nine).unwrap().packages;
     let want = ["@s/a@1.0.0", "d@3.0.0"].map(str::to_owned);
     assert_eq!(got, HashSet::from(want));
     let six = "lockfileVersion: '6.0'\n\npackages:\n\n  /@s/a@1.0.0(react@18.0.0):\n    resolution: {integrity: sha512-aa==}\n";
-    let got = locked(six).unwrap();
+    let got = locked(six).unwrap().packages;
     assert_eq!(got, HashSet::from(["@s/a@1.0.0".to_owned()]));
     for other in ["", "packages:\n", "lockfileVersion: 5.4\n\npackages:\n"] {
         assert_eq!(locked(other), None, "{other:?}");
     }
 }
 
+#[test]
+fn a_lockfile_gives_the_names_that_are_not_a_packages_own() {
+    let text = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      own:\n        specifier: ^1.0.0\n        \
+        version: 1.0.0(react@18.0.0)\n      '@s/other':\n        specifier: npm:real@1\n        version: real@1.0.0(x@1.0.0)\n\n\
+        snapshots:\n\n  '@isaacs/cliui@8.0.2':\n    dependencies:\n      string-width: 5.1.2\n      string-width-cjs: \
+        string-width@4.2.3\n";
+    let got = locked(text).unwrap().aliases;
+    let want = [
+        ("@s/other", "real@1.0.0"),
+        ("string-width-cjs", "string-width@4.2.3"),
+    ];
+    let want = want.map(|(a, b)| (a.to_owned(), b.to_owned()));
+    assert_eq!(got, HashSet::from(want));
+}
+
 /// Class: the name of a private package told to the public registry.
 #[test]
-fn a_name_another_registry_speaks_for_is_kept() {
+fn a_name_is_public_only_by_what_pnpm_says_it_installed_from() {
     let of = |text: &str| {
-        let mut found = Elsewhere::default();
-        found.npmrc(text);
-        [found.has("a"), found.has("@s/a"), found.has("@other/a")]
+        let found = Registries::read(text);
+        ["a", "@s/a", "@My_Org/a"].map(|name| found.has_public(name))
     };
+    let json = |rest: &str| {
+        format!(
+            "{{\n  \"hoist\": [],\n  \"registries\": {{\n{rest}\n  }},\n  \"default\": \"https://registry.npmjs.org/\"\n}}"
+        )
+    };
+    let public = r#"    "default": "https://registry.npmjs.org/""#;
+    assert_eq!(of(&json(public)), [true; 3]);
+    let own = format!("{public},\n    \"@s\": \"https://x/\",\n    \"@my_org\": \"https://y/\"");
+    assert_eq!(of(&json(&own)), [true, false, false]);
     assert_eq!(
-        of("registry=https://registry.npmjs.org/\n//x/:_authToken=t\n"),
-        [false; 3]
+        of(
+            "registries:\n  default: https://registry.npmjs.org/\n  '@s': https://x/\nstoreDir: x\n"
+        ),
+        [true, false, true]
     );
-    assert_eq!(of("@S:registry = https://x"), [false, true, false]);
-    assert_eq!(
-        of("fund=false\r\u{feff}@s:registry=https://x"),
-        [false, true, false]
-    );
-    for all in [
-        "registry=https://x",
-        "REGISTRY = \"http://x\"",
-        "${X}=y",
-        "registry=${X}",
+    for none in [
+        "",
+        "{}",
+        &json(""),
+        &json(r#"    "default": "https://registry.npmjs.org.evil/""#),
+        "default: https://registry.npmjs.org/\n",
     ] {
-        assert_eq!(of(all), [true; 3], "{all}");
+        assert_eq!(of(none), [false; 3], "{none}");
     }
-    let mut found = Elsewhere::default();
-    found.yaml("packages:\n  - a\n");
-    assert!(!found.has("a"));
-    found.yaml("registries:\n  '@s': https://x\n");
-    assert!(found.has("a"));
-    let variables = |name: &str| {
-        let one = (name.to_owned().into(), "https://x".into());
-        let none = Path::new("/nonexistent/x");
-        let found = Elsewhere::of(&[none.into()], none, [one].into_iter());
-        [found.has("a"), found.has("@s/a")]
-    };
-    assert_eq!(variables("npm_config_registry"), [true; 2]);
-    assert_eq!(variables("NPM_CONFIG_REGISTRY"), [true; 2]);
-    assert_eq!(variables("npm_config_@s:registry"), [false, true]);
-    assert_eq!(variables("OTHER"), [false; 2]);
 }
 
 /// The script pnpm makes in the `.bin` of a project at `/root` for `target`.
@@ -141,9 +147,10 @@ fn the_packages_are_known_where_pnpm_keeps_them_and_the_links_to_them_have_one_m
         "lockfileVersion: '9.0'\n\npackages:\n\n  a@1.0.0:\n    resolution: {{integrity: {of}}}\n\n  '@s/b@1.0.0':\n    \
          resolution: {{integrity: {of}}}\n"
     );
+    let registries = "registries:\n  default: https://registry.npmjs.org/\n";
     rig.write(&[
         ("pnpm-lock.yaml", &lock),
-        ("node_modules/.modules.yaml", "x"),
+        ("node_modules/.modules.yaml", registries),
         ("node_modules/.pnpm/lock.yaml", "x"),
         ("node_modules/.bin/a", &script("../a/cmd.js")),
     ]);
@@ -191,7 +198,8 @@ fn the_packages_are_known_where_pnpm_keeps_them_and_the_links_to_them_have_one_m
     exec("node_modules/.bin/evil");
     assert_eq!(state().0, 3);
     // What the lockfile does not have, or another registry speaks for, is not claimed.
-    rig.write(&[(".npmrc", "@s:registry=https://x")]);
+    let own = format!("{registries}  '@s': https://x/\n");
+    rig.write(&[("node_modules/.modules.yaml", &own)]);
     assert_eq!(state().1, 1);
     rig.write(&[("pnpm-lock.yaml", &lock.replace("a@1.0.0", "a@1.0.1"))]);
     assert_eq!(state().1, 0);

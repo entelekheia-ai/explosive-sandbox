@@ -47,6 +47,8 @@ const FETCHING: Duration = Duration::from_secs(240);
 const MAX_RECORD: u64 = 1 << 20;
 const MAX_RECORDS: u64 = 64 << 20;
 const MAX_THREADS: usize = 8;
+/// The most signatures looked at for one version: npm gives one for each of its keys.
+const MAX_SIGNATURES: usize = 8;
 const MAX_AT_ONCE: usize = 32;
 const CURL: &str = "/usr/bin/curl";
 
@@ -139,7 +141,7 @@ pub(crate) struct Registry<'a> {
 fn signed_hash(package: &Package, dist: &Dist, keys: &[(&str, &str)]) -> Result<Hash, Unproven> {
     let integrity = dist.integrity.as_deref().ok_or(Unproven::NoSignature)?;
     let mut why = Unproven::NoSignature;
-    for signed in &dist.signatures {
+    for signed in dist.signatures.iter().take(MAX_SIGNATURES) {
         let Some((_, key)) = keys.iter().find(|(id, _)| *id == signed.keyid) else {
             why = why.max(Unproven::UnknownKey);
             continue;
@@ -247,7 +249,19 @@ pub(crate) fn prove(
         }
     }
     if let Some(registry) = registry.filter(|_| !open.is_empty()) {
-        for (package, answer) in open.iter().zip((registry.ask)(&open)) {
+        let mut answers = (registry.ask)(&open);
+        // Once more for the few whose connection broke; when it is most of them, there is no network.
+        let is_lost = |answer: &Answer| matches!(answer, Answer::Unreachable);
+        let lost: Vec<_> = (0..answers.len())
+            .filter(|n| is_lost(&answers[*n]))
+            .collect();
+        if !lost.is_empty() && lost.len() <= open.len() / 4 {
+            let again: Vec<_> = lost.iter().map(|n| open[*n]).collect();
+            for (n, answer) in lost.into_iter().zip((registry.ask)(&again)) {
+                answers[n] = answer;
+            }
+        }
+        for (package, answer) in open.iter().zip(answers) {
             let hash = match answer {
                 Answer::Record(r) if r.name == package.name && r.version == package.version => {
                     signed_hash(package, &r.dist, keys)
@@ -278,6 +292,8 @@ pub(crate) fn prove(
             let archive = (fetch?)(package)?;
             Some(checked(archive, &signed, &late)?.contents)
         };
+        // Once more, since a connection can break.
+        let fetched = || fetched().or_else(fetched);
         Ok((content(&signed).or_else(fetched), other))
     });
     let archives: BTreeMap<_, _> = names
@@ -393,6 +409,8 @@ fn curl(args: &[&str], config: &str) -> Option<Child> {
         .arg("-q")
         .args(["--silent", "--fail-early", "--globoff", "--proto", "=https"])
         .args(["--noproxy", "*", "--connect-timeout", "10"])
+        // One that stands still is given up.
+        .args(["--speed-limit", "1000", "--speed-time", "10"])
         .args(args)
         .args(["--config", "-"])
         .env_clear()

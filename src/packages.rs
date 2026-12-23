@@ -20,7 +20,7 @@ use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256, Sha512};
 
-use crate::pnpm::{self, Elsewhere};
+use crate::pnpm::{self, Registries};
 use crate::stage::tree::{Blob, Entries, Id, Kind, folder_of, in_git, object, split};
 use crate::state::{
     Incomplete, NpmSetting, PackageAltered, PackageDifference, PackageDoubt, PackageDoubted,
@@ -237,31 +237,12 @@ pub(crate) struct Found {
     /// The links in a `node_modules` that the lockfile has as links to a folder of the project, whose manifest has the
     /// link's name: npm's workspaces.
     pub linked: Vec<PackageLinked>,
-    /// The links in a `node_modules` to the folder of a package that has the link's name: pnpm keeps all packages in one place.
+    /// What is known to be npm's or pnpm's own work beside the packages, and is no package: links to the folder of a package under its
+    /// name, and in a `.bin` the links and the scripts for the commands of packages. Whatever is not here, nor a package, nor linked is
+    /// a file like any other.
     pub placed: HashSet<String>,
     /// The settings in the project's `.npmrc` files by which npm can have been given another archive than the registry's.
     pub npmrc: Vec<NpmSetting>,
-}
-
-/// What of npm and pnpm on this machine is looked at.
-#[derive(Clone, Copy)]
-pub(crate) struct Npm<'a> {
-    /// npm's cache.
-    pub cache: Option<&'a Path>,
-    /// The names that are not to be told to the public registry, by the user's settings.
-    pub elsewhere: &'a Elsewhere,
-}
-
-#[cfg(test)]
-impl<'a> Npm<'a> {
-    /// With no setting of this machine's.
-    pub(crate) fn of(cache: Option<&'a Path>) -> Npm<'a> {
-        static NONE: std::sync::LazyLock<Elsewhere> = std::sync::LazyLock::new(Elsewhere::default);
-        Npm {
-            cache,
-            elsewhere: &NONE,
-        }
-    }
 }
 
 /// The stage the packages are in.
@@ -352,11 +333,11 @@ pub(crate) fn npm_cache() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-/// Every package folder of `stage`, compared with what npm's cache has of it, and what is loose beside them. A list
+/// Every package folder of `stage`, compared with what npm's cache `cache` has of it, and what is loose beside them. A list
 /// that depended on the time would tell the same files apart, so it is an error when `late()`, and when `cancelled()`.
 pub(crate) fn inspect(
     stage: &Stage,
-    npm: Npm,
+    cache: Option<&Path>,
     late: &(dyn Fn() -> bool + Sync),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Found, Incomplete> {
@@ -405,8 +386,8 @@ pub(crate) fn inspect(
     let locks = Locks {
         npm: locks,
         pnpm: pnpm_locks(stage, &mut left),
+        registries: registries(stage),
     };
-    let elsewhere = elsewhere(stage, npm.elsewhere);
     let Beside {
         loose,
         linked,
@@ -423,14 +404,7 @@ pub(crate) fn inspect(
             if late() {
                 return Err(Incomplete::OutOfTime);
             }
-            let one = inspect_one(
-                &stage_of,
-                npm.cache,
-                (&locks, &elsewhere),
-                folder,
-                files,
-                late,
-            )?;
+            let one = inspect_one(&stage_of, cache, &locks, folder, files, late)?;
             done.push(((*folder).to_owned(), one));
         }
         Ok(done)
@@ -477,6 +451,8 @@ pub(crate) fn inspect(
 struct Locks {
     npm: BTreeMap<String, Lock>,
     pnpm: pnpm::Locks,
+    /// Where pnpm installed from, by the `node_modules` it installed in.
+    registries: BTreeMap<String, Registries>,
 }
 
 /// The files of the project's own folders with this name, those nearest the root first.
@@ -506,25 +482,24 @@ fn pnpm_locks(stage: &Stage, left: &mut u64) -> pnpm::Locks {
     locks
 }
 
-/// The names that are not to be told to the public registry, by the settings of the user and of the project.
-fn elsewhere(stage: &Stage, user: &Elsewhere) -> Elsewhere {
-    let mut found = user.clone();
-    if stage.masked.iter().any(|path| is_npmrc(split(path).1)) {
-        found.unread();
-    }
-    let files = named(stage, |name| is_npmrc(name) || name == pnpm::WORKSPACE);
-    for (n, path) in files.into_iter().enumerate() {
-        match (stage.text)(path, MAX_MANIFEST).filter(|_| n < MAX_LOCKS) {
-            Some(text) if is_npmrc(split(path).1) => found.npmrc(&text),
-            Some(text) => found.yaml(&text),
-            None => found.unread(),
-        }
-    }
-    found
+/// What pnpm keeps of each installation in the project's own folders.
+fn registries(stage: &Stage) -> BTreeMap<String, Registries> {
+    let files = stage.entries.keys().filter(|path| {
+        let (folder, name) = split(path);
+        name == pnpm::MODULES_FILE && outermost(folder) == Some(folder) && !in_git(path)
+    });
+    let read = |path: &String| {
+        let text = (stage.text)(path, MAX_LOCK)?;
+        Some((split(path).0.to_owned(), Registries::read(&text)))
+    };
+    files.take(MAX_LOCKS).filter_map(read).collect()
 }
 
-fn is_npmrc(name: &str) -> bool {
-    name.eq_ignore_ascii_case(".npmrc")
+/// The first `node_modules` on the way to `path`, or `path` itself.
+fn outermost(path: &str) -> Option<&str> {
+    let ends = path.match_indices('/').map(|(end, _)| end);
+    let mut above = ends.chain([path.len()]).map(|end| &path[..end]);
+    above.find(|above| split(above).1 == MODULES)
 }
 
 /// The path of `path` from the folder `above` it.
@@ -637,13 +612,14 @@ fn beside(
         let is_folder = entry.kind == Kind::Dir;
         let modules = split(folder).1 == MODULES;
         let scoped = split(folder).1.starts_with('@') && split(split(folder).0).1 == MODULES;
-        let counts = if name == MODULES {
+        let in_bin = split(folder).1 == ".bin" && split(split(folder).0).1 == MODULES;
+        let counts = if name == MODULES && !in_bin {
             !is_folder
         } else if matches!(name, ".pnp.cjs" | ".pnp.js") {
             true
         } else if modules && name == ".bin" && is_folder {
             false
-        } else if split(folder).1 == ".bin" && split(split(folder).0).1 == MODULES {
+        } else if in_bin {
             let to = match entry.kind {
                 Kind::Link => (stage.target)(path).and_then(|target| led_to(path, &target)),
                 Kind::File { exec: true } => (stage.text)(path, MAX_SCRIPT)
@@ -655,12 +631,16 @@ fn beside(
                 let entry = stage.entries.get(to);
                 entry.is_some_and(|e| matches!(e.kind, Kind::File { .. }))
             };
-            !to.filter(is_file).is_some_and(|to| {
+            let is_command = to.filter(is_file).is_some_and(|to| {
                 let folder = owner(&to).filter(|folder| packages.contains_key(*folder));
                 folder.is_some_and(|folder| {
                     in_manifest(folder, &|m| declares(m, name, &to[folder.len() + 1..]))
                 })
-            })
+            });
+            if is_command {
+                found.placed.insert(path.clone());
+            }
+            !is_command
         } else if split(folder).1 == PNPM && split(split(folder).0).1 == MODULES {
             !is_folder && !is_own_list(path, entry.kind)
         } else if modules {
@@ -672,8 +652,7 @@ fn beside(
             scoped && !packages.contains_key(path.as_str())
         };
         // Beside links to commands a file is let through on no ground: what looks there runs what it finds.
-        let is_command = split(folder).1 == ".bin";
-        if !counts || stage.tolerated.contains(path) && !is_command {
+        if !counts || stage.tolerated.contains(path) && !in_bin {
             continue;
         }
         let is_link = entry.kind == Kind::Link && (modules || scoped);
@@ -684,7 +663,20 @@ fn beside(
             .then(|| led_to(path, &(stage.target)(path)?))
             .flatten();
         let to = to.filter(|to| packages.contains_key(to.as_str()));
-        if to.is_some_and(|to| in_manifest(&to, &|m| m.name.as_deref() == named_by(path))) {
+        let lock = lock_of(&locks.pnpm, path).map(|(_, lock)| lock);
+        let is_so = |m: &Manifest| {
+            let (Some(name), Some(under)) = (&m.name, named_by(path)) else {
+                return false;
+            };
+            // Under another name when the lockfile has it so.
+            let package = || Some(format!("{name}@{}", m.version.as_ref()?));
+            let alias = || {
+                lock.zip(package())
+                    .is_some_and(|(lock, p)| lock.aliases.contains(&(under.to_owned(), p)))
+            };
+            name == under || alias()
+        };
+        if to.is_some_and(|to| in_manifest(&to, &is_so)) {
             found.placed.insert(path.clone());
             continue;
         }
@@ -783,7 +775,7 @@ impl<'a> Shared<'a> {
 fn inspect_one(
     stage: &Shared,
     cache: Option<&Path>,
-    (locks, elsewhere): (&Locks, &Elsewhere),
+    locks: &Locks,
     folder: &str,
     files: &[(&str, &str)],
     late: &(dyn Fn() -> bool + Sync),
@@ -808,15 +800,18 @@ fn inspect_one(
         source.as_ref(),
     );
     let by_pnpm = lock_of(&locks.pnpm, folder).zip(declared.clone());
-    let by_pnpm = by_pnpm.filter(|((_, lock), package)| lock.contains(&package.to_string()));
+    let by_pnpm = by_pnpm.filter(|((_, lock), package)| {
+        let from = outermost(folder).and_then(|top| locks.registries.get(top));
+        lock.packages.contains(&package.to_string())
+            && from.is_some_and(|from| from.has_public(&package.name))
+    });
     let from_registry = source
         .as_ref()
         .filter(|s| s.from_registry)
         .map(|s| &s.package);
     let from_registry = from_registry.or(by_pnpm.as_ref().map(|(_, package)| package));
-    let claimed = from_registry.filter(|package| {
-        is_name(&package.name) && is_version(&package.version) && !elsewhere.has(&package.name)
-    });
+    let claimed =
+        from_registry.filter(|package| is_name(&package.name) && is_version(&package.version));
     let unknown = Installed {
         standing: match claimed {
             Some(_) => Standing::Claimed,

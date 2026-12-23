@@ -77,7 +77,7 @@ impl Rig {
         let none = BTreeMap::new();
         let work = self.at("w");
         let stage = Stage::create_masked(&work, "r", Some(project), &none, None, &masks).unwrap();
-        stage.hash(crate::packages::Npm::of(Some(&self.at("npm"))), &|| false);
+        stage.hash(Some(&self.at("npm")), &|| false);
         let members = stage
             .members(("folder", "x"), Some(project), &|| false)
             .unwrap();
@@ -348,7 +348,7 @@ fn the_same_files_have_one_tree_whatever_is_known_of_them() {
             None,
         )
         .unwrap();
-        stage.hash(crate::packages::Npm::of(Some(&rig.at("npm"))), &|| false);
+        stage.hash(Some(&rig.at("npm")), &|| false);
         let members = stage.members(("folder", "x"), Some(&rig.at("p")), &|| false);
         let root = members.unwrap().root.clone();
         (root, stage.provenance().unwrap().files.tree.unwrap())
@@ -576,7 +576,7 @@ fn without_a_repository_the_root_folders_entries_are_the_members() {
 fn the_members_have_a_bound_and_folders_stand_for_the_rest() {
     let rig = Rig::new(&[("d/e/one", "1"), ("d/f/one", "1"), ("top", "1")]);
     let many = |folder: &str| {
-        for n in 0..4000 {
+        for n in 0..8000 {
             std::fs::write(rig.at("p").join(folder).join(format!("{n:04}")), "x").unwrap();
         }
     };
@@ -601,7 +601,7 @@ fn a_list_that_is_late_is_none() {
     rig.write(&[("a", "1")]);
     let project = rig.at("p");
     let stage = Stage::create(&rig.at("w"), "r", Some(&project), &BTreeMap::new(), None).unwrap();
-    let contents = stage.hash(crate::packages::Npm::of(None), &|| false);
+    let contents = stage.hash(None, &|| false);
     let compose = |late: &dyn Fn() -> bool| {
         let none = Err(NoCommit::NoRepository);
         super::compose(("folder", "x"), stage.entries(), contents, none, late)
@@ -616,7 +616,7 @@ fn a_repository_that_is_too_slow_gives_no_list() {
     let rig = Rig::new(&[("a", "1")]);
     let project = rig.at("p");
     let stage = Stage::create(&rig.at("w"), "r", Some(&project), &BTreeMap::new(), None).unwrap();
-    let contents = stage.hash(crate::packages::Npm::of(None), &|| false);
+    let contents = stage.hash(None, &|| false);
     let slow = Repo::of(&project, Duration::ZERO);
     let entries = stage.entries();
     let got = super::compose(("folder", "x"), entries, contents, slow, &|| false);
@@ -629,7 +629,7 @@ fn a_stage_that_was_slow_to_hash_still_has_its_members() {
     let rig = Rig::new(&[("a", "1")]);
     let project = rig.at("p");
     let stage = Stage::create(&rig.at("w"), "r", Some(&project), &BTreeMap::new(), None).unwrap();
-    stage.hash(crate::packages::Npm::of(None), &|| false);
+    stage.hash(None, &|| false);
     std::thread::sleep(crate::repo::BUDGET + Duration::from_millis(200));
     let members = stage.members(("folder", "x"), Some(&project), &|| false);
     assert_eq!(members.unwrap().list, [rig.head()]);

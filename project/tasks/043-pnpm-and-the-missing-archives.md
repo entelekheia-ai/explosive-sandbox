@@ -26,7 +26,7 @@ vibe-ops-template: task@3
 
 ## Context
 
-`src/pnpm.rs` reads what pnpm writes: its lockfile, its scripts, and the settings that lead it to another registry. `src/packages.rs` finds the
+`src/pnpm.rs` reads what pnpm writes: its lockfile, its scripts, and the registries it installed from. `src/packages.rs` finds the
 packages and judges what is beside them, `src/compose.rs` gives the links one member, and `src/signed.rs` fetches archives. The plan's
 "The members and the root" and "Verifying a run against a commit" have the rules.
 
@@ -48,5 +48,7 @@ Done means: the acceptance the plan states, with the tests in `src/pnpm/tests.rs
 - Observation: some archives have one file twice, as `package/./x` and `package/x`. Evidence: four packages of Rollup's.
 - Observation: a member written for a package was used for the whole folder at its path when the list was made coarser. Evidence:
   reading; the members are now kept by path and kind.
-- Ruling: a file of pnpm's settings in YAML that speaks of a registry is taken to speak of every name — no YAML is parsed — cost if wrong: a
-  project that names registries for one scope has no package proved.
+- Observation: seven spellings and places of a registry's setting were missed by a reader of settings; `node_modules/.modules.yaml` has the
+  registries pnpm used. Evidence: a review ran each.
+- Deferred minor: a link to another signed version than the lockfile has for that place is `verified`, with no doubt recorded; which link leads
+  where is in the root.

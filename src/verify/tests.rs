@@ -759,3 +759,100 @@ fn a_folder_cannot_write_into_the_first_line_or_push_a_name_out_of_it() {
     );
     assert!(summary.starts_with(&says), "{summary}");
 }
+
+/// Class: a path that some rule passes over and no other looks at. Whatever is put in a `node_modules`, wherever it is, keeps a run from
+/// being verified, unless it is named.
+#[test]
+fn nothing_put_beside_the_packages_goes_unsaid() {
+    use crate::packages::tests::Npm;
+    let rig = Rig::new(&[("a", "1"), (".gitignore", "node_modules\n")]);
+    let npm = Npm::new(&rig);
+    let a = r#"{"name":"a","version":"1.0.0","bin":"cmd.js"}"#;
+    let a = [("package.json", a), ("cmd.js", "x")];
+    npm.install_files("node_modules/a", "a", "1.0.0", &a);
+    npm.write_lock();
+    git(&rig.at("p"), &["add", "package-lock.json"]);
+    git(&rig.at("p"), &["commit", "-qm", "lock"]);
+    let modules = rig.at("p/node_modules");
+    std::fs::create_dir(modules.join(".bin")).unwrap();
+    std::os::unix::fs::symlink("../a/cmd.js", modules.join(".bin/a")).unwrap();
+    let of = || {
+        let run = record(&rig, &[], false);
+        check(&rig, &run, "HEAD").unwrap()
+    };
+    assert_eq!(of().result, Outcome::Verified, "{}", of().summary);
+    let folders = [
+        "",
+        ".bin",
+        ".bin/node_modules",
+        ".bin/x",
+        ".pnpm",
+        ".pnpm/d",
+        ".pnpm/node_modules/.bin",
+        "@s",
+        "@s/node_modules",
+        "a/node_modules",
+        "a/node_modules/.bin/node_modules/@s",
+        "node_modules",
+        ".cache",
+        "a/lib/node_modules",
+    ];
+    let names = [
+        "evil.js",
+        "evil/index.js",
+        "evil/package.json",
+        "evil",
+        ".evil/x",
+        ".modules.yaml",
+        ".package-lock.json",
+        "lock.yaml",
+        "node_modules/evil/index.js",
+        ".bin/evil",
+    ];
+    for folder in folders {
+        for name in names {
+            let path = std::path::Path::new("node_modules").join(folder).join(name);
+            let path = path.to_str().unwrap();
+            let kept = rig.at("p").join(path);
+            let top = kept
+                .ancestors()
+                .take_while(|at| !at.exists())
+                .last()
+                .unwrap()
+                .to_owned();
+            rig.write(&[(path, "evil")]);
+            let report = of();
+            let named = report.excepted.paths == [path];
+            let only = named
+                && report
+                    .summary
+                    .contains(kept.file_name().unwrap().to_str().unwrap());
+            assert!(
+                report.result != Outcome::Verified || only,
+                "{path}: {}",
+                report.summary
+            );
+            match top.is_dir() {
+                true => std::fs::remove_dir_all(top).unwrap(),
+                false => std::fs::remove_file(top).unwrap(),
+            }
+            // A link to code of the project's own, and one to nowhere.
+            for to in ["../../../../../../a", "evil.js"] {
+                let made = kept
+                    .ancestors()
+                    .take_while(|at| !at.exists())
+                    .last()
+                    .unwrap()
+                    .to_owned();
+                std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(to, &kept).unwrap();
+                assert_ne!(of().result, Outcome::Verified, "{path} to {to}");
+                match made.is_dir() && !made.is_symlink() {
+                    true => std::fs::remove_dir_all(made).unwrap(),
+                    false => std::fs::remove_file(made).unwrap(),
+                }
+            }
+        }
+    }
+    assert_eq!(of().result, Outcome::Verified);
+}

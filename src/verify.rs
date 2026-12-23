@@ -133,8 +133,6 @@ pub(crate) enum Why {
     OtherFiles,
     /// With no signature of npm's to tell them by, or no archive that is signed on this machine.
     PackagesUnproven,
-    /// Files and links in a `node_modules` that are no package.
-    BesidePackages,
     /// Links to a folder of the project that is not known to be the commit's.
     WorkspacesUnknown,
     Submodules,
@@ -169,10 +167,6 @@ impl Why {
             Why::PackagesUnproven => (
                 "npm package has no proof of being the published one",
                 "npm packages have no proof of being the published ones",
-            ),
-            Why::BesidePackages => (
-                "path in a node_modules is no package",
-                "paths in a node_modules are no package",
             ),
             Why::WorkspacesUnknown => (
                 "workspace is not known to be the commit's",
@@ -294,10 +288,14 @@ pub(crate) fn verify(
         run_commit: content.commit.as_ref().map(|(c, _)| hex(c)),
         ..Default::default()
     };
+    let packages = packages_of(&entry)?;
+    let linked = packages.iter().flat_map(|p| p.linked_list.iter().flatten());
+    let linked = linked.map(|link| link.path.clone().into_bytes()).collect();
     let mut unknown = BTreeMap::new();
     let mut to_prove = Vec::new();
     let mut compare = Compare {
         unknown: &mut unknown,
+        linked: &linked,
         to_prove: &mut to_prove,
         repo: &repo,
         content: &content,
@@ -313,14 +311,12 @@ pub(crate) fn verify(
         None => compare.folder(Some(target), base, b""),
     };
     done.map_err(|e| unread("a folder of the repository", e))?;
-    let packages = packages_of(&entry)?;
     // A folder can stand for packages in the list, and the counts are not under the identifier.
     let altered = packages.as_ref().map_or(0, |p| p.altered);
     let altered = altered.max(content.altered);
     let links = compare
         .links(target, packages.as_ref())
         .map_err(|e| unread("a folder of the repository", e))?;
-    let of = |count: fn(&PackagesFound) -> u64| packages.as_ref().map_or(0, count);
     report.packages = entry.data.get("packages").cloned();
     let (at, asked): (Vec<_>, Vec<_>) = to_prove.into_iter().unzip();
     for (path, proof) in at
@@ -352,7 +348,6 @@ pub(crate) fn verify(
             // Those in a folder that is one member are counted with that folder.
             content.unconfirmed + report.signatures.unproven_paths.count,
         ),
-        (Why::BesidePackages, of(|p| p.loose)),
         (Why::WorkspacesUnknown, links),
         (Why::Submodules, report.submodules.count),
     ]
@@ -372,12 +367,17 @@ pub(crate) fn verify(
         [first, ..] if first.why.differs() => Outcome::Differs,
         _ => Outcome::Unconfirmed,
     };
+    let coarse = entry
+        .data
+        .pointer("/files/coarse")
+        .and_then(|c| c.as_bool())
+        == Some(true);
     let excepted = excepted(&report.excepted, &content);
     report.summary = summary(
         &report,
         unknown.len(),
         &excepted,
-        content.unconfirmed,
+        (content.unconfirmed, coarse),
         packages.as_ref(),
     );
     Ok(report)
@@ -401,7 +401,7 @@ fn summary(
     report: &Report,
     all: usize,
     excepted: &str,
-    unmatched: u64,
+    (unmatched, coarse): (u64, bool),
     packages: Option<&PackagesFound>,
 ) -> String {
     let because: Vec<String> = report
@@ -465,6 +465,9 @@ fn summary(
     }
     if let Some(doubted) = packages.map(|p| p.doubted).filter(|n| *n > 0) {
         says += &format!(" To look at, packages whose name or source does not agree: {doubted}.");
+    }
+    if coarse {
+        says += " The run had too many files for a list of each, and whole folders stand for what is in them.";
     }
     if report.run_commit.is_none() {
         says += " The run started from no commit, and was compared by its hashes alone.";
@@ -672,6 +675,8 @@ struct Compare<'a> {
     /// How many of the untracked are not known to be anyone's, neither a published package nor npm's own, by the first
     /// step of their path.
     unknown: &'a mut BTreeMap<Vec<u8>, u64>,
+    /// The links the run took for ones to a workspace.
+    linked: &'a BTreeSet<Vec<u8>>,
     /// The packages that are not the commit's own, by their folder.
     to_prove: &'a mut Vec<(Vec<u8>, (Package, Id))>,
     /// The entries of trees that may still be read.
@@ -754,9 +759,12 @@ impl Compare<'_> {
                 (None, None) => {}
                 (None, Some((mode, _))) => {
                     self.report.untracked.add(&path);
-                    if self.content.tolerated.contains(&path) || is_own_list(&path, mode) {
+                    // Let through with nothing to vouch for it, and named; nothing else is. In a `.bin` neither is that.
+                    let in_bin = prefix.ends_with(b"/.bin/");
+                    let is_let = self.content.tolerated.contains(&path) || is_own_list(&path, mode);
+                    if is_let && !in_bin {
                         self.report.excepted.add(&path);
-                    } else if !self.is_npms(&path, mode) {
+                    } else if !self.is_linked(&path, mode) {
                         let top = path.split(|b| *b == b'/').next().unwrap_or(&path);
                         *self.unknown.entry(top.to_vec()).or_default() += 1;
                     }
@@ -788,19 +796,9 @@ impl Compare<'_> {
         Ok(entries)
     }
 
-    /// Whether what is at `path` is there by npm: a link beside the packages and the folder
-    /// of links to their commands, both judged when the run was recorded and counted as loose if they were not that.
-    fn is_npms(&self, path: &[u8], mode: Mode) -> bool {
-        let Ok(path) = std::str::from_utf8(path) else {
-            return false;
-        };
-        let (folder, name) = split(path);
-        let in_modules = |path: &str| split(path).1 == "node_modules";
-        let scoped = split(folder).1.starts_with('@') && in_modules(split(folder).0);
-        let beside = in_modules(folder) || scoped;
-        let command = split(folder).1 == ".bin" && in_modules(split(folder).0);
-        mode == Mode::Link && (beside || command)
-            || mode == Mode::Dir && in_modules(folder) && name == ".bin"
+    /// Whether `path` is a link the run took for one to a workspace: [`Compare::links`] judges each of these.
+    fn is_linked(&self, path: &[u8], mode: Mode) -> bool {
+        mode == Mode::Link && self.linked.contains(path)
     }
 
     /// How many of the links of `packages`, but for those in a folder that is one member, are not known to lead to a folder
@@ -842,7 +840,9 @@ impl Compare<'_> {
                 known += 1;
             }
         }
-        Ok(packages.linked.saturating_sub(known))
+        // One the list has no room for is a path like any other.
+        let listed = packages.linked_list.as_ref().map_or(0, Vec::len);
+        Ok((listed as u64).saturating_sub(known))
     }
 
     /// Whether `path` is a folder in the tree `tree`.

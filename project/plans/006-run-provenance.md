@@ -157,7 +157,7 @@ each later one replaces what the base has at its path, a folder replacing all th
 | one that is not | `ref:folder:x;state=swh:1:dir:<hash>#node_modules/react;kind=altered;claims=react@19.0.0` |
 | one with nothing published at hand to compare with, that the lockfile has from the public registry | the same with `;kind=claimed` |
 | one with nothing to compare with, from elsewhere or unknown | the same with `;kind=unconfirmed` |
-| the links to packages below an outermost `node_modules` | one for all, `#<that folder>;kind=links`, as a tree of the links alone |
+| what npm or pnpm put beside the packages, below an outermost `node_modules` | one for all, `#<that folder>;kind=links`, as a tree of that alone |
 
 `swh:1:cnt` and `swh:1:dir` are SWHIDs (ISO/IEC 18670), the scheme's own form for frozen content and a frozen
 folder. They are computed as git computes a blob and a tree: SHA-1 over the bytes and over the sorted entries,
@@ -201,8 +201,8 @@ reason in `data`; a repository that is not read in five seconds means `over=unkn
   let through when it leads to the folder of a package that declares the link's name; these can be three for each package, so one
   member has the hash of all of them. In `.bin` it writes scripts: one is let through only when it is what pnpm writes, to the last
   character, and runs a file the package declares under that name. `pnpm-lock.yaml` (versions 6 and 9) says which packages came
-  from the registry, not which registry: a name for which the settings of the user or the project have another is `unconfirmed`, and
-  never asked about. pnpm keeps no archive, so the run has nothing to compare with and `verify` does all of it.
+  from the registry, not which registry: `node_modules/.modules.yaml` does, and only a name whose registry there is the public one is
+  `claimed`. A link under another name than the package's is let through when the lockfile has that name for it. pnpm keeps no archive, so the run has nothing to compare with and `verify` does all of it.
 - **A workspace**, a link that the lockfile has as one to a folder of the project whose manifest has the link's name, is counted as `linked` with its
   target. `verify` takes it as confirmed when the list of files has that target and the commit has that folder.
 - **A `.npmrc`** of the project that sets a registry, a proxy or how certificates are checked is recorded by the setting's
@@ -217,7 +217,7 @@ The path in the fragment departs on purpose from the scheme's guidance that the 
 the path `%`, `;`, control characters and bytes that are not UTF-8 are written `%XX`, so a file named `a;kind=link`
 stays a name.
 
-The members after the base are sorted bytewise as strings, and the root is `ref_id::digest(members)`. Over 256 KiB of them, those deeper than
+The members after the base are sorted bytewise as strings, and the root is `ref_id::digest(members)`. Over 512 KiB of them, those deeper than
 a level give way to the folder at that level, one level less at a time, until they fit; `data` says so. The run's
 identifier keeps `state=none`, so that the queue's identifier covers it, and gains `over=sha256:<root>`. A run refused
 before it had a stage has no `over=`. A stage that was not read whole — a budget spent, a folder too deep, a file that
@@ -239,8 +239,9 @@ did not move is not read again: they are the copy's, and no process that could h
 
 A run is `verified` only when every file it had is the commit's or of a package npm signed. Whatever is neither leaves it
 `unconfirmed`, wherever it is and whatever it is called: Node, npm and the file system give a meaning to names in more ways
-than a list of them holds. Links are let through when they are to a workspace or, in `.bin`, to a command that a package declares by that name,
-each judged when the run is recorded. Two kinds of file are let through with nothing to vouch for them, and `summary` names them before all
+than a list of them holds. The run judges one by one what is beside the packages, and what it knows for
+npm's or pnpm's own work goes into the member `kind=links`: links to a package, and in a `.bin` links and scripts for the commands a package
+declares. Everything else has a member of its own, and `verify` excuses none by where it is; a link to a workspace is judged against the commit. Two kinds of file are let through with nothing to vouch for them, and `summary` names them before all
 else: a `.DS_Store` as Finder writes it, and npm's own `.package-lock.json`. Neither may be executable or in a `.bin`.
 
 The run compares a package with what npm's cache has, offline, and calls it `intact`; that proves nothing of the cache. `verify` does
@@ -402,7 +403,7 @@ composition.
   Date / Author: 2026-12-23 / Danilo Borges
 
 - Decision: the composition in "The members and the root": the forms, git's own hash in place of SHA-256 for a file, the
-  outermost untracked folder as one member, the 256 KiB bound, and a list with no commit where it cannot be read.
+  outermost untracked folder as one member, the bound, and a list with no commit where it cannot be read.
   Rationale: the SWHID is the scheme's only form for a folder, and one hash then does the work of three. SHA-1 is weaker
   than SHA-256: what stands against a made collision is the detection, as in git, and a commit is no stronger. The cost
   was the same within the noise, 4.4 s for 2.9 GB on eight threads. It is reversible by the maintainer until released.
@@ -480,6 +481,18 @@ composition.
 - Decision: the lists of what stands beside the packages, and a `secure` run without `data.files.tree`.
   Rationale: a link or a file beside intact packages was loaded in the place of one and the run was verified; and of a
   clean checkout the tree's hash is a name anyone can look up. Found by the final review.
+  Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: what is let through is what is known, not what is not suspect. `verify` excuses no path by its place, and a name is told to the
+  registry only when the installer recorded that it came from there.
+  Rationale: three reviews found code that ran in a `verified` run, each through a folder one rule passed over and no other looked at,
+  the last in `node_modules/.bin/node_modules`; and the settings that can name a private registry are more than a list of them.
+  A test puts a file and two links under each of 14 folders and 10 names.
+  Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: the list of a run has a bound of 512 KiB in place of 256.
+  Rationale: with pnpm, 1,200 packages did not fit, and none could be proved. Cost: a project that large leaves some 100 runs in the
+  journal after a rotation, not 200.
   Date / Author: 2026-12-23 / ruling of the run
 
 - Decision: pnpm enters this plan, and `verify` fetches the archives that are not in npm's cache, for npm and pnpm alike: only from the
