@@ -2,6 +2,25 @@
 import SandboxKit
 import SwiftUI
 
+/// The settings in two parts: the app's own, and the policy.
+public struct SettingsTabs<General: View, Policy: View>: View {
+  private let general: General
+  private let policy: Policy
+
+  public init(@ViewBuilder general: () -> General, @ViewBuilder policy: () -> Policy) {
+    self.general = general()
+    self.policy = policy()
+  }
+
+  public var body: some View {
+    TabView {
+      general.frame(maxHeight: .infinity, alignment: .top).tabItem { Text(verbatim: "General") }
+      policy.tabItem { Text(verbatim: "Policy") }
+    }
+    .padding(.top, 10).frame(width: 580, height: 640)
+  }
+}
+
 /// The app's settings: the icon in the Dock, the notice of a long run, and the acknowledgements.
 public struct SettingsView: View {
   @Binding private var dockIcon: DockIcon

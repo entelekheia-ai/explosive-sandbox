@@ -10,7 +10,7 @@ import SwiftUI
 
   var body: some Scene {
     MenuBarExtra {
-      MenuRoot(app: delegate, model: delegate.queue)
+      MenuRoot(app: delegate, model: delegate.queue, policy: delegate.policy, container: delegate.container)
     } label: {
       BarLabel(model: delegate.queue)
     }
@@ -50,24 +50,30 @@ private struct BarLabel: View {
 private struct MenuRoot: View {
   let app: AppDelegate
   @ObservedObject var model: QueueModel
+  @ObservedObject var policy: PolicyModel
+  @ObservedObject var container: ContainerSystem
   @Environment(\.dismiss) private var dismiss
   @StateObject private var clock = SecondClock()
   @State private var isSeen = false
   @State private var maxHeight: CGFloat = 600
   @StateObject private var orchard: OrchardOffer
 
-  init(app: AppDelegate, model: QueueModel) {
+  init(app: AppDelegate, model: QueueModel, policy: PolicyModel, container: ContainerSystem) {
     self.app = app
     self.model = model
+    self.policy = policy
+    self.container = container
     _orchard = StateObject(wrappedValue: OrchardOffer(app.orchard))
   }
 
   var body: some View {
     MenuView(
-      state: model.state, now: clock.now, offered: orchard.names, note: orchard.note, maxHeight: maxHeight, isAnimated: isSeen,
+      state: model.state, system: StartOffer(container, isUsed: policy.usesContainers), now: clock.now,
+      offered: orchard.names, note: orchard.note, maxHeight: maxHeight, isAnimated: isSeen,
       actions: .init(
         openRun: { name in leave { app.showRun(name) } }, openInOrchard: orchard.open,
         openHistory: { leave(app.showHistory) }, openSettings: { leave(app.showSettings) },
+        startSystem: { installsKernel in Task { await container.start(installsKernel: installsKernel) } },
         quit: { NSApp.terminate(nil) })
     )
     .background(
@@ -79,6 +85,7 @@ private struct MenuRoot: View {
         orchard.forgetNote()
       }
     )
+    .task(id: isSeen) { if isSeen { await watch(container, policy) } }
     .task(id: OrchardQuestion(isSeen: isSeen, state: model.state)) { await orchard.ask(model.state, isSeen: isSeen) }
   }
 

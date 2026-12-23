@@ -9,6 +9,8 @@ public struct HistoryView: View {
   public static let leastSize = CGSize(width: 680, height: 440)
 
   private let state: QueueState
+  private let system: StartOffer?
+  private let startSystem: (_ installsKernel: Bool) -> Void
   private let run: RunState
   private let selection: String?
   private let now: Date
@@ -21,19 +23,22 @@ public struct HistoryView: View {
 
   /// `orchard` is for the run that is shown. `choose` is given the name of the run a person chose in the list or the timeline, which `selection` then is.
   public init(
-    state: QueueState, run: RunState, selection: String?, now: Date, orchard: OrchardAction,
-    choose: @escaping (String) -> Void
+    state: QueueState, system: StartOffer?, run: RunState, selection: String?, now: Date, orchard: OrchardAction,
+    startSystem: @escaping (_ installsKernel: Bool) -> Void, choose: @escaping (String) -> Void
   ) {
     self.init(
-      state: state, run: run, selection: selection, now: now, range: .halfHour, part: .details, orchard: orchard,
-      choose: choose)
+      state: state, system: system, run: run, selection: selection, now: now, range: .halfHour, part: .details,
+      orchard: orchard, startSystem: startSystem, choose: choose)
   }
 
   init(
-    state: QueueState, run: RunState, selection: String?, now: Date, range: TimelineRange, part: RunPart,
-    orchard: OrchardAction = OrchardAction(), choose: @escaping (String) -> Void = { _ in }
+    state: QueueState, system: StartOffer? = nil, run: RunState, selection: String?, now: Date, range: TimelineRange,
+    part: RunPart, orchard: OrchardAction = OrchardAction(),
+    startSystem: @escaping (_ installsKernel: Bool) -> Void = { _ in }, choose: @escaping (String) -> Void = { _ in }
   ) {
     self.state = state
+    self.system = system
+    self.startSystem = startSystem
     self.run = run
     self.selection = selection
     self.now = now
@@ -45,6 +50,10 @@ public struct HistoryView: View {
 
   public var body: some View {
     VStack(spacing: 0) {
+      if let system {
+        StartSystemView(offer: system, start: startSystem).padding(.horizontal, 16).padding(.vertical, 10)
+        Divider()
+      }
       if isEmpty && selection == nil {
         empty
       } else {

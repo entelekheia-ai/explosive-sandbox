@@ -37,7 +37,7 @@ public enum PolicyNumber: Hashable, Sendable {
   }
 
   /// `value`, which is in the file's unit, in the shown one. Exact, whatever the value.
-  func text(of value: UInt64) -> String {
+  public func text(of value: UInt64) -> String {
     NSDecimalNumber(decimal: Decimal(value) / scale).description(withLocale: Locale(identifier: "en_US_POSIX"))
   }
 
@@ -53,7 +53,7 @@ public enum PolicyNumber: Hashable, Sendable {
 }
 
 /// A list of words in the policy.
-public enum PolicyList: Sendable {
+public enum PolicyList: Equatable, Sendable {
   case backends, images, networks, projectPaths, nativePaths, masks
 
   var path: [String] {
@@ -87,11 +87,14 @@ public enum PolicyChoice: Sendable {
 /// Only what is edited changes: a key the file leaves out stays out, and one not known here stays as it is. A value
 /// the file leaves out reads as the one that applies without it.
 public struct PolicyDraft: Equatable, Sendable {
+  /// Whether a run could work in a container before the edits.
+  public var usesContainers: Bool { applied[PolicyList.backends.path]?.words?.contains("apple-container") == true }
+
   /// The text that was opened.
   public let opened: String
   private let before: JSON
   /// The policy the core read from `opened`, with every key.
-  private let applied: JSON
+  let applied: JSON
   private var now: JSON
   /// What is in a field that was typed in.
   private var typed: [PolicyNumber: String] = [:]
@@ -116,8 +119,7 @@ public struct PolicyDraft: Equatable, Sendable {
   /// What the field of `number` holds.
   public func text(of number: PolicyNumber) -> String {
     if let text = typed[number] { return text }
-    guard case .unsigned(let value) = self[number.path] else { return "" }
-    return number.text(of: value)
+    return self[number.path]?.whole.map(number.text) ?? ""
   }
 
   public mutating func type(_ text: String, for number: PolicyNumber) {
@@ -125,16 +127,11 @@ public struct PolicyDraft: Equatable, Sendable {
     if let value = number.value(of: text) { set(.unsigned(value), at: number.path) }
   }
 
-  public func words(of list: PolicyList) -> [String] {
-    guard case .array(let items) = self[list.path] else { return [] }
-    return items.compactMap { if case .string(let word) = $0 { return word } else { return nil } }
-  }
+  public func words(of list: PolicyList) -> [String] { self[list.path]?.words ?? [] }
 
   public mutating func set(_ list: PolicyList, to words: [String]) { set(.array(words.map(JSON.string)), at: list.path) }
 
-  public func word(of choice: PolicyChoice) -> String? {
-    if case .string(let word) = self[choice.path] { return word } else { return nil }
-  }
+  public func word(of choice: PolicyChoice) -> String? { self[choice.path]?.word }
 
   public mutating func set(_ choice: PolicyChoice, to word: String) { set(.string(word), at: choice.path) }
 
@@ -170,6 +167,12 @@ enum JSON: Equatable, Sendable {
     guard let data = try? encoder.encode(self) else { return "" }
     return String(decoding: data, as: UTF8.self) + "\n"
   }
+
+  var whole: UInt64? { if case .unsigned(let value) = self { return value } else { return nil } }
+
+  var word: String? { if case .string(let word) = self { return word } else { return nil } }
+
+  var words: [String]? { if case .array(let items) = self { return items.compactMap(\.word) } else { return nil } }
 
   /// What is at `path`; setting it makes no object on the way.
   subscript(path: [String]) -> JSON? {

@@ -14,6 +14,8 @@ import SwiftUI
   let run = RunModel()
   let orchard = Orchard()
   let dock = DockModel()
+  let policy = PolicyModel()
+  let container = ContainerSystem()
   private let poster = SystemNotices()
   private(set) lazy var notices = NoticeModel(poster: poster)
 
@@ -68,7 +70,7 @@ import SwiftUI
     let window =
       history
       ?? window(
-        "Sandbox history", HistoryRoot(app: self, queue: queue, run: run), size: CGSize(width: 960, height: 680),
+        "Sandbox history", HistoryRoot(app: self, queue: queue, run: run, policy: policy, container: container), size: CGSize(width: 960, height: 680),
         name: "history")
     history = window
     queue.setOpen(.history, true)
@@ -76,7 +78,7 @@ import SwiftUI
   }
 
   func showSettings() {
-    let window = settings ?? window("Sandbox settings", SettingsRoot(notices: notices, dock: dock), size: nil, name: "settings")
+    let window = settings ?? window("Sandbox settings", SettingsRoot(notices: notices, dock: dock, policy: policy), size: nil, name: "settings")
     settings = window
     front(window)
   }
@@ -151,14 +153,18 @@ private struct HistoryRoot: View {
   let app: AppDelegate
   @ObservedObject var queue: QueueModel
   @ObservedObject var run: RunModel
+  @ObservedObject var policy: PolicyModel
+  @ObservedObject var container: ContainerSystem
   @StateObject private var clock = SecondClock()
   @StateObject private var orchard: OrchardOffer
   @State private var isSeen = false
 
-  init(app: AppDelegate, queue: QueueModel, run: RunModel) {
+  init(app: AppDelegate, queue: QueueModel, run: RunModel, policy: PolicyModel, container: ContainerSystem) {
     self.app = app
     self.queue = queue
     self.run = run
+    self.policy = policy
+    self.container = container
     _orchard = StateObject(wrappedValue: OrchardOffer(app.orchard))
   }
 
@@ -166,8 +172,11 @@ private struct HistoryRoot: View {
 
   var body: some View {
     HistoryView(
-      state: queue.state, run: run.state, selection: run.selection, now: clock.now,
-      orchard: OrchardAction(offered: orchard.names, note: note, open: orchard.open), choose: app.choose
+      state: queue.state, system: StartOffer(container, isUsed: policy.usesContainers), run: run.state,
+      selection: run.selection, now: clock.now,
+      orchard: OrchardAction(offered: orchard.names, note: note, open: orchard.open),
+      startSystem: { installsKernel in Task { await container.start(installsKernel: installsKernel) } },
+      choose: app.choose
     )
     .background(
       WindowSight { isSeen, _ in
@@ -177,6 +186,7 @@ private struct HistoryRoot: View {
       }
     )
     .task(id: OrchardQuestion(isSeen: isSeen, state: queue.state)) { await orchard.ask(queue.state, isSeen: isSeen) }
+    .task(id: isSeen) { if isSeen { await watch(container, policy) } }
     .onChange(of: run.selection) { _ in orchard.forgetNote() }
   }
 }
@@ -185,8 +195,17 @@ private struct HistoryRoot: View {
 private struct SettingsRoot: View {
   @ObservedObject var notices: NoticeModel
   @ObservedObject var dock: DockModel
+  let policy: PolicyModel
 
   var body: some View {
+    SettingsTabs {
+      general
+    } policy: {
+      PolicyRoot(model: policy)
+    }
+  }
+
+  private var general: some View {
     SettingsView(
       dockIcon: Binding(get: { dock.choice }, set: { dock.choose($0) }),
       isOn: Binding(get: { notices.isOn }, set: { isOn in Task { await notices.setOn(isOn) } }),
@@ -204,4 +223,50 @@ private struct SettingsRoot: View {
   }
 
   private func refresh() { Task { await notices.refreshPermission() } }
+}
+
+/// The policy's editor over the file.
+private struct PolicyRoot: View {
+  @ObservedObject var model: PolicyModel
+
+  var body: some View {
+    PolicyView(
+      state: model.state,
+      status: .init(
+        refusal: model.refusal, question: model.question, isSaving: model.isSaving, canSave: model.canSave),
+      actions: .init(
+        edit: model.edit, save: { Task { await model.save() } }, confirm: { Task { await model.confirm() } },
+        keepEditing: model.keepEditing, reopen: { Task { await model.reopen() } }, showFile: showFile,
+        chooseFolder: chooseFolder)
+    )
+    .background(WindowSight { isSeen, _ in if isSeen { refresh() } })
+    // Back from an editor. The file is not read again over an edit.
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      refresh()
+    }
+  }
+
+  private func refresh() { Task { await model.refresh() } }
+
+  private func showFile() {
+    guard let path = model.path else { return }
+    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+  }
+
+  private func chooseFolder() -> String? {
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = false
+    panel.canChooseDirectories = true
+    panel.prompt = "Add"
+    return panel.runModal() == .OK ? panel.url?.path : nil
+  }
+}
+
+/// Asks whether the container system runs, every ten seconds until cancelled, when the policy lets a run use it.
+@MainActor func watch(_ container: ContainerSystem, _ policy: PolicyModel) async {
+  while !Task.isCancelled {
+    await policy.refresh()
+    if policy.usesContainers { await container.ask() }
+    try? await Task.sleep(nanoseconds: 10_000_000_000)
+  }
 }

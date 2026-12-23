@@ -1,26 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 import ExplosiveSandboxCore
-import SandboxKit
 import SwiftUI
 import XCTest
 
+@testable import SandboxKit
 @testable import SandboxUI
 
 func menu(
   _ state: QueueState, offered: Set<String> = [], note: String? = nil, maxHeight: CGFloat = 900,
-  actions: MenuView.Actions? = nil
+  system: StartOffer? = nil, actions: MenuView.Actions? = nil
 ) -> MenuView {
   MenuView(
-    state: state, now: Samples.now, offered: offered, note: note, maxHeight: maxHeight, isAnimated: false,
-    actions: actions ?? .init(openRun: { _ in }, openInOrchard: { _ in }, openHistory: {}, openSettings: {}, quit: {}))
+    state: state, system: system, now: Samples.now, offered: offered, note: note, maxHeight: maxHeight, isAnimated: false,
+    actions: actions ?? .init(openRun: { _ in }, openInOrchard: { _ in }, openHistory: {}, openSettings: {}, startSystem: { _ in }, quit: {}))
 }
 
 func history(
   _ state: QueueState = .current(Samples.status()), run: RunState = .none, selection: Int? = nil,
-  range: TimelineRange = .halfHour, part: RunPart = .details, orchard: OrchardAction = OrchardAction()
+  range: TimelineRange = .halfHour, part: RunPart = .details, orchard: OrchardAction = OrchardAction(),
+  system: StartOffer? = nil
 ) -> HistoryView {
   HistoryView(
-    state: state, run: run, selection: selection.map(Samples.name), now: Samples.now, range: range, part: part,
+    state: state, system: system, run: run, selection: selection.map(Samples.name), now: Samples.now, range: range, part: part,
     orchard: orchard)
 }
 
@@ -102,6 +103,74 @@ func history(
     try shoot("window-unanswered-run", history(run: .unanswered, selection: 10), size: least)
     try shoot("window-loading", history(run: .loading, selection: 10), size: least)
     for (name, state) in states { try shoot("window-\(name)", history(state), size: least) }
+  }
+
+  func testTheOfferToStartTheContainerSystem() throws {
+    func offer(
+      _ state: ContainerSystem.State, kernel: Bool = true, starting: Bool = false, failure: String? = nil
+    ) throws -> StartOffer {
+      try XCTUnwrap(
+        StartOffer(state: state, hasKernel: kernel, isStarting: starting, failure: failure, isUsed: true))
+    }
+    let stopped = try offer(.stopped)
+    try shoot("menu-stopped", menu(.current(Samples.status(holders: [], waiters: [])), system: stopped))
+    try shoot("window-stopped", history(system: stopped), size: CGSize(width: 760, height: 560))
+    for (name, offer, isAsking) in [
+      ("asking", stopped, true), ("asking-kernel", try offer(.stopped, kernel: false), true),
+      ("starting", try offer(.stopped, kernel: false, starting: true), false),
+      ("failed", try offer(.stopped, failure: "Error: the service did not answer\nin time"), false),
+      ("no-kernel", try offer(.running, kernel: false), false),
+    ] {
+      try shoot("start-\(name)", StartSystemView(offer: offer, isAsking: isAsking).padding(12).frame(width: 320))
+    }
+  }
+
+  func testTheOfferIsMadeOnlyWhenAStartWouldHelp() {
+    func isOffered(_ state: ContainerSystem.State?, kernel: Bool = true, isUsed: Bool = true) -> Bool {
+      StartOffer(state: state, hasKernel: kernel, isStarting: false, failure: nil, isUsed: isUsed) != nil
+    }
+    XCTAssertTrue(isOffered(.stopped))
+    XCTAssertTrue(isOffered(.running, kernel: false))
+    XCTAssertFalse(isOffered(.running))
+    XCTAssertFalse(isOffered(.unknown))
+    XCTAssertFalse(isOffered(.notInstalled))
+    XCTAssertFalse(isOffered(nil))
+    XCTAssertFalse(isOffered(.stopped, isUsed: false))
+  }
+
+  func testThePolicy() throws {
+    let text = """
+      { "memoryMiB": {"default": 512, "max": 2048}, "timeoutMs": {"default": 30000, "max": 300000},
+        "outputBytes": {"default": 1048576, "max": 8388608}, "pids": {"default": 256, "max": 1024},
+        "cpus": {"default": 2, "max": 4}, "diskMiB": {"default": 2048, "max": 8192},
+        "queue": {"memoryBudgetMiB": 4096}, "backends": {"default": "apple-container", "allowed": ["apple-container"]},
+        "images": {"default": "alpine", "allowed": ["alpine", "debian:trixie-slim"]}, "networks": ["offline"],
+        "projectPaths": ["/Users/someone/Development"], "nativePaths": [], "masks": [".env", "**/*.pem"],
+        "containerService": "refuse", "disk": "soft" }
+      """
+    let draft = try XCTUnwrap(PolicyDraft(opened: text, applied: text))
+    var bad = draft
+    bad.type("5 min", for: .usual(.time))
+    let actions = PolicyView.Actions(
+      edit: { _ in }, save: {}, confirm: {}, keepEditing: {}, reopen: {}, showFile: {}, chooseFolder: { nil })
+    let refusal = "timeoutMs: default (600000) exceeds max (300000)"
+    let size = CGSize(width: 580, height: 600)
+    for (name, state, status) in [
+      ("open", PolicyState.open(draft), PolicyView.Status()), ("refused", .open(bad), .init(refusal: refusal)),
+      ("unreadable", .open(bad), .init()), ("invalid", .invalid(reason: refusal), .init()),
+      ("none", .refused(key: "setup", reason: "no policy file at /x/policy.json: `setup` has not run"), .init()),
+    ] {
+      try shoot("policy-\(name)", PolicyView(state: state, status: status, actions: actions), size: size)
+    }
+    try shoot(
+      "policy-long", PolicyView(state: .open(draft), status: .init(), actions: actions),
+      size: CGSize(width: 580, height: 1750))
+    let more: [PolicyLoosening] = [
+      .more(.most(.memory), from: 2048, to: 8192), .added(.projectPaths, ["/Users/someone/Development/storefront"]),
+      .added(.backends, ["macos-native"]), .unmasked([".env"]), .softDisk, .startsContainers,
+    ]
+    try shoot("policy-loosens", PolicyQuestionView(question: .loosens(more), actions: actions))
+    try shoot("policy-changed", PolicyQuestionView(question: .changedElsewhere, actions: actions))
   }
 
   func testTheSettings() throws {

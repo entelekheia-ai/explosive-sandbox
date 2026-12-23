@@ -15,7 +15,7 @@ import XCTest
     var asked: [String] = []
     let all = MenuView.Actions(
       openRun: { asked.append($0) }, openInOrchard: { asked.append("orchard \($0.localName ?? "")") },
-      openHistory: { asked.append("history") }, openSettings: { asked.append("settings") },
+      openHistory: { asked.append("history") }, openSettings: { asked.append("settings") }, startSystem: { _ in },
       quit: { asked.append("quit") })
     let drawing = Drawing(menu(.current(Samples.status()), offered: [Samples.name(1)], actions: all))
     let height = drawing.size.height

@@ -65,6 +65,19 @@ The state is not installed, stopped, running or unknown; no answer in time is un
 says whether the kernel may be downloaded, since `container` asks otherwise and has no one to ask. It succeeded only
 when the status, asked again, says that the system runs, and it says so when there is no kernel.
 
+### B1. The policy in the settings — P0
+
+A second tab of the settings window shows every key of the policy but `queue.maxConcurrent`, which Plan-007 replaces.
+What the core refuses stands beside the save, which is off until the core accepts the edits. A save that allows more
+than the file does asks first, and lists all that it allows; the maintainer asked for this question. One that writes
+over a file changed elsewhere asks about that, and then about what it allows more than that file.
+
+### B2. The offer — P0
+
+The menu and the history window say that the system is stopped, and offer its start, when the policy lets a run use
+`apple-container`. The question is asked in place. The download of the kernel is a choice of its own, off, and shown
+only when no kernel is there.
+
 ## Acceptance
 
 The plan's line for Track 4. The live check needs the container system stopped, which ends every container on the
@@ -81,3 +94,8 @@ machine: only with the maintainer's word.
   that repeats a key would silently keep one of the two — cost if wrong: the user mends such a file in an editor.
 - Ruling: a save writes the file's keys in sorted order — the policy has no comments, and order means nothing in it —
   cost if wrong: a noisy diff for who keeps the file under version control.
+- Ruling: a higher usual value is not listed as allowing more — a run could already ask for it, up to the most — cost
+  if wrong: the question leaves out a change someone counts as looser.
+- Ruling: the state of the system is asked every ten seconds while the menu or the window is seen, and never
+  otherwise — a call of the program costs a process — cost if wrong: the offer comes up to ten seconds late.
+- Ruling: edits not saved are lost when the app quits, without a question — cost if wrong: a few fields typed again.

@@ -12,6 +12,14 @@ public enum PolicyState: Equatable, Sendable {
   case open(PolicyDraft)
 }
 
+/// Why a save waits for a person's word.
+public enum PolicyQuestion: Equatable, Sendable {
+  /// The file is not the one that was opened. A yes writes over it.
+  case changedElsewhere
+  /// The draft allows more than the file does: each run on this Mac could use it.
+  case loosens([PolicyLoosening])
+}
+
 /// The one owner of the edits to a policy file.
 ///
 /// The core's calls block, so they run one at a time on a thread that is not the main one.
@@ -28,18 +36,23 @@ public enum PolicyState: Equatable, Sendable {
   /// Why the draft cannot be saved, or was not.
   @Published public private(set) var refusal: String?
   @Published public private(set) var isSaving = false
-  /// Whether the file was changed elsewhere since it was opened, so that a save waits for `overwrite` or `reopen`.
-  @Published public private(set) var isChangedElsewhere = false
+  /// What a save waits for: `confirm`, `keepEditing` or `reopen`.
+  @Published public private(set) var question: PolicyQuestion?
 
-  /// The text the question of `isChangedElsewhere` is about.
+  /// The text of the file the question is about.
   private var found: String?
   /// The draft the core last accepted.
   private var accepted: PolicyDraft?
   private var isOpening = false
   private let core: Core
+  /// The absolute path of the file, when there is a data directory.
+  public let path: String?
   private let queue = DispatchQueue(label: "explosive-sandbox.policy", qos: .userInitiated)
 
-  init(_ core: Core) { self.core = core }
+  init(_ core: Core, path: String? = nil) {
+    self.core = core
+    self.path = path
+  }
 
   /// The policy of the data directory at the absolute path `dataDir`.
   public convenience init(dataDir: String) {
@@ -47,7 +60,7 @@ public enum PolicyState: Equatable, Sendable {
     self.init(
       Core(
         read: { try readPolicy(path: path) }, check: { try checkPolicy(text: $0) },
-        write: { try writePolicy(path: path, text: $0) }))
+        write: { try writePolicy(path: path, text: $0) }), path: path)
   }
 
   /// The policy of this process's data directory. When there is none, reading is refused for that reason.
@@ -63,10 +76,15 @@ public enum PolicyState: Equatable, Sendable {
     if case .open(let draft) = state { return draft.isEdited } else { return false }
   }
 
+  /// Whether a run may work in a container, by the file as it was read.
+  public var usesContainers: Bool {
+    if case .open(let draft) = state { return draft.usesContainers } else { return false }
+  }
+
   /// Whether the draft has edits and the core accepts it.
   public var canSave: Bool {
     guard case .open(let draft) = state else { return false }
-    return draft.isEdited && draft.unreadable.isEmpty && accepted == draft && !isSaving && !isChangedElsewhere
+    return draft.isEdited && draft.unreadable.isEmpty && accepted == draft && !isSaving && question == nil
   }
 
   /// Reads the file, unless there are edits, which this never loses.
@@ -95,7 +113,7 @@ public enum PolicyState: Equatable, Sendable {
   private func show(_ answer: Result<PolicyState, any Error>) {
     refusal = nil
     found = nil
-    isChangedElsewhere = false
+    question = nil
     accepted = nil
     switch answer {
     case .success(let opened):
@@ -108,7 +126,7 @@ public enum PolicyState: Equatable, Sendable {
 
   /// Changes the draft, and asks the core what it says of it. Does nothing with no draft, or during a save.
   public func edit(_ change: (inout PolicyDraft) -> Void) {
-    guard case .open(let old) = state, !isSaving else { return }
+    guard case .open(let old) = state, !isSaving, question == nil else { return }
     var edited = old
     change(&edited)
     let draft = edited
@@ -131,46 +149,65 @@ public enum PolicyState: Equatable, Sendable {
     }
   }
 
-  /// Writes the draft, unless the file is not the one that was opened: `isChangedElsewhere` then asks.
+  /// Writes the draft, or asks a `question` first and writes nothing.
   public func save() async {
     guard canSave, case .open(let draft) = state else { return }
-    await write(draft, over: draft.opened)
+    await write(draft, over: draft.opened, allowing: [])
   }
 
-  /// Writes the draft over what was found in the file. It asks again when that changed meanwhile.
-  public func overwrite() async {
-    guard isChangedElsewhere, !isSaving, let found, case .open(let draft) = state else { return }
-    await write(draft, over: found)
+  /// A yes to `question`, and to nothing else: another one can follow, as when the file changed meanwhile.
+  public func confirm() async {
+    guard let question, !isSaving, let found, case .open(let draft) = state else { return }
+    if case .loosens(let more) = question {
+      await write(draft, over: found, allowing: more)
+    } else {
+      await write(draft, over: found, allowing: [])
+    }
   }
 
   /// Goes back to the draft, which is kept, with nothing written.
   public func keepEditing() {
+    guard !isSaving else { return }
     found = nil
-    isChangedElsewhere = false
+    question = nil
   }
 
-  private func write(_ draft: PolicyDraft, over expected: String) async {
+  private enum Written: Sendable {
+    case asks(PolicyQuestion, about: String)
+    case saved(PolicyState)
+  }
+
+  private func write(_ draft: PolicyDraft, over expected: String, allowing allowed: [PolicyLoosening]) async {
     isSaving = true
     refusal = nil
     let core = core
-    let text = draft.text
-    let answer = await run { () throws -> (found: String?, state: PolicyState?) in
+    let answer = await run { () throws -> Written in
       let there = try core.read().text
-      guard there == expected else { return (there, nil) }
-      try core.write(text)
-      return (nil, try Self.open(core))
+      guard there == expected else { return .asks(.changedElsewhere, about: there) }
+      let more = try Self.loosened(from: there, by: draft, core)
+      guard more.isEmpty || more == allowed else { return .asks(.loosens(more), about: there) }
+      try core.write(draft.text)
+      return .saved(try Self.open(core))
     }
     isSaving = false
     switch answer {
-    case .success((let there?, _)):
+    case .success(.asks(let asked, let there)):
       found = there
-      isChangedElsewhere = true
-    case .success((_, let saved?)): show(.success(saved))
-    case .success: break
+      question = asked
+    case .success(.saved(let saved)): show(.success(saved))
     case .failure(let error):
       keepEditing()
       refusal = Self.words(error).reason
     }
+  }
+
+  /// What `draft` allows more than the file's text `there`, or than what was opened when that is not a valid policy.
+  nonisolated private static func loosened(
+    from there: String, by draft: PolicyDraft, _ core: Core
+  ) throws -> [PolicyLoosening] {
+    let before = (try? core.check(there)).flatMap(JSON.init(text:)) ?? draft.applied
+    guard let after = JSON(text: try core.check(draft.text)) else { return [] }
+    return PolicyLoosening.all(from: before, to: after)
   }
 
   nonisolated private static func open(_ core: Core) throws -> PolicyState {
