@@ -20,8 +20,8 @@ usable from any MCP client (a local model's host included), not only Claude.
 
 - One call runs a command in an isolated, disposable environment and returns
   `{ verdict, exitCode, signal, peakMiB, durationMs, stdout, stderr, enforced }`.
-- `verdict` is a closed set: `ok | exit_nonzero | oom | timeout | disk_limit | pid_limit | refused`; hitting
-  the output cap sets `truncated: true` beside it. A caller reacts to the field, never to parsed text.
+- `verdict` is a closed set:
+  `ok | exit_nonzero | oom | timeout | disk_limit | pid_limit | interrupted | refused`; hitting the output cap sets `truncated: true` beside it. A caller reacts to the field, never to parsed text.
 - `enforced` says what was actually guaranteed on this run (memory ceiling hard or soft, network
   blocked or open, filesystem by clone or by mount) — guarantees differ per platform, and the verdict
   must not overstate them.
@@ -165,8 +165,30 @@ A Linux VM cannot run them unchanged; this is why a native macOS backend is in t
 ## Calls made in writing (open to correction)
 
 - **Verdict precedence**, one value per run: `refused > timeout > oom > disk_limit > pid_limit >
-  exit_nonzero > ok`. Output truncation is not a verdict: hitting the output cap stops capture, never kills, and
+  interrupted > exit_nonzero > ok`. Output truncation is not a verdict: hitting the output cap stops capture, never kills, and
   sets `truncated: true` beside the verdict.
+- **`interrupted` is a run the host lost sight of**: the container was stopped from outside, the
+  release or a step after it failed, or a native process outlived the sweep. `refused` stays the proof that
+  nothing ran, and it is still the verdict when the release reports that it never opened the workload's
+  gate. The verdict keeps the duration, the output and the changed files, `interruption` says what
+  happened, and `exitCode` and `signal` are `null`, because with the VM gone they are those of the host's
+  own client.
+  - A process that outlived the sweep can still hold the run's output open. What the host had read 2 s after
+    the sweep is kept, with `truncated: true`.
+  - It guarantees that no limit the host had seen is hidden: a timeout or a disk limit already observed,
+    and an `oom` or a `pid_limit` in counters that were read, are the verdict instead.
+  - It does not guarantee that no other limit was hit. `oom` and `pid_limit` come only from the guest's
+    counters, read after the command ends; when they are lost, `peakMiB` is `null` and the reason says
+    neither could be ruled out. A caller treats `interrupted` as a run that proved nothing, never as `ok`.
+  - A workload that could end its VM, or keep the counters from being read, would turn its own `oom` into
+    `interrupted`. The attempts made on `container` 1.8.0 all failed: signals to pid 1 and to every
+    process, `reboot`, sysrq, writing to, unmounting or covering the cgroups, and exhausting processes and
+    descriptors. One way stays open in principle: the read waits about 5 s for the workload's processes to
+    die, and processes held longer than that by writes in flight to a slow disk would leave the counters
+    unread. Heavy synchronous writes made whole runs longer, up to 16.7 s, and the
+    counters were still read every time.
+  - A container stopped after the command ended, but before the host's last look at the disk, is
+    `interrupted` too, with the peak that was read: that look was lost.
 - **Input**: the command is an argv array, never a shell string (a caller wanting a shell passes
   `["sh","-c",…]` explicitly). A call gives a project path to clone, inline files
   (`{path: content}`) written into an empty workdir, or both.

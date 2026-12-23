@@ -32,13 +32,20 @@ const MAX_BYTES: u64 = 64 << 20;
 /// process stopped in the middle of one must not withhold everybody's verdicts.
 pub const LOCK_WAIT: Duration = Duration::from_secs(2);
 
-/// Set by the plugin's `secure` setting. Any value but `false` or none asks for it, so a mistyped one
-/// keeps text out of the journal instead of letting it in.
-const SECURE_ENV: &str = "EXPLOSIVE_SANDBOX_SECURE";
+/// The user's variable, and the one the plugin's `secure` setting sets. They are two because a client
+/// lays its plugin's variables over the user's: with one, the setting's default would turn off what the
+/// user asked for. Any value but `false` or none asks for it, so a mistyped one keeps text out of the
+/// journal instead of letting it in.
+const SECURE_ENV: [&str; 2] = [
+    "EXPLOSIVE_SANDBOX_SECURE",
+    "EXPLOSIVE_SANDBOX_PLUGIN_SECURE",
+];
 
 /// Whether the environment asks that the journal keep no text.
 pub fn secure_from_env() -> bool {
-    turns_on(std::env::var_os(SECURE_ENV).as_deref())
+    SECURE_ENV
+        .iter()
+        .any(|name| turns_on(std::env::var_os(name).as_deref()))
 }
 
 fn turns_on(value: Option<&std::ffi::OsStr>) -> bool {

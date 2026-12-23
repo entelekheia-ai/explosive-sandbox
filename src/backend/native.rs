@@ -8,9 +8,10 @@
 //! is one of the launchers' belongs to the run, whatever group or parent it has. The containers are per
 //! user, so one lock per user serialises native runs, whatever data directory they use: it is taken
 //! before the stage exists ([`NativeBackend::stage_until`]) and released when the run ends. A run ends only
-//! after a bounded sweep and drain; a process that outlives both makes it `refused` naming the pid, and
-//! every later native stage sweeps first and is refused while such a survivor runs, so no run starts
-//! beside one.
+//! after a bounded sweep and drain; a process that outlives the sweep makes it `interrupted` naming the
+//! pid (a `timeout` or an `oom` the host had already seen stands instead, and names no pid). Whatever
+//! the verdict, every later native stage sweeps first and is refused while such a survivor runs, so no
+//! run starts beside one.
 //! Native runs work under their own root, `<data>/work/native/`, which is emptied under that lock
 //! before each stage is built, so nothing one run leaves there reaches the next.
 
@@ -39,9 +40,9 @@ pub const BUNDLE_PREFIX: &str = "local.explosive-sandbox";
 /// How often the watcher samples the group's footprint.
 const SAMPLE: Duration = Duration::from_millis(50);
 /// How long the sweep before a stage, and at least the sweep after a run, keep killing before the
-/// run is refused naming the survivors.
+/// survivors are named: before a stage the run is refused, after a run it is interrupted.
 const SWEEP_BUDGET: Duration = Duration::from_secs(10);
-/// How long a sweep that found survivors goes on before the run is refused anyway. Bounded, so a chain
+/// How long a sweep that found survivors goes on before the call gives up on them. Bounded, so a chain
 /// that outlives every pass never keeps the call (and the per-user lock) forever; the next native run
 /// sweeps again before its stage and is refused while any survivor remains.
 const DRAIN_BUDGET: Duration = Duration::from_secs(10);
@@ -540,17 +541,17 @@ enum Cleared {
 }
 
 impl Cleared {
-    /// `None` when the containers are empty; otherwise the refusal naming the survivors, `when` saying
+    /// `None` when the containers are empty; otherwise a sentence naming the survivors, `when` saying
     /// at which point of the run they were found.
-    fn refusal(&self, when: &str) -> Option<Refusal> {
+    fn survivors(&self, when: &str) -> Option<String> {
         match self {
             Cleared::Empty => None,
-            Cleared::Gone(pids) => Some(survivors_refusal(
+            Cleared::Gone(pids) => Some(survivors_named(
                 when,
                 pids,
                 "a bounded drain ended them before the run was returned",
             )),
-            Cleared::Survived(pids) => Some(survivors_refusal(
+            Cleared::Survived(pids) => Some(survivors_named(
                 when,
                 pids,
                 "they were still running when the bounded drain gave up, so the next native run sweeps them again before its stage and is refused while any remains",
@@ -572,8 +573,8 @@ fn clear_before_stage(
     pass: impl FnMut() -> Vec<libc::pid_t>,
     budget: Duration,
 ) -> Result<(), Refusal> {
-    match clear_by(pass, budget).refusal("before the run") {
-        Some(refusal) => Err(refusal),
+    match clear_by(pass, budget).survivors("before the run") {
+        Some(who) => Err(setup_refusal(format!("the run is refused: {who}"))),
         None => Ok(()),
     }
 }
@@ -748,38 +749,48 @@ fn write_links_record(path: &Path, record: &LinksRecord) -> Result<(), Refusal> 
 
 /// The result of watching a run: how the leader ended, and what the watcher saw.
 struct Watched {
-    status: std::process::ExitStatus,
+    /// How the leader ended; the error when waiting for it failed.
+    status: std::io::Result<std::process::ExitStatus>,
     timed_out: bool,
     oom: bool,
-    peak: u64,
+    /// The largest footprint sampled, in bytes; `None` when the watch ended before its first sample.
+    peak: Option<u64>,
+}
+
+impl Watched {
+    /// The peak in whole MiB, rounded up; `None` when no sample was taken.
+    fn peak_mib(&self) -> Option<u64> {
+        self.peak.map(|bytes| bytes.div_ceil(1024 * 1024))
+    }
 }
 
 /// Waits for the leader, sampling the footprint of every process in the launchers' containers; past
-/// the ceiling or the timeout it sweeps them on every sample until the leader is gone.
+/// the ceiling or the timeout it sweeps them on every sample until the leader is gone. A wait that fails
+/// ends the watch with what was seen until then; the leader may still run, and the caller ends it.
 fn wait_watching(
     child: &mut Child,
     path_of: ContainerPathFn,
     ours: &[Vec<u8>],
     ceiling: u64,
     timeout: Duration,
-) -> std::io::Result<Watched> {
+) -> Watched {
     let start = Instant::now();
-    let mut peak = 0u64;
+    let mut peak = None;
     let (mut timed_out, mut oom) = (false, false);
     loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Watched {
+        if let Some(status) = child.try_wait().transpose() {
+            return Watched {
                 status,
                 timed_out,
                 oom,
                 peak,
-            });
+            };
         }
         if oom || timed_out {
             sweep_pass(path_of, ours);
         } else {
             let used = footprint(&container_pids(path_of, ours));
-            peak = peak.max(used);
+            peak = peak.max(Some(used));
             if used > ceiling {
                 oom = true;
             } else if start.elapsed() >= timeout {
@@ -926,9 +937,11 @@ impl Backend for NativeBackend {
 
     /// Runs `run` in `stage`, which must come from [`NativeBackend::stage_until`] on this backend and not have
     /// run yet; otherwise `refused`. After the leader ends, the sweep goes on for the run's timeout
-    /// again (at least [`SWEEP_BUDGET`]); a process still there by then makes the run `refused` naming
-    /// it, after a drain of at most [`DRAIN_BUDGET`] with the lock held. The refusal says whether the
-    /// drain ended it; one it did not end keeps every later native stage refused while it runs.
+    /// again (at least [`SWEEP_BUDGET`]); a process still there by then makes the run `interrupted`
+    /// naming it, after a drain of at most [`DRAIN_BUDGET`] with the lock held, unless the host had
+    /// already seen the run pass its timeout or its ceiling. The `interruption` says whether the drain
+    /// ended it; one it did not end keeps every later native stage refused while it runs. A failed wait
+    /// for the leader is an interruption too, after the same sweep.
     fn run(&self, run: &ResolvedRun, stage: &Stage) -> Result<RunReport, Refusal> {
         // The lock this stage was built under; every return below releases it.
         let _held = {
@@ -981,38 +994,22 @@ impl Backend for NativeBackend {
         let err = capped_reader(child.stderr.take().expect("piped"), cap);
         let ceiling = run.limits.memory_mib.saturating_mul(1024 * 1024);
         let timeout = Duration::from_millis(run.limits.timeout_ms);
-        let watched = wait_watching(&mut child, path_of, &ours, ceiling, timeout).map_err(|e| {
+        // The command runs from here on: nothing below returns an error.
+        let watched = wait_watching(&mut child, path_of, &ours, ceiling, timeout);
+        if watched.status.is_err() {
             let _ = child.kill();
-            let left = clear(path_of, &ours, SWEEP_BUDGET);
-            Refusal::unkeyed(format!(
-                "waiting for the command failed: {e}{}",
-                left.refusal("after the failed wait")
-                    .map(|r| format!("; {}", r.reason))
-                    .unwrap_or_default()
-            ))
-        })?;
-        // The leader is reaped; whatever it started and left running is still in a container.
-        if let Some(refusal) =
-            clear(path_of, &ours, timeout.max(SWEEP_BUDGET)).refusal("after the run")
-        {
-            return Err(refusal);
         }
+        // Whatever the leader started and left running is still in a container, and so is the leader
+        // itself when its wait failed and the kill has not ended it yet: the sweep ends both.
+        let cleared = clear(path_of, &ours, timeout.max(SWEEP_BUDGET));
         let (stdout, out_cut) = collect(&out);
         let (stderr, err_cut) = collect(&err);
         let duration_ms = started.elapsed().as_millis() as u64;
         let (changed_files, files_cut) = stage.changed_files(cap);
         Ok(RunReport {
-            observations: Observations {
-                refused: false,
-                timed_out: watched.timed_out,
-                oom_killed: watched.oom,
-                pid_limit_hit: false,
-                disk_limit_hit: false,
-                exit_code: watched.status.code(),
-                signal: watched.status.signal(),
-            },
+            observations: observations(&watched, &cleared),
             outcome: RunOutcome {
-                peak_mib: Some(watched.peak.div_ceil(1024 * 1024)),
+                peak_mib: watched.peak_mib(),
                 disk_peak_mib: None,
                 duration_ms,
                 queued_ms: 0,
@@ -1031,11 +1028,42 @@ fn missing_spi() -> Refusal {
     )
 }
 
-fn survivors_refusal(when: &str, pids: &[libc::pid_t], fate: &str) -> Refusal {
-    setup_refusal(format!(
-        "{} process(es) in the launchers' sandbox containers kept running {when} past the sweep (pids {pids:?}); the run is refused: {fate}",
+fn survivors_named(when: &str, pids: &[libc::pid_t], fate: &str) -> String {
+    format!(
+        "{} process(es) in the launchers' sandbox containers kept running {when} past the sweep (pids {pids:?}): {fate}",
         pids.len()
-    ))
+    )
+}
+
+/// What a run's verdict is decided from, out of how its leader ended and what the sweep left. The backend
+/// bounds neither processes nor disk, so those two limits are never hit.
+fn observations(watched: &Watched, cleared: &Cleared) -> Observations {
+    let status = watched.status.as_ref().ok();
+    Observations {
+        refused: false,
+        timed_out: watched.timed_out,
+        oom_killed: watched.oom,
+        pid_limit_hit: false,
+        disk_limit_hit: false,
+        interruption: interruption(watched, cleared),
+        exit_code: status.and_then(|s| s.code()),
+        signal: status.and_then(|s| s.signal()),
+    }
+}
+
+/// Why the host did not see the run to its end: a wait for the leader that failed, or processes that
+/// outlived the sweep after it. `None` when the leader was reaped and the sweep left nobody.
+fn interruption(watched: &Watched, cleared: &Cleared) -> Option<String> {
+    let failed = watched
+        .status
+        .as_ref()
+        .err()
+        .map(|e| format!("waiting for the command failed: {e}"));
+    let why: Vec<String> = failed
+        .into_iter()
+        .chain(cleared.survivors("after the run"))
+        .collect();
+    (!why.is_empty()).then(|| why.join("; "))
 }
 
 #[cfg(test)]
@@ -1112,10 +1140,10 @@ mod tests {
     }
 
     /// A chain that every pass still finds — the pass kills it, and it is back — must not keep the run
-    /// (and the per-user lock) forever: the drain is bounded, and the refusal names the survivor and
+    /// (and the per-user lock) forever: the drain is bounded, and the sentence names the survivor and
     /// says it was still running. Before the bound, the drain swept for `Duration::MAX`.
     #[test]
-    fn a_chain_that_never_ends_is_refused_within_the_drain_budget() {
+    fn a_chain_that_never_ends_is_given_up_within_the_drain_budget() {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let cleared = clear_with(
@@ -1129,14 +1157,106 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("the drain returned within its budget");
         assert_eq!(cleared, Cleared::Survived(vec![4242]));
-        let refusal = cleared.refusal("after the run").unwrap();
-        assert_eq!(refusal.key.as_deref(), Some("setup"));
-        assert!(refusal.reason.contains("4242"), "{}", refusal.reason);
-        assert!(
-            refusal.reason.contains("still running"),
-            "{}",
-            refusal.reason
+        let who = cleared.survivors("after the run").unwrap();
+        assert!(who.contains("4242"), "{who}");
+        assert!(who.contains("still running"), "{who}");
+    }
+
+    fn ended(raw: i32) -> std::io::Result<std::process::ExitStatus> {
+        Ok(std::process::ExitStatus::from_raw(raw))
+    }
+
+    /// The verdict of a run that `watched` and `cleared` describe, with what the backend claims.
+    fn verdict_of(watched: &Watched, cleared: &Cleared) -> crate::verdict::Verdict {
+        let enforced = Enforced {
+            memory: Strength::Soft,
+            network: NetworkEnforcement::BestEffort,
+            filesystem: FilesystemEnforcement::BestEffort,
+            pids: Strength::None,
+            disk: Strength::None,
+            tree: TreeEnforcement::BestEffort,
+        };
+        let v = crate::verdict::Verdict::finished(
+            &observations(watched, cleared),
+            BackendId::MacosNative,
+            enforced,
+            RunOutcome {
+                peak_mib: watched.peak_mib(),
+                ..RunOutcome::default()
+            },
         );
+        assert_eq!(v.enforced, Some(enforced));
+        v
+    }
+
+    /// Whether the drain ended the survivor or not, the run that left it ran: it is `interrupted`
+    /// naming the pid, never `refused`, and never `ok` for its leader's exit code. A limit the host saw
+    /// first stands.
+    #[test]
+    fn a_run_that_leaves_a_survivor_is_interrupted_naming_it() {
+        use crate::verdict::VerdictKind;
+        let mut watched = Watched {
+            status: ended(0),
+            timed_out: false,
+            oom: false,
+            peak: Some(1),
+        };
+        assert_eq!(
+            verdict_of(&watched, &Cleared::Empty).verdict,
+            VerdictKind::Ok
+        );
+        for cleared in [Cleared::Gone(vec![4242]), Cleared::Survived(vec![4242])] {
+            let v = verdict_of(&watched, &cleared);
+            assert_eq!(v.verdict, VerdictKind::Interrupted, "{v:?}");
+            let why = v.interruption.unwrap();
+            assert!(
+                why.contains("4242") && why.contains("after the run"),
+                "{why}"
+            );
+            assert!(!why.contains("refused:"), "{why}");
+            assert_eq!((v.refusal, v.exit_code), (None, None));
+        }
+        watched.timed_out = true;
+        let v = verdict_of(&watched, &Cleared::Survived(vec![4242]));
+        assert_eq!(v.verdict, VerdictKind::Timeout, "{v:?}");
+    }
+
+    /// A wait that fails (here the child was reaped behind the host's back) ends the watch with what it
+    /// had seen, and the run is `interrupted` with the error.
+    #[test]
+    fn a_failed_wait_is_an_interruption_not_an_error() {
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        // SAFETY: waits for this test's own child; a null status pointer is allowed.
+        let got = unsafe { libc::waitpid(child.id() as libc::pid_t, std::ptr::null_mut(), 0) };
+        assert_eq!(got, child.id() as libc::pid_t);
+        let path_of = container_path_fn().expect("the SPI exists");
+        let watched = wait_watching(&mut child, path_of, &[], u64::MAX, Duration::from_secs(5));
+        assert!(watched.status.is_err());
+        let v = verdict_of(&watched, &Cleared::Empty);
+        assert_eq!(v.verdict, crate::verdict::VerdictKind::Interrupted, "{v:?}");
+        let why = v.interruption.unwrap();
+        assert!(why.contains("waiting for the command failed"), "{why}");
+        assert_eq!((v.exit_code, v.signal), (None, None));
+        assert_eq!(v.peak_mib, None, "no sample was taken");
+    }
+
+    /// A limit the host saw, a signal and a measured peak reach the verdict of a run that left nobody.
+    #[test]
+    fn what_the_watch_saw_reaches_the_verdict() {
+        use crate::verdict::VerdictKind;
+        let mut watched = Watched {
+            status: ended(9),
+            timed_out: false,
+            oom: false,
+            peak: Some((3 << 20) + 1),
+        };
+        let v = verdict_of(&watched, &Cleared::Empty);
+        assert_eq!(v.verdict, VerdictKind::ExitNonzero, "{v:?}");
+        assert_eq!((v.exit_code, v.signal), (None, Some(9)));
+        assert_eq!(v.peak_mib, Some(4));
+        watched.oom = true;
+        let v = verdict_of(&watched, &Cleared::Empty);
+        assert_eq!(v.verdict, VerdictKind::Oom, "{v:?}");
     }
 
     /// No native stage is built beside a process an earlier run left, even one the drain then ends;
@@ -1160,7 +1280,7 @@ mod tests {
     }
 
     /// The bound every run actually uses: through [`clear_by`], with [`DRAIN_BUDGET`] as it is, a
-    /// chain no pass ends is refused within the sweep's budget plus the drain's.
+    /// chain no pass ends is given up within the sweep's budget plus the drain's.
     #[test]
     fn the_drain_every_run_uses_ends_within_its_budget() {
         assert!(
@@ -1193,7 +1313,7 @@ mod tests {
             clear_with(Vec::new, Duration::ZERO, Duration::ZERO),
             Cleared::Empty
         );
-        assert!(Cleared::Empty.refusal("before the run").is_none());
+        assert!(Cleared::Empty.survivors("before the run").is_none());
 
         let mut passes = 0;
         let cleared = clear_with(
@@ -1205,8 +1325,8 @@ mod tests {
             Duration::from_secs(5),
         );
         assert_eq!(cleared, Cleared::Gone(vec![7]));
-        let refusal = cleared.refusal("before the run").unwrap();
-        assert!(refusal.reason.contains("ended them"), "{}", refusal.reason);
+        let who = cleared.survivors("before the run").unwrap();
+        assert!(who.contains("ended them"), "{who}");
     }
 
     /// What a run leaves in `Data/Library` — a cache, a preference, a new directory, a link of its own,
@@ -2031,7 +2151,7 @@ int main(int argc, char **argv) {
     /// Class: a process escapes the run — the rule is that no process in our containers ever runs
     /// unwatched. A chain that changes its pid faster than a sweep can list it is stopped where it is
     /// seen; when `run()` returns nothing of it is left and its heartbeat no longer grows, whether the
-    /// run ended normally or was refused; and the next run, waiting on the lock meanwhile, starts only
+    /// run ended normally or was interrupted; and the next run, waiting on the lock meanwhile, starts only
     /// after the chain's last heartbeat.
     #[test]
     fn a_pid_hopping_chain_never_runs_beside_a_later_run() {
@@ -2107,15 +2227,11 @@ int main(int argc, char **argv) {
             )
         });
         let (r, stage) = first.join().unwrap();
-        match &r {
-            Ok(report) => {
-                assert_eq!(report.outcome.stdout.trim(), "started", "{report:?}");
-                assert!(!report.observations.refused);
-            }
-            Err(refusal) => {
-                assert_eq!(refusal.key.as_deref(), Some("setup"), "{refusal:?}");
-                assert!(refusal.reason.contains("after the run"), "{refusal:?}");
-            }
+        let report = r.as_ref().expect("a run that started is never refused");
+        assert_eq!(report.outcome.stdout.trim(), "started", "{report:?}");
+        assert!(!report.observations.refused);
+        if let Some(why) = &report.observations.interruption {
+            assert!(why.contains("after the run"), "{why}");
         }
         let program = stage.dir().join("hopper").display().to_string();
         let size = heartbeat(&seen).1;

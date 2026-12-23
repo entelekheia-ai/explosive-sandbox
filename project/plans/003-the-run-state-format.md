@@ -86,11 +86,11 @@ spec has been read and before it is validated or queued. `entry` is `cli` or `mc
 The identifier is a `ref:` identifier: a published scheme that names anything a format declared, with
 its grammar, its qualifiers and its conformance vectors shipped as data. The binary builds, parses and
 compares it only through the `ref-id` crate — `name`, `build`, `parse`, `relate` and `same_identifier` —
-never by formatting or splitting the string by hand. The crate is pinned to a commit of its public
-repository until the version that exports `name` is on crates.io (see the Decision Log):
+never by formatting or splitting the string by hand. The crate comes from crates.io, at 0.8.0
+or a later 0.8, the first version that exports `name`:
 
 ```toml
-ref-id = { git = "https://github.com/entelekheia-ai/ref-id", rev = "e142b635aca4be0435d1952e5a0590bbb31836b2" }
+ref-id = "0.8"
 ```
 
 Under that scheme a run is a reading, not a declared thing of its own: the sandbox reads a project under
@@ -106,7 +106,7 @@ ref:folder:my-project;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T1
 
 - **The locator is the name the project declares**, not where its directory sits, so every clone and
   every worktree of one project get the same locator and no machine path enters the identifier. The
-  `ref-id` crate, at the pinned commit, exports `name()`, a pure function with no IO and no precedence of its
+  `ref-id` crate exports `name()`, a pure function with no IO and no precedence of its
   own: the caller declares the facts it collected — a package (ecosystem, name, version, whether it is
   published), a folder name and its `origin`, a subpath — and says which one to use; `name` returns the
   type, the locator and the `origin=` qualifier in the shape `build` takes, with stable observation codes
@@ -237,7 +237,7 @@ failure goes to stderr.
 
 With `secure: true` in the run spec, which is also how an MCP client asks for one run, or with `--secure`,
 on `run` or on `mcp` for every run that server takes, or with the plugin's `secure` setting, which reaches
-the binary as `EXPLOSIVE_SANDBOX_SECURE`, the journal line keeps no text the
+the binary as `EXPLOSIVE_SANDBOX_PLUGIN_SECURE`, or with the variable `EXPLOSIVE_SANDBOX_SECURE`, the journal line keeps no text the
 caller or the workload wrote: `data.omitted` holds the sizes in bytes of `stdout`, `stderr` and the
 changed files' contents and the number of changed files; `argv` is absent, the verdict's `stdout`,
 `stderr` and `changedFiles` are empty, and a refusal keeps its `key` and loses its reason. The verdict the
@@ -264,9 +264,10 @@ user and writable by nobody else — the check `data::check_private` applies to 
 
 The launchers are signed at `setup` into the data directory's `launchers/`, with entitlements that
 carry that directory's paths, so the ones signed under the plugin's directory do not move. After the
-plugin update that ships Track 4, a `macos-native` run through the plugin is refused naming `setup`
-until `/setup` runs once more; `apple-container` runs are unaffected, because nothing they need lives in
-the data directory. Track 4 confirms that refusal's text and the release notes say so.
+plugin update that ships Track 4, every run through the plugin is refused until `/setup` runs once more,
+unless the shared directory was already set up for the CLI: it has no policy yet, and a `macos-native` run
+needs the launchers too. The plugin's files and a release that knows `--adopt-policy-from` ship together,
+because the shim runs the release of its own `VERSION`. The release notes say to run `/setup` again.
 
 ## Tracks
 
@@ -299,22 +300,27 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
       asserts its `enforced`. The source-of-truth table in `AGENTS.md` gains the journal's row, pointing
       at `src/journal.rs`. A security review on the strongest model reads it before it merges, because it
       writes the command line to disk.
-- [ ] **Track 4 — One data directory.** ([dossier](../tasks/017-one-data-directory.md)) Removes `EXPLOSIVE_SANDBOX_DATA` from
+- [x] **Track 4 — One data directory.** ([dossier](../tasks/017-one-data-directory.md)) Removes `EXPLOSIVE_SANDBOX_DATA` from
       `.claude-plugin/plugin.json` and `--data` from `commands/setup.md`, adds `--adopt-policy-from` to
       `setup`, and updates the data directory section of `README.md`. At the end, the MCP server started
       as the plugin starts it and the CLI with no flag resolve the same directory, and `setup` with an
       old directory holding a policy copies it once and leaves an existing one untouched, while a
       relative source and a source whose `policy.json` is group-writable are both refused.
-- [ ] **Track 5 — A run stopped from outside is `interrupted`.** ([dossier](../tasks/018-the-interrupted-verdict.md))
+- [x] **Track 5 — A run stopped from outside is `interrupted`.** ([dossier](../tasks/018-the-interrupted-verdict.md))
       Adds the verdict kind `interrupted` to both backends: once the command started, no failure ends as
       `refused`. The run's output, changed files and duration are kept, and a peak nobody could measure is
       `null`. At the end, a container run stopped with `container stop` while it works returns `interrupted`
       with its partial output, a timeout or a disk limit the host had already seen still wins, a hostile
       test records whether the workload can cause `interrupted` to hide an `oom` or a `pid_limit`, and the
-      journal's fixtures, the schema and the documents list the new kind. A security review on the
-      strongest model reads it before it merges. It depends on Track 3 and starts from a branch that has
-      merged `main`.
-- [ ] **Before the next release — the `ref-id` dependency comes from crates.io.** Replaces the git `rev`
+      journal's fixtures, the schema and the documents list the new kind. It depends on Track 3 and starts from a
+      branch that has merged `main`.
+- [ ] **Before the next release — an independent security review of Track 5.** It did not happen: the
+      review was started on 2026-12-22 and the model's own safeguards against cyber-security content
+      stopped it before it wrote a finding. A review of correctness and contract was made in its place, and
+      the hostile attempts in the dossier are the implementer's own. The item is done when an independent
+      review is triaged, or when the maintainer accepts the risk in writing; the record then says "not
+      performed, risk accepted by the maintainer", with the date and the hostile tests that exist.
+- [x] **Before the next release — the `ref-id` dependency comes from crates.io.** Replaces the git `rev`
       in `Cargo.toml` with the published version that exports `name` (0.8.0 is expected) and updates
       `Cargo.lock`. At the end, `grep -c 'git = ' Cargo.toml` prints `0` and the whole gate passes. It
       waits for that version to be published, blocks no other track, and no release of this repository is
@@ -497,6 +503,12 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
   Rationale: the maintainer stopped a run's VM about 37 s in and got `refused` with no output and a
   duration of zero, while `refused` is defined as "never ran". The journal would have stored that false
   record.
+  Date / Author: 2026-12-22 / Danilo Borges
+
+- Decision: Track 5 is merged into the run's branch without the independent security review the plan asked
+  for, and the review becomes an item that must close before the release.
+  Rationale: the review was stopped by the model's safeguards, not by a finding, the change is not
+  published by merging it here, and the plans that build on this format can go on.
   Date / Author: 2026-12-22 / Danilo Borges
 
 - Decision: `secure` is on every surface: it is also a field of the run spec, so a client of `sandbox_run` asks for it the way it

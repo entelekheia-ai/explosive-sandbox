@@ -26,5 +26,8 @@ pub trait Backend {
     /// What this backend guarantees for this run; copied into the verdict.
     fn enforced(&self, run: &ResolvedRun) -> Enforced;
     /// Runs to completion, enforcing the timeout and the ceiling from the host.
+    ///
+    /// Refuses only what never ran. From the moment the command may have started, whatever goes wrong
+    /// is an `Ok` whose observations carry an `interruption`, with everything that could be measured.
     fn run(&self, run: &ResolvedRun, stage: &Stage) -> Result<RunReport, Refusal>;
 }
