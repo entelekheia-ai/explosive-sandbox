@@ -170,7 +170,7 @@ and Swift 6.4.2 are what this machine has; the deployment target is no lower tha
   check and Orchard's own reading can still land there; the check narrows the gap and does not close it.
   Known limitation: every link opens one more Orchard window, which is Orchard's own behaviour.
 - **The history window** lists the journal's runs with their verdict, `enforced`, durations and
-  command line, newest first. A command the status cut (`clipped`) is shown as incomplete, and a run recorded
+  command line, newest first: the last 250, and the window says that this is its limit. A command the status cut (`clipped`) is shown as incomplete, and a run recorded
   with `--secure` shows the sizes it kept.
 - **A run's own view** opens from any list or from a link, and shows what the run printed, the files it
   changed, and for a live run its remaining time.
@@ -209,9 +209,17 @@ time left is `startedAt` plus `timeoutMs`; with no `startedAt` the run is being 
 allows without raising `formatVersion`. The held slot is rewritten for `startedAt` under `queue.lock`, the
 lock every reader of the slots takes, so no reader finds it half written and counts it as the whole budget.
 
+**The command of a live run.** `QueueData` also gains `argv`, so that the confirmation to stop a run can show
+it. A command is text its caller wrote and can hold a secret. So it is absent when the run asked for
+`--secure`, in any of the ways it can be asked; it is cut to 8 KiB, with `argvCut` saying so; the file is mode
+0600 in a directory of mode 0700, as the queue already requires; and it goes when the entry goes: a slot's file
+is emptied when the run lets go of it, and one a killed process left is emptied by the next run that takes a
+slot. The status document leaves both fields out of the holders and waiters, so the `status` command, the MCP
+tool and the pane show what they showed. The app reads the command of one run, through `run`.
+
 **What a run printed.** The status leaves that text out on purpose, and the journal has it. The core gains
-`journal::find(data, local_name)`, which returns one stored entry from either journal file, and the
-binding's `run` returns it with each text cut to 1 MiB and marked when cut. The app draws it as plain text:
+a read of one run by its local name, from the queue while it lives and from either journal file once it ended,
+and the binding's `run` returns it with each text cut to 1 MiB and marked when cut. The app draws it as plain text:
 no links made of it, no markup, control characters shown and not obeyed. A run recorded with `--secure`
 shows the sizes in `omitted` and says the text was never stored; a run rotated out of the journal says so.
 
@@ -234,7 +242,8 @@ It then waits for the entry to leave the queue, and if it does not within a boun
 older version never looks — says the run did not answer and exits with an error, never claiming it stopped.
 A run that ended by itself first keeps its own verdict. A run still waiting or being prepared leaves through
 the checks `drive` already makes for a cancelled call (`src/run.rs`) and is `refused`, since it
-never ran. The app runs the binary it carries, after a confirmation that names the project and the command.
+never ran. The app runs the binary it carries, after a confirmation that shows the project and
+the command, or, for a run whose entry has none, the project, the backend and the start.
 
 **Memory while it works.** The number has to be the one the verdict will be judged by.
 
@@ -257,9 +266,9 @@ the only one.
 
 ## Tracks
 
-Track 1 is done. The order is 2, 6, 3, 4, with 7 last; the numbers are the order of writing, not of work.
-Track 6 gives Track 3 its data. Track 5 needs nothing from the app, but it edits `src/backend/native.rs` as
-Tracks 6 and 7 do, so it runs after 6 and before 7.
+Tracks 1 and 2 are done. The order is 6; then 3 and 4, beside Plan-006; then 5 and 7, after Plan-006. The
+numbers are the order of writing, not of work. Track 6 gives Track 3 its data. Tracks 5 and 7 edit
+`src/backend/`, as Track 6 and Plan-006 do, so none of the four runs beside another.
 
 - [x] **Track 1 — The spike.** A minimal app in `spikes/app-store/` answered what App Sandbox allows, and
       the maintainer ruled on the channel; both are in the Decision Log.
@@ -298,12 +307,15 @@ Tracks 6 and 7 do, so it runs after 6 and before 7.
       is refused, naming `setup`, under a custom data directory; a notarised release build runs a native
       command after `setup` without `codesign` having been called to sign; and `AGENTS.md` states the
       new invariant. A security review on the strongest model reads it before it merges.
-- [ ] **Track 6 — A run's data.** Adds `timeoutMs` and `startedAt` to the queue entry, `journal::find`, and
+- [ ] **Track 6 — A run's data.** ([dossier](../tasks/027-a-runs-data.md)) Adds `timeoutMs`, `startedAt` and `argv` to the queue entry, the read of one run, and
       the binding's `run`. At the end, both schemas and fixtures carry the fields; an entry without them, as
       written before this track, is still read and still counts its own ceiling; a native run held behind
       the per-user lock has no `startedAt` until it starts; a snapshot taken in a loop while slots are
       rewritten never finds an unreadable one; and `run` returns an entry from either journal file, cut and
-      marked at 1 MiB, one stored with `--secure`, and nothing for a name that is not there.
+      marked at 1 MiB, one stored with `--secure`, and nothing for a name that is not there. The command of a live
+      run is in its entry and nowhere in the status document, is absent with `--secure`, and is gone from the
+      disk once the run ends. The binding's `status` gives 250 runs; the command and the MCP tool still give 100
+      at most and 20 by default. A security review on the strongest model reads it before it merges.
 - [ ] **Track 7 — Stopping a run, and its memory while it works.** Measures what sampling costs, then adds
       the `stop` command, the request the owner reads, the published sample, and both in the app. At the end,
       on each backend a stopped run ends as `interrupted` with the user named as the cause, its other
@@ -464,6 +476,24 @@ Tracks 6 and 7 do, so it runs after 6 and before 7.
   architecture review stayed: no blocker and no major, 161 of 161 answers the same as v0.2.0's.
   Date / Author: 2026-12-23 / the session running this plan, revertible by the maintainer
 
+- Decision: a queue entry holds the run's command, except with `--secure`, and the confirmation to stop a run
+  shows it; without one it shows the project, the backend and the start.
+  Rationale: the maintainer's ruling; a person stops the right run by reading what it runs.
+  Date / Author: 2026-12-23 / Danilo Borges, relayed by the coordinating session
+
+- Decision: the history window shows the last 250 runs for now, and says so. The core's `status::read` takes up
+  to 250, and the `status` command and the MCP tool keep their limit of 100 and their default of 20.
+  Rationale: the maintainer's ruling on the number, with paging left for later. One read with two limits needs
+  no second reader of the journal; an entry is at most 8 KiB of data, so 250 are about 2 MiB at worst, inside
+  one process, while the tool's answer goes into a conversation.
+  Date / Author: 2026-12-23 / Danilo Borges, relayed by the coordinating session; the mechanism is this
+  session's
+
+- Decision: coordinator ruling 11, revertible by the maintainer. Track 6 first; then Tracks 3 and 4 beside
+  Plan-006; Tracks 5 and 7 after Plan-006.
+  Rationale: Tracks 5, 6 and 7 and Plan-006 all write in `src/backend/`.
+  Date / Author: 2026-12-23 / the coordinating session
+
 ## Outcomes & Retrospective
 
 *Not started.*
@@ -476,13 +506,6 @@ Tracks 6 and 7 do, so it runs after 6 and before 7.
   release in the plan that follows the channel ruling. Claude Code adds a marketplace from a local
   directory (`claude plugin marketplace add <path>`) and installs from it, which is the likely route.
 - The app's deployment target, macOS 13 or later.
-- What the confirmation to stop a run shows, since a queue entry holds no command. Options: Track 6 also writes
-  the command to the entry, except with `--secure`, so it is on disk while the run lives; or the confirmation
-  names the project, the backend and the start. Recommended: write the command, as the journal does once the
-  run ends. Needed before Track 6.
-- How far back the history window goes: `status` gives at most the last 100 runs, and the journal keeps up to
-  2000. Options: the last 100, with the window saying so; or a paged read in the core. Recommended: the last
-  100. Needed before Track 3.
 
 ## Related
 
