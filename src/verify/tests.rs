@@ -406,6 +406,12 @@ fn an_altered_package_never_verifies_and_one_not_confirmed_is_told() {
     let run = record(&rig, &[], false);
     let report = check(&rig, &run, "HEAD").unwrap();
     assert_eq!(report.result, Outcome::Verified, "{report:?}");
+    // A file Node loads in the place of the package it stands beside.
+    rig.write(&[("node_modules/a.js", "evil")]);
+    let run = record(&rig, &[], false);
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert_eq!(report.result, Outcome::Unconfirmed, "{report:?}");
+    std::fs::remove_file(rig.at("p/node_modules/a.js")).unwrap();
     std::fs::rename(rig.at("b"), rig.at("p/node_modules/b")).unwrap();
     rig.write(&[("node_modules/a/index.js", "evil")]);
     let run = record(&rig, &[], false);

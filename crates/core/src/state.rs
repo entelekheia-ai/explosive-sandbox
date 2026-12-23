@@ -293,7 +293,7 @@ pub struct FilesRead {
     pub hash_ms: u64,
     /// The SWHID of the project's folder, its own `.git` aside. The same files give the same one, whatever is known of
     /// them; `over` changes too when the project gets a commit, or npm's cache a package. Absent when they were not read
-    /// whole.
+    /// whole, and when the entry has `omitted`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<String>,
     /// The hash of the project's own `.git`, a folder's or a file's SWHID; absent when there is none or it was not
@@ -346,7 +346,7 @@ pub enum Incomplete {
 
 /// The installed npm packages of a project. A package is every folder that a `node_modules` holds, what is installed in
 /// it apart. The reference is the archive npm keeps in the user's own cache, as its index says it came from the public
-/// registry: the project's word is not taken for it. Names, versions and paths are text of the project.
+/// registry: the project's word is not taken for it, but npm's is, and a project can have led npm astray before. Names, versions and paths are text of the project.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PackagesFound {
@@ -358,12 +358,19 @@ pub struct PackagesFound {
     pub unconfirmed: u64,
     /// Those of any kind of which something does not agree about who they are.
     pub doubted: u64,
-    /// The altered ones, at most some 64 KiB with the next list; absent when the entry has `omitted`.
+    /// What Node can load as a package, or in the place of one, that is no package's folder: a file or a link in a
+    /// `node_modules`, a folder there whose name starts with a dot, or Yarn's table of packages kept elsewhere. There is
+    /// nothing to compare one with.
+    pub loose: u64,
+    /// The altered ones, at most some 64 KiB with the next lists; absent when the entry has `omitted`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub altered_list: Option<Vec<PackageAltered>>,
     /// The doubted ones; absent when the entry has `omitted`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doubted_list: Option<Vec<PackageDoubted>>,
+    /// The paths of the loose ones; absent when the entry has `omitted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loose_list: Option<Vec<String>>,
     /// Whether packages are counted and not in the lists; absent when none is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut: bool,
@@ -614,6 +621,8 @@ impl JournalEntry {
         let root = members.as_deref().and_then(|m| ref_id::digest(m).ok());
         if self.data.omitted.is_some() {
             files.root = root;
+            // Of a clean checkout it is a name anyone can look up.
+            files.tree = None;
             // The `.git` of a linked worktree is a file, and no hash of one file is kept.
             files.git = files.git.filter(|git| git.starts_with("swh:1:dir:"));
             if let Some(changed) = &mut changed {
@@ -622,6 +631,7 @@ impl JournalEntry {
             if let Some(packages) = &mut packages {
                 packages.altered_list = None;
                 packages.doubted_list = None;
+                packages.loose_list = None;
                 packages.cut = false;
             }
         } else if let (Some(root), Some(members)) = (root, members) {

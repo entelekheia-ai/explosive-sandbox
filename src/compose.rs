@@ -8,7 +8,7 @@ use ref_id::{BuildParts, FragmentParts, Pair, QualifierValue};
 
 use crate::packages::{Installed, Package, Standing};
 use crate::repo::{Mode, NoCommit, Repo, hex};
-use crate::stage::tree::{Entries, Id, Kind, in_git, split, trees};
+use crate::stage::tree::{Entries, Id, Kind, in_git, split, trees_of};
 use crate::stage::{Contents, json_len, swhid};
 use crate::state::Incomplete;
 
@@ -115,7 +115,7 @@ impl<'a> Tree<'a> {
             let id = self.ids.get(&format!("{below}{rest}"))?;
             Some((rest.clone(), *id))
         });
-        trees(&own, &ids.collect()).get("").copied()
+        trees_of(&own, &ids.collect(), false).get("").copied()
     }
 
     /// Adds `path`, which the base does not have, and what is there. A folder that holds packages gives one

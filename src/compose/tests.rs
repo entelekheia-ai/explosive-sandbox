@@ -309,6 +309,20 @@ fn only_an_intact_package_has_the_registrys_name() {
     );
 }
 
+/// Class: a file no hash in the list covers.
+#[test]
+fn a_repository_inside_a_package_is_covered() {
+    let rig = Rig::bare();
+    rig.write(&[
+        ("node_modules/a/package.json", "{}"),
+        ("node_modules/a/.git/run.js", "one"),
+        ("node_modules/a/node_modules/b/package.json", "{}"),
+    ]);
+    let before = rig.members().root;
+    rig.write(&[("node_modules/a/.git/run.js", "two")]);
+    assert_ne!(rig.members().root, before);
+}
+
 /// Class: the same files told apart by what else is known of them.
 #[test]
 fn the_same_files_have_one_tree_whatever_is_known_of_them() {

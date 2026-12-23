@@ -85,6 +85,8 @@ differs from it, and put the list's digest in the identifier as `over=sha256:`, 
 
 - What a package was compared with is npm's cache on this machine: without the archive it is "unconfirmed", so the root can
   change while the files do not. `data.files.tree` changes only with them.
+- "Published" means what npm on this machine was given for the registry's address. A project can have led npm to another
+  archive before, by its `.npmrc`, if it was installed outside the sandbox. npm's signatures would close that.
 - `verify` answers `differs` for an altered package and `unconfirmed` for one with nothing to compare with, never `verified`.
 - In a folder or a package that is one member, a later comparison says that it changed and not which file did.
 - To list what a run read by file, the repository must still have the commit.

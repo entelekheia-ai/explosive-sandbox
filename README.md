@@ -184,10 +184,10 @@ missing, or ran without being tracked. Its `result`, and the exit code, is one o
 
 | `result` | Exit | |
 |---|---|---|
-| `verified` | 0 | every tracked file ran with the commit's content, and every installed npm package is as published |
+| `verified` | 0 | every tracked file ran with the commit's content, and everything in a `node_modules` is an npm package as published |
 | `differs` | 1 | a tracked file or a package is not |
 | — | 2 | there is no answer: the run or the commit is not there, or no list of files was kept |
-| `unconfirmed` | 3 | nothing differs, and there was nothing to compare a package or a submodule with |
+| `unconfirmed` | 3 | nothing differs, and there was nothing to compare a package, something beside one, or a submodule with |
 
  `--repo` is
 the folder that ran, in a checkout with both the commit asked for and the one the project was at. A submodule is another repository and is
@@ -198,10 +198,13 @@ endings or large-file storage, is one that differs. A folder in which nothing wa
 recorded as one: the answer says that it differs, not which file does.
 
 Each installed npm package is compared, file by file, with the archive that npm's cache on this machine has from the public
-registry; nothing is downloaded. The answer tells apart the packages that are as published, the **altered** ones, with what they
+registry; nothing is downloaded. **That archive is what npm was given**: a project whose `.npmrc` sent npm through a
+proxy can have had it store another one under the registry's name, so do not install a project you do not trust outside the
+sandbox. The answer tells apart the packages that are as published, the **altered** ones, with what they
 claim to be and what differs, and the **unconfirmed** ones, for which there was no archive to compare with. A run with an
 altered package `differs`. An unconfirmed package may be anything, and packages of pnpm, yarn and bun are always
-unconfirmed. Names and versions are what the packages declare. The project's own `.git` is not covered,
+unconfirmed. So is what stands in a `node_modules` and is no package, which Node can load as one: a file, a link, as npm's
+workspaces are, or a tool's cache. Names and versions are what the packages declare. The project's own `.git` is not covered,
 although the run could read it, and nothing signs the record.
 
 ### Disk ceiling

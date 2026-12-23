@@ -33,7 +33,7 @@ pub(crate) enum Outcome {
     /// Something is not as the commit or the published package has it.
     #[default]
     Differs,
-    /// Nothing differs, and there was nothing to compare a part with: an installed package or a submodule.
+    /// Nothing differs, and there was nothing to compare a part with: an installed package, what stands beside one, or a submodule.
     Unconfirmed,
     /// Every file the commit tracks ran with its content, and every installed package is as published. There may be
     /// files that are neither, in `untracked`.
@@ -184,11 +184,13 @@ pub(crate) fn verify(
     let altered = packages.as_ref().map_or(0, |p| p.altered);
     let altered = altered.max(content.altered);
     let unconfirmed = packages.as_ref().map_or(0, |p| p.unconfirmed);
-    let unconfirmed = unconfirmed.max(content.unconfirmed) + report.submodules.count;
+    let unconfirmed = unconfirmed.max(content.unconfirmed)
+        + packages.as_ref().map_or(0, |p| p.loose)
+        + report.submodules.count;
     let packages = packages.map_or(String::new(), |p| {
         format!(
-            " of the installed packages {} are as published, {} are altered and {} could not be confirmed;",
-            p.intact, p.altered, p.unconfirmed
+            " of the installed packages {} are as published, {} are altered and {} could not be confirmed, {} are doubtful by their name or source, and {} paths beside them are no package;",
+            p.intact, p.altered, p.unconfirmed, p.doubted, p.loose
         )
     });
     report.packages = entry.data.get("packages").cloned();

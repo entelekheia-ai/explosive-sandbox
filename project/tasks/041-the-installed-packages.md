@@ -52,3 +52,11 @@ Done means: the acceptance the plan states, with the tests in `src/packages/test
   — cost if wrong: a policy with such a mask never verifies a project with that package.
 - Ruling: only the hash of the archive's name goes into a doubt, never the address the lockfile gives — an address can hold
   a token — cost if wrong: the reader opens the lockfile.
+- Reviewed: 1b0a425 with 7333ab7, 722cc08 and 6f23e01, security and product claims. Fixed: code beside the packages passed
+  over, a `.git` in a package in no hash, the memory an archive could take, archives read otherwise than npm reads them,
+  commands whose first line npm rewrites, names and versions that are none, the doubts left out of the answer's summary,
+  the tree's hash in a `secure` line, and a cancelled run that waited.
+- Observation: after the fixes the 1,050, 911 and 712 packages confirmed before in three projects still are, and none turned
+  altered; one more project has 20 altered, each by a `.DS_Store`.
+- Deferred minor: a `node_modules` that a package publishes among its own files, as `resolve` does in its tests, is not
+  compared with the archive, and its loose files count as such.

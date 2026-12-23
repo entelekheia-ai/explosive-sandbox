@@ -187,6 +187,9 @@ reason in `data`; a repository that is not read in five seconds means `over=unkn
   compared: one more, one less, another content, or another executable bit, and it is not the package.
 - **An altered package** is a folder of the project with what it claims to be. `data.packages` has the first fifty
   differences of each, with both hashes, within 64 KiB in all; the counts are never cut.
+- **What stands beside the packages** and Node can load, a file or a link in a `node_modules`, a folder there whose name starts
+  with a dot, or Yarn's `.pnp.cjs`, is counted as `loose`: `verify` takes it as unconfirmed. npm's own list and its links in
+  `.bin` to a file of a package are left out.
 - **Doubts** about who a package is are recorded whatever its files are: it is not in the lockfile, the lockfile has it from
   elsewhere than the registry, or its manifest declares another name or version.
 - **`data.files.tree`** is the hash of the project's folder. The root changes when npm's cache gets or loses an archive, or
@@ -425,6 +428,11 @@ composition.
   naming, bun unpacked. Of 23 projects at hand 17 use npm and 6 pnpm.
   Date / Author: 2026-12-23 / ruling of the run
 
+- Decision: the lists of what stands beside the packages, and a `secure` run without `data.files.tree`.
+  Rationale: a link or a file beside intact packages was loaded in the place of one and the run was verified; and of a
+  clean checkout the tree's hash is a name anyone can look up. Found by the final review.
+  Date / Author: 2026-12-23 / ruling of the run
+
 - Decision: `data.files.tree` beside the root.
   Rationale: the standing of a package depends on this machine's cache, so the same files can have two roots; the
   maintainer took `.git` out of the root for that reason.
@@ -460,7 +468,16 @@ composition.
 
 ## Open questions
 
-None. The four asked on 2026-12-23 are answered in the Decision Log.
+1. **What "as published" may claim** (Packages). npm's index says that the registry gave an archive, and a project's `.npmrc`,
+   with a proxy and no check of certificates, can have had npm write that of another archive, by one `npm ci` outside the
+   sandbox. It was reproduced. npm also signs each version with the registry's key; of the packages with an archive at hand in
+   three projects, 15%, 36% and 34% had the signature in the cache.
+   - (a) Say it in the README and the ADR, as they do now. *Recommended for this plan.*
+   - (b) Give the registry's name only with a signature checked against keys kept in the binary; the others are
+     unconfirmed.
+   - (c) Both words: `signed` beside `intact`, in a plan of its own. *Recommended after it.*
+
+The others are answered. The four asked on 2026-12-23 are answered in the Decision Log.
 
 ## Related
 

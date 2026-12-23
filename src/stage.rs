@@ -76,6 +76,8 @@ pub struct Stage {
 pub(crate) struct Contents {
     /// The installed packages, by folder, as they compare with what was published.
     pub packages: BTreeMap<String, Installed>,
+    /// What stands beside them in a `node_modules`.
+    pub loose: Vec<String>,
     /// By path, of every file, symlink and folder that has one. The root's, under the empty path, does not
     /// cover the project's own `.git`.
     pub ids: HashMap<String, Id>,
@@ -136,21 +138,27 @@ impl Changes {
 }
 
 /// What the journal says of `packages`; `None` when there is none.
-fn packages_found(packages: &BTreeMap<String, Installed>) -> Option<PackagesFound> {
+fn packages_found(
+    packages: &BTreeMap<String, Installed>,
+    loose: &[String],
+) -> Option<PackagesFound> {
     let count = |standing| packages.values().filter(|p| p.standing == standing).count() as u64;
     let mut left = MAX_PACKAGES;
     let altered = packages.values().filter_map(|p| p.altered.clone());
     let (altered, cut) = packages::fit(altered.collect(), &mut left);
     let doubted = packages.values().filter_map(|p| p.doubted.clone());
     let (doubted, cut_too) = packages::fit(doubted.collect(), &mut left);
-    (!packages.is_empty()).then(|| PackagesFound {
+    let (loose_list, cut_last) = packages::fit(loose.to_vec(), &mut left);
+    (!packages.is_empty() || !loose.is_empty()).then(|| PackagesFound {
         intact: count(Standing::Intact),
         altered: count(Standing::Altered),
         unconfirmed: count(Standing::Unconfirmed),
         doubted: packages.values().filter(|p| p.doubted.is_some()).count() as u64,
+        loose: loose.len() as u64,
         altered_list: Some(altered),
         doubted_list: Some(doubted),
-        cut: cut || cut_too,
+        loose_list: Some(loose_list),
+        cut: cut || cut_too || cut_last,
     })
 }
 
@@ -412,7 +420,7 @@ impl Stage {
     ) -> Contents {
         let started = Instant::now();
         let mut gaps = self.unlisted;
-        let mut packages = BTreeMap::new();
+        let mut packages = packages::Found::default();
         let mut ids = HashMap::new();
         match self.project_fd() {
             Err(_) => gaps.add("", Gap::Unreadable),
@@ -436,8 +444,9 @@ impl Stage {
                 ids: &ids,
                 masked: &self.masked,
                 text: &|path, most| self.text(path, most),
+                target: &|path| self.target(path),
             };
-            match packages::inspect(&stage, npm, &|| started.elapsed() >= budget) {
+            match packages::inspect(&stage, npm, &|| started.elapsed() >= budget, cancelled) {
                 Ok(found) => packages = found,
                 Err(gap) => gaps.add("", gap),
             }
@@ -450,7 +459,8 @@ impl Stage {
             }
         }
         Contents {
-            packages,
+            packages: packages.packages,
+            loose: packages.loose,
             gap: gaps.project,
             files,
             bytes,
@@ -508,7 +518,7 @@ impl Stage {
                 incomplete: contents.gap.or(missed),
             },
             members: members.map(|m| m.list.clone()),
-            packages: packages_found(&contents.packages),
+            packages: packages_found(&contents.packages, &contents.loose),
             changed: self.changes.get().cloned(),
         })
     }
@@ -520,6 +530,14 @@ impl Stage {
         let dir = descend(&self.project_fd().ok()?, dirs, false).ok()?;
         let (bytes, cut) = read_at(&dir, name, most)?;
         String::from_utf8(bytes).ok().filter(|_| !cut)
+    }
+
+    /// The target's text of the link at `path` in `project/`; `None` when it is no link or no text.
+    fn target(&self, path: &str) -> Option<String> {
+        let parts = components(path).ok()?;
+        let (name, dirs) = parts.split_last()?;
+        let dir = descend(&self.project_fd().ok()?, dirs, false).ok()?;
+        String::from_utf8(tree::target(&dir, name)?).ok()
     }
 
     /// Whether `project/` lives on an attached disk image ([`Stage::create_masked_on_image`]): the

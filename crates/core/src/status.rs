@@ -205,6 +205,7 @@ pub(crate) fn ended(mut entry: StoredEntry, taken_at: &Timestamp) -> StatusEntry
     {
         packages.remove("alteredList");
         packages.remove("doubtedList");
+        packages.remove("looseList");
     }
     // What a later version adds to these may be a name too.
     let mut unknown = false;
@@ -844,7 +845,8 @@ mod tests {
         line["data"]["changed"] = json!({"created": 1, "modified": 0, "deleted": 0, "files": [
             {"path": "MARK", "kind": "created", "size": 1},
         ]});
-        line["data"]["packages"] = json!({"intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1,
+        line["data"]["packages"] = json!({"intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1, "loose": 1,
+            "looseList": ["MARK"],
             "alteredList": [{"path": "MARK", "published": "MARK", "integrity": "", "count": 0, "differences": []}],
             "doubtedList": [{"path": "MARK", "why": ["no-name"]}],
         });
@@ -862,7 +864,7 @@ mod tests {
         let data = &shown.envelope.as_ref().unwrap().data;
         assert_eq!(
             data["packages"],
-            json!({"intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1})
+            json!({"intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1, "loose": 1})
         );
         assert_eq!(
             (&data["files"]["count"], &data["changed"]["created"]),

@@ -121,6 +121,7 @@ impl<'a> Npm<'a> {
 }
 
 fn counts(found: &PackagesFound) -> [u64; 4] {
+    assert_eq!(found.loose, 0, "{:?}", found.loose_list);
     [
         found.intact,
         found.altered,
@@ -335,7 +336,6 @@ fn the_nearest_lockfile_speaks_for_a_package() {
             "trees/one/packages/w/node_modules/a/package.json",
             &own("1.0.0"),
         ),
-        ("node_modules/.bin/x", "x"),
     ]);
     let found = npm.found();
     assert_eq!(counts(&found), [2, 0, 1, 1]);
@@ -347,7 +347,8 @@ fn the_nearest_lockfile_speaks_for_a_package() {
 #[test]
 fn a_hostile_archive_is_no_reference() {
     let file = tar::EntryType::Regular;
-    let of = |entries: &[(&str, tar::EntryType, u32, &[u8])]| unpack(&archive(entries), &|| false);
+    let of =
+        |entries: &[(&str, tar::EntryType, u32, &[u8])]| unpack(&archive(entries)[..], &|| false);
     let good = of(&[
         ("package/bin/run", file, 0o644, b"r"),
         ("package/x", file, 0o755, b"x"),
@@ -382,8 +383,8 @@ fn a_hostile_archive_is_no_reference() {
     }
     let whole = archive(&[("package/x", file, 0o644, &[0; 100_000])]);
     assert!(unpack(&whole[..whole.len() / 2], &|| false).is_none());
-    assert!(unpack(b"not gzip", &|| false).is_none());
-    assert!(unpack(&whole, &|| true).is_none());
+    assert!(unpack(&b"not gzip"[..], &|| false).is_none());
+    assert!(unpack(&whole[..], &|| true).is_none());
     // A size its header makes up is not one that is set aside.
     let mut header = tar::Header::new_ustar();
     header.set_path("package/x").unwrap();
@@ -392,7 +393,7 @@ fn a_hostile_archive_is_no_reference() {
     header.set_cksum();
     let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     std::io::Write::write_all(&mut gzip, header.as_bytes()).unwrap();
-    assert!(unpack(&gzip.finish().unwrap(), &|| false).is_none());
+    assert!(unpack(&gzip.finish().unwrap()[..], &|| false).is_none());
     assert_eq!(sha512_of("sha512-AAAA"), None);
     assert_eq!(sha512_of("sha1-AAAA"), None);
 }
@@ -424,4 +425,219 @@ fn the_lists_have_a_bound_and_the_counts_do_not() {
     );
     let bytes = serde_json::to_string(&list).unwrap().len();
     assert!(!list.is_empty() && bytes <= 64 * 1024 + 2, "{bytes}");
+}
+
+/// Class: code that Node loads as a package, beside packages that are all as published.
+#[test]
+fn what_stands_beside_the_packages_is_not_passed_over() {
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    npm.install("node_modules/react", "react", "1.0.0", &index(), true);
+    npm.install("node_modules/@s/b", "@s/b", "1.0.0", &index(), true);
+    let link = |target: &str, path: &str| {
+        let path = rig.at("p").join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, path).unwrap();
+    };
+    rig.write(&[
+        ("node_modules/.package-lock.json", "{}"),
+        ("vendor/evil/index.js", "x"),
+    ]);
+    link("../react/index.js", "node_modules/.bin/react");
+    assert_eq!(counts(&npm.found()), [2, 0, 0, 0]);
+    rig.write(&[
+        ("node_modules/react.js", "x"),
+        ("node_modules/@s/b.js", "x"),
+        ("node_modules/.cache/x", "x"),
+        ("node_modules/.bin/script", "x"),
+        ("node_modules/react/node_modules/lodash.js", "x"),
+        (".pnp.cjs", "x"),
+    ]);
+    link("../../vendor/evil/index.js", "node_modules/.bin/out");
+    link("../../../../../../../../bin/sh", "node_modules/.bin/far");
+    link("/bin/sh", "node_modules/.bin/root");
+    link("../vendor/evil", "node_modules/evil");
+    link("../vendor", "other/node_modules");
+    let found = npm.found();
+    assert_eq!((found.intact, found.altered, found.unconfirmed), (2, 0, 0));
+    let mut want = vec![
+        ".pnp.cjs",
+        "node_modules/.bin/far",
+        "node_modules/.bin/out",
+        "node_modules/.bin/root",
+        "node_modules/.bin/script",
+        "node_modules/.cache",
+        "node_modules/@s/b.js",
+        "node_modules/evil",
+        "node_modules/react.js",
+        "node_modules/react/node_modules/lodash.js",
+        "other/node_modules",
+    ];
+    want.sort_unstable();
+    assert_eq!(found.loose_list.unwrap(), want);
+}
+
+/// Class: an archive npm does not install as its plain contents, and one that two readers read differently.
+#[test]
+fn an_archive_is_read_as_npm_installs_it_or_not_at_all() {
+    let (file, folder) = (tar::EntryType::Regular, tar::EntryType::Directory);
+    let of =
+        |entries: &[(&str, tar::EntryType, u32, &[u8])]| unpack(&archive(entries)[..], &|| false);
+    let blob = |text: &[u8]| object("blob", text).unwrap();
+    let bin = |manifest: &[u8]| {
+        of(&[
+            ("package/package.json", file, 0o644, manifest),
+            (
+                "package/cli/run",
+                file,
+                0o644,
+                b"#!/usr/bin/env node\r\nx\r\n",
+            ),
+            ("package/cli/lib", file, 0o644, b"x\r\n"),
+        ])
+        .unwrap()
+        .files
+    };
+    let fixed = (blob(b"#!/usr/bin/env node\nx\r\n"), true);
+    let files = bin(br#"{"bin":"cli/run"}"#);
+    assert_eq!(
+        (files["cli/run"], files["cli/lib"]),
+        (fixed, (blob(b"x\r\n"), false))
+    );
+    let files = bin(br#"{"directories":{"bin":"./cli"}}"#);
+    assert_eq!(
+        (files["cli/run"], files["cli/lib"]),
+        (fixed, (blob(b"x\r\n"), true))
+    );
+    assert!(!bin(b"{}")["cli/run"].1);
+    // Which of the two names comes first does not matter.
+    let both = [
+        ("package/.gitignore", file, 0o644, &b"g"[..]),
+        ("package/.npmignore", file, 0o644, &b"n"[..]),
+    ];
+    for entries in [[both[0], both[1]], [both[1], both[0]]] {
+        let files = of(&entries).unwrap().files;
+        assert_eq!((files.len(), files[".npmignore"].0), (1, blob(b"n")));
+    }
+    assert_eq!(of(&both[..1]).unwrap().files[".npmignore"].0, blob(b"g"));
+    let old = of(&[
+        ("package/lib/", file, 0o755, b""),
+        ("package/f", tar::EntryType::Continuous, 0o644, b"f"),
+    ])
+    .unwrap();
+    assert!(old.folders.contains("lib") && old.files["f"].0 == blob(b"f"));
+    assert!(
+        of(&[
+            ("package/A/x", file, 0o644, b"1"),
+            ("package/a/y", file, 0o644, b"2")
+        ])
+        .is_none()
+    );
+    assert!(
+        of(&[
+            ("package/A", folder, 0o755, b""),
+            ("package/a", folder, 0o755, b"")
+        ])
+        .is_none()
+    );
+
+    // An entry after the end, which npm goes on to.
+    let part = |name: &str, zeros: usize| {
+        let mut header = tar::Header::new_ustar();
+        header.set_path(name).unwrap();
+        header.set_size(0);
+        header.set_mode(0o644);
+        header.set_cksum();
+        [header.as_bytes().to_vec(), vec![0; 512 * zeros]].concat()
+    };
+    let gzip = |bytes: &[u8]| {
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gzip, bytes).unwrap();
+        gzip.finish().unwrap()
+    };
+    assert!(unpack(&gzip(&part("package/a", 4))[..], &|| false).is_some());
+    for zeros in [1, 2, 5] {
+        let more = [part("package/a", zeros), part("package/b", 2)].concat();
+        assert!(unpack(&gzip(&more)[..], &|| false).is_none(), "{zeros}");
+    }
+}
+
+/// Class: a header that extends another, at any size and saying anything.
+#[test]
+fn extended_headers_give_a_path_and_nothing_else() {
+    let file = tar::EntryType::Regular;
+    let record = |key: &str, value: &str| {
+        let body = format!(" {key}={value}\n");
+        let mut len = body.len() + 1;
+        while len.to_string().len() + body.len() != len {
+            len += 1;
+        }
+        format!("{len}{body}")
+    };
+    let long = format!("package/{}/f", "d".repeat(200));
+    let of = |kind: tar::EntryType, content: &str| {
+        let entries = [
+            ("x", kind, 0o644, content.as_bytes()),
+            ("package/short", file, 0o644, &b"1"[..]),
+        ];
+        let files = unpack(&archive(&entries)[..], &|| false)?.files;
+        Some(files.into_keys().next().unwrap())
+    };
+    let (local, global) = (tar::EntryType::XHeader, tar::EntryType::XGlobalHeader);
+    let want = Some(long["package/".len()..].to_owned());
+    assert_eq!(of(local, &record("path", &long)), want);
+    assert_eq!(of(tar::EntryType::GNULongName, &format!("{long}\0")), want);
+    assert_eq!(
+        of(global, &record("comment", "x")),
+        Some("short".to_owned())
+    );
+    assert_eq!(of(local, &record("path", "package/../../out")), None);
+    assert_eq!(of(local, &record("size", "9")), None);
+    assert_eq!(of(global, &record("path", &long)), None);
+    assert_eq!(of(local, "999 path=x\n"), None);
+    assert_eq!(of(local, &record("comment", &"x".repeat(70_000))), None);
+    assert_eq!(
+        of(
+            local,
+            &record("path", &format!("package/{}", "x".repeat(5000)))
+        ),
+        None
+    );
+}
+
+/// Class: a name or a version that reads as another in the record.
+#[test]
+fn only_names_and_versions_as_npm_writes_them_are_the_registrys() {
+    for name in ["react", "@s/a-b", "JSONStream", "a.b_c~d"] {
+        assert!(is_name(name), "{name}");
+    }
+    for name in [
+        "",
+        "../react",
+        "@s",
+        "@s/a/b",
+        ".a",
+        "_a",
+        "a b",
+        "a\u{202e}b",
+        "a/b",
+        "evil?x",
+        "@/a",
+        "a%2fb",
+    ] {
+        assert!(!is_name(name), "{name}");
+    }
+    for version in ["19.0.0", "1.0.0-rc.1+build-2"] {
+        assert!(is_version(version), "{version}");
+    }
+    for version in [
+        "",
+        "x",
+        "1.0.0/2",
+        "1.0.0\u{202e}x",
+        "1.0.0?/react@19",
+        "1 0",
+    ] {
+        assert!(!is_version(version), "{version}");
+    }
 }

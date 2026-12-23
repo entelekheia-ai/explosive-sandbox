@@ -257,6 +257,36 @@ pub(crate) fn object(kind: &str, content: &[u8]) -> Result<Id, Gap> {
     finish(hasher)
 }
 
+/// A blob hashed as its bytes come.
+pub(crate) struct Blob {
+    hasher: Sha1,
+    left: Option<u64>,
+}
+
+impl Blob {
+    /// One that will have `size` bytes.
+    pub(crate) fn new(size: u64) -> Blob {
+        let mut hasher = Sha1::new();
+        hasher.update(format!("blob {size}\0"));
+        Blob {
+            hasher,
+            left: Some(size),
+        }
+    }
+
+    pub(crate) fn add(&mut self, bytes: &[u8]) {
+        self.left = self
+            .left
+            .and_then(|left| left.checked_sub(bytes.len() as u64));
+        self.hasher.update(bytes);
+    }
+
+    /// Its hash; `None` when it had another number of bytes, or was made to collide.
+    pub(crate) fn done(self) -> Option<Id> {
+        finish(self.hasher).ok().filter(|_| self.left == Some(0))
+    }
+}
+
 fn finish(hasher: Sha1) -> Result<Id, Gap> {
     let done = hasher.try_finalize();
     if done.has_collision() {
@@ -302,6 +332,11 @@ pub(super) fn hash_file(parent: &OwnedFd, name: &CStr, late: &dyn Fn() -> bool) 
 
 /// The hash of the target's text of the symlink `name` of `parent`.
 pub(super) fn hash_link(parent: &OwnedFd, name: &CStr) -> Result<Id, Gap> {
+    object("blob", &target(parent, name).ok_or(Gap::Unreadable)?)
+}
+
+/// The target's text of the symlink `name` of `parent`.
+pub(super) fn target(parent: &OwnedFd, name: &CStr) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; libc::PATH_MAX as usize + 1];
     // SAFETY: a valid descriptor and C string; at most `buf.len()` bytes are written.
     let n = unsafe {
@@ -312,8 +347,8 @@ pub(super) fn hash_link(parent: &OwnedFd, name: &CStr) -> Result<Id, Gap> {
             buf.len(),
         )
     };
-    let n = usize::try_from(n).map_err(|_| Gap::Unreadable)?;
-    object("blob", &buf[..n])
+    buf.truncate(usize::try_from(n).ok()?);
+    Some(buf)
 }
 
 #[cfg(test)]
@@ -437,10 +472,19 @@ fn hash_batch(
 
 /// The hash of every folder of `entries` as a git tree, by path, the root's under the empty one. A folder with a
 /// file that has no hash in `ids` has none. The project's own repository is not in the root's.
-pub(crate) fn trees(entries: &Entries, ids: &HashMap<String, Id>) -> HashMap<String, Id> {
+pub(super) fn trees(entries: &Entries, ids: &HashMap<String, Id>) -> HashMap<String, Id> {
+    trees_of(entries, ids, true)
+}
+
+/// [`trees`] where a `.git` at the root is, unless `is_project`, a folder as any other.
+pub(crate) fn trees_of(
+    entries: &Entries,
+    ids: &HashMap<String, Id>,
+    is_project: bool,
+) -> HashMap<String, Id> {
     let mut children: HashMap<&str, Vec<(&str, Kind)>> = HashMap::from([("", Vec::new())]);
     for (path, entry) in entries {
-        if path != GIT {
+        if path != GIT || !is_project {
             let (folder, name) = split(path);
             children.entry(folder).or_default().push((name, entry.kind));
         }
