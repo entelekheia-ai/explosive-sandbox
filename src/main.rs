@@ -2,31 +2,23 @@
 //! explosive-sandbox: run a command in a disposable, memory-capped sandbox and get a typed verdict.
 
 mod backend;
-mod context;
-mod data;
-mod dirs;
-mod document;
-mod drive;
-mod journal;
 mod mcp;
-mod policy;
-mod project_name;
-mod queue;
 mod run;
 mod setup;
-mod spec;
 mod stage;
-mod state;
-mod status;
 #[cfg(all(test, feature = "integration"))]
 mod testkit;
-mod verdict;
 
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
+// At the root, so every module here names a core module as `crate::<module>`.
+use explosive_sandbox_core::{
+    capture, context, data, dirs, document, drive, journal, policy, queue, spec, state, status,
+    verdict,
+};
 
 use crate::context::RunContext;
 use crate::document::{schema_of, validate_output, validate_text};

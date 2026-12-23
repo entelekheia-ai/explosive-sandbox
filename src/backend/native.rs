@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 use libproc::pid_rusage::{RUsageInfoV4, pidrusage};
 use libproc::processes::{ProcFilter, pids_by_type};
 
-use super::capture::{capped_reader, collect};
 use super::{Backend, RunReport};
+use crate::capture::{capped_reader, collect};
 use crate::data::native_root;
 use crate::policy::{Refusal, ResolvedRun};
 use crate::spec::{BackendId, NetworkProfile};

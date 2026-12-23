@@ -1,29 +1,53 @@
-[package]
-name = "explosive-sandbox"
+[workspace]
+members = ["crates/core"]
+# Plain `cargo test` covers both; without this line it would run the root package alone.
+default-members = [".", "crates/core"]
+# Worktrees made under a checkout are repositories of their own; the spikes are throwaway projects.
+exclude = [".claude/worktrees", "spikes"]
+
+# One version for every crate: the core names the product and its version in each run's identifier. The
+# release workflow reads the first `version = "…"` line of this file, which must stay this one.
+[workspace.package]
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
-description = "Run untrusted code in a disposable, memory-capped sandbox and get back a typed verdict of how it ended."
 publish = false
 
-[dependencies]
-clap = { version = "4.6", features = ["derive"] }
+[workspace.dependencies]
 glob = "0.3"
 jsonschema = { version = "0.64", default-features = false }
 libc = "0.2.191"
-libproc = "0.15"
-ref-id = "0.8"
-rmcp = { version = "3.12", features = ["server", "macros", "transport-io"] }
 schemars = "1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+tempfile = "3.27.0"
+
+[package]
+name = "explosive-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Run untrusted code in a disposable, memory-capped sandbox and get back a typed verdict of how it ended."
+publish.workspace = true
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+explosive-sandbox-core = { path = "crates/core" }
+glob.workspace = true
+libc.workspace = true
+libproc = "0.15"
+rmcp = { version = "3.12", features = ["server", "macros", "transport-io"] }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sha2 = "0.11.3"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "io-std", "sync"] }
-toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
 [dev-dependencies]
-tempfile = "3.27.0"
+jsonschema.workspace = true
+tempfile.workspace = true
 
 [features]
 # Tests that build and sign launchers, or start containers: cargo test --features integration

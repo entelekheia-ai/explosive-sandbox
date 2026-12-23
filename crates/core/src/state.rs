@@ -37,10 +37,6 @@ pub enum Entry {
 /// a real folder's name: read this field, never the name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
-#[expect(
-    clippy::enum_variant_names,
-    reason = "the wire name is `unnamed-project`"
-)]
 pub enum Unnamed {
     /// The spec has no project, only inline files.
     InlineFiles,

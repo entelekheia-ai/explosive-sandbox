@@ -110,27 +110,27 @@ its notarisation, are for Track 5 to verify before the invariant in `AGENTS.md` 
 
 ### The core and the binding
 
-The repository is one package today: one binary, no `lib.rs`, no workspace (`Cargo.toml`). The modules
-divide by what they need from the system:
+The repository is a cargo workspace whose root is the binary's package. The modules divide by what they need
+from the system:
 
-| Tier | Modules |
+| Where | Modules |
 |---|---|
-| No OS API | `spec`, `verdict`, `policy`, `capture`, `backend/mod` (the `Backend` trait) |
-| POSIX only | `data`, `queue`, and Plan-003's `journal` and Plan-004's `status` |
-| Darwin only | `stage`, `stage/image`, `backend/native`, `backend/openfiles`, `setup` |
-| Mixed | `backend/container` (its argument builder is pure, its runner is not), `run` (the orchestration is portable, the backend wiring and the image sweep are not) |
+| `crates/core`, no OS API | `spec`, `verdict`, `policy`, `state`, `capture`, `document`, `backend` (the `Backend` trait) |
+| `crates/core`, POSIX only | `dirs`, `context`, `project_name`, `data`, `queue`, `journal`, `status`, `drive` |
+| The binary, `src/` | `stage`, `stage/image`, `backend/container`, `backend/native`, `backend/openfiles`, `setup`, `run`, the CLI and the MCP server |
 
-The workspace becomes three crates. `crates/core` takes the first two tiers, the portable half of `run`,
-and `validate_text`, `schema_of` and `schema_errors`, which live in `src/main.rs` (lines 105-175) and
-which `run` and `mcp` already call. The binary keeps the Darwin tier, the CLI and the MCP server, and
-depends on `core`. `crates/ffi` depends on `core` and is the only crate that knows UniFFI.
+`drive` takes a run from its queue slot to its verdict over any backend, and the trait names the backend's
+own stage type, so the core knows no Darwin stage; `run` is what is left, the choice of backend and the
+sweep of dead runs. `document` holds the schemas and the check of a spec's text against them. The core's
+package is `explosive-sandbox-core`: one named `core` would shadow Rust's own. `crates/ffi` depends on the
+core and is the only crate that knows UniFFI.
 
 The binding carries what the app needs and nothing more: `status(data_dir, recent)`, `validate(spec,
 policy_path)`, `read_policy(path)` and `write_policy(path, text)`. It gains one
 more, `run(data_dir, local_name)`, described below. The status crosses as UniFFI records, with each
 entry's `data` as JSON text, since Plan-004 passes it on raw. The spec and the policy cross as JSON text that the core validates
-against their schemas: their Rust types use a generic `Bound<T>` (`src/policy.rs`, line 45), `PathBuf`
-fields and a custom deserializer (`src/spec.rs`, line 133), which UniFFI does not map, and the schema
+against their schemas: their Rust types use a generic `Bound<T>` (`crates/core/src/policy.rs`), `PathBuf`
+fields and a custom deserializer (`crates/core/src/spec.rs`), which UniFFI does not map, and the schema
 already is the published contract. `write_policy` refuses text that does not validate and writes
 atomically; the policy is the user's, and the app is one of the user's ways to edit it.
 
@@ -180,7 +180,7 @@ and Swift 6.4.2 are what this machine has; the deployment target is no lower tha
   view. macOS asks the user for permission when the notice is turned on, and without it the menu bar still shows the run.
 - **The app's link** is `explosive-sandbox://run/<localName>`. Any program and any web page can open it, so
   it is untrusted: the app accepts only a name of the form a run is given (`RunContext::mint`,
-  `src/context.rs`: `r`, the pid, a counter and a compact time), ignores any query or further path, and
+  `crates/core/src/context.rs`: `r`, the pid, a counter and a compact time), ignores any query or further path, and
   only shows that run's view. A name that neither the queue nor the journal has shows "not found". No link
   stops, starts or changes anything. The plugin's pane offers it beside "Open in Orchard"
   (`hooks/pane.tsx`), where the app is installed, for a run of either backend, alive or ended.
@@ -197,7 +197,7 @@ and Swift 6.4.2 are what this machine has; the deployment target is no lower tha
 **Time left.** A queue entry says when the slot was taken and not when the command began. The two differ:
 the slot is held while the stage is built, and a native run also waits there for the per-user lock, while
 the timeout counts only from the moment the command may run (`watch`, `src/backend/container.rs`;
-`wait_watching`, `src/backend/native.rs`). So `QueueData` (`src/state.rs`) gains two optional fields:
+`wait_watching`, `src/backend/native.rs`). So `QueueData` (`crates/core/src/state.rs`) gains two optional fields:
 `timeoutMs`, written when the run enters the queue, and `startedAt`, written when the command starts. The
 time left is `startedAt` plus `timeoutMs`; with no `startedAt` the run is being prepared, and with no
 `timeoutMs` an older binary wrote the entry and nothing is shown. Both are additions, which the format
@@ -258,10 +258,11 @@ Tracks 6 and 7 do, so it runs after 6 and before 7.
 
 - [x] **Track 1 — The spike.** A minimal app in `spikes/app-store/` answered what App Sandbox allows, and
       the maintainer ruled on the channel; both are in the Decision Log.
-- [ ] **Track 2 — The core and the binding.** ([dossier](../tasks/025-the-core-crate.md)) Splits the package into the three crates, moves the
+- [ ] **Track 2 — The core and the binding.** ([the core](../tasks/025-the-core-crate.md),
+      [the binding](../tasks/026-the-swift-binding.md)) Splits the package into the three crates, moves the
       portable code into `core` with no behaviour change, adds the `ffi` crate and the XCFramework
       script. At the end, `cargo test` passes for the workspace; `core` uses no Darwin-only symbol, checked
-      by `cargo check -p core --target aarch64-unknown-linux-gnu`; the binary's integration tests pass
+      by `cargo check -p explosive-sandbox-core --target aarch64-unknown-linux-gnu`; the binary's integration tests pass
       unchanged; and a Swift test package calls `status` and `validate` through the XCFramework, over a
       journal that holds a verdict this build does not know and an `interrupted` run with null peaks: all
       of its lines arrive, the unknown verdict by its name and the peaks as absent. An
@@ -315,7 +316,7 @@ Tracks 6 and 7 do, so it runs after 6 and before 7.
 - The channel ruling is in the Decision Log, with the spike's evidence.
 - On a Mac with the default data directory, `codesign -dv` on an installed launcher names the release's
   team, and a native run reports the same `enforced` as before.
-- `cargo test --workspace` passes, and `cargo check -p core --target aarch64-unknown-linux-gnu`
+- `cargo test --workspace` passes, and `cargo check -p explosive-sandbox-core --target aarch64-unknown-linux-gnu`
   succeeds.
 - The XCFramework script produces a universal framework, and the Swift test package's tests pass with
   `swift test`.

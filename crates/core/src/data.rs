@@ -238,7 +238,7 @@ pub fn check_private(data: &Path) -> Result<(), Refusal> {
 ///
 /// Why the file is refused: it cannot be opened or read, is not a regular file, belongs to a user
 /// other than `uid`, is writable by group or others, or holds more than `max` bytes.
-pub(crate) fn read_private(path: &Path, uid: u32, max: u64) -> Result<Option<Vec<u8>>, String> {
+pub fn read_private(path: &Path, uid: u32, max: u64) -> Result<Option<Vec<u8>>, String> {
     let fd = match open_nofollow(None, path, None, false) {
         Ok(Some(fd)) => fd,
         Ok(None) => return Ok(None),

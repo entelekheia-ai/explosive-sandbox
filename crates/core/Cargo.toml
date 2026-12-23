@@ -1,0 +1,21 @@
+[package]
+name = "explosive-sandbox-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The portable part of explosive-sandbox: spec, policy, verdict, queue, journal and status."
+publish.workspace = true
+
+[dependencies]
+glob.workspace = true
+jsonschema.workspace = true
+libc.workspace = true
+ref-id = "0.8"
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+
+[dev-dependencies]
+tempfile.workspace = true

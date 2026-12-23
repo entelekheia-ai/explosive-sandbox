@@ -17,9 +17,9 @@ use std::path::{Component, Path};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use super::capture::{capped_reader, collect};
 use super::openfiles::{ProcError, VmProcess};
 use super::{Backend, RunReport};
+use crate::capture::{capped_reader, collect};
 use crate::policy::{ContainerService, Refusal, ResolvedRun};
 use crate::spec::{BackendId, DiskMode, NetworkProfile};
 use crate::stage::Stage;

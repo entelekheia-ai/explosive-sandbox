@@ -65,8 +65,8 @@ the version test, the tier table of Plan-005.
 
 - [x] Baseline: test names, unit results, schemas and help of the binary at 6e0ba69
 - [x] Item 1, `cargo test` green
-- [ ] Item 2, acceptance above
-- [ ] Item 3, `./scripts/check.sh`
+- [x] Item 2, acceptance above
+- [x] Item 3, `./scripts/check.sh` (the workflow's test step goes with the binding, dossier 026)
 
 ## Surprises & Discoveries
 
@@ -77,3 +77,15 @@ the version test, the tier table of Plan-005.
 - Ruling: this session does the split and an implementer does the binding, where the plan's Decision Log says
   `lead` — the design was settled by the survey, the split's acceptance is the existing tests, and the disk
   holds one build directory; the architecture review stays — cost if wrong: a second review round.
+- Ruling: the CLI keeps an enum of its own for the names `schema` takes, mapped to the core's — the core
+  would otherwise depend on `clap` — cost if wrong: one mapping.
+- Ruling: the fixtures stay in `tests/fixtures/run-state`, and the core's tests read them from there — the
+  shipped plans name that path — cost if wrong: a move.
+- Observation: `CARGO_PKG_VERSION` in the core is the core's version, and the test of `by=` reads the same
+  variable, so it would pass on a wrong one. One `[workspace.package]` version is what keeps it right; checked
+  on the built binary with `status`.
+- Observation: with a root package, plain `cargo test` runs the root alone. `default-members` puts the core's
+  tests back; without it, the core's 144 tests would have stopped running with no message.
+- Observation: the integration suite without `container_service` passed but for
+  `container_a_gigabyte_into_work_under_128_mib_is_disk_limit_and_bounded_on_the_host`, which samples the
+  free space of the whole disk (849 MiB fell). Alone it passed, as `AGENTS.md` says to check.

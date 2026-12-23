@@ -9,14 +9,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// How long the output readers get to finish once the run's processes are gone.
-pub(super) const READER_DEADLINE: Duration = Duration::from_secs(2);
+pub const READER_DEADLINE: Duration = Duration::from_secs(2);
 
 /// What a reader kept and whether any output is missing from it: past the cap, or not read by the
 /// deadline.
-pub(super) type Captured = (Vec<u8>, bool);
+pub type Captured = (Vec<u8>, bool);
 
 /// A stream being read on a thread of its own; [`collect`] takes what it kept.
-pub(super) struct Reader {
+pub struct Reader {
     shared: Arc<Mutex<Kept>>,
     /// Disconnects when the thread ends.
     done: Receiver<()>,
@@ -36,7 +36,7 @@ fn locked(shared: &Mutex<Kept>) -> MutexGuard<'_, Kept> {
 }
 
 /// Reads a stream to its end on a thread, keeping at most `cap` bytes and noting whether more came.
-pub(super) fn capped_reader<R: Read + Send + 'static>(mut r: R, cap: u64) -> Reader {
+pub fn capped_reader<R: Read + Send + 'static>(mut r: R, cap: u64) -> Reader {
     let (tx, done) = channel();
     let shared = Arc::new(Mutex::new(Kept::default()));
     let mine = shared.clone();
@@ -63,14 +63,14 @@ pub(super) fn capped_reader<R: Read + Send + 'static>(mut r: R, cap: u64) -> Rea
 }
 
 /// Waits for a reader up to [`READER_DEADLINE`]; see [`collect_within`].
-pub(super) fn collect(reader: &Reader) -> Captured {
+pub fn collect(reader: &Reader) -> Captured {
     collect_within(reader, READER_DEADLINE)
 }
 
 /// Waits for a reader up to `deadline` and takes what it kept. One that has not finished by then yields
 /// what it had read, flagged as cut, and keeps nothing it reads later. A second call on the same reader
 /// yields nothing.
-pub(super) fn collect_within(reader: &Reader, deadline: Duration) -> Captured {
+pub fn collect_within(reader: &Reader, deadline: Duration) -> Captured {
     let ended = reader.done.recv_timeout(deadline) == Err(RecvTimeoutError::Disconnected);
     let mut kept = locked(&reader.shared);
     kept.taken = true;

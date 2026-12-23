@@ -394,11 +394,11 @@ name = "explosive-sandbox"
 version = "0.2.0"
 dependencies = [
  "clap",
+ "explosive-sandbox-core",
  "glob",
  "jsonschema",
  "libc",
  "libproc",
- "ref-id",
  "rmcp",
  "schemars",
  "serde",
@@ -406,6 +406,20 @@ dependencies = [
  "sha2 0.11.3",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "explosive-sandbox-core"
+version = "0.2.0"
+dependencies = [
+ "glob",
+ "jsonschema",
+ "libc",
+ "ref-id",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
  "toml",
 ]
 

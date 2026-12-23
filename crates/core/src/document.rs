@@ -266,7 +266,7 @@ mod tests {
             value.to_line().unwrap();
             value
         }
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run-state");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/run-state");
         let mut seen = std::collections::BTreeSet::new();
         for file in std::fs::read_dir(dir).unwrap() {
             let path = file.unwrap().path();
@@ -322,7 +322,7 @@ mod tests {
                 _ => {}
             }
         }
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run-state");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/run-state");
         for (doc, name) in [
             (Document::QueueEntry, "queue-holder.json"),
             (Document::JournalEntry, "journal-ok.json"),

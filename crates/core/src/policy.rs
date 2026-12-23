@@ -259,7 +259,7 @@ impl Default for Policy {
 /// absolute one, one that normalises to nothing, one with a `..` component (it can never match) or
 /// one with a `.` component left after the leading ones (it would match nothing, silently), and an
 /// invalid glob.
-pub(crate) fn compile_mask(mask: &str) -> Result<glob::Pattern, String> {
+pub fn compile_mask(mask: &str) -> Result<glob::Pattern, String> {
     if mask.is_empty() || Path::new(mask).is_absolute() {
         return Err("must be a non-empty path relative to the project root".into());
     }

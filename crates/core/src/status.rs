@@ -357,7 +357,10 @@ mod tests {
     use crate::spec::BackendId;
     use crate::state::{Entry, QueueEntry};
 
-    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/run-state");
+    const FIXTURES: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/run-state"
+    );
 
     fn data() -> (tempfile::TempDir, PathBuf) {
         let t = tempfile::tempdir().unwrap();
