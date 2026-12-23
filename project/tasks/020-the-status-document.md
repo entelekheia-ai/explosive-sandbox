@@ -16,7 +16,7 @@ vibe-ops-template: task@3
 
 | Field | Value |
 |---|---|
-| Status | In Progress |
+| Status | Done |
 | Created | 2026-12-22 |
 | Author | Danilo Borges |
 | Issue | none — the plan tracks it |
