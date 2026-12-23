@@ -59,3 +59,4 @@ Done means: the acceptance the plan states, with the tests in `src/pnpm/tests.rs
 - Observation: 4,207 files and links put at random in 70 projects gave no run that was `verified` and should not be.
 - Deferred minor: a link to another signed version than the lockfile has for that place is `verified`, with no doubt recorded; which link leads
   where is in the root.
+- Reviewed: 7fd5c1d..761faf3, with the security lens, on the strongest model.

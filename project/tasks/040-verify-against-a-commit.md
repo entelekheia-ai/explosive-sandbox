@@ -52,3 +52,4 @@ Done means: the acceptance the plan states, each line with a test in `src/verify
   all there is — cost if wrong: such a run is refused in place of compared.
 - Reviewed: 260f825, second pass. Fixed: a branch taken where git takes the tag, a bound on the entries read, and the
   verdict's kind in the report.
+- Reviewed: 16041ab..df5a730, 95ee59b, with the security lens, on the strongest model.

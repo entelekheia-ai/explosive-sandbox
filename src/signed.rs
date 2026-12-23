@@ -285,7 +285,10 @@ pub(crate) fn prove(
     let content = |hash: &Hash| Some(unpacked(cache?, hash, &late)?.contents);
     let fetch = registry.map(|registry| registry.fetch);
     let original = |package: &Package, signed: &Hash| {
-        let fetched = || checked((fetch?)(package)?, signed, &late);
+        let fetched = || {
+            let fetch = fetch.filter(|_| !late())?;
+            checked(fetch(package)?, signed, &late)
+        };
         // Once more, since a connection can break.
         let cached = cache.and_then(|cache| unpacked(cache, signed, &late));
         cached.or_else(fetched).or_else(fetched)
@@ -363,6 +366,8 @@ pub(crate) fn prove(
             givers.filter_map(with).collect()
         });
         let unproven = |m: usize| match proofs[m] {
+            // One the registry does not have gives nothing: any name can be put there.
+            Proof::Unproven(Unproven::NoSignature | Unproven::BadSignature) => None,
             Proof::Unproven(why) => Some(why),
             _ => None,
         };

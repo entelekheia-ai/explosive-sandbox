@@ -49,3 +49,4 @@ Done means: the acceptance the plan states, with the tests in `src/verify/tests.
   attempt leaves no trace.
 - Ruling: the status has the result, the time, the commit and whether it was offline, and no sentence — the sentence can hold names the project chose — cost if
   wrong: a reader asks for the run by its name to see why.
+- Reviewed: 95ee59b..761faf3, with the security lens, on the strongest model.

@@ -293,15 +293,15 @@ composition.
       says what it claims and what differs; one with nothing to compare with says so; a project cannot confirm its own
       package by what it writes; and `verify` tells the three apart in its answer. A security review on the
       strongest model reads it before it merges.
-- [ ] **Signatures — npm's word on a package.** ([dossier](../tasks/042-the-signatures-of-npm.md)) `verify` proves a package by npm's
+- [x] **Signatures — npm's word on a package.** ([dossier](../tasks/042-the-signatures-of-npm.md)) `verify` proves a package by npm's
       signature. At the end, only the content of a signed archive counts as a package's; one that came changed from the
       cache differs and says so; whatever cannot be checked says why; hostile names reach no address; and nothing but
       `verify` uses the network. A security review on the strongest model reads it before it merges.
-- [ ] **pnpm — Its packages, and the archives that are not at hand.** ([dossier](../tasks/043-pnpm-and-the-missing-archives.md)) At the end, a
+- [x] **pnpm — Its packages, and the archives that are not at hand.** ([dossier](../tasks/043-pnpm-and-the-missing-archives.md)) At the end, a
       project installed by pnpm can be `verified`; a link, a script or a file that pnpm did not write keeps it from that; the name of a
       package of another registry is told to no one; and an archive missing from the cache is fetched, checked and thrown away. A
       security review on the strongest model reads it before it merges.
-- [ ] **Answers — What `verify` said is kept.** ([dossier](../tasks/044-the-answers-that-are-kept.md)) At the end, `run --verify` answers after the
+- [x] **Answers — What `verify` said is kept.** ([dossier](../tasks/044-the-answers-that-are-kept.md)) At the end, `run --verify` answers after the
       run without changing its verdict, exit code or line; every answer about a run is kept beside the journal, and `status` and the core give
       the last one; and a run with no commit or a `secure` one keeps why it has none, with no text of the project.
 - [x] **Track 3 — The certificate.** ([dossier](../tasks/039-the-certificate.md)) Adds `over=` and `sets.over` to the journal envelope, the change

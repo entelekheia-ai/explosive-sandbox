@@ -438,6 +438,27 @@ fn a_file_taken_from_another_signed_package_is_told_and_any_other_is_a_differenc
     ];
     let proof = prove(&packages, None, Some(registry_lost), &keys(), &|| false)[0];
     assert_eq!(proof, Proof::Unproven(Unproven::NoArchive));
+    // One that the registry does not have is no excuse.
+    let known = |asked: &[&Package]| -> Vec<Answer> {
+        let answer = |p: &&Package| match of(p) {
+            Some(archive) => Answer::Record(record(p, &integrity(&archive))),
+            None => Answer::None,
+        };
+        asked.iter().map(answer).collect()
+    };
+    let registry_known = Registry {
+        ask: &known,
+        fetch: &fetch,
+    };
+    let packages = [
+        (package("esbuild", "1.0.0"), installed(b"evil")),
+        (package("@esbuild/invented", "1.0.0"), [0; 20]),
+    ];
+    let proofs = prove(&packages, None, Some(registry_known), &keys(), &|| false);
+    assert_eq!(
+        proofs,
+        [Proof::Other, Proof::Unproven(Unproven::NoSignature)]
+    );
     let changed = (package("@esbuild/x", "1.0.0"), [0; 20]);
     assert_eq!(judge(b"native", &[changed]), Proof::Other);
 }
@@ -477,4 +498,24 @@ fn each_archive_is_fetched_once_and_nothing_when_it_was_stopped() {
     };
     prove(&packages, None, Some(registry), &keys(), &|| true);
     assert!(!asked.load(Ordering::Relaxed) && fetched.load(Ordering::Relaxed) == 0);
+    // Stopped while one is fetched, it is not fetched again.
+    let stopped = AtomicBool::new(false);
+    let fetched = AtomicUsize::new(0);
+    let fetch = |_: &Package| -> Option<Box<dyn Read>> {
+        fetched.fetch_add(1, Ordering::Relaxed);
+        stopped.store(true, Ordering::Relaxed);
+        None
+    };
+    let ask = |asked: &[&Package]| -> Vec<Answer> {
+        let answer = |p: &&Package| Answer::Record(record(p, &integrity(&good)));
+        asked.iter().map(answer).collect()
+    };
+    let registry = Registry {
+        ask: &ask,
+        fetch: &fetch,
+    };
+    prove(&packages[..1], None, Some(registry), &keys(), &|| {
+        stopped.load(Ordering::Relaxed)
+    });
+    assert_eq!(fetched.load(Ordering::Relaxed), 1);
 }

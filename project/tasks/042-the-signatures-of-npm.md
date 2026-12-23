@@ -55,3 +55,4 @@ projects against the registry.
 - Ruling: a key that has ended counts — what is signed has no date, and `react@19.0.0` is signed by one — cost if wrong: who has that
   old key can sign a package that is then taken for npm's.
 - Ruling: a proxy of the environment is not used — it would be told the names, unsaid — cost if wrong: behind a proxy nothing is proved.
+- Reviewed: df5a730..e8d5474, with the security lens, on the strongest model.
