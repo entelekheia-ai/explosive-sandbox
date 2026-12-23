@@ -104,6 +104,15 @@ pub struct VmProcess {
 }
 
 impl VmProcess {
+    /// The process `pid`, taken for the VM of `clone` without looking.
+    #[cfg(test)]
+    pub fn of_pid(pid: libc::c_int, clone: &Path) -> VmProcess {
+        VmProcess {
+            pid,
+            clone: clone.to_owned(),
+        }
+    }
+
     /// Identifies the VM process of the container whose share is `clone`.
     ///
     /// The kernel reports canonical paths, so `clone` is canonicalised first. Exactly one process of

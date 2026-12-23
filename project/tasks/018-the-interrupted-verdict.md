@@ -194,13 +194,24 @@ fixture shows the entry. With `--secure` the interruption's text is omitted, as 
   private function.
 
 - Reviewed: `808b338..1f73a53`, for correctness and contract only: two should-fix and three notes, fixed. The
-  independent security review the plan asked for did not happen: the model's safeguards stopped it before it
-  wrote a finding. It is an item of the plan that must close before the release.
+  independent security review the plan asked for was made afterwards; it is the entry below.
 - Observation: the real `container exec` (1.8.0) passes an exit code of 97 through, which the `refused` case of
   the release relies on; checked once by hand, on 2026-12-22.
 - Observation: two disk tests fail on a loaded machine and pass alone: the ones that sample the whole disk's
   free space count what other programs write, and `hdiutil create`, in a test's setup, fails now and then.
 - Observation: alone, those free-space tests give the same numbers before and after this track, 164 to 380 MiB
   against the 640 they allow, in five alternated rounds of each (2026-12-22).
-- Deferred minor: the counters script prints nothing when `work` does not empty in time; printing what it can
-  read, still marked as an interruption, would let a limit already counted win.
+- Reviewed: `808b338...939d15c`, for security, on 2026-12-22 by `claude-opus-5-5`, read-only: no blocker, no
+  major finding, three minor, three notes. A first attempt on another model was stopped by that model's
+  safeguards. Fixed, each with a test that failed first: counters are read even when `work` does not empty,
+  and a limit already counted wins; a deadline that has passed is a `timeout` even with the VM gone;
+  `interruption` is one line of at most 1024 characters with no control character. Accepted: exit 97 is
+  trusted from the `container exec` client, and a native workload can leave a survivor on purpose to turn
+  `exit_nonzero` into `interrupted`, which hides no limit.
+- Deferred minor: the counters are read once, after the command ends, so a workload that ended its VM would
+  hide an `oom` or a `pid_limit` behind `interrupted`; not reproduced, and recorded in the plan's Outcomes.
+- Ruling: a peak read while killed processes were still in `work` is reported, not `null` — it is the
+  highest the kernel recorded, and a killed process does not go on allocating — cost if wrong: a peak
+  slightly under the true one, beside `interrupted` or a limit.
+- Ruling: an `interruption` that is too long loses its middle, not its end — the end says that an `oom` or a
+  `pid_limit` could not be ruled out — cost if wrong: part of a tool's message is lost.
