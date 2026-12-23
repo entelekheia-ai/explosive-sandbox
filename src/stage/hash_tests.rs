@@ -339,3 +339,71 @@ fn the_changes_are_all_counted_and_listed_up_to_a_bound() {
     let bytes: usize = files.iter().map(|c| json_len(&c.path) + CHANGE_BYTES).sum();
     assert!(files.len() > 400 && bytes <= MAX_CHANGES);
 }
+
+/// Class: what the workload leaves keeps the host from seeing something, and nothing says so.
+#[test]
+fn whatever_was_not_seen_after_a_run_is_said() {
+    let left = |make: &dyn Fn(&Path)| {
+        let rig = Rig::new(&[("a", "1")]);
+        let stage = rig.stage(&[]);
+        rig.hash(&stage, false);
+        make(stage.dir());
+        let (_, cut) = stage.changed_files(1 << 20);
+        let changes = changes(&stage);
+        (cut, changes.incomplete, changes.deleted)
+    };
+    let pipe = |dir: &Path| {
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.join("0"))
+            .status();
+        assert!(made.unwrap().success());
+    };
+    let deep = |dir: &Path| {
+        let mut at = dir.join("deep");
+        for _ in 0..MAX_DEPTH + 2 {
+            at.push("d");
+        }
+        std::fs::create_dir_all(&at).unwrap();
+    };
+    assert_eq!(left(&|_| ()), (false, None, 0));
+    // A pipe has no content to miss, and hides nothing else.
+    assert_eq!(left(&pipe), (false, Some(Gap::Unreadable), 0));
+    assert_eq!(left(&deep), (true, Some(Gap::TooDeep), 0));
+    let both = left(&|dir| {
+        pipe(dir);
+        deep(dir);
+    });
+    assert_eq!((both.0, both.1.is_some()), (true, true));
+    let shut = left(&|dir| {
+        std::fs::create_dir(dir.join("shut")).unwrap();
+        std::fs::write(dir.join("shut/f"), "x").unwrap();
+        std::fs::set_permissions(dir.join("shut"), PermissionsExt::from_mode(0)).unwrap();
+    });
+    assert_eq!(shut, (true, Some(Gap::Unreadable), 0));
+
+    let rig = Rig::new(&[]);
+    let stage = rig.stage(&[]);
+    rig.hash(&stage, false);
+    stage.unsettle();
+    stage.changed_files(1024);
+    assert_eq!(changes(&stage).incomplete, Some(Gap::Unreadable));
+}
+
+/// Class: a listing as large as the project or the workload makes it.
+#[test]
+fn a_walk_stops_at_its_bounds_and_says_so() {
+    let rig = Rig::new(&[("a", "1"), ("b", "2"), ("c", "3")]);
+    let root = open_dir(&rig.project()).unwrap();
+    for (left, seen, gap) in [
+        ((3, 3), 3, None),
+        ((2, 3), 2, Some(Gap::TooMany)),
+        ((3, 2), 2, Some(Gap::TooMany)),
+    ] {
+        let mut visited = 0;
+        let gaps = tree::walk_within(&root, left, &mut |_, _, _, _| visited += 1);
+        assert_eq!(
+            (visited, gaps.any(), gaps.blind),
+            (seen, gap, gap.is_some())
+        );
+    }
+}

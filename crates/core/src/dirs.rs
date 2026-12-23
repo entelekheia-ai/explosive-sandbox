@@ -47,7 +47,20 @@ pub(crate) fn unlink(dir: &OwnedFd, name: &str) {
     }
 }
 
-/// The names in the directory `dir`, without `.` and `..`.
+/// This thread's errno.
+fn errno() -> *mut libc::c_int {
+    // SAFETY: both give the calling thread's own errno, valid while it lives.
+    #[cfg(target_vendor = "apple")]
+    unsafe {
+        libc::__error()
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    unsafe {
+        libc::__errno_location()
+    }
+}
+
+/// The names in the directory `dir`, without `.` and `..`; an error when they cannot all be read.
 pub fn list_names(dir: &OwnedFd) -> std::io::Result<Vec<CString>> {
     // fdopendir takes ownership of the descriptor it is given, so it gets a duplicate.
     let dup = dir.try_clone()?;
@@ -62,8 +75,15 @@ pub fn list_names(dir: &OwnedFd) -> std::io::Result<Vec<CString>> {
     unsafe {
         libc::rewinddir(d);
         loop {
+            // The end and an error both give null; only an error sets errno.
+            *errno() = 0;
             let e = libc::readdir(d);
             if e.is_null() {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(0) {
+                    libc::closedir(d);
+                    return Err(error);
+                }
                 break;
             }
             let n = CStr::from_ptr((*e).d_name.as_ptr());

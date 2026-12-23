@@ -327,6 +327,8 @@ pub enum Incomplete {
     OutOfTime,
     /// A folder is nested deeper than the walk goes.
     TooDeep,
+    /// There are more entries, or longer paths, than are listed.
+    TooMany,
     /// An entry cannot be read, or is no file, symlink or folder of the project's volume.
     Unreadable,
     /// The bytes of a file are made to collide with others under SHA-1.

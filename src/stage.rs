@@ -62,6 +62,8 @@ pub struct Stage {
     read: OnceLock<Contents>,
     members: OnceLock<Option<Members>>,
     changes: OnceLock<FilesChanged>,
+    /// Set when a process of the run may still be writing.
+    unsettled: OnceLock<()>,
     /// The directories from the run directory down to `project/`: one on the clone path, two (the
     /// mount point, then `project`) on the image path.
     project_path: Vec<CString>,
@@ -227,6 +229,7 @@ impl Stage {
             read: OnceLock::new(),
             members: OnceLock::new(),
             changes: OnceLock::new(),
+            unsettled: OnceLock::new(),
             project_path: project_path
                 .iter()
                 .map(|c| CString::new(*c).expect("a literal without NUL"))
@@ -535,6 +538,11 @@ impl Stage {
         }
     }
 
+    /// Says that a process of the run was left alive, so that no comparison after it is whole.
+    pub(crate) fn unsettle(&self) {
+        let _ = self.unsettled.set(());
+    }
+
     /// The files created or modified in the clone since the snapshot, sorted by path. Every path's
     /// bytes and every file's content count against `cap`; the list stops at the first path that does
     /// not fit. Returns the list and whether anything was cut (a path, content, a tree that could not be walked
@@ -572,6 +580,11 @@ impl Stage {
                 return;
             }
             let before = self.before.get(rel).filter(|b| b.kind != Kind::Dir);
+            // Past where the listing before the run stopped, a file may have been there all along.
+            if before.is_none() && self.unlisted.any() == Some(Gap::TooMany) {
+                cut = true;
+                return;
+            }
             gone.remove(rel);
             if before == Some(&entry) {
                 return;
@@ -633,8 +646,11 @@ impl Stage {
             .incomplete
             .or(gaps.any())
             .or(self.unlisted.any());
+        if self.unsettled.get().is_some() {
+            changes.found.incomplete.get_or_insert(Gap::Unreadable);
+        }
         // What could not be walked is not known to be gone.
-        if gaps.any().is_none() {
+        if !gaps.blind {
             let mut gone: Vec<_> = gone.into_iter().collect();
             gone.sort_unstable();
             for path in gone {
@@ -648,7 +664,7 @@ impl Stage {
             }
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
-        (out, cut || gaps.any() == Some(Gap::TooDeep))
+        (out, cut || gaps.blind)
     }
 
     fn clone_project(&self, project: &Path) -> Result<(), Refusal> {

@@ -1004,6 +1004,9 @@ impl Backend for NativeBackend {
         let (stdout, out_cut) = collect(&out);
         let (stderr, err_cut) = collect(&err);
         let duration_ms = started.elapsed().as_millis() as u64;
+        if matches!(cleared, Cleared::Survived(_)) {
+            stage.unsettle();
+        }
         let (changed_files, files_cut) = stage.changed_files(cap);
         Ok(RunReport {
             observations: observations(&watched, &cleared),

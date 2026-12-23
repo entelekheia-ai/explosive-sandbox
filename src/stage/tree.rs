@@ -31,6 +31,10 @@ pub(super) const BUDGET: Duration = Duration::from_secs(10);
 /// How long the hashing of what a run changed may take: the workload chooses the files, and the verdict waits.
 pub(super) const BUDGET_AFTER: Duration = Duration::from_secs(2);
 
+/// The most entries a walk visits, and the most bytes their paths have together: a listing is held in memory.
+const MAX_ENTRIES: usize = 1_000_000;
+const MAX_PATHS: usize = 64 << 20;
+
 /// The most threads that hash.
 const MAX_THREADS: usize = 8;
 /// The files one thread takes at a time.
@@ -87,6 +91,9 @@ pub(crate) type Entries = BTreeMap<String, Entry>;
 pub(super) struct Gaps {
     pub project: Option<Gap>,
     pub git: Option<Gap>,
+    /// Whether what is in some folder, or at some path, is not known at all. A pipe or a socket is known, and has no
+    /// content.
+    pub blind: bool,
 }
 
 impl Gaps {
@@ -103,7 +110,14 @@ impl Gaps {
     pub(super) fn or(mut self, other: Gaps) -> Gaps {
         self.project = self.project.or(other.project);
         self.git = self.git.or(other.git);
+        self.blind |= other.blind;
         self
+    }
+
+    /// Records `gap` at `path`, where there may be anything.
+    fn blind(&mut self, path: &str, gap: Gap) {
+        self.add(path, gap);
+        self.blind = true;
     }
 
     pub(super) fn any(&self) -> Option<Gap> {
@@ -115,53 +129,80 @@ impl Gaps {
 /// visit. Folders are entered without following links and never across a device boundary. `visit` gets the parent's
 /// descriptor, the name, the path from the walk's root and the entry.
 pub(super) fn walk(dir: &OwnedFd, visit: &mut dyn FnMut(&OwnedFd, &CStr, &str, Entry)) -> Gaps {
-    let mut gaps = Gaps::default();
-    walk_level(dir, "", fstat_dev(dir), 0, visit, &mut gaps);
-    gaps
+    walk_within(dir, (MAX_ENTRIES, MAX_PATHS), visit)
 }
 
-fn walk_level(
+/// [`walk`] with the number of entries and the bytes of paths after which it stops.
+pub(super) fn walk_within(
     dir: &OwnedFd,
-    prefix: &str,
-    dev: Option<libc::dev_t>,
-    depth: usize,
+    left: (usize, usize),
     visit: &mut dyn FnMut(&OwnedFd, &CStr, &str, Entry),
-    gaps: &mut Gaps,
-) {
-    let Ok(names) = list_names(dir) else {
-        return gaps.add(prefix, Gap::Unreadable);
+) -> Gaps {
+    let mut walk = Walk {
+        dev: fstat_dev(dir),
+        left: Some(left),
+        gaps: Gaps::default(),
+        visit,
     };
-    for name in names {
-        let leaf = name.to_string_lossy();
-        let rel = join(prefix, &leaf);
-        let st = stat_at(dir, &name).filter(|_| name.to_str().is_ok());
-        let Some(st) = st else {
-            gaps.add(&rel, Gap::Unreadable);
-            continue;
+    walk.level(dir, "", 0);
+    walk.gaps
+}
+
+struct Walk<'a> {
+    dev: Option<libc::dev_t>,
+    /// The entries and the bytes of paths still allowed; `None` once one ran out.
+    left: Option<(usize, usize)>,
+    gaps: Gaps,
+    visit: &'a mut dyn FnMut(&OwnedFd, &CStr, &str, Entry),
+}
+
+impl Walk<'_> {
+    fn level(&mut self, dir: &OwnedFd, prefix: &str, depth: usize) {
+        let Ok(names) = list_names(dir) else {
+            return self.gaps.blind(prefix, Gap::Unreadable);
         };
-        let kind = match file_type(&st) {
-            libc::S_IFDIR if dev == Some(st.st_dev) => Kind::Dir,
-            libc::S_IFLNK => Kind::Link,
-            libc::S_IFREG => Kind::File {
-                exec: st.st_mode & 0o100 != 0,
-            },
-            _ => {
-                gaps.add(&rel, Gap::Unreadable);
+        for name in names {
+            let Some((entries, bytes)) = self.left else {
+                return;
+            };
+            let rel = join(prefix, &name.to_string_lossy());
+            self.left = entries.checked_sub(1).zip(bytes.checked_sub(rel.len()));
+            if self.left.is_none() {
+                return self.gaps.blind(&rel, Gap::TooMany);
+            }
+            let st = stat_at(dir, &name).filter(|_| name.to_str().is_ok());
+            let Some(st) = st else {
+                self.gaps.blind(&rel, Gap::Unreadable);
+                continue;
+            };
+            let kind = match file_type(&st) {
+                libc::S_IFDIR if self.dev == Some(st.st_dev) => Kind::Dir,
+                libc::S_IFDIR => {
+                    self.gaps.blind(&rel, Gap::Unreadable);
+                    continue;
+                }
+                libc::S_IFLNK => Kind::Link,
+                libc::S_IFREG => Kind::File {
+                    exec: st.st_mode & 0o100 != 0,
+                },
+                _ => {
+                    self.gaps.add(&rel, Gap::Unreadable);
+                    continue;
+                }
+            };
+            let stat = Stat::of(&st);
+            (self.visit)(dir, &name, &rel, Entry { kind, stat });
+            if kind != Kind::Dir {
                 continue;
             }
-        };
-        let stat = Stat::of(&st);
-        visit(dir, &name, &rel, Entry { kind, stat });
-        if kind != Kind::Dir {
-            continue;
-        }
-        if depth >= MAX_DEPTH {
-            gaps.add(&rel, Gap::TooDeep);
-            continue;
-        }
-        match step_dir(dir, &name, false) {
-            Ok(sub) => walk_level(&sub, &rel, dev, depth + 1, visit, gaps),
-            Err(_) => gaps.add(&rel, Gap::Unreadable),
+            if depth >= MAX_DEPTH {
+                self.gaps.blind(&rel, Gap::TooDeep);
+                continue;
+            }
+            match step_dir(dir, &name, false) {
+                Ok(sub) => self.level(&sub, &rel, depth + 1),
+                Err(_) => self.gaps.blind(&rel, Gap::Unreadable),
+            }
         }
     }
 }
@@ -207,6 +248,9 @@ fn finish(hasher: Sha1) -> Result<Id, Gap> {
 /// The hash of the regular file `name` of `parent`, read as far as the size it opens with; a file that turns
 /// out to have another is not read. `late` is asked between reads.
 pub(super) fn hash_file(parent: &OwnedFd, name: &CStr, late: &dyn Fn() -> bool) -> Result<Id, Gap> {
+    if late() {
+        return Err(Gap::OutOfTime);
+    }
     #[cfg(test)]
     READS.with(|reads| reads.fetch_add(1, Ordering::Relaxed));
     let file = open_regular(parent, name).ok_or(Gap::Unreadable)?;
