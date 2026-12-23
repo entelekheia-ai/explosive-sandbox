@@ -72,13 +72,14 @@ What the core refuses stands beside the save, which is off until the core accept
 than the file does asks first, and lists all that it allows; the maintainer asked for this question. One that writes
 over a file changed elsewhere asks about that, and then about what it allows more than that file.
 
-The images on this Mac are offered to choose from, and one the policy names that is not there says so, with the
-command that downloads it: the maintainer found the bare list of names unclear. The app downloads none.
+The field where an image is typed suggests those on this Mac, and a click adds one. An image the policy names that is
+not there says so, with the command that downloads it: the maintainer found the bare list of names unclear. The app
+downloads none.
 
 ### B2. The offer — P0
 
 The menu and the history window say that the system is stopped, and offer its start, when the policy lets a run use
-`apple-container`. The question is asked in place. The download of the kernel is a choice of its own, off, and shown
+`apple-container`. One click starts it. The download of the kernel is a choice of its own, off, and shown
 only when no kernel is there.
 
 ## Acceptance

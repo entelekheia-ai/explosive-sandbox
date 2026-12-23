@@ -56,6 +56,8 @@ public struct PolicyView: View {
   private let actions: Actions
   /// What was typed for a list and not added to it.
   @State private var pending: [PolicyList: String]
+  /// The list whose field is being typed in.
+  @FocusState private var focused: PolicyList?
 
   public init(state: PolicyState, status: Status, actions: Actions) {
     self.init(state: state, status: status, actions: actions, pending: [:])
@@ -225,36 +227,51 @@ public struct PolicyView: View {
     }
     return Section {
       WordRows(words: draft.words(of: list), detail: list == .images ? missing : { _ in nil }) { remove($0, from: list) }
-      if list == .images { imageMenu(draft) }
       HStack {
         TextField(text: typed, prompt: Text(verbatim: prompt)) { Text(verbatim: "Another") }
-          .labelsHidden().textFieldStyle(.roundedBorder).onSubmit(submit)
+          .labelsHidden().textFieldStyle(.roundedBorder).focused($focused, equals: list).onSubmit(submit)
         Button(action: submit) { Text(verbatim: "Add") }.controlSize(.small)
           .disabled(typed.wrappedValue.trimmed.isEmpty)
       }
+      if list == .images { suggestions(draft) }
       footer()
     } header: {
       header()
     }
   }
 
-  /// The images on this Mac that the policy does not allow yet.
-  @ViewBuilder private func imageMenu(_ draft: PolicyDraft) -> some View {
-    let allowed = draft.words(of: .images)
-    let choices = (status.images?.choices ?? []).filter { !allowed.contains($0) }.map { (word: $0, shown: $0.shown) }
-    if !choices.isEmpty {
-      Menu {
-        ForEach(choices, id: \.word) { choice in
-          Button {
-            add(choice.word, to: .images)
-          } label: {
-            Text(verbatim: choice.shown)
+  /// The images on this Mac that the policy does not allow yet, by what is typed in the field above them.
+  @ViewBuilder private func suggestions(_ draft: PolicyDraft) -> some View {
+    let typed = pending[.images] ?? ""
+    let words = Self.suggestions(status.images, allowed: draft.words(of: .images), typed: typed)
+    if focused == .images || !typed.trimmed.isEmpty, !words.isEmpty {
+      VStack(alignment: .leading, spacing: 2) {
+        Text(verbatim: "On this Mac").font(.caption).foregroundStyle(.secondary)
+        ScrollView {
+          VStack(alignment: .leading, spacing: 0) {
+            ForEach(words.map { (word: $0, shown: $0.shown) }, id: \.word) { choice in
+              Button {
+                add(choice.word, to: .images)
+                pending[.images] = nil
+              } label: {
+                Text(verbatim: choice.shown).lineLimit(1).truncationMode(.middle)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+              }
+              .buttonStyle(RowButton())
+              .accessibilityLabel(Text(verbatim: "Add \(choice.shown)"))
+            }
           }
         }
-      } label: {
-        Text(verbatim: "Add one from this Mac")
+        .frame(height: min(150, CGFloat(words.count) * 26))
       }
-      .fixedSize()
+    }
+  }
+
+  /// Every word of `images` that is not allowed yet and has `typed` in it, whatever the case of its letters.
+  static func suggestions(_ images: ImageList?, allowed: [Exact], typed: String) -> [Exact] {
+    let typed = typed.trimmed.lowercased()
+    return (images?.choices ?? []).filter {
+      !allowed.contains($0) && (typed.isEmpty || $0.text.lowercased().contains(typed))
     }
   }
 

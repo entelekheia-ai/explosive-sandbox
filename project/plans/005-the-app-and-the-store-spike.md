@@ -43,8 +43,8 @@ before they reach the user. That, setup in the app and stopping a run moved to P
    validates a spec and reads and writes the policy.
 4. A SwiftUI app with a menu-bar extra shows the holders, the waiters and the recent runs, and opens a
    window with the history.
-5. In the app, the user edits the policy with validation, and starts the container system after a
-   confirmation, without a terminal. Setup in the app moved to Plan-007.
+5. In the app, the user edits the policy with validation, and starts the container system with a click,
+   without a terminal. Setup in the app moved to Plan-007.
 6. *Moved to Plan-007:* with the default data directory, the native launchers arrive signed and `setup` signs
    nothing on the user's machine; the isolation they give is the one they give today.
 7. The app says how much time a run has left, shows what a finished run printed, and tells the user when a
@@ -201,7 +201,7 @@ and Swift 6.4.2 are what this machine has; the deployment target is no lower tha
   it opened: `write_policy` replaces whatever is there.
 - **Calls to the core** block, and `status` waits for the queue's lock with no limit, so none runs on the main
   thread. UniFFI is under MPL-2.0, and the app's notices name it.
-- **Starting the container system** asks first, as the plugin's mod does, then runs
+- **Starting the container system** takes one click, which runs
   `container system start`; letting the first start download the kernel is a separate, explicit choice,
   as it is in the mod.
 
@@ -307,8 +307,7 @@ are the order of writing, not of work.
       container system. At the end, an edit of the policy that validates is saved and an invalid one is refused
       with the core's message, the file as it was; an edit made elsewhere meanwhile is not overwritten without
       asking; the editor keeps what it does not show, and needs no `queue.maxConcurrent` to be there; and with
-      the container system stopped, confirming the prompt starts it and `container system status` reports it
-      running. Setup in the app was cut from this track: it moved to Plan-007.
+      the container system stopped, one click starts it and `container system status` reports it running. Setup in the app was cut from this track: it moved to Plan-007.
 - [ ] **Track 5 — Launchers signed in advance.** *Cut on 2026-12-23: moved to Plan-007, which has the app carry
       the binary and so decides who signs and copies the launchers.* The release signs the launchers with the home-relative
       exception; `setup` copies them for the default data directory and signs only for a custom one. At
@@ -520,6 +519,16 @@ are the order of writing, not of work.
   Rationale: who carries the binary decides who signs the launchers and which process owns a run, so building
   those two here would build them twice.
   Date / Author: 2026-12-23 / the coordinating session
+
+- Decision: the start of the container system asks no question; the download of the kernel stays a choice of its own,
+  off, beside the button.
+  Rationale: the maintainer tried it on the screen, and a second click for a button that says what it does was one too
+  many. The plugin's mod still asks, since there the start is offered in the middle of another task.
+  Date / Author: 2026-12-23 / Danilo Borges
+
+- Decision: a save of the policy that allows more than the file does lists what, and asks first.
+  Rationale: a higher limit holds for every agent on the machine.
+  Date / Author: 2026-12-23 / Danilo Borges
 
 ## Outcomes & Retrospective
 

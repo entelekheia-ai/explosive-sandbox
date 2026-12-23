@@ -115,13 +115,24 @@ func history(
     let stopped = try offer(.stopped)
     try shoot("menu-stopped", menu(.current(Samples.status(holders: [], waiters: [])), system: stopped))
     try shoot("window-stopped", history(system: stopped), size: CGSize(width: 760, height: 560))
-    for (name, offer, isAsking) in [
-      ("asking", stopped, true), ("asking-kernel", try offer(.stopped, kernel: false), true),
-      ("starting", try offer(.stopped, kernel: false, starting: true), false),
-      ("failed", try offer(.stopped, failure: "Error: the service did not answer\nin time"), false),
-      ("no-kernel", try offer(.running, kernel: false), false),
+    for (name, offer) in [
+      ("stopped", stopped), ("stopped-no-kernel", try offer(.stopped, kernel: false)),
+      ("starting", try offer(.stopped, kernel: false, starting: true)),
+      ("failed", try offer(.stopped, failure: "Error: the service did not answer\nin time")),
+      ("no-kernel", try offer(.running, kernel: false)),
     ] {
-      try shoot("start-\(name)", StartSystemView(offer: offer, isAsking: isAsking).padding(12).frame(width: 320))
+      try shoot("start-\(name)", StartSystemView(offer: offer, start: { _ in }).padding(12).frame(width: 320))
+    }
+  }
+
+  func testOneClickStartsAndDownloadsNothingUnasked() throws {
+    for hasKernel in [true, false] {
+      var started: [Bool] = []
+      let offer = try XCTUnwrap(
+        StartOffer(state: .stopped, hasKernel: hasKernel, isStarting: false, failure: nil, isUsed: true))
+      let drawing = Drawing(StartSystemView(offer: offer, start: { started.append($0) }).padding(12).frame(width: 320))
+      drawing.click(CGPoint(x: 285, y: 22))
+      XCTAssertEqual(started, [false])
     }
   }
 
@@ -166,10 +177,16 @@ func history(
       "policy-pending",
       PolicyView(
         state: .open(draft), status: .init(canSave: true), actions: actions, pending: [.masks: ".npmrc"]), size: size)
+    let images = ImageList(names: ["alpine:latest", "node:22-alpine", "node:24-trixie-slim"])
     try shoot(
       "policy-long", PolicyView(
-        state: .open(draft), status: .init(images: ImageList(names: ["alpine:latest", "node:22-alpine"])), actions: actions),
-      size: CGSize(width: 580, height: 1850))
+        state: .open(draft), status: .init(images: images), actions: actions, pending: [.images: "no"]),
+      size: CGSize(width: 580, height: 1900))
+    XCTAssertEqual(
+      PolicyView.suggestions(images, allowed: ["alpine"], typed: ""), ["node:22-alpine", "node:24-trixie-slim"])
+    XCTAssertEqual(PolicyView.suggestions(images, allowed: ["alpine"], typed: " NODE:22 "), ["node:22-alpine"])
+    XCTAssertEqual(PolicyView.suggestions(images, allowed: [], typed: "debian"), [])
+    XCTAssertEqual(PolicyView.suggestions(nil, allowed: [], typed: ""), [])
     XCTAssertEqual(
       PolicyView.missingNote("node:22"), "Not on this Mac. To download it: container image pull node:22")
     for hostile: Exact in ["a; rm -rf x", "$(x)", "-x", "a\nb", "a\n", "é"] {
