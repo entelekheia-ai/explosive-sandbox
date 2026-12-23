@@ -47,6 +47,11 @@ before they reach the user, which this plan adopts.
    after a confirmation, without a terminal.
 6. With the default data directory, the native launchers arrive signed and `setup` signs nothing on the
    user's machine; the isolation they give is the one they give today.
+7. The app says how much time a run has left, shows what a finished run printed, and tells the user when a
+   long run ends while its window is closed.
+8. The user stops one run, of either backend, and its verdict says it was interrupted; the app shows the
+   memory a run is using while it works.
+9. A link opens the app on one run, and can do nothing else.
 
 ## Scope
 
@@ -56,8 +61,11 @@ before they reach the user, which this plan adopts.
 - The cargo workspace split: `core`, the `explosive-sandbox` binary, and an `ffi` crate for UniFFI.
 - The build of the XCFramework.
 - The native launchers signed by the release, with `setup` signing only for a custom data directory.
-- The app under `apps/macos/`: the menu-bar extra, the history window, setup, the policy editor, and
-  starting the container system.
+- The app under `apps/macos/`: the menu-bar extra, the history window, a run's own view, the notice at the
+  end of a long run, setup, the policy editor, and starting the container system.
+- What the app needs from a run: its timeout and start in the queue entry, one journal entry read by name,
+  a request to stop it, and its memory while it works.
+- The app's link in the plugin's pane, beside the one for Orchard.
 
 ### Out of scope
 
@@ -66,6 +74,9 @@ before they reach the user, which this plan adopts.
 - The Mac App Store.
 - Notarising, packaging and releasing the app, which follow once it exists.
 - The app installing the Claude Code plugin it carries (see Open questions).
+- Acting on a run from the plugin's pane or from an MCP tool. Plan-004's pane only shows, and stays so;
+  here the app and the command line stop a run.
+- Raising a run's ceiling or timeout while it works.
 - Windows and Linux builds. The core is shaped so they can come; none is built here.
 - Launch at login. `SMAppService` offers it from macOS 13; it is a later step.
 
@@ -115,8 +126,9 @@ which `run` and `mcp` already call. The binary keeps the Darwin tier, the CLI an
 depends on `core`. `crates/ffi` depends on `core` and is the only crate that knows UniFFI.
 
 The binding carries what the app needs and nothing more: `status(data_dir, recent)`, `validate(spec,
-policy_path)`, `read_policy(path)` and `write_policy(path, text)`. The status crosses as UniFFI records,
-because Plan-004 made it a flat view. The spec and the policy cross as JSON text that the core validates
+policy_path)`, `read_policy(path)` and `write_policy(path, text)`. It gains one
+more, `run(data_dir, local_name)`, described below. The status crosses as UniFFI records, with each
+entry's `data` as JSON text, since Plan-004 passes it on raw. The spec and the policy cross as JSON text that the core validates
 against their schemas: their Rust types use a generic `Bound<T>` (`src/policy.rs`, line 45), `PathBuf`
 fields and a custom deserializer (`src/spec.rs`, line 133), which UniFFI does not map, and the schema
 already is the published contract. `write_policy` refuses text that does not validate and writes
@@ -148,8 +160,7 @@ and Swift 6.4.2 are what this machine has; the deployment target is no lower tha
   floor, since a held slot's elapsed time changes without any file changing.
 - **Open in Orchard**, on a holder in the menu-bar extra, opens `orchard://container/<name>`. Orchard, a
   graphical client for `container`, declares that link and reads the name from its path. Tested on
-  2026-12-22 with Orchard 2.8.0 and a live VM, it selected the right container among twelve. The name is the VM's, `es-` followed by the run's local name (`src/backend/container.rs`, line
-  996), and the core builds it, so the app holds no copy of the rule. The action shows only when all
+  2026-12-22 with Orchard 2.8.0 and a live VM, it selected the right container among twelve. The name is the VM's, `es-` followed by the run's local name (`src/backend/container.rs`), and the core builds it, so the app holds no copy of the rule. The action shows only when all
   three hold: the backend is `apple-container`, macOS reports an application for the `orchard` scheme,
   and `container` lists that name as running. A held slot alone is not enough, since the slot is taken
   before the VM starts and released after it stops. The app asks `container` again at the click, and
@@ -159,6 +170,19 @@ and Swift 6.4.2 are what this machine has; the deployment target is no lower tha
   Known limitation: every link opens one more Orchard window, which is Orchard's own behaviour.
 - **The history window** lists the journal's runs with their verdict, `enforced`, durations and
   command line, newest first.
+- **A run's own view** opens from any list or from a link, and shows what the run printed, the files it
+  changed, and for a live run its remaining time.
+- **The notice of a long run** comes from the menu-bar process, which outlives the window. It watches the
+  journal and posts a macOS notification for a run that ended after the app started and lasted longer than
+  a threshold, whatever its verdict. The text is the project's name, the verdict and the duration, never
+  output, the command or a reason, since it can appear on a locked screen. Clicking it opens the run's
+  view. macOS asks the user for permission the first time, and without it the menu bar still shows the run.
+- **The app's link** is `explosive-sandbox://run/<localName>`. Any program and any web page can open it, so
+  it is untrusted: the app accepts only a name of the form a run is given (`RunContext::mint`,
+  `src/context.rs`: `r`, the pid, a counter and a compact time), ignores any query or further path, and
+  only shows that run's view. A name that neither the queue nor the journal has shows "not found". No link
+  stops, starts or changes anything. The plugin's pane offers it beside "Open in Orchard"
+  (`hooks/pane.tsx`), where the app is installed, for a run of either backend, alive or ended.
 - **Setup** runs the binary the app carries with `setup` and shows each step's result as the CLI reports
   it, refusals included.
 - **The policy editor** reads `policy.json` through the binding, shows the keys as a form, and saves only
@@ -167,13 +191,69 @@ and Swift 6.4.2 are what this machine has; the deployment target is no lower tha
   `container system start`; letting the first start download the kernel is a separate, explicit choice,
   as it is in the mod.
 
+### What the app needs from a run
+
+**Time left.** A queue entry says when the slot was taken and not when the command began. The two differ:
+the slot is held while the stage is built, and a native run also waits there for the per-user lock, while
+the timeout counts only from the moment the command may run (`watch`, `src/backend/container.rs`;
+`wait_watching`, `src/backend/native.rs`). So `QueueData` (`src/state.rs`) gains two optional fields:
+`timeoutMs`, written when the run enters the queue, and `startedAt`, written when the command starts. The
+time left is `startedAt` plus `timeoutMs`; with no `startedAt` the run is being prepared, and with no
+`timeoutMs` an older binary wrote the entry and nothing is shown. Both are additions, which the format
+allows without raising `formatVersion`. The held slot is rewritten for `startedAt` under `queue.lock`, the
+lock every reader of the slots takes, so no reader finds it half written and counts it as the whole budget.
+
+**What a run printed.** The status leaves that text out on purpose, and the journal has it. The core gains
+`journal::find(data, local_name)`, which returns one stored entry from either journal file, and the
+binding's `run` returns it with each text cut to 1 MiB and marked when cut. The app draws it as plain text:
+no links made of it, no markup, control characters shown and not obeyed. A run recorded with `--secure`
+shows the sizes in `omitted` and says the text was never stored; a run rotated out of the journal says so.
+
+**Stopping a run.** The process that owns the run ends it, and nobody else. `explosive-sandbox stop
+<localName>` leaves a request in the data directory, and the owner, which already looks at its run on every
+turn of `watch` and `wait_watching`, sees the request, ends the workload the way it ends one that timed out,
+and reports an `interruption` that says the user asked. The alternatives were rejected:
+
+| Who ends it | Why not |
+|---|---|
+| A signal to the `pid` in the queue entry | one MCP server is the owner of up to four runs, so the signal would end the other three and the server; a pid is also reused |
+| The app or the command, through `container stop` | covers one backend, and is what `interrupted` was made to survive, not a way to ask |
+| The command, sweeping the native launchers' containers | those containers are per profile, not per run, so it could not prove whose processes it ends |
+| **A request the owner reads** | **works for both backends, and the owner needs no proof: it acts only on its own run's name** |
+
+The proof that the target is ours is therefore the data directory itself: private to the user, outside every
+directory a workload can write, and read by the owner only for its own `localName`. The command accepts only
+a name of the form above that a live queue entry carries, and creates the request without following a link.
+It then waits for the entry to leave the queue, and if it does not within a bounded time — an owner of an
+older version never looks — says the run did not answer and exits with an error, never claiming it stopped.
+A run that ended by itself first keeps its own verdict. A run still waiting or being prepared leaves through
+the checks `drive` already makes for a cancelled call (`src/run.rs`) and is `refused`, since it
+never ran. The app runs the binary it carries, after a confirmation that names the project and the command.
+
+**Memory while it works.** The number has to be the one the verdict will be judged by.
+
+| Source | `apple-container` | `macos-native` | Verdict |
+|---|---|---|---|
+| The owner publishes a sample | `memory.current` of the `work` cgroup, the one whose `memory.peak` the verdict reports; one `container exec` a sample | the sum of footprints it already takes every 50 ms to enforce the ceiling | **chosen** |
+| `container stats` | one call from the reader, no change in the run; whether it counts the supervisor and the headroom beside the workload is not known | nothing: there is no VM | rejected |
+| The host's view of the VM process | memory the guest once touched, not what it uses now | nothing | rejected |
+
+The owner writes the sample to a file of its own beside the queue, by rename, every two seconds, and removes
+it at the end; the status carries it as an optional field with the moment it was taken. A sample older than
+ten seconds is not shown. For `macos-native` the ceiling is `soft`, so the number can pass it for a moment,
+and the app says so instead of drawing a hard limit. What one `container exec` every two seconds costs the
+run is not measured yet; Track 7 measures it first, and if it is not negligible the interval grows.
+
+### The data directory
+
 The data directory is the CLI's, `~/Library/Application Support/explosive-sandbox`, which Plan-003 made
 the only one.
 
 ## Tracks
 
-Track 1 is done. Track 3 needs Track 2's binding; Track 4 extends Track 3's app. Track 5 needs Track 2's
-layout, and nothing from the app.
+Track 1 is done. The order is 2, 6, 3, 4, with 7 last; the numbers are the order of writing, not of work.
+Track 6 gives Track 3 its data. Track 5 needs nothing from the app, but it edits `src/backend/native.rs` as
+Tracks 6 and 7 do, so it runs after 6 and before 7.
 
 - [x] **Track 1 — The spike.** A minimal app in `spikes/app-store/` answered what App Sandbox allows, and
       the maintainer ruled on the channel; both are in the Decision Log.
@@ -193,7 +273,12 @@ layout, and nothing from the app.
       other's; when a run's VM ends while its action is still on screen, a click opens no link and says the
       container is gone; the action is absent for a `macos-native` run, for a slot held by `queue-hold`, once the
       VM is gone, and on a machine without Orchard. A verdict the app does not know appears by its name
-      with a neutral mark, never as a success, and absent peaks read as not measured.
+      with a neutral mark, never as a success, and absent peaks read as not measured. A run's view shows its
+      output as plain text, with an escape sequence and a link in it left inert, and its time left agrees
+      with the moment it is timed out. With the window closed, a run over the threshold gives one
+      notification without output in it, a shorter one gives none, and starting the app gives none for old
+      runs. `explosive-sandbox://run/<name>` opens that run from the plugin's pane; a malformed name, an
+      unknown one, and one followed by a query or a path change nothing.
 - [ ] **Track 4 — Setup, policy and the container system in the app.** Adds the three actions. At the
       end, on a machine with no data directory, the app's setup leaves the same files the CLI's `setup`
       leaves; a policy edit that validates is saved and an invalid one is refused
@@ -205,6 +290,20 @@ layout, and nothing from the app.
       is refused, naming `setup`, under a custom data directory; a notarised release build runs a native
       command after `setup` without `codesign` having been called to sign; and `AGENTS.md` states the
       new invariant. A security review on the strongest model reads it before it merges.
+- [ ] **Track 6 — A run's data.** Adds `timeoutMs` and `startedAt` to the queue entry, `journal::find`, and
+      the binding's `run`. At the end, both schemas and fixtures carry the fields; an entry without them, as
+      written before this track, is still read and still counts its own ceiling; a native run held behind
+      the per-user lock has no `startedAt` until it starts; a snapshot taken in a loop while slots are
+      rewritten never finds an unreadable one; and `run` returns an entry from either journal file, cut and
+      marked at 1 MiB, one stored with `--secure`, and nothing for a name that is not there.
+- [ ] **Track 7 — Stopping a run, and its memory while it works.** Measures what sampling costs, then adds
+      the `stop` command, the request the owner reads, the published sample, and both in the app. At the end,
+      on each backend a stopped run ends as `interrupted` with the user named as the cause, its other
+      processes gone and the output it had; of four runs of one MCP server, stopping one leaves three
+      working; a request for a run that ends first changes nothing; a name with a path in it, a link planted
+      where the request goes, and a workload that tries to write a request all fail; an owner that does not
+      answer makes the command fail; and the last sample of a steady run is within 10% of its peak. A
+      security review on the strongest model reads it before it merges.
 - [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
       itself is kept. Stays unchecked until the plan is actually closed; a track list that is otherwise
       complete but has this box open is not finished.
@@ -222,6 +321,8 @@ layout, and nothing from the app.
   and the menu-bar extra shows a slot held by `explosive-sandbox queue-hold`.
 - From the app alone, on a fresh account: setup, a policy edit, the container system started, and a run
   made through the CLI shown in the history window.
+- A run of each backend, started through the plugin, is seen in the app with its time left and its memory,
+  stopped from it, and read afterwards in its own view as `interrupted`.
 - `./scripts/check.sh; echo $?` prints `0`.
 
 ---
@@ -283,7 +384,9 @@ layout, and nothing from the app.
   design and red tests, and its architecture review on the strongest model is reserved to the main loop.
   Track 3 is `lead`, depends on Track 2: it creates the app project, the build of the framework into it
   and the views. Track 4 is `implementer`, depends on Track 3. Track 5 is `implementer`, depends on Track
-  2, runs beside Track 3, and its security review is reserved to the main loop.
+  6, runs beside Track 3, and its security review is reserved to the main loop. Track 6 is `implementer`,
+  depends on Track 2, and Track 3 depends on it. Track 7 is `lead`, depends on Tracks 4 and 5: it changes how
+  both backends end a run and needs its own red tests, and its security review is reserved to the main loop.
   Rationale: the maintainer chose to drive the plan with that skill and left the split to this analysis.
   Tracks 2 and 3 each span several files and subsystems; Track 4 is one change in an app that exists.
   Date / Author: 2026-12-17 / Danilo Borges
@@ -317,6 +420,24 @@ layout, and nothing from the app.
   Rationale: the command line, the status command and the app then share one reader.
   Date / Author: 2026-12-22 / the coordinating session
 
+- Decision: five things from the pane's list go into the app: the time left, what a run printed, stopping a
+  run, a notice at the end of a long one, and its memory while it works. The app also opens on one run
+  through a link.
+  Rationale: the maintainer's ruling on 2026-12-22, as reported by the session that runs Plan-004. The pane
+  stays a view; what acts or needs room belongs to the app.
+  Date / Author: 2026-12-22 / Danilo Borges, relayed by the coordinating session
+
+- Decision: the process that owns a run stops it, on a request left in the data directory, and publishes the
+  run's memory; no other process ends or measures a run.
+  Rationale: the owner alone can prove which processes are the run's, and one owner can hold four runs. The
+  tables under Design hold the alternatives.
+  Date / Author: 2026-12-22 / the session writing this plan, revertible by the maintainer
+
+- Decision: the queue entry gains `startedAt` beside the timeout.
+  Rationale: counted from the moment the slot was taken, the time left would be short by the whole stage
+  build, and for a native run by its wait for another one.
+  Date / Author: 2026-12-22 / the session writing this plan, revertible by the maintainer
+
 ## Outcomes & Retrospective
 
 *Not started.*
@@ -329,6 +450,12 @@ layout, and nothing from the app.
   release in the plan that follows the channel ruling. Claude Code adds a marketplace from a local
   directory (`claude plugin marketplace add <path>`) and installs from it, which is the likely route.
 - The app's deployment target, macOS 13 or later.
+- Which runs give a notice. Options: every run over a threshold; only those that did not end `ok`; both,
+  chosen in the app's settings. Recommended: every run over 60 seconds, with the threshold in the settings
+  and the notice off until the user turns it on. Needed before Track 3.
+- Who may stop a run. Options: the app and the command line; also the plugin's pane; also an MCP tool.
+  Recommended: the app and the command line only, because through a tool the agent of one session could stop
+  another session's run. Needed before Track 7.
 
 ## Related
 
