@@ -200,5 +200,7 @@ fixture shows the entry. With `--secure` the interruption's text is omitted, as 
   the release relies on; checked once by hand, on 2026-12-22.
 - Observation: two disk tests fail on a loaded machine and pass alone: the ones that sample the whole disk's
   free space count what other programs write, and `hdiutil create`, in a test's setup, fails now and then.
+- Observation: alone, those free-space tests give the same numbers before and after this track, 164 to 380 MiB
+  against the 640 they allow, in five alternated rounds of each (2026-12-22).
 - Deferred minor: the counters script prints nothing when `work` does not empty in time; printing what it can
   read, still marked as an interruption, would let a limit already counted win.
