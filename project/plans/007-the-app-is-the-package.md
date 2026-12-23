@@ -391,19 +391,23 @@ WHAT RAN        commit 2d00fbf and 3 files that differ
 - "The same as npm's cache" is `data.packages.intact`, and is never called proof. `unconfirmed` reads "not
   checked yet" and has no warning colour: it includes packages that only the lockfile vouches for, and with pnpm
   all are there before `verify`.
-- Names come from the project and are drawn as the app draws all untrusted text.
+- Names, the answer's summary and the paths in its reasons hold text of the project, and are drawn as the app
+  draws all untrusted text. A result or a reason that the app does not know is shown by its name with a neutral
+  mark, never as a success.
 - A `secure` run, one that never reached a stage, one with no commit and one whose files were not read whole say
   why they cannot be verified.
 - **An answer that exists is shown** with its date and commit, and the button then reads "Verify again".
   Plan-006 keeps the answers of `verify` and adds `run --verify`; the app reads what it keeps, and has no store
-  of its own.
+  of its own. Which answer stands for a run is the core's to say, never the app's. A run nobody checked has
+  none, and the screen says "not checked yet". The lists of runs show the result alone.
 - **Verify** runs `explosive-sandbox verify` against the run's own commit in the project's folder, so its answer
   is kept the same way. Beside the button, before its first use, the app says that names and versions of
   packages go to `registry.npmjs.org` and that missing archives are downloaded from there, with a choice to stay
   offline.
-- The answer is `verified`, `unconfirmed` or `differs`, with its reasons first, then the files that are the
-  same, differ or are missing, and the packages signed, different and without proof. What a verified run lets
-  through is named in the first line, as `verify` does.
+- The answer is `verified`, `unconfirmed`, `differs`, or `none` with the reason there is none, and says whether
+  it was made offline. Its reasons come first, then the files that are the same, differ or are missing, and the
+  packages signed, different and without proof. What a verified run lets through is named in the first line, as
+  `verify` does.
 
 ### Packaging and updating
 
