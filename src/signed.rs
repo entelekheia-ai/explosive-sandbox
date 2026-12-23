@@ -4,7 +4,7 @@
 //! cache. Neither is trusted: what counts is a signature by a key held here, and the archive it is over.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -16,7 +16,8 @@ use base64::engine::general_purpose::STANDARD;
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, VerifyingKey};
 use p256::pkcs8::DecodePublicKey;
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::packages::{Hash, Package, REGISTRY, cached, came_as, is_name, is_version, sha512_of};
 use crate::packages::{unpacked, url_of};
@@ -44,6 +45,7 @@ const READING: Duration = Duration::from_secs(60);
 const MAX_RECORD: u64 = 1 << 20;
 const MAX_RECORDS: u64 = 64 << 20;
 const MAX_THREADS: usize = 8;
+const MAX_AT_ONCE: usize = 32;
 const CURL: &str = "/usr/bin/curl";
 
 /// What is known of the content of a package.
@@ -52,6 +54,8 @@ pub(crate) enum Proof {
     /// It is that of the archive npm signed for this name and version.
     Signed,
     /// It is that of another archive, which the cache has in the place of the signed one.
+    OtherInCache,
+    /// It is not that of the signed archive.
     Other,
     Unproven(Unproven),
 }
@@ -148,18 +152,55 @@ fn signed_hash(package: &Package, dist: &Dist, keys: &[(&str, &str)]) -> Result<
 
 /// The registry's word on `package` in npm's cache, which has it for all versions of a package at once.
 fn in_cache(cache: &Path, package: &Package) -> Option<Dist> {
-    #[derive(Deserialize)]
-    struct Versions {
-        versions: BTreeMap<String, serde_json::Value>,
-    }
     let url = format!("{REGISTRY}/{}", package.name.replace('/', "%2f"));
-    let mut text = Vec::new();
-    cached(cache, &came_as(cache, &url)?, MAX_RECORDS)?
-        .read_to_end(&mut text)
-        .ok()?;
-    let mut all: Versions = serde_json::from_slice(&text).ok()?;
-    let mut version = all.versions.remove(&package.version)?;
-    serde_json::from_value(version.get_mut("dist")?.take()).ok()
+    let file = cached(cache, &came_as(cache, &url)?, MAX_RECORDS)?;
+    let mut json = serde_json::Deserializer::from_reader(BufReader::new(file));
+    let mut dist = None;
+    // One can hold thousands of versions, and none but this is kept.
+    let version = At(
+        "versions",
+        At(&package.version, At("dist", Here(&mut dist))),
+    );
+    version.deserialize(&mut json).ok()?;
+    dist
+}
+
+/// The value at a key of an object, by what reads it; the others are passed over.
+struct At<'a, S>(&'a str, S);
+
+/// Any value, kept.
+struct Here<'a, T>(&'a mut Option<T>);
+
+impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for Here<'_, T> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<(), D::Error> {
+        *self.0 = Some(T::deserialize(from)?);
+        Ok(())
+    }
+}
+
+impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for At<'_, S> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<(), D::Error> {
+        from.deserialize_map(self)
+    }
+}
+
+impl<'de, S: DeserializeSeed<'de>> Visitor<'de> for At<'_, S> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "an object with {:?}", self.0)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut seed = Some(self.1);
+        while let Some(key) = map.next_key::<String>()? {
+            match seed.take_if(|_| key == self.0) {
+                Some(seed) => _ = map.next_value_seed(seed)?,
+                None => _ = map.next_value::<IgnoredAny>()?,
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What is known of each of `packages`, whose content has the hash beside it. The registry is asked by `ask`, and not at
@@ -211,7 +252,7 @@ pub(crate) fn prove(
     let end = Instant::now() + READING;
     let late = || Instant::now() >= end;
     // The content of an archive, once for each: the same package is often installed in many places.
-    let content = |hash: &Hash| unpacked(cache?, hash, &late)?.content();
+    let content = |hash: &Hash| Some(unpacked(cache?, hash, &late)?.contents);
     let archives = each(&names, |package| {
         let key = (&package.name[..], &package.version[..]);
         let signed = hashes.get(&key).copied();
@@ -235,9 +276,9 @@ pub(crate) fn prove(
         [&(&package.name[..], &package.version[..])]
     {
         Err(why) => Proof::Unproven(*why),
-        Ok((Some(original), _)) if original == id => Proof::Signed,
+        Ok((Some(original), _)) if original.contains(id) => Proof::Signed,
+        Ok((_, Some(other))) if other.contains(id) => Proof::OtherInCache,
         Ok((Some(_), _)) => Proof::Other,
-        Ok((None, Some(other))) if other == id => Proof::Other,
         Ok((None, _)) if late() => Proof::Unproven(Unproven::OutOfTime),
         Ok((None, _)) => Proof::Unproven(Unproven::NoArchive),
     };
@@ -280,9 +321,21 @@ pub(crate) fn ask_registry(packages: &[&Package]) -> Vec<Answer> {
         .collect()
 }
 
-/// One `curl` that asks about each of `packages` in turn over one connection, ended at `end`.
+/// Asks about each of `packages` in turn, a few with each `curl`, until `end`. One that outlives this process ends at its first
+/// address without an answer.
 fn ask_some(packages: &[&Package], end: Instant) -> Vec<Answer> {
-    let mut answers = run_curl(&config(packages), packages.len(), end).unwrap_or_default();
+    let mut answers = Vec::with_capacity(packages.len());
+    while answers.len() < packages.len() && Instant::now() < end {
+        let next = &packages[answers.len()..];
+        let next = &next[..next.len().min(MAX_AT_ONCE)];
+        let got = run_curl(&config(next), next.len(), end).unwrap_or_default();
+        // The one it stopped at is passed over.
+        let none = got.is_empty();
+        answers.extend(got.into_iter().take(next.len()));
+        if none {
+            answers.push(Answer::Unreachable);
+        }
+    }
     answers.resize_with(packages.len(), || Answer::Unreachable);
     answers
 }
@@ -305,6 +358,7 @@ fn run_curl(config: &str, count: usize, end: Instant) -> Option<Vec<Answer>> {
         .arg("-q")
         .args([
             "--silent",
+            "--fail-early",
             "--globoff",
             "--proto",
             "=https",

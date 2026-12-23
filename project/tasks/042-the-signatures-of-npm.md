@@ -48,6 +48,10 @@ projects against the registry.
 - Observation: a record of one version is 1.8 KB, and that of `react` with all its versions 3 MB. Evidence: 120 records came in 1.2 s.
 - Observation: in two real projects every package the run had compared was signed, 134 and 175 of them, 96 and 149 by asking; `verify`
   took 3.7 s and 6.7 s, and under 0.2 s offline. Without proof were 67 and 253, whose archive was not in the cache.
+- Observation: `resolve` as npm installs it was called another package than the signed one: its archive has a `node_modules` in its
+  tests, and an empty folder told the two hashes apart. Evidence: a review ran it; a project with it is `verified` now.
+- Ruling: an empty folder is in no package's hash — git has none either, and npm, pnpm and archives disagree on them — cost if wrong: an
+  empty folder added to a package that no archive was compared with goes unseen.
 - Ruling: a key that has ended counts — what is signed has no date, and `react@19.0.0` is signed by one — cost if wrong: who has that
   old key can sign a package that is then taken for npm's.
 - Ruling: a proxy of the environment is not used — it would be told the names, unsaid — cost if wrong: behind a proxy nothing is proved.

@@ -179,8 +179,9 @@ reason in `data`; a repository that is not read in five seconds means `over=unkn
   `secure` run too unless it is a worktree's file, and `verify` says that the root does not cover it.
 - **A filtered file**, by line endings or large-file storage, differs from its blob: a member with the hash of what ran.
 - **A folder committed later without a change** has the hash its member has, and `verify` recognises it.
-- **A package** is every folder a `node_modules` holds, and its hash is over its own files: what is installed inside it is a
-  member of its own, so a package has one hash wherever it is. A scope folder and `.pnpm` are opened as `node_modules` is.
+- **A package** is every folder that a `node_modules` holds in a folder of the project or at the root of a package, where npm and pnpm
+  install. One deeper in a package came with it, and is of its own files. A package's hash is over its files alone, with no empty
+  folder: what is installed inside it is a member of its own, so a package has one hash wherever it is. A scope folder and `.pnpm` are opened as `node_modules` is.
 - **What was published** is the archive npm keeps in the user's own cache, found by the SHA-512 the nearest
   `package-lock.json` has for the folder, and believed only when npm's own index says that the public registry gave that
   archive for that name and version. The lockfile and the manifest are text of the project, and alone prove nothing.

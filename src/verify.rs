@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::compose::decode;
 use crate::journal;
-use crate::packages::{self, Package, led_to};
+use crate::packages::{self, Package, is_name, is_version, led_to};
 use crate::policy::Refusal;
 use crate::repo::{Mode, NoCommit, Repo, TreeEntry, hex};
 use crate::signed::{self, Proof, Unproven};
@@ -89,8 +89,11 @@ pub(crate) struct Report {
 pub(crate) struct Signatures {
     /// How many are the archive npm signed for their name and version.
     pub signed: u64,
-    /// The folders of those that are another archive, which npm's cache has in the place of the signed one.
+    /// The folders of those that are not.
     pub other: Paths,
+    /// How many of those came so from npm's cache, which has another archive in the place of the signed one.
+    #[serde(rename = "otherInCache")]
+    pub other_in_cache: u64,
     /// How many could not be told, by why.
     pub unproven: BTreeMap<Unproven, u64>,
     /// The folders of those.
@@ -124,7 +127,7 @@ pub(crate) enum Why {
     TrackedMissing,
     FoldersDiffer,
     PackagesAltered,
-    /// Installed from an archive that is not the one npm signed: it was already in npm's cache.
+    /// Not what is in the archive npm signed for their name and version.
     PackagesNotSigned,
     /// Neither the commit's nor a package's. A folder with nothing tracked counts as one.
     OtherFiles,
@@ -156,8 +159,8 @@ impl Why {
             Why::FoldersDiffer => ("folder differs", "folders differ"),
             Why::PackagesAltered => ("npm package was altered", "npm packages were altered"),
             Why::PackagesNotSigned => (
-                "npm package is not the one npm signed, and came so from npm's cache",
-                "npm packages are not the ones npm signed, and came so from npm's cache",
+                "npm package is not the one npm signed",
+                "npm packages are not the ones npm signed",
             ),
             Why::OtherFiles => (
                 "path is neither the commit's nor a package's",
@@ -181,6 +184,8 @@ impl Why {
     }
 }
 
+/// The most places the summary names of the files that nothing vouches for.
+const MAX_NAMED: usize = 5;
 /// The most places a reason names.
 const MAX_PLACES: usize = 10;
 
@@ -324,6 +329,10 @@ pub(crate) fn verify(
         match proof {
             Proof::Signed => report.signatures.signed += 1,
             Proof::Other => report.signatures.other.add(path),
+            Proof::OtherInCache => {
+                report.signatures.other.add(path);
+                report.signatures.other_in_cache += 1;
+            }
             Proof::Unproven(why) => {
                 *report.signatures.unproven.entry(why).or_default() += 1;
                 report.signatures.unproven_paths.add(path);
@@ -436,6 +445,10 @@ fn summary(
     if signed > 0 {
         says += &format!(" npm packages with npm's signature: {signed}.");
     }
+    if report.signatures.other_in_cache > 0 {
+        let n = report.signatures.other_in_cache;
+        says += &format!(" Not as signed already in npm's cache: {n}.");
+    }
     let each = report.signatures.unproven.iter();
     let mut each: Vec<_> = each.map(|(why, n)| format!("{n} {}", why.says())).collect();
     if unmatched > 0 {
@@ -458,7 +471,7 @@ fn summary(
     says + " The project's .git is not covered."
 }
 
-/// How many files `paths` are, and the first three places, a package's by its name; empty for none.
+/// How many files `paths` are, and the first places, a package's by its name; empty for none.
 fn excepted(paths: &Paths, content: &Content) -> String {
     if paths.count == 0 {
         return String::new();
@@ -469,22 +482,28 @@ fn excepted(paths: &Paths, content: &Content) -> String {
         let package = above
             .rev()
             .find_map(|folder| content.intact.get(folder.as_bytes()));
-        // Escaped and cut, since the project chose it.
+        let package = package.filter(|(p, _)| is_name(&p.name) && is_version(&p.version));
+        // The name of the file, which is one of a few, comes first; the folder is the project's text, quoted and cut.
+        let (folder, name) = split(path);
         let place = match package {
-            Some((package, _)) => format!("{package} + {}", split(path).1),
-            None => path.chars().take(80).collect(),
+            Some((package, _)) => format!("{package} + {name}"),
+            None if folder.is_empty() => name.to_owned(),
+            None => format!(
+                "{name} in {:?}",
+                folder.chars().take(40).collect::<String>()
+            ),
         };
-        *places.entry(place.escape_debug().to_string()).or_default() += 1;
+        *places.entry(place).or_default() += 1;
     }
-    let first: Vec<_> = places
-        .iter()
-        .take(3)
+    let first = places.iter().take(MAX_NAMED);
+    let named: u64 = first.clone().map(|(_, n)| n).sum();
+    let first: Vec<_> = first
         .map(|(place, n)| match n {
             1 => place.clone(),
             _ => format!("{place} ({n})"),
         })
         .collect();
-    let more = match places.len().saturating_sub(3) {
+    let more = match paths.count - named {
         0 => String::new(),
         more => format!(" and {more} more"),
     };

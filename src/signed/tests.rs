@@ -129,7 +129,7 @@ fn a_content_is_proved_by_the_signed_archive_and_by_nothing_else() {
     );
     // The cache was given another archive for this address, and what ran came of it.
     npm.cache(&url_of(&a), &bad);
-    assert_eq!(one(bad_content, Some(&signs_good)), Proof::Other);
+    assert_eq!(one(bad_content, Some(&signs_good)), Proof::OtherInCache);
     assert_eq!(
         one(content, Some(&signs_good)),
         unproven(Unproven::NoArchive)
@@ -222,4 +222,73 @@ fn each_answer_is_of_the_one_asked_in_its_place() {
         kinds,
         ["react", "none", "unreachable", "none", "unreachable"]
     );
+}
+
+/// Class: a package nobody touched that is called another than the signed one.
+#[test]
+fn what_an_archive_holds_is_the_same_however_npm_lays_it_out() {
+    use tar::EntryType::{Directory, Regular};
+    let (r, d) = (Regular, Directory);
+    let manifest = br#"{"name":"a","version":"1.0.0","bin":"cmd.js"}"#;
+    let bytes = archive(&[
+        ("package/package.json", r, 0o644, manifest),
+        ("package/cmd.js", r, 0o644, b"#!/usr/bin/env node\r\nx"),
+        ("package/.gitignore", r, 0o644, b"x"),
+        ("package/any", r, 0o611, b"x"),
+        ("package/empty", d, 0o755, b""),
+        ("package/notes/.DS_Store", r, 0o644, b"text"),
+        ("package/test/node_modules/util/index.js", r, 0o644, b"x"),
+        ("package/test/node_modules/foo.js", r, 0o644, b"x"),
+    ]);
+    let rig = Rig::bare();
+    let npm = crate::packages::tests::Npm::new(&rig);
+    npm.cache(&url_of(&package("a", "1.0.0")), &bytes);
+    let installed: &[(&str, &str, u32)] = &[
+        (
+            "package.json",
+            std::str::from_utf8(manifest).unwrap(),
+            0o644,
+        ),
+        ("test/node_modules/util/index.js", "x", 0o644),
+        ("test/node_modules/foo.js", "x", 0o644),
+    ];
+    let by_npm: &[(&str, &str, u32)] = &[
+        ("cmd.js", "#!/usr/bin/env node\nx", 0o755),
+        (".npmignore", "x", 0o644),
+        ("any", "x", 0o644),
+        ("notes/.DS_Store", crate::packages::tests::FINDER, 0o644),
+    ];
+    let by_pnpm: &[(&str, &str, u32)] = &[
+        ("cmd.js", "#!/usr/bin/env node\r\nx", 0o644),
+        (".gitignore", "x", 0o644),
+        ("any", "x", 0o755),
+        ("notes/.DS_Store", "text", 0o644),
+    ];
+    let ask = |asked: &[&Package]| -> Vec<Answer> {
+        let answer = |p: &&Package| Answer::Record(record(p, &integrity(&bytes)));
+        asked.iter().map(answer).collect()
+    };
+    for (n, files) in [by_npm, by_pnpm].into_iter().enumerate() {
+        let at = format!("node_modules/a{n}");
+        for (path, content, mode) in installed.iter().chain(files) {
+            let path = format!("{at}/{path}");
+            rig.write(&[(&path, content)]);
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(*mode);
+            std::fs::set_permissions(rig.at("p").join(path), mode).unwrap();
+        }
+        // What is installed in it since is not its own.
+        rig.write(&[(&format!("{at}/node_modules/b/index.js"), "x")]);
+        let id = rig.package(&at);
+        let of = |id| {
+            prove(
+                &[(package("a", "1.0.0"), id)],
+                Some(&rig.at("npm")),
+                Some(&ask),
+                &keys(),
+            )
+        };
+        assert_eq!(of(id), [Proof::Signed], "{at}");
+        rig.write(&[(&format!("{at}/test/node_modules/evil.js"), "x")]);
+        assert_eq!(of(rig.package(&at)), [Proof::Other], "{at}");
+    }
 }

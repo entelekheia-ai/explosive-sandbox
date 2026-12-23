@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufReader, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -20,7 +20,7 @@ use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256, Sha512};
 
-use crate::stage::tree::{Blob, Entries, Entry, Id, Kind, Stat, in_git, object, split, trees_of};
+use crate::stage::tree::{Blob, Entries, Id, Kind, folder_of, in_git, object, split};
 use crate::state::{
     Incomplete, NpmSetting, PackageAltered, PackageDifference, PackageDoubt, PackageDoubted,
     PackageLinked, PathDifference,
@@ -247,26 +247,40 @@ pub(crate) struct Stage<'a> {
 }
 
 /// The package folder `path` is or is in, the innermost one. A name that starts with a dot, `.bin` for one, is npm's own
-/// and no package's.
+/// and no package's. Packages are installed in the `node_modules` of the project's folders and in the one at the root of a
+/// package: any deeper in a package came with it, and is a folder of its own files.
 pub(crate) fn owner(path: &str) -> Option<&str> {
-    let mut at = path.len();
-    let start = loop {
-        at = path[..at].rfind(MODULES)?;
-        let end = at + MODULES.len();
-        let whole = at == 0 || path.as_bytes()[at - 1] == b'/';
-        if whole && path.as_bytes().get(end) == Some(&b'/') {
-            break end + 1;
+    let mut package = None;
+    let mut ends = path
+        .match_indices('/')
+        .map(|(at, _)| at)
+        .chain([path.len()]);
+    let mut start = 0;
+    while let Some(end) = ends.next() {
+        let step = &path[start..end];
+        start = end + 1;
+        if step != MODULES {
+            if package.is_some() {
+                return package;
+            }
+            continue;
         }
-    };
-    let mut ends = path[start..].match_indices('/').map(|(at, _)| start + at);
-    let first = ends.next();
-    let end = if path[start..].starts_with('@') {
-        first?;
-        ends.next()
-    } else {
-        first
-    };
-    (!path[start..].starts_with('.')).then(|| &path[..end.unwrap_or(path.len())])
+        let Some(first) = ends.next() else {
+            return package;
+        };
+        let name = &path[start..first];
+        start = first + 1;
+        package = if name.starts_with('.') {
+            None
+        } else if name.starts_with('@') {
+            let end = ends.next()?;
+            start = end + 1;
+            Some(&path[..end])
+        } else {
+            Some(&path[..first])
+        };
+    }
+    package
 }
 
 /// The folder of the lockfile that speaks for the package at `folder`, among those of `locks`.
@@ -287,8 +301,14 @@ fn lock_of<'a>(locks: &'a BTreeMap<String, Lock>, folder: &str) -> Option<(&'a s
 }
 
 /// Whether `rest`, a path in a package, belongs to what is installed in it.
-fn is_nested(rest: &str) -> bool {
-    rest.split('/').any(|step| step == MODULES)
+/// Whether `rest`, a path in a package, is of what is installed in it.
+pub(crate) fn is_nested(rest: &str) -> bool {
+    rest.split('/').next() == Some(MODULES)
+}
+
+/// Whether `path` is in a `node_modules`, or is one.
+fn in_modules(path: &str) -> bool {
+    path.split('/').any(|step| step == MODULES)
 }
 
 /// npm's cache of this user, by the variable npm reads, else in the home directory.
@@ -329,7 +349,7 @@ pub(crate) fn inspect(
         .iter()
         .filter(|(path, e)| split(path).1 == LOCK && matches!(e.kind, Kind::File { .. }))
         .map(|(path, _)| path.as_str())
-        .filter(|path| !in_git(path) && !is_nested(path))
+        .filter(|path| !in_git(path) && !in_modules(path))
         .collect();
     at.sort_by_key(|path| (path.matches('/').count(), *path));
     let mut locks = BTreeMap::new();
@@ -493,7 +513,7 @@ fn loose(
         let is_locked = join(above, locked.resolved.as_deref()?) == to;
         let is_own = stage.entries.get(&to)?.kind == Kind::Dir
             && !in_git(&to)
-            && !is_nested(&to)
+            && !in_modules(&to)
             && !to.is_empty();
         if !is_locked || !is_own {
             return None;
@@ -510,7 +530,12 @@ fn loose(
     let mut linked = Vec::new();
     let mut loose = Vec::new();
     for (n, (path, entry)) in stage.entries.iter().enumerate() {
-        if in_git(path) {
+        // What a package came with is compared with it.
+        let own = owner(path).is_some_and(|package| {
+            let rest = path.get(package.len() + 1..);
+            packages.contains_key(package) && rest.is_some_and(|rest| !is_nested(rest))
+        });
+        if in_git(path) || own {
             continue;
         }
         let (folder, name) = split(path);
@@ -555,7 +580,7 @@ fn npm_settings(stage: &Stage) -> Vec<NpmSetting> {
         split(path).1.eq_ignore_ascii_case(".npmrc")
             && e.kind != Kind::Dir
             && !in_git(path)
-            && !is_nested(path)
+            && !in_modules(path)
     });
     let mut found = HashSet::new();
     let is_npmrc = |path: &String| split(path).1.eq_ignore_ascii_case(".npmrc");
@@ -865,38 +890,31 @@ fn doubt(
 #[derive(Default)]
 pub(crate) struct Published {
     files: BTreeMap<String, (Id, bool)>,
-    /// The folders that are entries of their own: npm makes them, also when nothing is in them.
+    /// The folders above its files, and those that are entries of their own: npm makes them all.
     folders: HashSet<String>,
-    /// Of the files, those let through wherever they are ([`is_tolerated`]).
-    tolerated: HashSet<String>,
+    /// The hashes the package's folder can have as the composition gives them, when nothing was done to it since: npm and pnpm do
+    /// not make the same of an archive.
+    pub contents: Vec<Id>,
 }
 
-impl Published {
-    /// The hash of the package's folder as the composition gives it: the files let through and what is installed in it
-    /// apart.
-    pub(crate) fn content(&self) -> Option<Id> {
-        let mut entries = Entries::new();
-        let entry = |kind| Entry {
-            kind,
-            stat: Stat::NONE,
-        };
-        for path in self.files.keys().chain(&self.folders) {
-            for (end, _) in path.match_indices('/') {
-                entries.insert(path[..end].to_owned(), entry(Kind::Dir));
-            }
-        }
-        for path in &self.folders {
-            entries.insert(path.clone(), entry(Kind::Dir));
-        }
-        let mut ids = HashMap::new();
-        for (path, (id, exec)) in &self.files {
-            if !self.tolerated.contains(path) {
-                entries.insert(path.clone(), entry(Kind::File { exec: *exec }));
-                ids.insert(path.clone(), *id);
-            }
-        }
-        trees_of(&entries, &ids, false).get("").copied()
-    }
+/// The hashes of a folder with `files`: without those let through wherever they are, and without any other of such a name,
+/// which Finder writes over.
+fn contents_of(files: &BTreeMap<String, Unpacked>) -> [Option<Id>; 2] {
+    let of = |any: bool| {
+        let own = files.iter().filter(|(path, file)| {
+            let kind = Kind::File { exec: file.exec };
+            let first = || {
+                let named = TOLERATED.iter().find(|(name, _)| *name == split(path).1);
+                Some(match named.filter(|_| any) {
+                    Some((_, magic)) => magic.to_vec(),
+                    None => file.first.clone(),
+                })
+            };
+            !is_tolerated(path, kind, first)
+        });
+        folder_of(own.map(|(path, f)| (path.clone(), Kind::File { exec: f.exec }, f.id)))
+    };
+    [of(false), of(true)]
 }
 
 /// The files of the archive of `source`; `None` when the cache does not have it as the registry's, or it cannot be read
@@ -917,23 +935,29 @@ fn published(
 
 /// The files of the archive with the hash `wanted`, when npm's cache at `cache` has it.
 pub(crate) fn unpacked(cache: &Path, wanted: &Hash, late: &dyn Fn() -> bool) -> Option<Published> {
-    let mut file = cached(cache, wanted, MAX_ARCHIVE)?;
-    let mut hash = Sha512::new();
-    let mut buf = vec![0; 128 * 1024];
-    loop {
-        match file.read(&mut buf).ok()? {
-            0 => break,
-            n => hash.update(&buf[..n]),
-        }
-        if late() {
-            return None;
+    checked(cached(cache, wanted, MAX_ARCHIVE)?, wanted, late)
+}
+
+/// The files of `archive`, when what was read of it has the hash `wanted`. It is hashed as it is read, once: what is read
+/// again can be other bytes.
+pub(crate) fn checked(
+    archive: impl Read,
+    wanted: &Hash,
+    late: &dyn Fn() -> bool,
+) -> Option<Published> {
+    struct Hashed<R>(R, Sha512);
+    impl<R: Read> Read for Hashed<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1.update(&buf[..n]);
+            Ok(n)
         }
     }
-    file.rewind().ok()?;
-    if hash.finalize()[..] != wanted[..] {
-        return None;
-    }
-    unpack(BufReader::new(file), late)
+    let mut archive = Hashed(archive.take(MAX_ARCHIVE), Sha512::new());
+    let found = unpack(BufReader::with_capacity(128 * 1024, &mut archive), late)?;
+    // To the end, in which nothing is by what the reader above accepts.
+    std::io::copy(&mut archive, &mut std::io::sink()).ok()?;
+    (archive.1.finalize()[..] == wanted[..]).then_some(found)
 }
 
 /// What npm's cache at `cache` has under `hash`, when it has at most `most` bytes. That it has this hash is not checked.
@@ -1003,9 +1027,12 @@ fn read(path: &Path, most: u64) -> Option<Vec<u8>> {
 }
 
 /// A file of an archive as it is read.
+#[derive(Clone)]
 struct Unpacked {
     id: Id,
     exec: bool,
+    /// Whether anyone at all may execute it, by which pnpm goes.
+    any: bool,
     /// The hash npm leaves it with as a command: it takes the `\r` off a first line that names an interpreter.
     as_command: Option<Id>,
     /// Its first bytes, as many as [`is_tolerated`] looks at.
@@ -1079,6 +1106,8 @@ fn unpack(archive: impl Read, late: &dyn Fn() -> bool) -> Option<Published> {
         if rest.is_empty() || is_nested(&rest) {
             continue;
         }
+        let above = rest.match_indices('/').map(|(end, _)| &rest[..end]);
+        folders.extend(above.map(str::to_owned));
         for (end, _) in rest.match_indices('/').chain([(rest.len(), "")]) {
             let part = &rest[..end];
             let folded = part.to_lowercase();
@@ -1095,7 +1124,8 @@ fn unpack(archive: impl Read, late: &dyn Fn() -> bool) -> Option<Published> {
             folders.insert(rest);
             continue;
         }
-        let exec = entry.header().mode().ok()? & 0o100 != 0;
+        let mode = entry.header().mode().ok()?;
+        let (exec, any) = (mode & 0o100 != 0, mode & 0o111 != 0);
         let size = entry.size();
         if rest == "package.json" {
             if size > MAX_MANIFEST {
@@ -1108,6 +1138,7 @@ fn unpack(archive: impl Read, late: &dyn Fn() -> bool) -> Option<Published> {
             let file = Unpacked {
                 id,
                 exec,
+                any,
                 as_command: None,
                 first: Vec::new(),
             };
@@ -1120,6 +1151,7 @@ fn unpack(archive: impl Read, late: &dyn Fn() -> bool) -> Option<Published> {
         let file = Unpacked {
             id,
             exec,
+            any,
             as_command,
             first,
         };
@@ -1142,30 +1174,33 @@ fn unpack(archive: impl Read, late: &dyn Fn() -> bool) -> Option<Published> {
     if after.limit() == 0 {
         return None;
     }
+    // pnpm keeps every name, and makes a command executable only where it is one of something.
+    let mut as_pnpm = files.clone();
+    as_pnpm.extend(ignores.iter().cloned());
+    as_pnpm.values_mut().for_each(|file| file.exec = file.any);
+    let mut contents = contents_of(&as_pnpm).to_vec();
     // npm installs a `.gitignore` under the other name, unless there is one of that name.
     for (path, file) in ignores {
         let other = format!("{}.npmignore", &path[..path.len() - ".gitignore".len()]);
         files.entry(other).or_insert(file);
     }
     if let Some(manifest) = manifest {
-        for command in commands(&manifest, &files) {
-            if let Some(file) = files.get_mut(&command) {
-                file.exec = true;
-                file.id = file.as_command.unwrap_or(file.id);
+        for files in [&mut files, &mut as_pnpm] {
+            for command in commands(&manifest, files) {
+                if let Some(file) = files.get_mut(&command) {
+                    file.exec = true;
+                    file.id = file.as_command.unwrap_or(file.id);
+                }
             }
         }
     }
-    let is_let = |(path, file): &(&String, &Unpacked)| {
-        let kind = Kind::File { exec: file.exec };
-        is_tolerated(path, kind, || Some(file.first.clone()))
-    };
-    let tolerated = files.iter().filter(is_let).map(|(path, _)| path.clone());
-    let tolerated = tolerated.collect();
+    contents.extend(contents_of(&as_pnpm));
+    contents.extend(contents_of(&files));
     let files = files.into_iter().map(|(path, f)| (path, (f.id, f.exec)));
     Some(Published {
-        tolerated,
         files: files.collect(),
         folders,
+        contents: contents.into_iter().flatten().collect(),
     })
 }
 
@@ -1336,7 +1371,7 @@ pub(crate) fn fit<T: serde::Serialize>(items: Vec<T>, left: &mut usize) -> (Vec<
 /// The hash of the content of an archive in memory.
 #[cfg(test)]
 pub(crate) fn content_of(archive: &[u8]) -> Id {
-    unpack(archive, &|| false).unwrap().content().unwrap()
+    *unpack(archive, &|| false).unwrap().contents.last().unwrap()
 }
 
 #[cfg(test)]

@@ -85,6 +85,15 @@ impl Rig {
         (members.clone(), stage.provenance().unwrap().packages)
     }
 
+    /// The hash the member of the package at `path` has.
+    pub(crate) fn package(&self, path: &str) -> Id {
+        let end = format!("#{path};");
+        let (members, _) = self.composed(&self.at("p"), &[]);
+        let member = members.list.iter().find(|m| m.contains(&end)).unwrap();
+        let hash = member.split("swh:1:dir:").nth(1).unwrap();
+        crate::repo::id_of(&hash[..40]).unwrap()
+    }
+
     /// The members after the commit, which must be the first.
     fn differences(&self) -> Vec<String> {
         let mut members = self.members();

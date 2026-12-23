@@ -485,6 +485,29 @@ pub(super) fn trees(entries: &Entries, ids: &HashMap<String, Id>) -> HashMap<Str
     trees_of(entries, ids, true)
 }
 
+/// The hash of a folder with these files and links, by path, and the folders they are in: an empty one is not there, as in
+/// git. `None` when one of them is in another.
+pub(crate) fn folder_of(files: impl Iterator<Item = (String, Kind, Id)>) -> Option<Id> {
+    let (mut entries, mut ids) = (Entries::new(), HashMap::new());
+    let entry = |kind| Entry {
+        kind,
+        stat: Stat::NONE,
+    };
+    for (path, kind, id) in files {
+        for (end, _) in path.match_indices('/') {
+            let above = entries.insert(path[..end].to_owned(), entry(Kind::Dir));
+            if above.is_some_and(|above| above.kind != Kind::Dir) {
+                return None;
+            }
+        }
+        if entries.insert(path.clone(), entry(kind)).is_some() {
+            return None;
+        }
+        ids.insert(path, id);
+    }
+    trees_of(&entries, &ids, false).get("").copied()
+}
+
 /// [`trees`] where a `.git` at the root is, unless `is_project`, a folder as any other.
 pub(crate) fn trees_of(
     entries: &Entries,

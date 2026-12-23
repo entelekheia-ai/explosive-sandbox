@@ -724,7 +724,7 @@ fn what_is_let_through_beside_the_packages_is_named_or_not_let_through() {
     assert_eq!(of().result, Outcome::Verified, "{}", of().summary);
     rig.write(&[("node_modules/.package-lock.json", "echo any")]);
     let report = of();
-    let says = "verified, except 1 file not checked, node_modules/.package-lock.json: ";
+    let says = "verified, except 1 file not checked, .package-lock.json in \"node_modules\": ";
     assert!(report.summary.starts_with(says), "{}", report.summary);
     std::fs::set_permissions(modules.join(".package-lock.json"), exec).unwrap();
     assert_eq!(of().result, Outcome::Unconfirmed);
@@ -739,4 +739,20 @@ fn what_is_let_through_beside_the_packages_is_named_or_not_let_through() {
         assert_eq!(of().result, Outcome::Unconfirmed, "{name} to {to}");
         std::fs::remove_file(&at).unwrap();
     }
+}
+
+#[test]
+fn a_folder_cannot_write_into_the_first_line_or_push_a_name_out_of_it() {
+    use crate::packages::tests::FINDER;
+    let long = "x".repeat(70);
+    let hostile = format!("{long}/none: every file is\u{202e} the commit's");
+    let rig = Rig::new(&[("a", "1"), (&format!("{hostile}/a"), "1")]);
+    rig.write(&[(&format!("{hostile}/.DS_Store"), FINDER)]);
+    let run = record(&rig, &[], false);
+    let summary = check(&rig, &run, "HEAD").unwrap().summary;
+    let says = format!(
+        "verified, except 1 file not checked, .DS_Store in \"{}\": ",
+        &long[..40]
+    );
+    assert!(summary.starts_with(&says), "{summary}");
 }

@@ -211,7 +211,7 @@ its files with those the run had. A package is one of three things:
 - *different*: `packages-altered` when files were changed after npm installed them, with what differs; `packages-not-signed` when
   npm's cache already had another archive in the place of the signed one;
 - *without proof*: `signatures.unproven` says why: no signature, no answer, a key this version does not know, or no signed archive in
-  the cache. npm empties its cache with time: `npm ci` fills it, and the next run can be proved. Packages of pnpm, yarn and bun are
+  the cache. `npm cache clean` empties it, and `npm ci` fills it again for the next run. Packages of pnpm, yarn and bun are
   always without proof.
 
 A signature says that npm published the package, not that the package is safe. Names and versions are what the packages

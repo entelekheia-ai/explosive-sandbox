@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ref_id::{BuildParts, FragmentParts, Pair, QualifierValue};
 
-use crate::packages::{Installed, Package, Standing};
+use crate::packages::{Installed, Package, Standing, is_nested};
 use crate::repo::{Mode, NoCommit, Repo, hex};
-use crate::stage::tree::{Entries, Id, Kind, in_git, split, trees_of};
+use crate::stage::tree::{Entries, Id, Kind, folder_of, in_git, split};
 use crate::stage::{Contents, json_len, swhid};
 use crate::state::Incomplete;
 
@@ -97,35 +97,24 @@ impl<'a> Tree<'a> {
         })
     }
 
-    /// The hash of the folder at `path` without the `node_modules` in it and the files that are tolerated anywhere, so
-    /// that a package has one hash wherever it is and whatever is installed in it. Both have members of their own.
+    /// The hash of the package's folder at `path`, by its files alone: without the `node_modules` it was installed with, the
+    /// files that are tolerated anywhere and empty folders, so that a package has one hash wherever it is and whatever is
+    /// installed in it. The first two have members of their own.
     fn own(&self, path: &str) -> Option<Id> {
         let below = format!("{path}/");
-        let mut inside = self.entries.range(below.clone()..);
-        let nested = inside
-            .by_ref()
-            .take_while(|(path, _)| path.starts_with(&below))
-            .any(|(path, _)| {
-                split(path).1 == "node_modules" || self.tolerated.contains(path.as_str())
-            });
-        if !nested {
-            return self.ids.get(path).copied();
-        }
-        let own: Entries = self
-            .entries
-            .range(below.clone()..)
-            .take_while(|(path, _)| path.starts_with(&below))
-            .filter(|(path, _)| {
-                let mut steps = path[below.len()..].split('/');
-                !steps.any(|step| step == "node_modules") && !self.tolerated.contains(path.as_str())
-            })
-            .map(|(path, entry)| (path[below.len()..].to_owned(), *entry))
-            .collect();
-        let ids = own.keys().filter_map(|rest| {
-            let id = self.ids.get(&format!("{below}{rest}"))?;
-            Some((rest.clone(), *id))
+        let inside = self.entries.range(below.clone()..);
+        let inside = inside.take_while(|(path, _)| path.starts_with(&below));
+        let own = inside.filter(|(path, e)| {
+            let rest = &path[below.len()..];
+            e.kind != Kind::Dir && !is_nested(rest) && !self.tolerated.contains(path.as_str())
         });
-        trees_of(&own, &ids.collect(), false).get("").copied()
+        let files: Option<Vec<_>> = own
+            .map(|(path, e)| {
+                let id = *self.ids.get(path)?;
+                Some((path[below.len()..].to_owned(), e.kind, id))
+            })
+            .collect();
+        folder_of(files?.into_iter())
     }
 
     /// Adds `path`, which the base does not have, and what is there. A folder that holds packages gives one
@@ -135,7 +124,18 @@ impl<'a> Tree<'a> {
             return;
         };
         if matches!(what, What::Package(_)) {
-            self.below(&path, out);
+            let installed = format!("{path}/node_modules");
+            if self.entries.contains_key(&installed) {
+                self.add(installed, out);
+            }
+            let below = format!("{path}/");
+            let inside = self.entries.range(below.clone()..);
+            let inside = inside.take_while(|(path, _)| path.starts_with(&below));
+            for (path, _) in inside.filter(|(path, _)| self.tolerated.contains(path.as_str())) {
+                if !is_nested(&path[below.len()..]) {
+                    self.add(path.clone(), out);
+                }
+            }
         }
         if matches!(what, What::Dir(_)) && holds_packages(&path) {
             let before = out.len();
@@ -147,18 +147,6 @@ impl<'a> Tree<'a> {
             }
         }
         out.push((path.into_bytes(), what));
-    }
-
-    /// Adds what is installed in the package at `path`, which its own hash does not cover.
-    fn below(&self, path: &str, out: &mut Vec<Difference>) {
-        for name in self.names.get(path).into_iter().flatten() {
-            let path = format!("{path}/{name}");
-            if *name == "node_modules" || self.tolerated.contains(&path) {
-                self.add(path, out);
-            } else if matches!(self.what(&path), Some(What::Dir(_))) {
-                self.below(&path, out);
-            }
-        }
     }
 
     /// Adds what the folder at `path`, empty at the root, has otherwise than the tree object `tree`.
