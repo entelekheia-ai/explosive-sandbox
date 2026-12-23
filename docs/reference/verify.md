@@ -1,9 +1,8 @@
 # Verifying a run
 
 `verify` compares the files a run started from with a git commit, and its npm packages with npm's signatures.
-`run --verify` does the
-same as a run ends. The [README](../../README.md#what-ran-and-what-happened) says what the answer is for; this page has
-the rules.
+`run --verify` does the same as a run ends. The [README](../../README.md#what-ran-and-what-happened) says what the
+answer is for; this page has the rules.
 
 ## Asking
 

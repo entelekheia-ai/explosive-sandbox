@@ -198,10 +198,12 @@ explosive-sandbox verify --run <localName> --repo <project>           # later, a
 The answer opens with the reasons, is kept, and shows in `status`. The verdict of the run never changes.
 
 **Network.** Runs ask nothing. `verify` tells `registry.npmjs.org` the names and versions of packages whose signature or archive is not in npm's cache.
-`--offline` asks nothing, and `"verifyNetwork": "never"` in the policy keeps it so for everyone; restart sessions that still use 0.2.0 before you write that key, since they
-refuse a policy that has it.
+`--offline` asks nothing, and `"verifyNetwork": "never"` in the policy keeps it so for everyone.
 
-What is compared and how, what is let through, and what this does not prove: [Verifying a run](docs/reference/verifying-a-run.md).
+**What this does not prove.** The project's own `.git` is not covered, although the run could read it, and nothing signs the record. That npm
+signed a package says that npm published it, not that it is safe.
+
+What is compared and how, what is asked of the network and what is let through: [Verifying a run](docs/reference/verify.md).
 
 ### Disk ceiling
 
