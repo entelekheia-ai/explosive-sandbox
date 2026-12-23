@@ -16,10 +16,10 @@ vibe-ops-template: plan@3
 
 | Field | Value |
 |---|---|
-| Status | In Progress |
+| Status | Shipped |
 | Created | 2026-12-10 |
 | Author | Danilo Borges |
-| Depends on | [Plan-002](./shipped/002-milestone-2.md) |
+| Depends on | [Plan-002](./002-milestone-2.md) |
 
 ---
 
@@ -144,7 +144,7 @@ ref:folder:my-project;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T1
 - **`state=none` is declared.** The scheme's `state=` freezes the content that was read, and this plan
   does not yet know it: the identifier says so with the declared level `none`, which differs from saying
   nothing. Hashing the files that ran, and replacing `none` with that hash, is
-  [Plan-006](./006-run-provenance.md).
+  [Plan-006](../006-run-provenance.md).
 
 ### The envelope
 
@@ -274,7 +274,7 @@ because the shim runs the release of its own `VERSION`. The release notes say to
 Track 1 is the contract and lands first. Tracks 2 and 3 touch disjoint files and run in parallel once it
 has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
 
-- [x] **Track 1 — The contract.** ([dossier](../tasks/014-the-run-state-contract.md)) Adds the `ref-id` dependency, pinned to the commit named in Design, and `RunContext`, which builds the
+- [x] **Track 1 — The contract.** (dossier (closed dossier — `git show d05dd82b34eb365dd24fcb7297f93be1fc56312a:project/tasks/014-the-run-state-contract.md`)) Adds the `ref-id` dependency and `RunContext`, which builds the
       identifier through `ref_id::build` — project name, `by=`, `when=` — and derives `local_name`; it is minted
       in `src/main.rs` and `src/mcp.rs` and threaded into `src/run.rs` in place of `run_id()`, and the
       hidden `queue-hold` subcommand (`src/main.rs`, lines 76-94 and 326-347), which calls the queue
@@ -284,7 +284,7 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
       refusals before and after the queue included. At the end, the fixtures validate against the printed
       schemas in a round-trip test, every fixture is an envelope `validate_envelope` admits, and the
       stage directory of a real run is its `data.localName`.
-- [x] **Track 2 — The queue entry.** ([dossier](../tasks/015-the-queue-entry.md)) Changes `src/queue.rs` to write and read the queue entry, adds the
+- [x] **Track 2 — The queue entry.** (dossier (closed dossier — `git show d05dd82b34eb365dd24fcb7297f93be1fc56312a:project/tasks/015-the-queue-entry.md`)) Changes `src/queue.rs` to write and read the queue entry, adds the
       waiting files and their sweep, and adds `queue::snapshot`. At the end, the hidden `queue-hold`
       subcommand holding a slot leaves a parsing entry in `slot-0`; a second process waiting for it has
       a file under `queue/waiting/` that disappears when it is admitted, times out or is cancelled;
@@ -300,13 +300,13 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
       asserts its `enforced`. The source-of-truth table in `AGENTS.md` gains the journal's row, pointing
       at `src/journal.rs`. A security review on the strongest model reads it before it merges, because it
       writes the command line to disk.
-- [x] **Track 4 — One data directory.** ([dossier](../tasks/017-one-data-directory.md)) Removes `EXPLOSIVE_SANDBOX_DATA` from
+- [x] **Track 4 — One data directory.** (dossier (closed dossier — `git show d05dd82b34eb365dd24fcb7297f93be1fc56312a:project/tasks/017-one-data-directory.md`)) Removes `EXPLOSIVE_SANDBOX_DATA` from
       `.claude-plugin/plugin.json` and `--data` from `commands/setup.md`, adds `--adopt-policy-from` to
       `setup`, and updates the data directory section of `README.md`. At the end, the MCP server started
       as the plugin starts it and the CLI with no flag resolve the same directory, and `setup` with an
       old directory holding a policy copies it once and leaves an existing one untouched, while a
       relative source and a source whose `policy.json` is group-writable are both refused.
-- [x] **Track 5 — A run stopped from outside is `interrupted`.** ([dossier](../tasks/018-the-interrupted-verdict.md))
+- [x] **Track 5 — A run stopped from outside is `interrupted`.** (dossier (closed dossier — `git show d05dd82b34eb365dd24fcb7297f93be1fc56312a:project/tasks/018-the-interrupted-verdict.md`))
       Adds the verdict kind `interrupted` to both backends: once the command started, no failure ends as
       `refused`. The run's output, changed files and duration are kept, and a peak nobody could measure is
       `null`. At the end, a container run stopped with `container stop` while it works returns `interrupted`
@@ -325,7 +325,7 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
       `Cargo.lock`. At the end, `grep -c 'git = ' Cargo.toml` prints `0` and the whole gate passes. It
       waits for that version to be published, blocks no other track, and no release of this repository is
       cut while it is open.
-- [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
+- [x] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
       itself is kept. Stays unchecked until the plan is actually closed; a track list that is otherwise
       complete but has this box open is not finished.
 
@@ -478,7 +478,8 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
 - Decision: the journal keeps the complete verdict by default and rotates at 1000 lines or 64 MiB,
   whichever comes first. A `--secure` flag records the sizes instead of the text.
   Rationale: `outputBytes` caps `stdout`, `stderr` and the changed files separately, 1 MiB each by default,
-  so 2000 lines could reach about 6 GB; the byte limit keeps two files near 128 MiB. A single longer line
+  so 2000 lines could reach about 6 GB; the byte limit keeps two files near 128 MiB, unless a single line
+  is longer than that (see Outcomes). A single longer line
   gets a file to itself: Track 3 measured 3 MiB of plain text at the default cap and 151 MB of NUL bytes,
   escaped, at the maximum one. The maintainer wants
   no redaction of sensitive data yet: a line holds everything or nothing. For that to be true the flag also
@@ -522,19 +523,72 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
 
 ## Outcomes & Retrospective
 
-*The retrospective is written when the plan closes.*
+Every goal is met. The format, its schema and its fixtures exist, and Plan-004 was built on them while this
+plan was still running, which is what the split was for. Checked against the plan's text on 2026-12-22:
+
+1. **One identifier.** `RunContext` is minted at both entrances and the same `ref:` identifier reaches the
+   queue and the journal. The crate comes from crates.io at 0.8; no identifier changed with that move.
+2. **The queue says who holds and who waits.** With one `queue-hold` on the only slot and a second waiting,
+   `slot-0` held the envelope and `queue/waiting/` one file, gone once it was admitted. `snapshot` reports a
+   slot held by version 0.1.2 as a holder without an entry.
+3. **The journal.** Every verdict of `run` and `sandbox_run` adds a line, early refusals included, in at most
+   two files. The size the plan expected was wrong for the extreme case: two runs in a row at the largest
+   `outputBytes`, all NUL, leave about 288 MiB, not 128. `secure` grew from a flag into a field of the spec,
+   an environment variable and a plugin setting, because a user of the plugin had no way to ask for it.
+4. **Schemas and fixtures.** Both documents print, and every fixture validates in a test.
+5. **One data directory.** A CLI run and a `sandbox_run` with no directory given wrote to one journal, under a
+   scratch home. The plan had said that `apple-container` runs were unaffected by the move. They are
+   affected: with no policy in the shared directory every run is refused, naming `setup`, until it runs again.
+6. **`interrupted`**, which was not in the first plan. It came from the maintainer stopping a VM by hand and
+   getting `refused`, and the journal was about to store that false record. The maintainer tried it again at
+   the end, stopping a run from a container manager, and got `interrupted` with the partial output.
+
+**The success criteria.** Unit tests, `clippy`, the schemas, the queue and `./scripts/check.sh` pass. Two were
+not met as written. The integration suite has one failure when its parts run at once: a test that samples the
+free space of the whole disk. It passes alone, with the same numbers as before Track 5. The update of an
+installed plugin cannot be run before a release exists, so it was rehearsed with the binary and a scratch
+home: refused naming `setup`, then the edited policy adopted byte for byte, then a verdict.
+
+**The security review of Track 5** took two attempts. The first, on another model, was stopped by that model's
+safeguards before it wrote a finding; a review of correctness was made meanwhile. The second, by
+`claude-opus-5-5`, read `808b338...939d15c` and found no blocker and nothing major: three minor findings and
+three notes. Two minor findings and one note were fixed in `62722f3`, which no review has read. The third is
+the known limit below.
+
+**Before the release:** run `tests/container_service.rs` again on the commit that is published. It last passed
+at `3b85097`, before the fixes in `62722f3` changed the container backend. It stops the container system. The
+release notes must tell plugin users to run `/explosive-sandbox:setup` again, and the plugin's files and the
+binary ship together.
 
 - Known limit, left as debt for a later plan: the container backend reads the guest's memory and process
   counters once, after the command ends. A workload that brought its VM down would lose them, and an `oom`
   or a `pid_limit` it had already hit would be reported as `interrupted`, never as `ok`. No attempt made it
   happen. Reading the counters while the command works, and keeping the last values seen, would close it.
 
+**What stays open**, none of it blocking:
+
+- A native run without launchers is refused naming `setup`, not the plugin's `/explosive-sandbox:setup`.
+- A repository whose name starts with a dot is not named after it, but after its manifest or as unnamed.
+- [Plan-006](../006-run-provenance.md) has to keep `state=none` in the journal's identifier, or the queue's
+  identifier no longer covers it.
+- `writers_that_create_the_journal_at_once_all_record` failed in 4 of 28 runs of code modified for a review,
+  with no message kept, and in none of about 150 of the real code.
+- An access control list inherited from the directory the user chose is not refused; `README.md` says so.
+- `snapshot` shows a dead run as waiting while another process has its pid, until the next admission.
+
 ---
 
 ## Open questions
 
-None. Track 3 still measures a real line at the truncation limits and reports the number.
+None.
 
 ## Related
 
-- [Plan-002](./shipped/002-milestone-2.md) — the mod in `hooks/` that Plan-004 extends.
+- [Plan-002](./002-milestone-2.md) — the mod in `hooks/` that Plan-004 extends.
+
+- Task dossiers closed and removed per the task lifecycle (`Planned → In Progress → Done → file removed, git history is the archive`):
+  - `git show d05dd82b34eb365dd24fcb7297f93be1fc56312a:project/tasks/014-the-run-state-contract.md`
+  - `git show d05dd82b34eb365dd24fcb7297f93be1fc56312a:project/tasks/015-the-queue-entry.md`
+  - `git show d05dd82b34eb365dd24fcb7297f93be1fc56312a:project/tasks/016-the-journal.md`
+  - `git show d05dd82b34eb365dd24fcb7297f93be1fc56312a:project/tasks/017-one-data-directory.md`
+  - `git show d05dd82b34eb365dd24fcb7297f93be1fc56312a:project/tasks/018-the-interrupted-verdict.md`

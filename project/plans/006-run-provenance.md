@@ -19,7 +19,7 @@ vibe-ops-template: plan@3
 | Status | Backlog |
 | Created | 2026-12-17 |
 | Author | Danilo Borges |
-| Depends on | [Plan-003](./003-the-run-state-format.md) |
+| Depends on | [Plan-003](./shipped/003-the-run-state-format.md) |
 
 ---
 
@@ -286,4 +286,4 @@ Track 1 decides the numbers. Track 2 builds on them; Tracks 3 and 4 each consume
 
 ## Related
 
-- [Plan-003](./003-the-run-state-format.md) — the envelope this plan fills in.
+- [Plan-003](./shipped/003-the-run-state-format.md) — the envelope this plan fills in.
