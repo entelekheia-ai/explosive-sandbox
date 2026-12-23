@@ -21,7 +21,7 @@ rm -rf "$OUT"
 mkdir -p "$OUT/.claude-plugin" "$OUT/commands" "$OUT/hooks" "$OUT/bin"
 cp "$ROOT/.claude-plugin/plugin.json" "$OUT/.claude-plugin/plugin.json"
 cp "$ROOT/commands/"*.md "$OUT/commands/"
-cp "$ROOT/hooks/hooks.json" "$ROOT/hooks/register.ts" "$OUT/hooks/"
+cp "$ROOT/hooks/hooks.json" "$ROOT/hooks/register.ts" "$ROOT/hooks/pane.tsx" "$OUT/hooks/"
 cp "$ROOT/LICENSE" "$ROOT/README.md" "$OUT/"
 # The images the README shows, at the relative paths it names; the icon's sources stay out.
 mkdir -p "$OUT/assets/icon"

@@ -139,9 +139,11 @@ flowchart TD
 ```
 
 The hooks module `hooks/register.ts` already uses the API this needs: `$.process.run`, `$.ui.ask` and
-`$.ui.toast`, and a wrapper on `tool.call` for `sandbox_run` (lines 17-58). The pane adds:
+`$.ui.toast`, and a wrapper on `tool.call` for `sandbox_run` (lines 17-58).
 
-- **A command** registered with `$.command.register`, whose `command.run` handler calls
+The pane lives in `hooks/pane.tsx`, which `hooks/register.ts` registers. It is made of:
+
+- **A command**, `/sandbox-status`, registered with `$.command.register`, whose `command.run` handler calls
   `$.ui.open({ id: 'sandbox-status', title: 'Sandbox', … })`.
 - **A render hook**, `on('ui.render', { component: 'Pane' }, …)`, which checks the request's id and
   draws from the last document with the components `$.ui.resolve(e)` hands it — a header with the
@@ -152,12 +154,9 @@ The hooks module `hooks/register.ts` already uses the API this needs: `$.process
   runs the binary's `status` command with `$.process.run`, which reads the same data directory since
   Plan-003 made it one. A new document replaces the old and calls `$.ui.invalidate('ui.render')`.
 
-Three facts the documentation leaves open are settled by probing in a live session before the pane is
-written, as the mod in Plan-002 was: the server name `$.mcp.call` accepts for this plugin's server (the
-documentation's form is `plugin:explosive-sandbox:explosive-sandbox`), whether closing the pane fires an
-event the module can stop its timer on, and what a module reload does to a running timer. A pane that
-cannot learn it was closed stops polling after the first tick that finds it closed, if the API can tell;
-otherwise the poll stays, and that is recorded as a finding.
+Probed in a live session of Claude Code 2.1.354: `$.mcp.call` takes `plugin:explosive-sandbox:explosive-sandbox`
+and asks no permission; closing the pane raises `ui.close`, where the module stops its timer; a module reload
+stops the timer and leaves the pane open, so `session.start`, which runs again, starts it when the pane is there.
 
 ## Tracks
 
@@ -174,7 +173,8 @@ Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Trac
       document that validates; `sandbox_status` answers while four `sandbox_run` calls are in flight,
       checked by an integration test beside `tests/mcp_bounds.rs`; and a data directory with a
       group-writable root gives a refusal and exit code 2.
-- [ ] **Track 3 — The pane.** Probes the three open facts in a live session and records them in the
+- [ ] **Track 3 — The pane.** ([dossier](../tasks/022-the-pane.md); built, and seen in a CLI session; the
+      desktop session is still to be seen) Probes the three open facts in a live session and records them in the
       track's dossier, then adds the command, the render hook and the poll to `hooks/register.ts`, with
       tests in `hooks/register.test.ts` that stub `$.mcp.call` and `ui.render`. At the end, in a
       desktop and a CLI session with the plugin enabled, the command opens the pane; a `sandbox_run` that
@@ -256,6 +256,12 @@ Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Trac
 
 ## Open questions
 
+- Track 3: which channel the pane asks first. The Decision Log chose the tool because it starts no process and
+  asks no permission. In a live session each `$.mcp.call` also runs the user's own `PreToolUse` and `PostToolUse`
+  hooks, about 100 ms and one or more processes a tick where such hooks exist, and one of them replaced a 32 KB
+  answer, so the pane fell back to the command. `$.process.run` of the binary runs no hook and took about
+  56 ms in a debug build, one process a tick. Options: (a) the binary first, the tool when it fails (recommended); (b) the tool first, as built.
+  The pane shows the right state either way.
 - Whether the pane should open on its own at the first `sandbox_run` of a session in a wide enough
   terminal. Left out of this plan; the live probe in Track 3 shows what it would look like.
 

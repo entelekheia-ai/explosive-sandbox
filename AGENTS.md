@@ -58,7 +58,7 @@ shaped for Linux and Windows later.
   check `container list` and ask the user before running it, or name the other targets
   (`--bin explosive-sandbox`, `--test <name>`) to leave it out.
 - `claude plugin test .` — the tests of the hooks module under `hooks/` (the mod that offers to start
-  the container system); `cargo test` does not run them.
+  the container system, and the `/sandbox-status` pane); `cargo test` does not run them.
 - `scripts/package-plugin.sh [out-dir]` builds the release tree (real binary under `bin/`), not the
   plugin tree the repository holds; `.github/workflows/release.yml` runs it on a `v*` tag.
 - `./scripts/check.sh` — the governance gate; needs the `vibe-ops` CLI on `PATH`.

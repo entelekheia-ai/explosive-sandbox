@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: Apache-2.0
+import { expect, mock, test } from 'claude-code/testing'
+import { COMMAND, duration, ended, PANE, plain, queued, SERVER, understand } from './pane'
+
+const SURFACES = ['terminal', 'desktop', 'vscode', 'mobile'] as const
+
+const run = (project: string, data: object, elapsedMs = 22_000) => ({ project, elapsedMs, envelope: { id: 'ref:x', data } })
+const budget = { memoryBudgetMiB: 4096, maxConcurrent: 1, heldMiB: 512 }
+const slot = { backend: 'apple-container', ceilingMiB: 512 }
+const ok = { verdict: { verdict: 'ok', durationMs: 4100, peakMiB: 40 } }
+const empty = { budget: { ...budget, heldMiB: 0 }, holders: [], waiters: [], recent: [] }
+
+const site = {
+  plugin: 'explosive-sandbox',
+  component: 'Pane',
+  requestId: PANE,
+  props: {
+    title: 'Sandbox',
+    isFocused: false,
+    bodyColumns: 40,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 40 },
+    view: {},
+  },
+} as const
+
+/** What stands beneath the plugin: a surface with panes, a clock the test moves, and the server's answer. */
+function engine(on: any, first: unknown) {
+  const clock = mock.clock(on)
+  const seen = { calls: [] as unknown[][], runs: [] as string[][], open: false, placed: true, server: first, binary: '' }
+  on('command.register', () => ({ value: { command: COMMAND } }))
+  on('session.start', (_: unknown, e: any) => ({ cwd: e.cwd }))
+  on('ui.open', () => {
+    seen.open = seen.placed
+    return { value: seen.placed ? { isPlaced: true } : { isPlaced: false, reason: 'no surface' } }
+  })
+  on('ui.close', () => {
+    seen.open = false
+    return { value: undefined }
+  })
+  on('ui.panes', () => ({
+    value: seen.open ? [{ id: PANE, title: 'Sandbox', isShown: true, isFocused: false, isPlaced: true }] : [],
+  }))
+  on('mcp.call', (_: unknown, e: any) => {
+    seen.calls.push([e.server, e.tool, e.args])
+    if (seen.server === undefined) throw new Error('not connected')
+    return { value: { isError: false, content: [{ type: 'text', text: JSON.stringify(seen.server) }] } }
+  })
+  on('process.run', (_: unknown, e: any) => {
+    seen.runs.push([...e.argv])
+    return { value: { exitCode: 0, stdout: seen.binary, stderr: '' } }
+  })
+  return { seen, clock }
+}
+
+const openPane = ($: any) => $.command.run({ command: COMMAND, args: '' })
+
+async function words($: any, surface: (typeof SURFACES)[number] = 'terminal'): Promise<string> {
+  const ui = await $.ui.mount({ ...site, surface })
+  const texts = await ui.findAll({ type: 'Text' })
+  await ui.unmount()
+  return texts.map((t: any) => t.text).join('\n')
+}
+
+test('text from a run is one line without control, bidirectional or invisible characters', async () => {
+  expect(plain('a\u001b[31m\nb\u202ec\u200bd\u2028e')).toBe('a [31m b c d e')
+  expect(plain('x'.repeat(100), 10)).toBe(`${'x'.repeat(9)}…`)
+  expect(plain({})).toBe('')
+})
+
+test('durations are short, and what is none is empty', async () => {
+  const all = [0, 999, 22_000, 240_000, 7_200_000, 172_800_000].map(duration)
+  expect(all).toEqual(['0 ms', '999 ms', '22 s', '4 min', '2 h', '2 d'])
+  expect([undefined, null, -1, NaN, '5'].map(duration)).toEqual(['', '', '', '', ''])
+})
+
+test('an answer is a document, a refusal or nothing', async () => {
+  expect(understand(JSON.stringify(empty))).toEqual({ status: empty })
+  expect(understand('{"ok":false,"refusal":{"key":"setup","reason":"no\\npolicy"}}')).toEqual({ problem: 'no policy' })
+  for (const odd of [undefined, 'x', 'null', '7', '{}', '{"budget":{},"holders":[]}']) expect(understand(odd)).toBe(undefined)
+})
+
+test('an entry with missing or unknown parts is still drawn', async () => {
+  for (const odd of [{}, { envelope: null }, { envelope: { data: null } }, { envelope: { data: { verdict: 7 } } }] as any[]) {
+    expect(queued(odd)).toBe('')
+    expect(ended(odd).kind).toBe('unknown')
+  }
+  expect(ended(run('p', { verdict: { verdict: 'a-later-kind' } })).kind).toBe('a-later-kind')
+  const interrupted = ended(run('p', { verdict: { verdict: 'interrupted', durationMs: 900, peakMiB: null } }))
+  expect(interrupted).toEqual({ kind: 'interrupted', color: 'warning', detail: '900 ms · started 22 s ago' })
+})
+
+test('a run moves from the waiters to the holders to the last runs, one poll after each change', async ($, on) => {
+  const queue = { ...empty, budget, holders: [run('first', slot)], waiters: [run('second', { ...slot, ceilingMiB: 256 })] }
+  const { seen, clock } = engine(on, queue)
+  await openPane($)
+  await clock.advance(0)
+  expect(seen.calls[0]).toEqual([SERVER, 'sandbox_status', { recent: 10 }])
+  for (const surface of SURFACES) {
+    const text = await words($, surface)
+    expect(text).toContain('1 of 1 slots · 512 of 4096 MiB')
+    expect(text).toContain('Running (1)\nfirst\n22 s · apple-container · 512 MiB')
+    expect(text).toContain('Waiting (1)\nsecond\n22 s · apple-container · 256 MiB')
+  }
+  seen.server = { ...queue, holders: queue.waiters, waiters: [], recent: [run('first', ok)] }
+  await clock.advance(2000)
+  let text = await words($)
+  expect(text).toContain('Running (1)\nsecond')
+  expect(text).toContain('Waiting (0)\nNothing is waiting.')
+  expect(text).toContain('Last runs\nok\nfirst\n4 s · 40 MiB · started 22 s ago')
+  seen.server = { ...empty, recent: [run('second', ok), run('first', ok)] }
+  await clock.advance(2000)
+  text = await words($)
+  expect(text).toContain('Running (0)\nNothing is running.')
+  expect(text).toContain('Last runs\nok\nsecond')
+  expect(seen.runs).toEqual([])
+})
+
+// The kit cannot raise `ui.close`, so the hook on it is checked in a live session; this is the way out
+// that needs no event.
+test('a pane that is gone ends the polling, and opening it again starts it', async ($, on) => {
+  const { seen, clock } = engine(on, empty)
+  await openPane($)
+  await openPane($)
+  await clock.advance(4000)
+  seen.open = false
+  await clock.advance(2000)
+  const polled = seen.calls.length
+  // Two opens keep one timer.
+  expect(polled).toBeGreaterThan(1)
+  expect(polled).toBeLessThan(5)
+  seen.open = true
+  await clock.advance(20_000)
+  expect(seen.calls.length).toBe(polled)
+  await openPane($)
+  await clock.advance(2000)
+  expect(seen.calls.length).toBeGreaterThan(polled)
+})
+
+test('a pane left open by a reload is polled again, and with none open nothing is asked', async ($, on) => {
+  const { seen, clock } = engine(on, empty)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(10_000)
+  expect(seen.calls).toEqual([])
+  seen.open = true
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(2000)
+  expect(seen.calls.length).toBeGreaterThan(0)
+})
+
+test('where no pane can be shown the command says so and nothing is polled', async ($, on) => {
+  const { seen, clock } = engine(on, empty)
+  seen.placed = false
+  const said = await openPane($)
+  expect(said.text).toContain('no surface')
+  await clock.advance(10_000)
+  expect(seen.calls).toEqual([])
+})
+
+test('when the server does not answer the binary is asked, and not on every tick when it fails too', async ($, on) => {
+  const { seen, clock } = engine(on, undefined)
+  await openPane($)
+  await clock.advance(20_000)
+  expect(seen.runs.length).toBe(1)
+  expect(seen.runs[0]!.slice(1)).toEqual(['status', '--recent', '10'])
+  expect(seen.runs[0]![0]!.endsWith('/bin/explosive-sandbox')).toBe(true)
+  expect(await words($)).toContain('The sandbox does not answer.')
+  seen.binary = JSON.stringify({ ...empty, recent: [run('p', ok)] })
+  await clock.advance(20_000)
+  expect(await words($)).toContain('Last runs\nok\np')
+})
+
+test('a refusal, an unreadable slot and a run with no project are told apart', async ($, on) => {
+  const { seen, clock } = engine(on, { ok: false, refusal: { key: 'setup', reason: 'no policy file' } })
+  await openPane($)
+  await clock.advance(0)
+  expect(await words($)).toBe('The queue cannot be read.\nno policy file')
+  seen.server = {
+    ...empty,
+    budget: { ...budget, heldMiB: 4096 },
+    holders: [{}],
+    recent: [run('inline-files', { ...ok, unnamed: 'inline-files' })],
+  }
+  await clock.advance(2000)
+  const text = await words($)
+  expect(text).toContain('up to 4096 of 4096 MiB')
+  expect(text).toContain('(a run that cannot be read)\nno details')
+  expect(text).toContain('(inline files)')
+})

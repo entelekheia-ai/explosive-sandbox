@@ -1,0 +1,102 @@
+---
+vibe-ops-template: task@3
+---
+
+<!--
+ Copyright (c) 2026 Danilo Borges (https://github.com/daniloborges)
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+ https://www.apache.org/licenses/LICENSE-2.0
+-->
+
+# Task: The pane — the queue and the last runs beside the chat
+
+| Field | Value |
+|---|---|
+| Status | In Progress |
+| Created | 2026-12-22 |
+| Author | Danilo Borges |
+| Issue | none — the plan tracks it |
+| Plan | [Plan-004](../plans/004-the-status-command-and-the-pane.md), Track 3 |
+
+---
+
+## Context
+
+Track 3 of Plan-004 shows the status document in Claude Code. At the end, in a desktop and a CLI session with
+the plugin enabled, `/sandbox-status` opens the pane; a run that waits behind a held slot appears under the
+waiters, then under the holders within two polls, and then as the newest of the last runs.
+
+Files owned: `hooks/pane.tsx`, `hooks/pane.test.tsx`, `hooks/register.ts`, `scripts/package-plugin.sh`, and
+the lines about the pane in `README.md` and `AGENTS.md`.
+
+Gate: `claude plugin test .`, `claude plugin validate .`, `./scripts/check.sh`.
+
+## Work items
+
+| # | Priority | Item | Effort |
+|---|---|---|---|
+| 1 | P0 | The three open facts of the mod API | S |
+| 2 | P0 | The command, the drawing and the poll | M |
+| 3 | P0 | The live acceptance | S |
+
+### 1. The three open facts of the mod API — P0
+
+**What:** the server's name, what closing raises, what a reload does.
+**Change:** the answers are in the plan's Design.
+
+### 2. The command, the drawing and the poll — P0
+
+**What:** `hooks/pane.tsx`.
+**Change:** as in the plan's Design.
+
+### 3. The live acceptance — P0
+
+**What:** the script below, in a CLI session and in the desktop app.
+
+Build the plugin tree with the new binary, and give the test a data directory of its own:
+
+1. `scripts/package-plugin.sh target/plugin`, a folder git ignores.
+2. `export EXPLOSIVE_SANDBOX_DATA="$HOME/sandbox-pane-test"`, then `target/plugin/bin/explosive-sandbox setup`.
+3. `claude --plugin-dir target/plugin`, in the shell that has the variable. For the desktop app, set
+   `CLAUDE_CODE_PLUGIN_DIRS` to the absolute path of `target/plugin` and `EXPLOSIVE_SANDBOX_DATA`, both in the
+   `env` of the user's `settings.json`, and take them out after the test.
+
+Then, in the session:
+
+1. `/sandbox-status`. The pane opens and says that nothing runs or waits.
+2. In another shell with the same variable, hold the only slot for a minute:
+   `target/plugin/bin/explosive-sandbox queue-hold --dir "$EXPLOSIVE_SANDBOX_DATA/queue" --budget-mib 4096
+   --max-concurrent 1 --ceiling-mib 512 --hold-ms 60000`. Within four seconds it is under Running, as
+   "(unreadable spec)": the holder has no spec.
+3. Ask Claude: "use sandbox_run to run `sleep 10` with one inline file". It appears under Waiting, then under
+   Running when the minute ends, then first under Last runs as `ok`.
+4. Close the pane with its mark. `/sandbox-status` opens it again.
+
+## Implementation order
+
+- [x] P0 — the three open facts
+- [x] P0 — the command, the drawing and the poll
+- [ ] P0 — the live acceptance: seen in a CLI session with the run sent by the `run` command; left for the
+      maintainer, the desktop app and a run sent by Claude
+
+## Surprises & Discoveries
+
+- Observation: a call through `$.mcp.call` runs the user's `PreToolUse` and `PostToolUse` hooks, and one of them
+  can replace the answer: with 32 KB of status the pane got text that was no document and used the command.
+  The question it raises is under the plan's Open questions.
+- Observation: a hooks module may pass `$` only to functions declared at the top of a file, so the poll's
+  state is the module's own and not a closure of `register`.
+- Observation: the test kit cannot raise `ui.close`. The tests cover the other way out, a poll that finds no
+  pane; the close event was seen to stop the poll in a live session.
+- Observation: `scripts/package-plugin.sh` copies the hooks files by name. Without `pane.tsx` in it the released
+  module would not load, and the container question would be lost with it.
+- Ruling: every text of another run is drawn on one line of at most 60 characters without control, bidirectional
+  or invisible characters, and commands are not drawn — the pane shows runs of any project — cost if wrong: a
+  person reads the journal to tell two runs of one project apart.
+- Ruling: when neither the server nor the binary answers, the binary is tried again after thirty seconds — the
+  shim downloads the release at its first run, and a new attempt every two seconds would pile up — cost if
+  wrong: the pane is up to thirty seconds late after a repair.
