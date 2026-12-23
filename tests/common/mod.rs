@@ -283,6 +283,16 @@ impl McpClient {
         }));
     }
 
+    /// How many threads the server has.
+    pub fn threads(&self) -> usize {
+        let out = Command::new("/bin/ps")
+            .args(["-M", "-p", &self.child.id().to_string()])
+            .output()
+            .unwrap();
+        // One line is the header.
+        String::from_utf8_lossy(&out.stdout).lines().count() - 1
+    }
+
     /// Closes the server's input and returns how long it took to exit, or `None` when it was still
     /// running after `limit` (it is killed on drop).
     pub fn close_and_wait(&mut self, limit: Duration) -> Option<Duration> {

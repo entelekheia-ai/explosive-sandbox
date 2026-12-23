@@ -166,8 +166,8 @@ fn the_tool_answers_with_the_same_document() {
     client.finish();
 }
 
-/// Class: a process that stops while it holds the queue's lock. Every caller is answered, and the server
-/// recovers when the lock is free.
+/// Class: a process that stops while it holds the queue's lock. Every caller is answered, the calls do not
+/// take a thread each, and the server recovers when the lock is free.
 #[test]
 fn the_tool_answers_while_the_queues_lock_is_held() {
     let rig = rig();
@@ -175,9 +175,13 @@ fn the_tool_answers_while_the_queues_lock_is_held() {
     let lock = std::fs::File::open(rig.data.join("queue/queue.lock")).unwrap();
     lock.lock().unwrap();
     let mut client = McpClient::start(&rig.data);
+    let idle = client.threads();
     let calls: Vec<u64> = (0..8)
         .map(|_| client.send_call("sandbox_status", &json!({})))
         .collect();
+    std::thread::sleep(Duration::from_secs(1));
+    let stuck = client.threads();
+    assert!(stuck < idle + 4, "{idle} threads grew to {stuck}");
     let end = Instant::now() + Duration::from_secs(10);
     for _ in &calls {
         assert!(Instant::now() < end);

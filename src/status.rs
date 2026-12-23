@@ -98,9 +98,10 @@ pub struct StatusEntry {
     /// journal never had the text; the sizes are then in `envelope.data.omitted`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omitted: Option<Omitted>,
-    /// Whether the entry is not whole for its size or for a name this version does not know: long strings
-    /// and lists are cut until `data` fits 8 KiB, and `data` is null when that is not enough; text in a
-    /// member of the verdict that is unknown here is removed; `sets` over 8 KiB, and an envelope with
+    /// Whether the entry is not whole for its size or for a form this version does not know: strings over
+    /// 1024 bytes and lists over 32 items are cut, and shorter ones too while `data` is over 8 KiB, and
+    /// `data` is null when that is not enough; text in a member of the verdict or of its refusal that is
+    /// unknown here is removed, as is output in another form than `omitted` can count; `sets` over 8 KiB, and an envelope with
     /// too long an `id`, are left out. The stored entry has it all.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clipped: bool,
@@ -233,9 +234,13 @@ fn take_text(data: &mut Value) -> (Option<Omitted>, bool) {
             .get_mut(name)
             .map_or(Value::Null, |v| std::mem::replace(v, empty))
     };
+    let known = |v: &Value, right: bool| v.is_null() || right;
     let stdout = take("stdout", Value::String(String::new()));
     let stderr = take("stderr", Value::String(String::new()));
     let files = take("changedFiles", Value::Array(Vec::new()));
+    let counted = known(&stdout, stdout.is_string())
+        && known(&stderr, stderr.is_string())
+        && known(&files, files.is_array());
     let files = files.as_array().map_or(&[][..], Vec::as_slice);
     let omitted = Omitted {
         stdout_bytes: size(&stdout),
@@ -247,10 +252,24 @@ fn take_text(data: &mut Value) -> (Option<Omitted>, bool) {
             .map(size)
             .sum(),
     };
-    let before = members.len();
-    members.retain(|name, v| SHOWN_TEXT.contains(&name.as_str()) || !holds_text(v));
-    let removed = members.len() < before;
-    ((!stored_without).then_some(omitted), removed)
+    let mut unknown = drop_unknown_text(members, &SHOWN_TEXT);
+    if let Some(refusal) = members.get_mut("refusal").and_then(Value::as_object_mut) {
+        unknown |= drop_unknown_text(refusal, &["key", "reason"]);
+    }
+    // An entry stored without its text has none to take: `data.omitted` does not count what is found.
+    let odd =
+        stored_without && omitted.stdout_bytes + omitted.stderr_bytes + omitted.changed_files > 0;
+    (
+        (!stored_without).then_some(omitted),
+        unknown || odd || !counted,
+    )
+}
+
+/// Removes the members of `map` that hold text and are not in `shown`, and says whether there was one.
+fn drop_unknown_text(map: &mut serde_json::Map<String, Value>, shown: &[&str]) -> bool {
+    let before = map.len();
+    map.retain(|name, v| shown.contains(&name.as_str()) || !holds_text(v));
+    map.len() < before
 }
 
 /// Whether a string that is not empty, or an object's key, is anywhere in `value`.
@@ -586,9 +605,15 @@ mod tests {
         named["data"]["verdict"]["outputTail"] = json!("SECRET");
         named["data"]["verdict"]["nested"] = json!([{"SECRET": 1}]);
         named["data"]["verdict"]["cores"] = json!(4);
+        let mut refused = fixture("journal-refused-before-a-backend.json");
+        refused["data"]["verdict"]["refusal"]["output"] = json!("SECRET");
+        let mut odd = fixture("journal-ok.json");
+        odd["data"]["verdict"]["stdout"] = json!(["SECRET"]);
+        let mut secure = fixture("journal-secure.json");
+        secure["data"]["verdict"]["stdout"] = json!("SECRET");
         let mut listed = fixture("journal-ok.json");
         listed["data"]["verdict"] = json!([{"stdout": "SECRET"}]);
-        write_journal(&data, &[named, listed]);
+        write_journal(&data, &[refused, odd, secure, named, listed]);
         let status = read_valid(&data);
         assert!(!serde_json::to_string(&status).unwrap().contains("SECRET"));
         assert!(status.recent.iter().all(|e| e.clipped));

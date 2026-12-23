@@ -160,8 +160,8 @@ read the verdict, not the exit code. A request can only tighten the policy: a lo
 
 `explosive-sandbox status`, and the MCP tool `sandbox_status`, answer with one JSON document: the memory
 budget and slots, the runs that hold a slot, the runs that wait, and the last ended runs, newest first (20,
-or `--recent <n>` up to 100). It covers every run of your user, whichever project or session started it.
-What a run printed and changed is left out and its sizes are given; the [journal](#journal) has the text.
+or `--recent <n>` up to 100). It covers every run that shares the data directory, whichever project or session started it.
+What a run printed and changed is left out and its sizes are given; the [journal](#journal) has the text, unless it was kept out.
 In Claude Code the plugin's `/sandbox-status` command shows the queue and the last 10 runs in a pane beside the
 chat, read again every two seconds until you close it.
 `explosive-sandbox schema status` prints the document's shape. When the state cannot be read, the answer is

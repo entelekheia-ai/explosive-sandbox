@@ -89,7 +89,7 @@ left out of `recent`: `stdout`, `stderr` and `changedFiles` are empty, as `--sec
 `omitted` beside the envelope gives their sizes in the same shape. An entry the journal itself stored
 without text has no `omitted` beside the envelope, only the one in its `data`, so the two cases stay
 apart. What is left of the caller's text — the command, a refusal's reason — is cut
-until the entry's `data` fits 8 KiB, and text in a verdict member this version does not know is removed,
+to 1024 bytes a string and 32 items a list, and further until the entry's `data` fits 8 KiB, and text in a verdict member this version does not know is removed,
 since it could be output; `clipped` says that either happened. A slot that is held but cannot be read is an
 entry with no envelope, and counts as the whole budget in `heldMiB`. `project` and `elapsedMs` are derived: `project` is the
 envelope identifier's locator and `elapsedMs` is `takenAt` minus its `when=`, read through the `ref-id`
@@ -108,7 +108,8 @@ here copies nothing that is stored. `recent` defaults to 20 entries.
 print theirs; the CLI has no `--json` flag because every command it has already prints JSON
 (`src/main.rs`, lines 262-307). A queue that cannot be read — a data directory that fails its privacy
 check, a queue directory with the wrong owner — prints a refusal object naming the reason, and exit code
-2, as the other commands do.
+2. `validate` exits 1; 2 is also what a usage error gives, with nothing on standard output, so a caller reads
+the output before the code.
 
 `sandbox_status` is a tool in `#[tool_router] impl Sandbox` (`src/mcp.rs`, lines 65-129) with one
 optional parameter, `recent`. A tool with no required input is declared without `Parameters<>` and gets

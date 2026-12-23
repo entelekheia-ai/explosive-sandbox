@@ -65,3 +65,11 @@ suite: `tests/container_service.rs` stops the container system for every process
   can end it.
 - Ruling: a refusal is `{"ok": false, "refusal": …}`, the shape `validate` uses, and the document has no `ok` —
   cost if wrong: a reader has to test for `ok: false` before it reads the document.
+- Reviewed: 01fe93b and 7e04e8d, on Opus with the security lens. No BLOCKER, three SHOULD-FIX, four NOTE, fixed: the
+  timeout's refusal named the queue also when the journal was held (1); no test guarded the single reader (2);
+  the tool's description did not say that project names are untrusted (3); text under an unknown member of a
+  refusal, and output in an unknown form (4); four sentences (5, 6, 7).
+- Deferred minor: text a later version adds beside the verdict, in `data` itself, is shown, cut to size. Those
+  members describe the run; output belongs to the verdict.
+- Deferred minor: the number of waiters has no limit in the document. One server adds at most four, and only a
+  process of the same user can add more.
