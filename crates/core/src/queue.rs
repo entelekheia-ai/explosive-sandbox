@@ -18,6 +18,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use crate::context::{Timestamp, owner_alive};
+use crate::dirs::unlink;
 use crate::state::{QueueEntry, StoredEntry};
 
 const FIRST_SLEEP: Duration = Duration::from_millis(20);
@@ -164,14 +165,6 @@ fn temporary_name(local_name: &str) -> String {
 
 fn waiting_name(local_name: &str) -> String {
     format!("{local_name}.json")
-}
-
-/// Removes `name` from `dir`, best effort: a file that is already gone, or cannot be removed, is left.
-fn unlink(dir: &OwnedFd, name: &str) {
-    if let Ok(c) = CString::new(name) {
-        // SAFETY: valid descriptor and C string.
-        unsafe { libc::unlinkat(dir.as_raw_fd(), c.as_ptr(), 0) };
-    }
 }
 
 /// A run's file in the waiting directory; dropping it removes the file.

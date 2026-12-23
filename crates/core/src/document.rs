@@ -4,8 +4,10 @@
 use std::path::Path;
 
 use schemars::{JsonSchema, schema_for};
+use serde::de::DeserializeOwned;
 
-use crate::policy::{self, Policy, Refusal, resolve};
+use crate::data;
+use crate::policy::{self, MAX_POLICY_BYTES, Policy, Refusal, bad_policy, no_policy, resolve};
 use crate::spec::RunSpec;
 use crate::state::{self, JournalEntry, QueueEntry};
 use crate::status::Status;
@@ -67,39 +69,37 @@ fn cap_errors(errors: &[String]) -> String {
     text
 }
 
-/// Reads spec text, then `check()`s and `resolve()`s it against the policy; returns the policy too,
-/// because a run needs its masks and queue budget.
+/// Reads `text` as the `document` that `name` calls it, or says why it is not one.
 ///
-/// The text is deserialized first, so serde rejects a repeated key; only when that fails is the
-/// schema pass run, to name the instance paths of what is wrong.
+/// The text is deserialized first, so serde rejects a repeated key; when that fails, the schema pass
+/// names the instance paths of what is wrong.
+fn read_text<T: DeserializeOwned>(document: Document, name: &str, text: &str) -> Result<T, String> {
+    let read = serde_json::from_str::<T>(text);
+    let instance = match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(instance) => instance,
+        Err(e) => {
+            let e = read.err().unwrap_or(e);
+            return Err(format!("{name} is not valid JSON: {e}"));
+        }
+    };
+    let errors = schema_errors(&schema_of(document), &instance);
+    if !errors.is_empty() {
+        return Err(format!(
+            "{name} does not match the schema: {}",
+            cap_errors(&errors)
+        ));
+    }
+    read.map_err(|e| format!("{name} cannot be read: {e}"))
+}
+
+/// Reads spec text, then `check()`s and `resolve()`s it against the policy; returns the policy too,
+/// because a run needs its masks and queue budget. A repeated key in the text is refused, and what does not
+/// match the schema is named by its path.
 pub fn validate_text(
     text: &str,
     policy_path: &Path,
 ) -> Result<(Policy, policy::ResolvedRun), Refusal> {
-    let spec: RunSpec = match serde_json::from_str(text) {
-        Ok(spec) => spec,
-        Err(read_error) => {
-            let Ok(instance) = serde_json::from_str::<serde_json::Value>(text) else {
-                return Err(Refusal::unkeyed(format!(
-                    "spec is not valid JSON: {read_error}"
-                )));
-            };
-            let errors = schema_errors(&schema_of(Document::RunSpec), &instance);
-            return Err(Refusal::unkeyed(if errors.is_empty() {
-                format!("spec cannot be read: {read_error}")
-            } else {
-                format!("spec does not match the schema: {}", cap_errors(&errors))
-            }));
-        }
-    };
-    let instance: serde_json::Value = serde_json::from_str(text).expect("it just parsed as a spec");
-    let errors = schema_errors(&schema_of(Document::RunSpec), &instance);
-    if !errors.is_empty() {
-        return Err(Refusal::unkeyed(format!(
-            "spec does not match the schema: {}",
-            cap_errors(&errors)
-        )));
-    }
+    let spec: RunSpec = read_text(Document::RunSpec, "spec", text).map_err(Refusal::unkeyed)?;
     spec.check()?;
     let policy = Policy::load(policy_path)?;
     // Refused here, with the malformed policy, so `run`, `validate` and every MCP call refuse an
@@ -107,6 +107,65 @@ pub fn validate_text(
     policy::ContainerService::effective(&policy)?;
     let resolved = resolve(&spec, &policy)?;
     Ok((policy, resolved))
+}
+
+/// The policy that `text` holds.
+///
+/// # Errors
+///
+/// Key `policy`: `text` is not JSON, repeats a key, does not match the schema (the reason lists the
+/// errors by path) or fails [`Policy::validate`].
+pub fn check_policy(text: &str) -> Result<Policy, Refusal> {
+    let policy: Policy = read_text(Document::Policy, "policy", text).map_err(bad_policy)?;
+    policy.validate()?;
+    Ok(policy)
+}
+
+/// The text of a policy file, and why it is not a valid policy.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PolicyText {
+    /// The file's text, whether or not it is valid.
+    pub text: String,
+    /// What [`check_policy`] refuses in it; `None` for a valid policy.
+    pub refusal: Option<Refusal>,
+}
+
+/// The policy file at `path`, to show or edit. One that is not a valid policy is returned with the
+/// refusal, so that it can be mended.
+///
+/// # Errors
+///
+/// Key `setup` when the file does not exist; key `policy` when [`data::read_private`] refuses it for
+/// this user and [`MAX_POLICY_BYTES`], or it is not UTF-8.
+pub fn read_policy(path: &Path) -> Result<PolicyText, Refusal> {
+    let refuse = |why: String| bad_policy(format!("{} {why}", path.display()));
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    let bytes = data::read_private(path, me, MAX_POLICY_BYTES)
+        .map_err(refuse)?
+        .ok_or_else(|| no_policy(path))?;
+    let text = String::from_utf8(bytes).map_err(|_| refuse("is not UTF-8 text".to_owned()))?;
+    let refusal = check_policy(&text).err();
+    Ok(PolicyText { text, refusal })
+}
+
+/// Makes `text` the policy file at `path`, mode 0600, whole or not at all.
+///
+/// # Errors
+///
+/// What [`check_policy`] refuses, before anything is touched; key `policy` when `text` is over
+/// [`MAX_POLICY_BYTES`], which [`read_policy`] would refuse; key `setup` when `path` is not absolute or
+/// its directory does not pass [`data::check_private`], which judges a `policy.json` in it too; key `policy`
+/// when a file of another name is a link or one others can write, or the write fails. After any of them the
+/// old file is as it was and no other file is left.
+pub fn write_policy(path: &Path, text: &str) -> Result<(), Refusal> {
+    check_policy(text)?;
+    if text.len() as u64 > MAX_POLICY_BYTES {
+        return Err(bad_policy(format!(
+            "policy is larger than {MAX_POLICY_BYTES} bytes"
+        )));
+    }
+    data::replace_private(path, text.as_bytes())
 }
 
 /// The output of `validate` and `sandbox_validate`: `{ok: true, resolved}` or `{ok: false, refusal}`,
@@ -129,7 +188,6 @@ mod tests {
     use std::collections::BTreeMap;
 
     use serde::Serialize;
-    use serde::de::DeserializeOwned;
 
     use super::*;
     use crate::context::RunContext;
@@ -350,5 +408,168 @@ mod tests {
             Document::JournalEntry,
             &JournalEntry::ended(&run, None, verdict),
         );
+    }
+
+    fn policy_text(edit: impl FnOnce(&mut serde_json::Value)) -> String {
+        let mut json = serde_json::to_value(Policy::default()).unwrap();
+        edit(&mut json);
+        json.to_string()
+    }
+
+    /// Policy text that is refused, and what the reason names.
+    fn bad_policies() -> Vec<(String, &'static str)> {
+        let repeated = policy_text(|_| {}).replacen('{', r#"{"masks":[],"#, 1);
+        vec![
+            ("{".into(), "not valid JSON"),
+            (repeated, "duplicate field `masks`"),
+            (
+                policy_text(|p| p["memoryMiB"]["max"] = "big".into()),
+                "/memoryMiB/max",
+            ),
+            (policy_text(|p| p["bogus"] = 1.into()), "bogus"),
+            (
+                policy_text(|p| p["queue"]["maxConcurrent"] = 0.into()),
+                "queue.maxConcurrent",
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_bad_policy_is_refused_naming_what_is_wrong() {
+        assert_eq!(check_policy(&policy_text(|_| {})), Ok(Policy::default()));
+        for (text, names) in bad_policies() {
+            let e = check_policy(&text).unwrap_err();
+            assert_eq!(e.key.as_deref(), Some("policy"), "{text}");
+            assert!(e.reason.contains(names), "{names}: {}", e.reason);
+        }
+    }
+
+    /// A private data directory whose policy file holds `old`.
+    fn data_with(old: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let data = data::create_layout(&t.path().join("d")).unwrap();
+        let path = data::policy_path(&data);
+        std::fs::write(&path, old).unwrap();
+        (t, path)
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names = crate::dirs::names_in(dir).unwrap();
+        names.sort();
+        names
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_policy_is_written_private_and_read_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_t, path) = data_with("old");
+        let before = names(path.parent().unwrap());
+        let text = policy_text(|p| p["memoryMiB"]["max"] = 4096.into());
+        write_policy(&path, &text).unwrap();
+        assert_eq!(
+            read_policy(&path),
+            Ok(PolicyText {
+                text: text.clone(),
+                refusal: None
+            })
+        );
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(names(path.parent().unwrap()), before);
+        // One that is not there yet is created.
+        std::fs::remove_file(&path).unwrap();
+        write_policy(&path, &text).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn a_data_directory_that_is_a_link_is_written_as_it_is_read() {
+        let (t, path) = data_with("old");
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(path.parent().unwrap(), &link).unwrap();
+        let text = policy_text(|_| {});
+        write_policy(&data::policy_path(&link), &text).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    /// Class: a write that is refused, for its text or its place, changes nothing on disk.
+    #[test]
+    fn a_refused_write_leaves_the_old_policy_and_no_other_file() {
+        let (t, path) = data_with("old bytes\n");
+        let dir = path.parent().unwrap().to_owned();
+        let before = names(&dir);
+        let refused = |path: &Path, text: &str, key: &str| {
+            let e = write_policy(path, text).unwrap_err();
+            assert_eq!(e.key.as_deref(), Some(key), "{}", e.reason);
+            assert_eq!(names(&dir), before, "{}", e.reason);
+        };
+        let old = |path: &Path| assert_eq!(std::fs::read(path).unwrap(), b"old bytes\n");
+        for (text, _) in bad_policies() {
+            refused(&path, &text, "policy");
+            old(&path);
+        }
+        let good = policy_text(|_| {});
+        let large = format!("{good}{}", " ".repeat(1 << 20));
+        refused(&path, &large, "policy");
+        old(&path);
+        for mode in [0o770, 0o702] {
+            chmod(&dir, mode);
+            refused(&path, &good, "setup");
+            old(&path);
+        }
+        chmod(&dir, 0o700);
+        chmod(&path, 0o620);
+        refused(&path, &good, "setup");
+        old(&path);
+        refused(Path::new("policy.json"), &good, "setup");
+        refused(&t.path().join("absent/policy.json"), &good, "setup");
+        assert!(!t.path().join("absent").exists());
+
+        // A link at the destination, under the policy's own name and under another.
+        let kept = t.path().join("kept");
+        std::fs::rename(&path, &kept).unwrap();
+        chmod(&kept, 0o600);
+        std::os::unix::fs::symlink(&kept, &path).unwrap();
+        refused(&path, &good, "setup");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "x").unwrap();
+        let other = dir.join("other.json");
+        std::os::unix::fs::symlink(&kept, &other).unwrap();
+        let e = write_policy(&other, &good).unwrap_err();
+        assert_eq!(e.key.as_deref(), Some("policy"), "{}", e.reason);
+        assert_eq!(std::fs::read_link(&other).unwrap(), kept);
+        old(&kept);
+    }
+
+    #[test]
+    fn a_policy_is_read_even_when_it_is_not_valid() {
+        for (text, names) in bad_policies() {
+            let (_t, path) = data_with(&text);
+            let read = read_policy(&path).unwrap();
+            assert_eq!(read.text, text);
+            assert!(read.refusal.unwrap().reason.contains(names));
+        }
+    }
+
+    #[test]
+    fn a_policy_that_cannot_be_read_is_refused() {
+        let (_t, path) = data_with("{}");
+        let key = |path: &Path| read_policy(path).unwrap_err().key.unwrap();
+        assert_eq!(key(&path.with_file_name("absent.json")), "setup");
+        std::fs::write(&path, b"\xff").unwrap();
+        assert_eq!(key(&path), "policy");
+        std::fs::write(&path, vec![b' '; (1 << 20) + 1]).unwrap();
+        assert_eq!(key(&path), "policy");
+        std::fs::write(&path, "{}").unwrap();
+        chmod(&path, 0o622);
+        assert_eq!(key(&path), "policy");
+        let link = path.with_file_name("link.json");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(key(&link), "policy");
     }
 }

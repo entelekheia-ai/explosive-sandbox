@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::context::RunContext;
 use crate::data;
+use crate::dirs::rename;
 use crate::queue::{self, QueueError};
 use crate::spec::RunSpec;
 use crate::state::{JournalEntry, StoredEntry};
@@ -215,17 +216,6 @@ fn holds_lines(file: &File, cut: bool, max: u64) -> io::Result<bool> {
         at += read as u64;
     }
     Ok(lines >= max)
-}
-
-fn rename(dir: &OwnedFd, from: &str, to: &str) -> io::Result<()> {
-    let (from, to) = (std::ffi::CString::new(from)?, std::ffi::CString::new(to)?);
-    // SAFETY: a valid descriptor and two C strings that outlive the call.
-    let done =
-        unsafe { libc::renameat(dir.as_raw_fd(), from.as_ptr(), dir.as_raw_fd(), to.as_ptr()) };
-    if done != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 /// Sets `O_APPEND` on `file`, so a write lands at the end whatever the descriptor's offset.

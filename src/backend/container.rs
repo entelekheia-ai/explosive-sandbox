@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use super::openfiles::{ProcError, VmProcess};
 use super::{Backend, RunReport};
 use crate::capture::{capped_reader, collect};
+use crate::context::container_name;
 use crate::policy::{ContainerService, Refusal, ResolvedRun};
 use crate::spec::{BackendId, DiskMode, NetworkProfile};
 use crate::stage::Stage;
@@ -432,7 +433,7 @@ fn ctl(args: &[String], deadline: Duration) -> Result<Done, String> {
 /// exist is no error. For a run whose host died: nothing else enforces its timeout any more.
 pub fn stop_run_container(run_id: &str) {
     let _ = ctl(
-        &stop_invocation(&format!("es-{run_id}")),
+        &stop_invocation(&container_name(run_id)),
         Duration::from_secs(20),
     );
 }
@@ -1222,7 +1223,7 @@ impl Backend for ContainerBackend {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let name = format!("es-{id}");
+        let name = container_name(&id);
         let inv = invocations(run, &name, stage.dir())?;
         self.run_invocations(run, stage, &name, &inv)
     }

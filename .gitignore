@@ -20,3 +20,7 @@ vibeops.config.local.json
 # Knowledge-graph output and plan-run worktrees: per machine, never committed
 graphify-out/
 .claude/worktrees/
+
+# The Swift package's generated half and its build
+/crates/ffi/swift/generated/
+/crates/ffi/swift/.build/

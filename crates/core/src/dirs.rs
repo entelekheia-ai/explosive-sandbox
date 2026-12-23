@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Directories read through descriptors, following no symlink at the last component.
+//! Directories read, and their entries renamed and removed, through descriptors, following no symlink at the
+//! last component.
 
 use std::ffi::{CStr, CString};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 
 /// Takes ownership of the descriptor a call just returned, or gives that call's error.
@@ -24,6 +25,26 @@ pub fn open_dir(path: &Path) -> std::io::Result<OwnedFd> {
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
     })
+}
+
+/// Renames `from` to `to`, both in `dir`, replacing a file or a link at `to`.
+pub(crate) fn rename(dir: &OwnedFd, from: &str, to: &str) -> std::io::Result<()> {
+    let (from, to) = (CString::new(from)?, CString::new(to)?);
+    // SAFETY: a valid descriptor and two C strings that outlive the call.
+    let done =
+        unsafe { libc::renameat(dir.as_raw_fd(), from.as_ptr(), dir.as_raw_fd(), to.as_ptr()) };
+    if done != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Removes `name` from `dir`, best effort: a file that is already gone, or cannot be removed, is left.
+pub(crate) fn unlink(dir: &OwnedFd, name: &str) {
+    if let Ok(c) = CString::new(name) {
+        // SAFETY: valid descriptor and C string.
+        unsafe { libc::unlinkat(dir.as_raw_fd(), c.as_ptr(), 0) };
+    }
 }
 
 /// The names in the directory `dir`, without `.` and `..`.

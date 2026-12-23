@@ -13,6 +13,7 @@ shaped for Linux and Windows later.
 | The journal of ended runs: what is written, where, rotation and reading back | `crates/core/src/journal.rs`; the line's format is `JournalEntry` in `crates/core/src/state.rs` |
 | The status document: the queue and the last runs as one view, and what of an entry it leaves out | `crates/core/src/status.rs` |
 | What is portable and what is macOS's | `crates/core` builds with no Darwin-only API and names no backend; stages, launchers, `container`, `setup`, the CLI and the MCP server are in `src/` |
+| What the macOS app calls of the core, and the shape it gets it in | `crates/ffi/src/`, the one crate that knows UniFFI; the Swift source and the XCFramework under `crates/ffi/swift/generated/` are built from it, never edited or committed |
 | Decisions | [`project/adr/`](project/adr/) |
 | Work in flight | [`project/plans/`](project/plans/) and [`project/tasks/`](project/tasks/) |
 
@@ -50,7 +51,8 @@ shaped for Linux and Windows later.
 
 ## Commands
 
-- `cargo test` — unit tests of the binary and of `crates/core`; needs nothing installed.
+- `cargo test` — unit tests of the binary and of `crates/core`; needs nothing installed. `cargo test
+  --workspace` adds those of `crates/ffi`.
 - `cargo check -p explosive-sandbox-core --target aarch64-unknown-linux-gnu` — that the core is still
   portable; needs the target from `rustup target add`.
 - `cargo test --features integration` adds the tests that build and sign real launchers (needs a C
@@ -65,6 +67,9 @@ shaped for Linux and Windows later.
   the container system, and the `/sandbox-status` pane); `cargo test` does not run them.
 - `scripts/package-plugin.sh [out-dir]` builds the release tree (real binary under `bin/`), not the
   plugin tree the repository holds; `.github/workflows/release.yml` runs it on a `v*` tag.
+- `scripts/build-xcframework.sh`, then `swift test --package-path crates/ffi/swift` — the binding as Swift
+  calls it; needs Xcode and the Rust targets `aarch64-apple-darwin` and `x86_64-apple-darwin`. Run the script
+  again after any change to `crates/core` or `crates/ffi`: the Swift tests run over what it last built.
 - `./scripts/check.sh` — the governance gate; needs the `vibe-ops` CLI on `PATH`.
 
 ## Agent config layout

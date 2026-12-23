@@ -203,6 +203,11 @@ impl Timestamp {
     }
 }
 
+/// The name of the container, and so of the VM, that a run named `local_name` gets.
+pub fn container_name(local_name: &str) -> String {
+    format!("es-{local_name}")
+}
+
 /// Whether the host that made the run directory or queue waiting file `name` (a run's
 /// [`local_name`](RunContext::local_name)) may still run: its pid names a
 /// live process. A pid reused since by another process keeps the stage until that process ends too —
@@ -237,6 +242,11 @@ pub fn owner_alive(name: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_container_is_named_after_its_run() {
+        assert_eq!(container_name("r1-0-x"), "es-r1-0-x");
+    }
 
     fn spec(project: Option<&Path>) -> RunSpec {
         let mut json = serde_json::json!({"argv": ["true"], "files": {"a": "b"}});

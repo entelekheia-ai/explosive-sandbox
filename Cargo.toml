@@ -1,6 +1,7 @@
 [workspace]
-members = ["crates/core"]
-# Plain `cargo test` covers both; without this line it would run the root package alone.
+members = ["crates/core", "crates/ffi"]
+# What plain `cargo test` covers. `crates/ffi` is left out: only the app needs UniFFI, so a build of the binary
+# never compiles it, and `cargo test --workspace` tests it.
 default-members = [".", "crates/core"]
 # Worktrees made under a checkout are repositories of their own; the spikes are throwaway projects.
 exclude = [".claude/worktrees", "spikes"]
@@ -22,6 +23,7 @@ schemars = "1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tempfile = "3.27.0"
+uniffi = { version = "=0.33.0", default-features = false, features = ["macro-scaffolding"] }
 
 [package]
 name = "explosive-sandbox"

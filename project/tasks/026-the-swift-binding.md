@@ -16,7 +16,7 @@ vibe-ops-template: task@3
 
 | Field | Value |
 |---|---|
-| Status | Planned |
+| Status | In Progress |
 | Created | 2026-12-23 |
 | Author | Danilo Borges |
 | Issue | none; the plan holds the summary |
@@ -116,10 +116,10 @@ test` under Commands.
 
 ## Implementation order
 
-- [ ] Item 1, with its tests
-- [ ] Item 2, with Rust tests of the lenient reading
-- [ ] Item 3
-- [ ] Item 4 and the acceptance above
+- [x] Item 1, with its tests
+- [x] Item 2, with Rust tests of the lenient reading
+- [x] Item 3
+- [x] Item 4 and the acceptance above
 
 ## Surprises & Discoveries
 
@@ -129,3 +129,37 @@ test` under Commands.
   cannot open a broken policy cannot mend it — cost if wrong: one field.
 - Ruling: the fields the app shows cross one by one beside the raw `data` — otherwise Swift would parse the
   journal, which the plan forbids — cost if wrong: fields to remove.
+- Ruling: `write_policy` also refuses text over the 1 MiB limit — `read_policy` would refuse the file it left —
+  cost if wrong: one condition.
+- Ruling: `write_policy` refuses a path that is not absolute — the directory of a bare name is the empty path,
+  which `check_private` passes as "does not exist" — cost if wrong: one condition.
+- Ruling: `write_policy` resolves links on the way to the directory before it judges it, as `status::read` does,
+  and refuses a link as the file itself, whatever its name — otherwise a linked data directory would be read
+  and not written — cost if wrong: one call.
+- Ruling: `replace_private` in `data` does the write, through the descriptor of the directory it judged;
+  `rename` and `unlink` moved from `journal` and `queue` to `dirs`, so there is one of each — a path judged and
+  then opened again could be another directory — cost if wrong: two functions to move back.
+- Ruling: `read_policy` refuses a file that is not UTF-8 instead of returning it with a refusal — the text
+  cannot cross as it is, and a lossy copy would be saved over it — cost if wrong: one branch.
+- Ruling: the generator is a binary behind the crate's feature `bindgen` — the library the app links then never
+  compiles it — cost if wrong: one feature.
+- Ruling: `cargo-platform`, which only the generator uses, is locked at 0.3.1 — the newest needs Rust 1.91 and
+  the workspace promises 1.89 — cost if wrong: one `cargo update`.
+- Ruling: the thrown error is the enum `CoreError` with the one case `Refused`, and `PolicyText.refusal` is a
+  record of the same two fields — UniFFI has no error that is a record, and a value the app reads is plainer
+  without a case to match — cost if wrong: a name and one type.
+- Ruling: one item of `argv` that is not text makes the whole `argv` absent, and one member of `enforced` that is
+  not text goes alone — a command short of an item is another command — cost if wrong: one line each.
+- Ruling: `bindgen`, a build dependency of the binary, stays on `syn` 3.0.10 in `Cargo.lock`; relocking
+  `cargo-platform` had moved it to 2.0.119, and the line was put back by hand, which `--locked` accepts — this
+  task has no reason to change what the binary is built with — cost if wrong: one line of the lock.
+- Observation: a `policy.json` that is a link or that others can write is refused by `write_policy` with key
+  `setup`, which is `check_private`'s, and by `read_policy` with key `policy`.
+- Observation: `scripts/check.sh` reads the SPDX header of tracked `.rs` and `.c` files only (`.vibe-ops/ops.json`), so
+  it said nothing of this task's new files before they were staged, and never does of `.swift` and `.sh`.
+- Observation: a journal with lines and no `journal.lock` is read as empty (`journal::recent`), so a fixture
+  written by hand needs that file.
+- Observation: UniFFI is under MPL-2.0; its runtime is linked into the app and part of its text is in the
+  generated Swift, so the app's notices have to name it.
+- Measured: `target/` is 6.6 GB at the end, 5.8 GB of it `target/debug`; the disk's free space went from 22 GB to
+  15 GB during the task. `cargo test --workspace` went from 313 tests to 328; the Swift package has 7.

@@ -8,12 +8,13 @@
 
 use std::ffi::CString;
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
-use crate::policy::Refusal;
+use crate::dirs::{own, rename, unlink};
+use crate::policy::{Refusal, bad_policy};
 
 /// Where the data directory is, from the two environment values.
 ///
@@ -188,6 +189,11 @@ fn open_nofollow(
 /// launchers are optional). Refuses with key `setup`, naming the path, the owner and the mode; a
 /// symlink in place of a part is refused the same way.
 pub fn check_private(data: &Path) -> Result<(), Refusal> {
+    open_private(data).map(drop)
+}
+
+/// [`check_private`], and the descriptor of the directory it judged; `None` when it does not exist.
+fn open_private(data: &Path) -> Result<Option<OwnedFd>, Refusal> {
     let refuse = |path: &Path, why: String| {
         Refusal::keyed(
             "setup",
@@ -216,7 +222,7 @@ pub fn check_private(data: &Path) -> Result<(), Refusal> {
         })
     };
     let Some(root) = open(None, data, None, true)? else {
-        return Ok(());
+        return Ok(None);
     };
     judge(data, &root)?;
     for (name, directory) in [("policy.json", false), ("launchers", true)] {
@@ -225,7 +231,77 @@ pub fn check_private(data: &Path) -> Result<(), Refusal> {
             judge(&path, &fd)?;
         }
     }
-    Ok(())
+    Ok(Some(root))
+}
+
+/// Replaces the file at `path` with one of mode 0600 that holds `bytes`, or creates it.
+///
+/// The bytes go to a new file beside it, which is synced and renamed over `path`, so a reader sees the
+/// old content or the new and never a part. The directory, with links on the way to it resolved, must
+/// pass [`check_private`].
+///
+/// # Errors
+///
+/// Key `setup` when `path` is not an absolute path to a file, or its directory does not exist or does
+/// not pass, which covers a `policy.json` that is a link or that others can write; key `policy` when a
+/// file of another name is one, or a step of the write fails. The file at `path` is then as it was, and the
+/// new file is gone.
+pub(crate) fn replace_private(path: &Path, bytes: &[u8]) -> Result<(), Refusal> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    replace_through(
+        path,
+        &format!(".policy.json.{}.{nanos}", std::process::id()),
+        bytes,
+    )
+}
+
+/// [`replace_private`] with the new file named `temp` until it is renamed.
+fn replace_through(path: &Path, temp: &str, bytes: &[u8]) -> Result<(), Refusal> {
+    let setup = |why: &str| Refusal::keyed("setup", format!("{} {why}", path.display()));
+    let policy = |why: String| bad_policy(format!("{} {why}", path.display()));
+    let failed = |e: std::io::Error| policy(format!("cannot be written: {e}"));
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(OsStr::to_str))
+    else {
+        return Err(setup("does not name a file"));
+    };
+    if !path.is_absolute() {
+        return Err(setup("must be an absolute path"));
+    }
+    let Some(dir) = open_private(&canonical(parent))? else {
+        return Err(setup("is in a directory that does not exist"));
+    };
+    // `check_private` judges the policy file by its name; this one may have another.
+    if let Some(old) = open_nofollow(Some(&dir), path, Some(name), false)
+        .map_err(|e| policy(format!("cannot be opened without following a link: {e}")))?
+    {
+        let (owner, mode) = owner_and_mode(&old).map_err(failed)?;
+        // SAFETY: geteuid has no preconditions.
+        if let Some(why) = not_private(owner, mode, unsafe { libc::geteuid() }) {
+            return Err(policy(why));
+        }
+    }
+    let created = CString::new(temp).expect("the name has no NUL");
+    // `O_EXCL` refuses whatever is at that name, a link included. It is not ours, so it stays.
+    // SAFETY: a valid descriptor and C string; the returned fd is owned by `own`.
+    let file = own(unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            created.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    })
+    .map_err(failed)?;
+    let mut file = std::fs::File::from(file);
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| rename(&dir, temp, name))
+        .map_err(|e| {
+            unlink(&dir, temp);
+            failed(e)
+        })
 }
 
 /// The bytes of the file at `path`, a file from outside the data directory that is trusted only as
@@ -382,5 +458,36 @@ mod tests {
         let why = read_private(&path, me, 3).unwrap_err();
         assert!(why.contains("larger than"), "{why}");
         assert_eq!(read_private(&t.path().join("absent"), me, 4), Ok(None));
+    }
+
+    #[test]
+    fn a_link_planted_at_the_temporary_name_is_neither_followed_nor_removed() {
+        let t = tempfile::tempdir().unwrap();
+        let data = create_layout(&t.path().join("d")).unwrap();
+        let path = policy_path(&data);
+        std::fs::write(&path, "old").unwrap();
+        let victim = t.path().join("victim");
+        std::fs::write(&victim, "victim").unwrap();
+        std::os::unix::fs::symlink(&victim, data.join(".temp")).unwrap();
+        let e = replace_through(&path, ".temp", b"new").unwrap_err();
+        assert_eq!(e.key.as_deref(), Some("policy"), "{}", e.reason);
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
+        assert_eq!(std::fs::read_link(data.join(".temp")).unwrap(), victim);
+        replace_through(&path, ".other", b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_write_that_fails_after_the_new_file_exists_removes_it() {
+        let t = tempfile::tempdir().unwrap();
+        let data = create_layout(&t.path().join("d")).unwrap();
+        // A directory passes the check of its owner and mode; only the rename refuses it.
+        let path = policy_path(&data);
+        std::fs::create_dir(&path).unwrap();
+        let e = replace_through(&path, ".temp", b"new").unwrap_err();
+        assert!(e.reason.contains("cannot be written"), "{}", e.reason);
+        assert!(path.is_dir());
+        assert!(!data.join(".temp").exists());
     }
 }

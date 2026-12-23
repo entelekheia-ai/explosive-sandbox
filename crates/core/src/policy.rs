@@ -39,6 +39,9 @@ impl Refusal {
     }
 }
 
+/// The most bytes of a policy file that is adopted, read for editing or written.
+pub const MAX_POLICY_BYTES: u64 = 1 << 20;
+
 /// A default and the ceiling a caller may not exceed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -280,8 +283,17 @@ pub fn compile_mask(mask: &str) -> Result<glob::Pattern, String> {
     glob::Pattern::new(&parts.join("/")).map_err(|e| format!("is not a valid glob: {e}"))
 }
 
-fn bad_policy(reason: impl Into<String>) -> Refusal {
+/// A refusal with key `policy`.
+pub(crate) fn bad_policy(reason: impl Into<String>) -> Refusal {
     Refusal::keyed("policy", reason)
+}
+
+/// The refusal of a policy file that does not exist, with key `setup`.
+pub(crate) fn no_policy(path: &Path) -> Refusal {
+    Refusal::keyed(
+        "setup",
+        format!("no policy file at {}: `setup` has not run", path.display()),
+    )
 }
 
 fn check_bound<T: PartialOrd + Default + Display>(name: &str, b: &Bound<T>) -> Result<(), Refusal> {
@@ -315,10 +327,7 @@ impl Policy {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Refusal::keyed(
-                    "setup",
-                    format!("no policy file at {}: `setup` has not run", path.display()),
-                ));
+                return Err(no_policy(path));
             }
             Err(e) => return Err(bad_policy(format!("cannot read {}: {e}", path.display()))),
         };

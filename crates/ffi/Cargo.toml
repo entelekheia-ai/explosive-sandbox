@@ -1,0 +1,28 @@
+[package]
+name = "explosive-sandbox-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The core of explosive-sandbox as a library Swift calls, through UniFFI."
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+# The generator of the Swift source, which scripts/build-xcframework.sh runs; the library never has it.
+bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
+
+[dependencies]
+explosive-sandbox-core = { path = "../core" }
+serde_json.workspace = true
+uniffi.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

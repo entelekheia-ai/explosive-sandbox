@@ -44,7 +44,7 @@ jobs:
           test "$version" = "$manifest" && test "$version" = "$cargo_version" && test "$version" = "$shim_version"
 
       - name: Test
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
       - name: Assemble the plugin tree
         run: scripts/package-plugin.sh dist/plugin

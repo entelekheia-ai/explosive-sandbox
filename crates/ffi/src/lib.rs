@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The core as the macOS app calls it, through UniFFI.
+//!
+//! Every function blocks: on the disk, and [`status`] on the locks of the queue and the journal too. The
+//! doc comments are copied into the Swift source.
+
+mod entry;
+
+use std::path::Path;
+
+use explosive_sandbox_core::{data, document, policy, status as core_status};
+
+pub use entry::{Enforcement, Entry, Omitted};
+
+uniffi::setup_scaffolding!();
+
+/// Why a function returned nothing.
+#[derive(Debug, Clone, PartialEq, uniffi::Error)]
+pub enum CoreError {
+    /// The core refused the request.
+    Refused {
+        /// The policy key it is about, or `policy` or `setup`; absent when it is about none.
+        key: Option<String>,
+        /// One sentence for a person.
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for CoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let CoreError::Refused { reason, .. } = self;
+        f.write_str(reason)
+    }
+}
+
+impl std::error::Error for CoreError {}
+
+impl From<policy::Refusal> for CoreError {
+    fn from(refusal: policy::Refusal) -> Self {
+        CoreError::Refused {
+            key: refusal.key,
+            reason: refusal.reason,
+        }
+    }
+}
+
+/// The queue and the last runs at one moment.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Status {
+    /// The version of the status document.
+    pub format_version: u32,
+    /// When the state was read, RFC 3339 in UTC.
+    pub taken_at: String,
+    /// What the policy lets the queue admit, and how much of it is taken.
+    pub budget: Budget,
+    /// One per held slot, in slot order.
+    pub holders: Vec<Entry>,
+    /// The runs that wait for a slot, in no meaningful order.
+    pub waiters: Vec<Entry>,
+    /// The last runs that ended, newest first.
+    pub recent: Vec<Entry>,
+}
+
+/// The queue's admission budget and its use.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Budget {
+    /// Total memory, in MiB, that concurrent runs may hold.
+    pub memory_budget_mib: u64,
+    /// How many runs may execute at once.
+    pub max_concurrent: u32,
+    /// The memory the holders reserve, in MiB. A holder whose ceiling cannot be told counts as the whole
+    /// budget, so this can be above `memory_budget_mib`.
+    pub held_mib: u64,
+}
+
+/// The text of a policy file, and why it is not a valid policy.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct PolicyText {
+    /// The file's text, whether or not it is valid.
+    pub text: String,
+    /// Why the policy is refused; absent for a valid one.
+    pub refusal: Option<Refusal>,
+}
+
+/// Why a policy file that was read is not a valid policy.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Refusal {
+    /// The policy key it is about, or `policy`; absent when it is about none.
+    pub key: Option<String>,
+    /// One sentence for a person.
+    pub reason: String,
+}
+
+/// The path of this process's data directory, whether or not it exists.
+///
+/// Refuses with key `setup` when the environment names none, or one that is not absolute or not UTF-8.
+#[uniffi::export]
+pub fn data_dir() -> Result<String, CoreError> {
+    data::data_dir()?
+        .into_os_string()
+        .into_string()
+        .map_err(|path| CoreError::Refused {
+            key: Some("setup".into()),
+            reason: format!("the data directory {} is not UTF-8", path.display()),
+        })
+}
+
+/// The status of the data directory `data_dir`, with at most `recent` runs that ended.
+///
+/// Refuses when `recent` is over 100, when another user can change the data directory, the queue or the
+/// journal, when the policy is missing or invalid, or when the queue or the journal cannot be read.
+#[uniffi::export]
+pub fn status(data_dir: String, recent: u32) -> Result<Status, CoreError> {
+    // On every target this is built for, a `u32` fits; what does not is over the limit anyway.
+    let recent = usize::try_from(recent).unwrap_or(usize::MAX);
+    let status = core_status::read(Path::new(&data_dir), recent)?;
+    let entries = |of: Vec<_>| of.into_iter().map(Entry::from).collect();
+    Ok(Status {
+        format_version: status.format_version,
+        taken_at: status.taken_at,
+        budget: Budget {
+            memory_budget_mib: status.budget.memory_budget_mib,
+            max_concurrent: status.budget.max_concurrent,
+            held_mib: status.budget.held_mib,
+        },
+        holders: entries(status.holders),
+        waiters: entries(status.waiters),
+        recent: entries(status.recent),
+    })
+}
+
+/// What a run of `spec`, the JSON text of a run spec, resolves to under the policy at `policy_path`, as
+/// JSON text. Starts nothing.
+///
+/// Refuses a spec that is malformed or asks for more than the policy allows, and a policy that is missing or
+/// invalid, naming the policy key it is about. A run of a spec accepted here can still be refused, for its
+/// data directory or because its backend is not available.
+#[uniffi::export]
+pub fn validate(spec: String, policy_path: String) -> Result<String, CoreError> {
+    let (_, resolved) = document::validate_text(&spec, Path::new(&policy_path))?;
+    Ok(serde_json::to_string(&resolved).expect("a resolved run is always JSON"))
+}
+
+/// The policy file at `path`, to show or edit. One that is not valid is returned with its refusal.
+///
+/// Refuses with key `setup` when the file does not exist, and with key `policy` when it is a link, is not
+/// the user's own, can be written by others, is over 1 MiB or is not UTF-8.
+#[uniffi::export]
+pub fn read_policy(path: String) -> Result<PolicyText, CoreError> {
+    let policy = document::read_policy(Path::new(&path))?;
+    Ok(PolicyText {
+        text: policy.text,
+        refusal: policy.refusal.map(|r| Refusal {
+            key: r.key,
+            reason: r.reason,
+        }),
+    })
+}
+
+/// Makes `text` the policy file at the absolute `path`, whole or not at all.
+///
+/// Refuses text that is not a valid policy, a directory others can write, a link in place of the file, and
+/// a write that fails; the old file is then as it was.
+#[uniffi::export]
+pub fn write_policy(path: String, text: String) -> Result<(), CoreError> {
+    Ok(document::write_policy(Path::new(&path), &text)?)
+}
