@@ -167,10 +167,10 @@ The names, descriptions and schemas come from the executable (`explosive-sandbox
 uses too. So the app defines what the plugin offers, and an open session that holds an older definition still
 calls the new executable. For that the command line keeps accepting what the previous release's plugin passes.
 
-The plugin's two options reach a run through the module, which gets them when it is registered: it sets
-`EXPLOSIVE_SANDBOX_CONTAINER_SERVICE` for each process and passes `--secure`. Today the manifest gives them to
-the MCP server. Lost on the way, `secure` would start writing commands and output to the disk of someone who
-asked for neither.
+The plugin's option `secure` reaches a run through the module, which gets it when it is registered and passes
+`--secure`. Today the manifest gives it to the MCP server. The other option, `container_service`, goes: see
+"Asking the person". Lost on the way, `secure` would start writing commands and output to the disk of someone
+who asked for neither.
 
 **The pane** starts the binary every two seconds while it is open, and falls back on the MCP server. Now the
 module looks at the size and date of the files under `queue/` and `journal/` with `$.fs.stat`, which starts no
@@ -190,6 +190,35 @@ app's sessions over SSH, or in an older Claude Code: hooks modules need 2.1.287,
 There, and in every other harness, `explosive-sandbox mcp` over stdio is registered by hand. It is the same
 server as today on a single-threaded runtime, 3 threads in place of 15, and it too starts a process for each
 run.
+
+### Asking the person
+
+Two things need a person's word: letting an agent's `verify` use the network, and starting a stopped container
+system. Both get the same three choices, in one place.
+
+| In the app's settings | An agent asks for it in Claude Code | Nobody can answer, or another harness |
+|---|---|---|
+| Ask (the default) | the module asks, before the run starts | `verify` stays offline and says so; a stopped system is `refused` |
+| Always allow | goes on | goes on |
+| Never | `verify` stays offline and says so; a stopped system is `refused`, with no question | the same |
+
+**One place.** The choice is a key of `policy.json`, which the app writes through the binding's `write_policy`,
+and which the executable reads and enforces. The module never parses the policy: before a run that asks for the
+network it calls `validate`, whose answer says what needs a yes. If that cannot be read, it asks. After a yes
+for this run, it passes a flag that says so. The executable obeys the flag only under "ask", so no flag passes a
+"never", and without it "ask" means offline. The network's key belongs to Plan-006. `containerService` keeps its
+values, `refuse` meaning "ask" and `start` "always allow", and gains `never`. The plugin's `container_service`
+goes, since two settings would decide one thing; until now both had to say `start`, so Connect keeps the
+stricter of the two.
+
+**The question** names the project and says what goes out: names and versions of npm packages to
+`registry.npmjs.org`, with missing archives downloaded from there. Its answers are "Allow this time" and "Stay
+offline". It comes before the run, which then holds no slot while it waits, and a dismissed question means
+offline. The question about the container system stays where it is, after the refusal, and both use one function
+of the module.
+
+This protects from an agent's request and from what runs in the sandbox. An agent with a shell on the host can
+edit the policy, as it can any file of the user.
 
 ### A run is a process, and can be ended
 
@@ -414,15 +443,16 @@ after the other, after Track 2. Tracks 5 and 6 are the app's and can run beside 
       reader closed its pipe still cleans up; the app opens as before; the bundle is for Apple silicon only; and
       its size is recorded.
 - [ ] **Track 2 — A process per run, that ends well.** The signals, the end of the parent, `--entry`, `stop`,
-      the MCP server that starts a process per run, and the tools in the hooks module. At the end, on each
-      backend, an interrupted run ends as `interrupted` with its output and a line in the journal, its virtual
-      machine or processes gone; Escape in an interactive session and killing Claude Code do the same, and touch
-      no run of another session; of four runs, killing one process leaves three; `stop` refuses a run of 0.2.0,
-      a name that is not alive and a pid whose start is not the entry's; it ends one that waits as `refused`;
-      and it fails, killing nothing, when the process is suspended; with `secure` on, no text of a run is in the
-      queue or the journal; and with a session and its pane open and no run, no process of the product exists.
-      It writes ADR-0003: no process at rest, and one for each run. A security review on the strongest model
-      reads it before it merges.
+      the MCP server that starts a process per run, the tools in the hooks module and the one function that
+      asks. At the end, on each backend, an interrupted run ends as `interrupted` with its output and a line in
+      the journal, its virtual machine or processes gone; Escape in an interactive session and killing Claude
+      Code do the same, and touch no run of another session; of four runs, killing one process leaves three;
+      `stop` refuses a run of 0.2.0, a name that is not alive and a pid whose start is not the entry's; it ends
+      one that waits as `refused`; and it fails, killing nothing, when the process is suspended; with `secure`
+      on, no text of a run is in the queue or the journal; each choice of "Asking the person" does what its
+      table says, in a session, in `claude -p` and over MCP; and with a session and its pane open and no run, no
+      process of the product exists. It writes ADR-0003: no process at rest, and one for each run. A security
+      review on the strongest model reads it before it merges.
 - [ ] **Track 3 — What a run costs.** The trash, the single probe, the journal read from its end. The disk watch
       is fixed before this plan starts, by the rule under "The cost of a run". At the end, on a project of some
       17,000 files, a run answers in half the time of before, measured on the same machine; an idle run uses at
@@ -433,10 +463,11 @@ after the other, after Track 2. Tracks 5 and 6 are the app's and can run beside 
       status document. At the end, with room, four runs work at once and a fifth waits; under simulated pressure
       a second waits and says so; an existing policy with `maxConcurrent: 1` still means one; and the usage
       shown is within 10% of what macOS reports for the virtual machines.
-- [ ] **Track 5 — The app, setup and Claude Code.** The usage panel, stopping, setup, Connect, the repair of the
-      path, the migration. At the end, an account with 0.2.0 connects with one click and keeps its policy,
-      history and options; the other plugins of the public marketplace still load; after an interactive session
-      `codesign --verify --deep --strict` accepts the bundle; and a moved app is repaired from the app.
+- [ ] **Track 5 — The app, setup and Claude Code.** The usage panel, stopping, the two permissions in the
+      settings, setup, Connect, the repair of the path, the migration. At the end, an account with 0.2.0
+      connects with one click and keeps its policy, history and options; the other plugins of the public
+      marketplace still load; after an interactive session `codesign --verify --deep --strict` accepts the
+      bundle; and a moved app is repaired from the app.
 - [ ] **Track 6 — The certificate, and the app's memory.** The screen, the button, and what the 46 MB are. At
       the end, a run verified from the terminal shows its answer in the app without a click; a run of each kind
       reads as the design says; "verified" is on screen only after `verify` answered it; nothing is asked of the
@@ -511,6 +542,17 @@ after the other, after Track 2. Tracks 5 and 6 are the app's and can run beside 
 - Decision: `run --verify`, and the answer kept, belong to Plan-006; this plan reads it.
   Rationale: the maintainer's ruling, so that there is one path and one store.
   Date / Author: 2026-12-23 / Danilo Borges, relayed by the coordinating session
+
+- Decision: an agent may ask for a `verify` that uses the network. The plugin's module asks for approval when it
+  catches the call, and a setting of the app approves by itself.
+  Rationale: the maintainer's ruling.
+  Date / Author: 2026-12-23 / Danilo Borges, relayed by the coordinating session
+
+- Decision: that setting is a key of the policy with three values, the start of the container system takes the
+  same form, and where nobody can answer the strict answer holds.
+  Rationale: one place to write and one to enforce. Other harnesses, where nothing asks, get the network only
+  with "always allow".
+  Date / Author: 2026-12-23 / the session writing this plan, revertible by the maintainer
 
 - Decision: Apple silicon only.
   Rationale: `container` needs it, `README.md` says it and no release was built for another processor. The app
