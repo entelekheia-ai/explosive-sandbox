@@ -29,8 +29,8 @@ Plan-003 makes every run a record in the `ref:` scheme's envelope: an identifier
 read, the binary that read it and the moment, and our data beside it. What it cannot say yet is which
 content ran — its identifier declares `state=none`. Security work keeps exactly this kind of record: a
 check is worth as much as the statement of what it was run on. This plan hashes the files each run
-actually ran on, as a tree of per-file hashes with a cache so that an unchanged file is never read
-twice, puts the root of that tree into the run's identifier with every file listed in the envelope, and
+actually ran on, with a cache so that an unchanged file is never read twice, puts into the run's identifier the
+root of a short list — the commit the project is at, and what differs from it — with the list in the envelope, and
 adds a command that checks a recorded run against a git commit without running `git`. A journal line
 becomes a weak certificate of the run: this project, with these files, read by this binary at this
 moment under these limits, gave this verdict — weak because nothing signs it.
@@ -45,10 +45,10 @@ what differs; the cost of computing it and what it proves are.
 | The file names | which files existed | reading one directory listing | the same names with different contents give the same value: it does not prove what ran |
 | A diff against a commit | what changed from a base | small | a diff means something only beside its base, and reading the base means reading the project's git data on the host — running `git` there executes whatever a hostile `.git/config` asks for, through `core.fsmonitor` or hooks |
 | Every byte, every run | exactly what ran | every byte of the project, every run | the project is cloned whole, build output included; this is the hot path |
-| **A tree of per-file hashes, cached by path, size and mtime** | **exactly what ran** | **only the files that changed since the last run of that project** | a cache to keep, and the racy-mtime case below |
+| **A tree of per-file hashes, cached** | **exactly what ran** | **only the files that changed since the last run of that project** | a cache to keep |
 
 The fourth keeps the third's guarantee at close to the second's cost, and the diff falls out of it:
-comparing two runs' per-file hashes, or a run's and a commit's, names the files that differ.
+comparing a run's hashes with a commit's names the files that differ, and only those need listing.
 
 The second choice is where the result goes in the identifier. The scheme offers three slots:
 
@@ -69,14 +69,16 @@ adopted; the comparison shows nothing is missing.
 
 ## Goals
 
-1. Every run that reaches a stage has, in its journal envelope, `over=sha256:<root>` in the identifier
-   and one member per file in `sets.over`, and `validate_envelope` admits the envelope.
+1. Every run that reaches a stage and was read whole has, in its journal envelope, `over=sha256:<root>` in the
+   identifier and in `sets.over` the members that fix every byte the run started from: the commit, and what
+   differs from it. `validate_envelope` admits the envelope. A `secure` run keeps the root and the counts only.
 2. A second run of an unchanged project re-reads no file's content; only files whose path, size or mtime
    changed are hashed again.
-3. The journal records every file the run created, modified or deleted, with its hash after the run.
+3. The journal counts every file the run created, modified or deleted, and lists them with their hash after
+   the run, up to a bound it says it reached.
 4. `explosive-sandbox verify` reports, for a recorded run and a commit, whether every file the commit
    tracks ran with the commit's content, and lists the files that differ, are missing, or ran without
-   being tracked — without spawning `git` and without running anything the repository configures.
+   being tracked, and the folders of which it can only say that they differ — without spawning `git` and without running anything the repository configures.
 5. The hashing's cost is measured and reported per run, and an ADR records the choice of a cached tree
    of per-file hashes with those numbers.
 
@@ -109,91 +111,136 @@ policy's masks are removed and the spec's inline `files` written (lines 265-268)
 every regular file up to `outputBytes` (`file_entry`, lines 1494-1521, with `sha2` 0.11), keeps only size
 and mtime for larger ones, and walks through the private helpers that enforce the repository's rule that
 the host never follows a path inside a run directory (`walk`, lines 1421-1490). The provenance walk
-extends that walk instead of adding a second one: every regular file gets a full SHA-256, symlinks are
-recorded by kind, and the depth limit the snapshot reports — and today discards with `.0` — is kept.
+extends that walk instead of adding a second one: every regular file gets the hash git gives a blob, a symlink
+the hash of its target's text, and the depth limit the snapshot reports — and today discards with `.0` — is kept.
+The lines cited are those of 2026-12-17.
+
+The hashing has a budget of its own, a million entries and ten seconds on eight threads, on both backends, and stops
+when the run is cancelled: the first pass over the two large projects measured took 2.4 and 6.8 seconds.
 
 ```mermaid
 flowchart TD
     S["Stage final: clone, masks removed, inline files written"] --> W["Walk with the stage's no-follow helpers"]
-    W --> C{"Cache has this path with this size and mtime?"}
-    C -- "yes, and mtime older than the cache write" --> H["Reuse the cached hash"]
-    C -- "no, or racy" --> R["Read and hash the file"]
-    H --> M["Member: ref:locator/dir#file;state=sha256:hash"]
-    R --> M
-    M --> B{"Within the walk budget?"}
-    B -- yes --> D["Sort members bytewise; root = digest of members"]
+    W --> C{"Cache has the original file's identity and times?"}
+    C -- "yes" --> H["Reuse the cached hash"]
+    C -- "no, or changed around the clone" --> R["Read and hash the file"]
+    H --> B{"Everything read, within the budget?"}
+    R --> B
+    B -- yes --> G["Compare with the trees of HEAD's commit"]
     B -- no --> U["over=unknown; reason in data"]
-    D --> E["Journal envelope: over=root, sets.over = members"]
+    G --> M["Members: the commit, and what differs"]
+    M --> E["Journal envelope: over=root, sets.over = members"]
     U --> E
 ```
 
 ### The cache
 
 The cache lives at `<data>/provenance/<project key>.cache`, mode 0600 in a 0700 directory, outside
-`work/` for the reason the queue is. Its key is the project's locator, so two worktrees of one project
-share it. Each record holds a relative path, a size, an mtime in nanoseconds and a hash. APFS keeps a
-file's mtime through `clonefileat`, so the clone's metadata is the original's. A file whose mtime is not
-older than the cache's own last write is hashed again even when size and mtime match, because a write in
-the same clock tick as the last hashing would otherwise go unseen — the rule git applies to its index.
+`work/` for the reason the queue is. It is named by a hash of the project's canonical path. Each record
+holds a relative path, the device, inode, size, mtime and ctime **of the original file**, and a hash. The original is
+read, metadata only, after the clone: a clone's ctime is always new. A record is used when all of them match, and
+stored when that ctime is over a second older than the start of the clone, so a file that changed around it is read
+again. Files the spec writes inline are always hashed. A budget that runs out keeps what was hashed, so the next run goes
+further. A `secure` run writes no cache.
 
 ### The members and the root
 
-Each file is one member, written with the `ref-id` crate's `build`: the locator carries the path down to
-the file's directory and the fragment is the file name, as the scheme's minting guidance requires (a path
-in the fragment would give one file two spellings), and `state=sha256:<file hash>` freezes its bytes —
-`ref:folder:my-project/src#main.rs;state=sha256:…`. The members are sorted bytewise by path, since the
-scheme's `digest` keeps the order it is given, and the root is `ref_id::digest(members)`.
+The root is over a short list that fixes every byte, not over one entry per file. The first member is a base and
+each later one replaces what the base has at its path, a folder replacing all that is under it:
 
-The run's journal identifier adds `over=sha256:<root>` and drops `state=none`: the content is now
-captured, member by member. A run refused before it had a stage keeps `state=none` and has no `over=`;
-nothing was read. A walk that exceeds its budget records `over=unknown` — the scheme's declared level for
-a population nobody recorded — and the reason in `data`; the run itself goes on. Provenance describes a
-run and never gates one: the repository's rule to refuse rather than fall back is about isolation, and a
-missing certificate weakens no isolation.
+| What the stage holds | Member |
+|---|---|
+| the tracked files, as the commit has them | `ref:folder:x;state=git:<commit>` |
+| a file that differs from the commit, or that it does not track | `ref:folder:x;state=swh:1:cnt:<hash>#src/main.rs` |
+| the same, executable, or a symlink | the same with `;kind=exec` or `;kind=link`; a link's content is its target's text |
+| a tracked path that is not in the stage, by a mask or a deletion | `ref:folder:x;state=none#.env;kind=absent` |
+| a folder in which nothing is tracked, `target` or `.git` for one | `ref:folder:x;state=swh:1:dir:<hash>#target;kind=dir` |
+| an installed package, in a folder of `node_modules` | `ref:pkg:npm/react@19.0.0;state=swh:1:dir:<hash>;corpus=node_modules/react/package.json` |
 
-The budget is the container backend's own walk budget, a million entries and two seconds
-(`src/backend/container.rs`, lines 493-497), applied to both backends; the native stage walk has no count
-bound today (`src/stage.rs`, lines 1421-1490). Track 1's measurement may move the numbers.
+`swh:1:cnt` and `swh:1:dir` are SWHIDs (ISO/IEC 18670), the scheme's own form for frozen content and a frozen
+folder. They are computed as git computes a blob and a tree: SHA-1 over the bytes and over the sorted entries,
+modes and links included. So one hash per file serves the comparison with the commit, the folders and the files,
+and no blob of the repository is read. The scheme's `content-hash` is not used for a folder: it is never a digest of
+members. SHA-1 is computed with collision detection, and a file that trips it leaves the run with no root.
+
+**The commit is a claim until it is checked.** The project's `.git` is hostile. The walk hashes the stage; the
+commit `HEAD` names is then read in the original's repository, in this process, and its trees are compared with the
+stage's hashes entry by entry. The index is never read and no configuration is obeyed. Each commit and tree object read
+is hashed again and must be the one asked for, so a repository cannot pass its own tree off as a known commit. What
+cannot be read within the bounds — an object, a format, a repository of SHA-256 — means a list with no commit, and the
+reason in `data`.
+
+- **No commit**: a member per entry of the root folder, packages apart as above.
+- **Submodule**: its folder is a `kind=dir` member whatever its commit, which names another repository's content.
+- **Git worktree**: `HEAD` is the worktree's own and the objects are the common repository's; `.git` is a file member.
+- **A repository nested in the project**: part of the folder that holds it, or a `kind=dir` member of its own.
+- **`.git`** is a member as any other, since the run can read it. A `git fetch` between two runs changes that member.
+- **A filtered file**, by line endings or large-file storage, differs from its blob: a member with the hash of what ran.
+- **A package** is named by the `name` and `version` of its `package.json`, which it claims; the hash fixes the content
+  and `corpus` says where it was. Without a name and version the scheme takes, it is a `kind=dir` member. What is
+  installed inside a package is part of its hash. A scope folder and `.pnpm` are opened as `node_modules` is.
+
+The path in the fragment departs on purpose from the scheme's guidance that the locator goes down to the directory: its
+`folder` pattern refuses `@babel`, `[locale]`, spaces and accents, 41% and 15% of the files of two projects measured. In
+the path `%`, `;`, control characters and bytes that are not UTF-8 are written `%XX`, so a file named `a;kind=link`
+stays a name.
+
+The members after the base are sorted bytewise as strings, and the root is `ref_id::digest(members)`. Over 256 KiB of them, those deeper than
+a level give way to the folder at that level, one level less at a time, until they fit; `data` says so. The run's
+identifier keeps `state=none`, so that the queue's identifier covers it, and gains `over=sha256:<root>`. A run refused
+before it had a stage has no `over=`. A stage that was not read whole — a budget spent, a folder too deep, a file that
+cannot be opened — has `over=unknown` and the reason: never a root over a part. The run itself goes on. Provenance
+describes a run and never gates one.
+
+A run with no project is `ref:unknown:explosive-sandbox:inline-files`, and its files are members of that name.
 
 ### What changed
 
 After the run, the second snapshot `changed_files` already takes (`src/stage.rs`, line 319) is compared
-with the first at the level of hashes, and the journal's `data.changed` lists each created, modified and
-deleted file with its kind and, for the first two, its hash and size. Deletions are new: the verdict's
+with the first, and the journal's `data.changed` counts the created, modified and deleted files and lists them,
+up to 64 KiB, with their kind and, for the first two, their hash and size. A file whose inode, size, mtime and ctime
+did not move is not read again. Deletions are new: the verdict's
 `changedFiles` lists only created and modified files (test at `src/stage.rs`, line 1721).
 
 ### Verifying a run against a commit
 
 `explosive-sandbox verify --run <id or local name> --repo <dir> --commit <rev>` reads the commit's tree
 in-process with the `gix` crate (0.91), with its default features off, and never through a `git`
-process. For each path the commit tracks it reads the blob, hashes its content with SHA-256 and compares
-it with the run's member for that path. The report has four lists — matched, differing, missing from the
-run, and present in the run without being tracked — and a summary line. It never checks out, never
+process. The run's own commit, read in the same repository, and the members that replace parts of it give the run's
+content at each path the commit tracks. The report lists the files that match, differ, are missing and ran without
+being tracked, the folders the run recorded as one that differ from the commit's, and a summary line. When the
+repository lacks the run's commit, only the members can be compared, and it says so. It never checks out, never
 updates submodules and never runs a filter, the three paths in that crate known to spawn commands or to
 have carried advisories; Track 4 verifies that the read path spawns nothing before it relies on it.
 
 ## Tracks
 
-Track 1 decides the numbers. Track 2 builds on them; Tracks 3 and 4 each consume Track 2's members.
+Track 1 decides the numbers. Track 2 builds on them, the composition on Track 2, and Tracks 3 and 4 on the
+composition.
 
-- [ ] **Track 1 — The measurement.** ([dossier](../tasks/035-the-provenance-measurement.md)) Times a cold and a warm hash walk over two clones — this repository
-      with its build output, and a large dependency-heavy project — and the stage build without hashing,
-      and records them with the machine in the plan. At the end, the walk budget and the racy-mtime
-      margin are fixed from the numbers, and the ADR for the cached tree of per-file hashes is written
-      with them.
-- [ ] **Track 2 — The tree and its cache.** Extends the stage's walk with full per-file hashes, adds the
-      cache and the budget, and returns the sorted members and the root. At the end, a warm run of an
-      unchanged project reads no file's content (counted by a test hook), touching one file re-hashes
-      only that file, a write within the same tick is caught, a symlink is recorded and never followed,
-      and an over-budget walk yields `over=unknown`. A security review on the strongest model reads it
-      before it merges.
+- [ ] **Track 1 — The measurement.** ([dossier](../tasks/035-the-provenance-measurement.md)) Times the hash walk over
+      clones of three projects, first and again, and the composition of the list, and records them. At the end, the
+      budget and the rule for a file that changes around the clone are fixed from the numbers, and
+      [ADR-0002](../adr/0002-the-commit-and-what-differs-from-it.md) states them.
+- [ ] **Track 2 — The hashes and their cache.** Extends the stage's walk with a hash of every file and folder, adds the
+      cache and the budget. At the end, a warm run of an unchanged project reads no file's content, before or after
+      the command (counted by a test hook), touching one file re-hashes only that file, two versions of a file with
+      the same path, size and mtime have two hashes, a file changed around the clone is read again, a symlink is hashed
+      as its target's text and never followed, and an over-budget walk says so. A security review on the strongest
+      model reads it before it merges.
+- [ ] **Composition — The commit and what differs.** Adds `gix`, reads `HEAD`'s commit in the original's repository and
+      composes the members and the root. At the end, a clean checkout has one member for all it tracks; an edited, a
+      deleted, a masked and an untracked file have one each; two repositories that differ only in configuration,
+      `alternates` or hooks compose alike with nothing run; a repository that serves another tree under a commit's name
+      gets no commit member; a submodule, a git worktree and a nested repository give what the design says; and no list
+      passes its bound. A security review on the strongest model reads it before it merges.
 - [ ] **Track 3 — The certificate.** Adds `over=` and `sets.over` to the journal envelope, the change
       record with deletions, and `hashMs` and `stageMs` to `data`. At the end, every journal line of a
       staged run passes `validate_envelope`, its root recomputes from its members, a deleted file appears
       in `data.changed`, and the queue entry's identifier covers the journal's.
-- [ ] **Track 4 — Verify against a commit.** Adds `gix` and the `verify` command. At the end, a run of a
+- [ ] **Track 4 — Verify against a commit.** Adds the `verify` command. At the end, a run of a
       clean checkout verifies with every tracked file matched; one edited file before the run shows as
-      differing; an ignored build directory shows as present without being tracked; and a repository
+      differing; an ignored build directory shows as one folder that is not tracked; and a repository
       whose `.git/config` sets `core.fsmonitor` and a hook to a command that writes a marker file is
       verified without that file appearing. A security review on the strongest model reads it before it
       merges.
@@ -272,6 +319,34 @@ Track 1 decides the numbers. Track 2 builds on them; Tracks 3 and 4 each consume
   Rulings of the coordination, which the maintainer can reverse.
   Date / Author: 2026-12-23 / Danilo Borges
 
+- Decision: the root is over the commit and what differs from it, not over every file. This replaces the decision of
+  2026-12-17 to list them all. The list stays in the envelope, under `over=`, in the journal's line.
+  Rationale: a list of every file is too large, and a commit already fixes the content of a project that matches it.
+  Measured, the line's list goes from 27 MB to 191 KB for a project of 153,000 files, from 11 MB to 56 KB for one of
+  61,600, and from 1.1 MB to under 1 KB for this repository; 250 runs of the largest are there just after a rotation of the
+  journal and are read in 33 ms. The direction is the maintainer's.
+  Date / Author: 2026-12-23 / Danilo Borges
+
+- Decision: a file's executable bit and a symlink's target are part of what is hashed.
+  Rationale: two runs that differ only in them ran different things.
+  Date / Author: 2026-12-23 / Danilo Borges
+
+- Decision: a `secure` run keeps the root and the counts, with no name, no hash of one file, no commit, and nothing in
+  the cache.
+  Rationale: names are text of the project, or of the workload for a changed file. Two runs can still be told equal.
+  Date / Author: 2026-12-23 / Danilo Borges
+
+- Decision: the composition in "The members and the root": the forms, git's own hash in place of SHA-256 for a file, the
+  outermost untracked folder as one member, the 256 KiB bound, and a list with no commit where it cannot be read.
+  Rationale: the SWHID is the scheme's only form for a folder, and one hash then does the work of three. SHA-1 is weaker
+  than SHA-256: what stands against a made collision is the detection, as in git, and a commit is no stronger. The cost
+  was the same within the noise, 4.4 s for 2.9 GB on eight threads. It is reversible by the maintainer until released.
+  Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: the workspace's minimum Rust rises from 1.89 to 1.95 with `gix`, in the track that adds it.
+  Rationale: `gix` 0.91 declares it, and only a build from source notices.
+  Date / Author: 2026-12-23 / ruling of the run
+
 - Decision: the cache is keyed by path, device, inode, size, mtime **and ctime of the original file**, read after the
   clone, and an entry is stored only when that ctime is older than the start of the clone. This replaces "path, size and mtime".
   Rationale: installers give files a fixed mtime (a crate from crates.io is dated 2006), so `1.0.1` and `1.0.2` of a
@@ -290,8 +365,7 @@ Track 1 decides the numbers. Track 2 builds on them; Tracks 3 and 4 each consume
   true when it stays; Track 3 needs it to hold.
   Date / Author: 2026-12-23 / ruling of the run
 
-- Decision: `verify` compares bytes, runs no filter, and reports apart a file that differs only as a known filter would
-  make it: line endings, or a large-file pointer whose `oid sha256:` is the hash the run saw.
+- Decision: `verify` compares bytes and runs no filter: a filtered file is one that differs.
   Rationale: the run saw the working tree's bytes, and running a filter is running what the repository configures.
   Date / Author: 2026-12-23 / ruling of the run
 
@@ -303,41 +377,7 @@ Track 1 decides the numbers. Track 2 builds on them; Tracks 3 and 4 each consume
 
 ## Open questions
 
-Asked of the maintainer on 2026-12-23, with the measurements of Track 1. Tracks 2, 3 and 4 share the format these
-decide, so they wait for the answers.
-
-1. **Where a run's list of files is kept** (Tracks 3 and 4). One file costs about 180 bytes in the journal line, so a
-   line takes 1.1 MB for this repository with its build output (5,800 files), 11 MB for a project of 61,600 files and
-   27 MB for one of 153,000. The journal keeps two files of 64 MiB for all projects together: about 114, 12 and 4 runs
-   of history in place of 2,000, all of it held in memory by a `status` that asks for them.
-   - (a) In the line, as decided on 2026-12-17.
-   - (b) In a file of its own named by the root, which unchanged runs share, with a total size limit past which the
-     oldest list goes; the line keeps the root, the count and the size in `data`, and the full envelope is put
-     together when it is asked for. *Recommended.* The line's identifier then carries no `over=`, because
-     `validate_envelope` refuses one without its members in `sets`; a reader adds the root and the list to it and the
-     result is the envelope of goal 1. The list of changed files is kept the same way, since a run that installs
-     dependencies changes as many files as it reads. Goals 1 and 3 change with this answer.
-   - (c) In the line up to a size, in a file past it.
-2. **How a file is named in its member** (Tracks 2 and 3). The scheme's `folder` locator refuses directories such as
-   `node_modules/@babel` and `app/[locale]`, and any space or accent: 41% and 15% of the files of the two large projects.
-   - (a) The whole path in the fragment, always: `ref:folder:x;state=sha256:…#node_modules/@babel/core/index.js`.
-     One file still has one spelling. *Recommended.* It departs on purpose from the scheme's guidance that the locator
-     goes down to the directory and the fragment names the file, for the 41% and 15% above. In the path, `%`, `;`,
-     control characters and bytes that are not UTF-8 are written `%XX`, so a file named `a;kind=link` stays a name:
-     4,913 hostile names tried through `ref_id::build` and `parse` gave as many members, each read back to its bytes.
-   - (b) The directories in the locator while the scheme accepts them, the rest in the fragment.
-   - (c) A wider `folder` pattern in the scheme first.
-3. **The executable bit and a symlink's target** (Track 2). Without them, two runs that differ only in `chmod +x`, or in
-   where a link points, share a root, and a tracked symlink cannot be verified.
-   - (a) Both, as a refinement of the member: `#bin/run;mode=exec`, and `#current;kind=link` with the hash of the
-     target's text, which is what git stores. *Recommended.*
-   - (b) Neither: only the bytes of regular files, with links counted.
-4. **What a `secure` run keeps of its files** (Tracks 2 and 3). The names and hashes of the files are text about the
-   project, and the names of the changed files are chosen by the workload.
-   - (a) No name and no hash of a single file: the root and the counts, and nothing in the cache. Two runs can still
-     be compared as equal or not, and `verify` answers that the run kept no list. *Recommended.*
-   - (b) The project's files in full, and only the count of the changed ones.
-   - (c) Nothing, not even the root.
+None. The four asked on 2026-12-23 are answered in the Decision Log.
 
 ## Related
 

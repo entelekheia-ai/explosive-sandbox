@@ -53,12 +53,15 @@ file cache in whatever state it was, so a truly cold disk can be slower.
 The last row of the two large projects is their file count times the 177 bytes measured per accepted file. Members,
 digest and validation together took under a second for the largest.
 
+The composition of the commit and what differs from it was measured later the same day; its numbers are in
+[ADR-0002](../adr/0002-the-commit-and-what-differs-from-it.md).
+
 ## Work items
 
 | # | Priority | Item | Effort |
 |---|---|---|---|
 | 1 | P0 | The measurement | S |
-| 2 | P0 | ADR-0002, once the maintainer answers the plan's open questions | S |
+| 2 | P0 | ADR-0002, from the maintainer's answers | S |
 
 ## Surprises & Discoveries
 
