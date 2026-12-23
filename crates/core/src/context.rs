@@ -58,6 +58,16 @@ impl RunContext {
             secure: secure || spec.is_some_and(|s| s.secure),
         }
     }
+
+    /// The project's name, and its path inside its repository when it is not the root: the locator of
+    /// [`id`](RunContext::id), in the characters the scheme allows a folder (letters, digits, `.`, `_`, `-` and
+    /// `/`). `None` for a run [`unnamed`](RunContext::unnamed) says has no name. The project claims it.
+    pub fn project(&self) -> Option<&str> {
+        if self.unnamed.is_some() {
+            return None;
+        }
+        self.id.strip_prefix("ref:folder:")?.split(';').next()
+    }
 }
 
 /// Adds this reading's qualifiers to `parts` and builds the identifier.
@@ -340,6 +350,24 @@ mod tests {
                 Some(Unnamed::UnnamedProject)
             );
         }
+    }
+
+    /// Class: a name of the project's choosing that is more than a name where it is written.
+    #[test]
+    fn a_projects_name_has_only_the_schemes_characters_or_is_no_name() {
+        let t = tempfile::tempdir().unwrap();
+        let of = |name: &str| {
+            let manifest = serde_json::json!({ "name": name }).to_string();
+            std::fs::write(t.path().join("package.json"), manifest).unwrap();
+            mint(t.path()).project().map(str::to_owned)
+        };
+        assert_eq!(of("my-project").as_deref(), Some("my-project"));
+        for bad in [
+            "a=b", "a,b", "a b", "-a", "--rm", "a;b", "a#b", "a\nb", "é", "", "../a", "/a",
+        ] {
+            assert_eq!(of(bad), None, "{bad:?}");
+        }
+        assert_eq!(RunContext::mint(Entry::Cli, None, false).project(), None);
     }
 
     /// Class: a name of the project's choosing that is unbounded once it is written to disk.

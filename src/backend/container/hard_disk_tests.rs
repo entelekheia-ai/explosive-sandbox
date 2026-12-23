@@ -34,9 +34,9 @@ fn run(disk: DiskMode) -> ResolvedRun {
 #[test]
 fn a_hard_run_is_built_like_a_soft_one_on_the_directory_it_is_given() {
     let dir = PathBuf::from("/data/work/container/r1-a-0/disk/project");
-    let hard = invocations(&run(DiskMode::Hard), "es-r1", &dir)
+    let hard = invocations(&run(DiskMode::Hard), "es-r1", &dir, None)
         .unwrap_or_else(|r| panic!("a hard run was refused: {r:?}"));
-    let soft = invocations(&run(DiskMode::Soft), "es-r1", &dir).unwrap();
+    let soft = invocations(&run(DiskMode::Soft), "es-r1", &dir, None).unwrap();
     assert_eq!(hard, soft);
     assert!(
         hard[START]

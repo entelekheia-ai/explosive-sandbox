@@ -16,7 +16,7 @@ vibe-ops-template: plan@3
 
 | Field | Value |
 |---|---|
-| Status | Backlog |
+| Status | In Progress |
 | Created | 2026-12-17 |
 | Author | Danilo Borges |
 | Depends on | [Plan-003](./shipped/003-the-run-state-format.md) |
@@ -97,7 +97,6 @@ adopted; the comparison shows nothing is missing.
   one covers it in the scheme's own sense (`covers`), which is how a reader joins them.
 - Changing the verdict's `changedFiles`. It keeps its fields and its `outputBytes` budget; the journal's
   changed-files record is separate.
-- File modes and symlink targets as part of a member's identity (see Open questions).
 
 ## Design
 
@@ -177,7 +176,7 @@ have carried advisories; Track 4 verifies that the read path spawns nothing befo
 
 Track 1 decides the numbers. Track 2 builds on them; Tracks 3 and 4 each consume Track 2's members.
 
-- [ ] **Track 1 — The measurement.** Times a cold and a warm hash walk over two clones — this repository
+- [ ] **Track 1 — The measurement.** ([dossier](../tasks/035-the-provenance-measurement.md)) Times a cold and a warm hash walk over two clones — this repository
       with its build output, and a large dependency-heavy project — and the stage build without hashing,
       and records them with the machine in the plan. At the end, the walk budget and the racy-mtime
       margin are fixed from the numbers, and the ADR for the cached tree of per-file hashes is written
@@ -204,8 +203,8 @@ Track 1 decides the numbers. Track 2 builds on them; Tracks 3 and 4 each consume
       for inline files, their content through `over=sha256:` and its members. It lands with Track 3, which
       writes the members. At the end, two runs of different inline files have different `over=` roots, and
       no run without a project shares its identifier's locator with a real folder.
-- [ ] **The container says which project it runs.** `container run` gets two more labels, the project's name
-      and the memory ceiling, so Orchard can group the containers (coordinator ruling of 2026-12-22,
+- [x] **The container says which project it runs.** ([dossier](../tasks/036-the-container-labels.md)) `container run` gets two more labels, the project's name
+      and the memory ceiling, so a container manager can show them (coordinator ruling of 2026-12-22,
       revertible by the maintainer). The name is the project's own claim, so it is untrusted: the label
       takes the locator of the run's identifier, which the scheme's `folder` pattern has already checked,
       and never a path on the host. At the end, a run's container carries both labels, a run with no project
@@ -267,6 +266,35 @@ Track 1 decides the numbers. Track 2 builds on them; Tracks 3 and 4 each consume
   implementer.
   Date / Author: 2026-12-17 / Danilo Borges
 
+- Decision: the container's labels with the project and the memory ceiling land in this plan, and the plan runs in
+  parallel with Tracks 3 and 4 of [Plan-005](./005-the-app-and-the-store-spike.md), whose Tracks 5 and 7 come after it.
+  Rationale: this plan already edits the container backend and uses the project's name; the write sets are disjoint.
+  Rulings of the coordination, which the maintainer can reverse.
+  Date / Author: 2026-12-23 / Danilo Borges
+
+- Decision: the cache is keyed by path, device, inode, size, mtime **and ctime of the original file**, read after the
+  clone, and an entry is stored only when that ctime is older than the start of the clone. This replaces "path, size and mtime".
+  Rationale: installers give files a fixed mtime (a crate from crates.io is dated 2006), so `1.0.1` and `1.0.2` of a
+  one-line file have the same path, size and mtime with other bytes; it was reproduced. A project can also set an
+  mtime on purpose. The ctime is set by the kernel. The clone's own ctime is always new, so the original's is read.
+  Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: the cache file is named by a hash of the project's canonical path, not by its locator, and is replaced
+  whole by a rename, the last writer winning. Two worktrees have two caches and need no lock.
+  Rationale: the locator is what the project says of itself, so another project could claim it; and an inode belongs
+  to one worktree, so a shared cache would never be right for both.
+  Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: the identifier keeps `state=none` beside `over=`.
+  Rationale: `ref_id::covers` of the queue's identifier over the journal's is false when `state=none` is dropped and
+  true when it stays; Track 3 needs it to hold.
+  Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: `verify` compares bytes, runs no filter, and reports apart a file that differs only as a known filter would
+  make it: line endings, or a large-file pointer whose `oid sha256:` is the hash the run saw.
+  Rationale: the run saw the working tree's bytes, and running a filter is running what the repository configures.
+  Date / Author: 2026-12-23 / ruling of the run
+
 ## Outcomes & Retrospective
 
 *Not started.*
@@ -275,14 +303,41 @@ Track 1 decides the numbers. Track 2 builds on them; Tracks 3 and 4 each consume
 
 ## Open questions
 
-- Whether a file's executable bit and a symlink's target belong in its member — as a refinement, or by
-  hashing the target as the link's content. Neither is in the scheme's member form today; leaving them
-  out means two runs that differ only in a mode share a root.
-- What the verification counts as a match when the commit's blobs pass through a filter — line-ending
-  conversion or large-file storage — since the run saw the working tree's bytes and the commit holds the
-  filtered ones.
-- Whether a cache shared by worktrees of one project is right when two of them run at once; Track 2
-  decides the locking with the cache's format.
+Asked of the maintainer on 2026-12-23, with the measurements of Track 1. Tracks 2, 3 and 4 share the format these
+decide, so they wait for the answers.
+
+1. **Where a run's list of files is kept** (Tracks 3 and 4). One file costs about 180 bytes in the journal line, so a
+   line takes 1.1 MB for this repository with its build output (5,800 files), 11 MB for a project of 61,600 files and
+   27 MB for one of 153,000. The journal keeps two files of 64 MiB for all projects together: about 114, 12 and 4 runs
+   of history in place of 2,000, all of it held in memory by a `status` that asks for them.
+   - (a) In the line, as decided on 2026-12-17.
+   - (b) In a file of its own named by the root, which unchanged runs share, with a total size limit past which the
+     oldest list goes; the line keeps the root, the count and the size in `data`, and the full envelope is put
+     together when it is asked for. *Recommended.* The line's identifier then carries no `over=`, because
+     `validate_envelope` refuses one without its members in `sets`; a reader adds the root and the list to it and the
+     result is the envelope of goal 1. The list of changed files is kept the same way, since a run that installs
+     dependencies changes as many files as it reads. Goals 1 and 3 change with this answer.
+   - (c) In the line up to a size, in a file past it.
+2. **How a file is named in its member** (Tracks 2 and 3). The scheme's `folder` locator refuses directories such as
+   `node_modules/@babel` and `app/[locale]`, and any space or accent: 41% and 15% of the files of the two large projects.
+   - (a) The whole path in the fragment, always: `ref:folder:x;state=sha256:…#node_modules/@babel/core/index.js`.
+     One file still has one spelling. *Recommended.* It departs on purpose from the scheme's guidance that the locator
+     goes down to the directory and the fragment names the file, for the 41% and 15% above. In the path, `%`, `;`,
+     control characters and bytes that are not UTF-8 are written `%XX`, so a file named `a;kind=link` stays a name:
+     4,913 hostile names tried through `ref_id::build` and `parse` gave as many members, each read back to its bytes.
+   - (b) The directories in the locator while the scheme accepts them, the rest in the fragment.
+   - (c) A wider `folder` pattern in the scheme first.
+3. **The executable bit and a symlink's target** (Track 2). Without them, two runs that differ only in `chmod +x`, or in
+   where a link points, share a root, and a tracked symlink cannot be verified.
+   - (a) Both, as a refinement of the member: `#bin/run;mode=exec`, and `#current;kind=link` with the hash of the
+     target's text, which is what git stores. *Recommended.*
+   - (b) Neither: only the bytes of regular files, with links counted.
+4. **What a `secure` run keeps of its files** (Tracks 2 and 3). The names and hashes of the files are text about the
+   project, and the names of the changed files are chosen by the workload.
+   - (a) No name and no hash of a single file: the root and the counts, and nothing in the cache. Two runs can still
+     be compared as equal or not, and `verify` answers that the run kept no list. *Recommended.*
+   - (b) The project's files in full, and only the count of the changed ones.
+   - (c) Nothing, not even the root.
 
 ## Related
 

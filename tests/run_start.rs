@@ -116,10 +116,27 @@ fn a_container_run_has_its_start_while_its_command_works() {
     let mut spec = native(&rig, "4");
     spec["argv"][0] = json!("sleep");
     spec["backend"] = json!("apple-container");
+    let manifest = std::path::Path::new(spec["project"].as_str().unwrap()).join("package.json");
+    std::fs::write(manifest, r#"{"name":"labelled"}"#).unwrap();
     let run = Run::start(&rig, &spec);
     assert!(!started(&holder(&rig, |_| true)), "the VM is not up yet");
     let data = holder(&rig, started);
     assert!(data["startedAt"].as_str() > data["heldSince"].as_str());
+    let name = format!("es-{}", data["localName"].as_str().unwrap());
+    let out = std::process::Command::new("container")
+        .args(["inspect", &name])
+        .output()
+        .unwrap();
+    let inspected = String::from_utf8(out.stdout).unwrap().replace(' ', "");
+    for label in [
+        r#""local.explosive-sandbox.project":"labelled""#.to_owned(),
+        format!(
+            r#""local.explosive-sandbox.memory-mib":"{}""#,
+            data["ceilingMiB"]
+        ),
+    ] {
+        assert!(inspected.contains(&label), "{label}: {inspected}");
+    }
     let verdict = run.verdict();
     assert_eq!(verdict["verdict"], "ok", "{verdict}");
     assert_eq!(verdict["enforced"]["memory"], "hard");

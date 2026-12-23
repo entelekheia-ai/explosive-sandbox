@@ -98,7 +98,9 @@ pub fn run_text_unless(
                 .unwrap_or_else(|| policy.images.default.clone());
             // `validate_text` refused an unknown variable already; `Refuse` is the stricter value.
             let service = ContainerService::effective(&policy).unwrap_or(ContainerService::Refuse);
-            let backend = ContainerBackend::new(image).with_service(service);
+            let backend = ContainerBackend::new(image)
+                .with_service(service)
+                .with_project_of(context);
             drive(
                 &backend,
                 &policy,
