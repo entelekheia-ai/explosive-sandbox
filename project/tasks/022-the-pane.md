@@ -100,3 +100,8 @@ Then, in the session:
 - Ruling: a binary that does not answer within ten seconds is tried again after thirty, and the server is asked
   meanwhile — the shim downloads the release at its first run, and a new attempt every two seconds would pile up —
   cost if wrong: none while the server answers.
+- Reviewed: f134959, on Opus with the security lens. No BLOCKER, four SHOULD-FIX, six NOTE, all fixed: a pane that
+  opens before a surface draws it was never polled (1); a server call that never ends froze the pane (2); the
+  drawing of hostile text and five behaviours had no test (3, 4); a pane opened again showed the old state (5); a
+  close another plugin refuses stopped the poll (6); odd entries, inherited keys and more invisible characters
+  (7, 8, 9); the README's words (10).

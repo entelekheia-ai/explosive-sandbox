@@ -18,6 +18,9 @@ const RECENT = 10
 /** How long one run of the binary has: on its first run it downloads the release, which the server does too. */
 const BINARY_MS = 10_000
 
+/** How long the server has. A call has no limit of its own, and one that never ends would end the polling. */
+const SERVER_MS = 10_000
+
 /** How many ticks ask only the server after the binary did not answer. */
 const REST_TICKS = 15
 
@@ -38,10 +41,14 @@ export type Status = {
 /** What one read gave: a document, why the sandbox refused one, or nothing that could be understood. */
 export type Answer = { status: Status } | { problem: string } | undefined
 
-/** `text` on one line, without control, bidirectional or invisible characters: it comes from other runs. */
+/**
+ * `text` on one line, without control, bidirectional or invisible characters, and with at most two marks on a
+ * letter: it comes from other runs.
+ */
 export function plain(text: unknown, max = 60): string {
   if (typeof text !== 'string') return ''
-  const kept = [...text.replace(/[\p{C}\p{Zl}\p{Zp}\s]+/gu, ' ').trim()]
+  const visible = text.replace(/[\p{C}\p{Zl}\p{Zp}\p{DI}\u2800\s]+/gu, ' ').replace(/(\p{M}{2})\p{M}+/gu, '$1')
+  const kept = [...visible.trim()]
   return kept.length > max ? `${kept.slice(0, max - 1).join('')}…` : kept.join('')
 }
 
@@ -67,7 +74,7 @@ export function understand(text: unknown): Answer {
   }
   if (v?.ok === false && typeof v.refusal?.reason === 'string') return { problem: plain(v.refusal.reason, 300) }
   const lists = [v?.holders, v?.waiters, v?.recent]
-  if (typeof v?.budget !== 'object' || v.budget === null || !lists.every(Array.isArray)) return undefined
+  if (typeof v?.budget?.memoryBudgetMiB !== 'number' || !lists.every(Array.isArray)) return undefined
   return { status: v }
 }
 
@@ -79,9 +86,9 @@ const UNNAMED: Record<string, string> = {
 
 /** The run's name; a run with no project says so, since its identifier could be a real folder's name. */
 function nameOf(e: Entry): string {
-  const unnamed = e.envelope?.data?.unnamed
-  if (typeof unnamed === 'string') return `(${UNNAMED[unnamed] ?? plain(unnamed)})`
-  return plain(e.project) || '(unknown run)'
+  const unnamed = e?.envelope?.data?.unnamed
+  if (typeof unnamed === 'string') return `(${Object.hasOwn(UNNAMED, unnamed) ? UNNAMED[unnamed] : plain(unnamed)})`
+  return plain(e?.project) || '(unknown run)'
 }
 
 const mib = (n: unknown) => (typeof n === 'number' ? `${n} MiB` : '')
@@ -126,7 +133,11 @@ async function askBinary($: EngineInterface): Promise<Answer> {
 
 async function askServer($: EngineInterface): Promise<Answer> {
   try {
-    const got = await $.mcp.call(SERVER, 'sandbox_status', { recent: RECENT })
+    const got = await Promise.race([
+      $.mcp.call(SERVER, 'sandbox_status', { recent: RECENT }),
+      $.clock.sleep(SERVER_MS).then(() => undefined),
+    ])
+    if (!got) return undefined
     const texts = got.content.map(block => (block as { text?: unknown }).text)
     return got.isError ? undefined : understand(texts.at(-1))
   } catch {
@@ -144,6 +155,9 @@ let rest = 0
 function stop(): void {
   timer?.cancel()
   timer = undefined
+  // The next opening starts from "Reading", never from what was true before.
+  answer = undefined
+  asked = false
 }
 
 async function tick($: EngineInterface): Promise<void> {
@@ -194,14 +208,16 @@ export function registerPane(on: On): void {
 
   on('command.run', { command: COMMAND }, async $ => {
     const opened = await $.ui.open({ id: PANE, title: 'Sandbox' })
-    if (!opened.isPlaced) return { text: `The sandbox pane is not shown here: ${opened.reason}` }
+    // Also when it is not drawn yet: it stays open, and a tick asks nothing until a surface draws it.
     start($)
+    if (!opened.isPlaced) return { text: `The sandbox pane is not shown yet: ${opened.reason}` }
     return { text: 'Sandbox pane opened.' }
   })
 
   on('ui.close', { id: PANE }, async ($, e, next) => {
     const closed = await next(e)
-    stop()
+    // Another plugin may keep it open.
+    if (!(await $.ui.panes()).some(p => p.id === PANE)) stop()
     return closed
   })
 

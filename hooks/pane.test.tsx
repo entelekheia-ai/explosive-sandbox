@@ -27,11 +27,18 @@ const site = {
 /** What stands beneath the plugin: a surface with panes, a clock the test moves, the binary's answer and the server's. */
 function engine(on: any, first: unknown) {
   const clock = mock.clock(on)
-  const seen = { calls: [] as unknown[][], runs: [] as string[][], open: false, placed: true, binary: first, server: undefined as unknown }
-  on('command.register', () => ({ value: { command: COMMAND } }))
+  const seen = { calls: [] as unknown[][], runs: [] as string[][], open: false, placed: true, binary: first, server: undefined as unknown, commands: 0, redraws: 0, hang: false, failed: false }
+  on('command.register', () => {
+    seen.commands += 1
+    return { value: { command: COMMAND } }
+  })
+  on('ui.invalidate', () => {
+    seen.redraws += 1
+    return { value: undefined }
+  })
   on('session.start', (_: unknown, e: any) => ({ cwd: e.cwd }))
   on('ui.open', () => {
-    seen.open = seen.placed
+    seen.open = true
     return { value: seen.placed ? { isPlaced: true } : { isPlaced: false, reason: 'no surface' } }
   })
   on('ui.close', () => {
@@ -39,12 +46,13 @@ function engine(on: any, first: unknown) {
     return { value: undefined }
   })
   on('ui.panes', () => ({
-    value: seen.open ? [{ id: PANE, title: 'Sandbox', isShown: true, isFocused: false, isPlaced: true }] : [],
+    value: seen.open ? [{ id: PANE, title: 'Sandbox', isShown: true, isFocused: false, isPlaced: seen.placed }] : [],
   }))
   on('mcp.call', (_: unknown, e: any) => {
     seen.calls.push([e.server, e.tool, e.args])
+    if (seen.hang) return new Promise(() => {})
     if (seen.server === undefined) throw new Error('not connected')
-    return { value: { isError: false, content: [{ type: 'text', text: JSON.stringify(seen.server) }] } }
+    return { value: { isError: seen.failed, content: [{ type: 'text', text: JSON.stringify(seen.server) }] } }
   })
   on('process.run', (_: unknown, e: any) => {
     seen.runs.push([...e.argv])
@@ -66,6 +74,8 @@ test('text from a run is one line without control, bidirectional or invisible ch
   expect(plain('a\u001b[31m\nb\u202ec\u200bd\u2028e')).toBe('a [31m b c d e')
   expect(plain('x'.repeat(100), 10)).toBe(`${'x'.repeat(9)}…`)
   expect(plain({})).toBe('')
+  expect(plain('a\u3164b\u115fc\u2800d\u034fe\ufe0f')).toBe('a b c d e')
+  expect(plain(`e${'\u0301'.repeat(50)}x`)).toBe('e\u0301\u0301x')
 })
 
 test('durations are short, and what is none is empty', async () => {
@@ -77,7 +87,7 @@ test('durations are short, and what is none is empty', async () => {
 test('an answer is a document, a refusal or nothing', async () => {
   expect(understand(JSON.stringify(empty))).toEqual({ status: empty })
   expect(understand('{"ok":false,"refusal":{"key":"setup","reason":"no\\npolicy"}}')).toEqual({ problem: 'no policy' })
-  for (const odd of [undefined, 'x', 'null', '7', '{}', '{"budget":{},"holders":[]}']) expect(understand(odd)).toBe(undefined)
+  for (const odd of [undefined, 'x', 'null', '7', '{}', '{"budget":{},"holders":[]}', '{"budget":[],"holders":[],"waiters":[],"recent":[]}']) expect(understand(odd)).toBe(undefined)
 })
 
 test('an entry with missing or unknown parts is still drawn', async () => {
@@ -141,6 +151,7 @@ test('a pane that is gone ends the polling, and opening it again starts it', asy
 test('a pane left open by a reload is polled again, and with none open nothing is asked', async ($, on) => {
   const { seen, clock } = engine(on, empty)
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(seen.commands).toBe(1)
   await clock.advance(10_000)
   expect(seen.runs).toEqual([])
   seen.open = true
@@ -149,13 +160,67 @@ test('a pane left open by a reload is polled again, and with none open nothing i
   expect(seen.runs.length).toBeGreaterThan(0)
 })
 
-test('where no pane can be shown the command says so and nothing is polled', async ($, on) => {
+test('a pane that is not drawn yet asks nothing, and is polled once it is', async ($, on) => {
   const { seen, clock } = engine(on, empty)
   seen.placed = false
-  const said = await openPane($)
-  expect(said.text).toContain('no surface')
+  expect((await openPane($)).text).toContain('no surface')
   await clock.advance(10_000)
   expect(seen.runs).toEqual([])
+  seen.placed = true
+  await clock.advance(4000)
+  expect(seen.runs.length).toBe(2)
+})
+
+test('each read redraws the pane, and one opened again does not show the old state', async ($, on) => {
+  const { seen, clock } = engine(on, { ...empty, holders: [run('old', slot)] })
+  await openPane($)
+  await clock.advance(2000)
+  expect(seen.redraws).toBe(seen.runs.length)
+  expect(seen.redraws).toBeGreaterThan(1)
+  seen.open = false
+  await clock.advance(2000)
+  expect(await words($)).toBe('Reading the queue…')
+})
+
+test('a server that never answers holds one read for ten seconds, not the pane', async ($, on) => {
+  const { seen, clock } = engine(on, undefined)
+  seen.hang = true
+  await openPane($)
+  await clock.advance(9000)
+  expect(seen.calls.length).toBe(1)
+  await clock.advance(5000)
+  expect(seen.calls.length).toBe(2)
+  expect(await words($)).toContain('The sandbox does not answer.')
+  seen.binary = empty
+  await clock.advance(400_000)
+  expect(await words($)).toContain('Nothing is running.')
+})
+
+test('an answer the server marks as failed is not read', async ($, on) => {
+  const { seen, clock } = engine(on, undefined)
+  seen.server = empty
+  seen.failed = true
+  await openPane($)
+  await clock.advance(0)
+  expect(await words($)).toContain('The sandbox does not answer.')
+})
+
+test('text of other runs is clean where it is drawn, and an odd entry leaves the others', async ($, on) => {
+  const bad = 'x\u001b[2J\n\u202ey'
+  const { clock } = engine(on, {
+    ...empty,
+    holders: [run(bad, { backend: bad, ceilingMiB: 1 })],
+    waiters: [null, run('w', { unnamed: 'constructor' })],
+    recent: [null, run(bad, { verdict: { verdict: bad } }), run('r', { verdict: { verdict: 'refused', refusal: { key: bad } } })],
+  })
+  await openPane($)
+  await clock.advance(0)
+  const text = await words($)
+  expect(/[\u001b\u202e]/.test(text)).toBe(false)
+  expect(text).toContain('Running (1)\nx [2J y\n22 s · x [2J y · 1 MiB')
+  expect(text).toContain('(constructor)')
+  expect(text).toContain('x [2J y\nx [2J y\nstarted 22 s ago')
+  expect(text).toContain('refused\nr\nx [2J y · started 22 s ago')
 })
 
 test('when the binary does not answer the server is asked, and the binary only every thirty seconds', async ($, on) => {
