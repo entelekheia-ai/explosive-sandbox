@@ -3,10 +3,11 @@
 
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::sync::atomic::Ordering;
+use std::time::SystemTime;
 
 use super::*;
 
-/// A project and the directories its stages and its cache are in.
+/// A project and the directory its stages are in.
 struct Rig {
     _temp: tempfile::TempDir,
     root: PathBuf,
@@ -45,21 +46,15 @@ impl Rig {
         Stage::create(&self.root.join("w"), "r", Some(&project), &inline, None).unwrap()
     }
 
-    fn hash<'a>(&self, stage: &'a Stage, secure: bool) -> (&'a Contents, usize) {
+    fn hash<'a>(&self, stage: &'a Stage) -> (&'a Contents, usize) {
         let before = reads();
-        let contents = stage.hash(&Reading {
-            project: Some(&self.project()),
-            cache: &self.root.join("cache"),
-            secure,
-            cancelled: NEVER,
-        });
-        (contents, reads() - before)
+        (stage.hash(NEVER), reads() - before)
     }
 
     /// The root folder's hash in a stage of its own, and how many files were read for it.
     fn root_hash(&self) -> (String, usize) {
         let stage = self.stage(&[]);
-        let (contents, read) = self.hash(&stage, false);
+        let (contents, read) = self.hash(&stage);
         assert_eq!(contents.gap, None);
         (hex(&contents.ids[""]), read)
     }
@@ -76,11 +71,6 @@ fn content(bytes: &[u8]) -> Option<String> {
 
 fn reads() -> usize {
     tree::READS.with(|r| r.load(Ordering::Relaxed))
-}
-
-/// Until what was just written can be cached: its `ctime` must be a second older than the copy.
-fn settle() {
-    std::thread::sleep(Duration::from_millis(1100));
 }
 
 fn set_mtime(path: &Path, secs: u64) {
@@ -104,7 +94,7 @@ fn files_links_and_folders_hash_as_gits_objects() {
     // The project's own repository is hashed apart, and one below it is not its own.
     rig.write(".git/HEAD", "x");
     let stage = rig.stage(&[]);
-    let (contents, _) = rig.hash(&stage, false);
+    let (contents, _) = rig.hash(&stage);
     let id = |path: &str| hex(&contents.ids[path]);
     for (path, want) in [
         ("", "50cf8454121205831a5ce81f0f26a0cd7160526b"),
@@ -123,17 +113,14 @@ fn files_links_and_folders_hash_as_gits_objects() {
     assert_ne!(nested.root_hash().0, other.root_hash().0);
 }
 
-/// Class: an unchanged file read again, or a changed one that is not.
+/// Class: a file taken for the one it was, by what can be set back or does not move.
 #[test]
-fn only_what_changed_since_the_last_run_is_read() {
-    let rig = Rig::new(&[("a", "1"), ("d/b", "2"), ("d/c", "3"), (".git/index", "4")]);
-    settle();
-    let (first, read) = rig.root_hash();
-    assert_eq!(read, 4);
+fn every_file_is_read_at_every_run_and_only_once_when_the_run_leaves_it() {
+    let rig = Rig::new(&[("a", "1"), ("d/v", "1.0.1"), (".git/index", "4")]);
     let stage = rig.stage(&[]);
-    let (contents, read) = rig.hash(&stage, false);
-    assert_eq!((hex(&contents.ids[""]), read), (first.clone(), 0));
-    // Nor is anything read to say that the run changed nothing.
+    let (first, read) = rig.hash(&stage);
+    assert_eq!(read, 3);
+    let first = first.ids[""];
     let before = reads();
     assert_eq!(stage.changed_files(1024), (vec![], false));
     assert_eq!(
@@ -145,86 +132,40 @@ fn only_what_changed_since_the_last_run_is_read() {
     );
     assert_eq!(reads(), before);
     drop(stage);
-
-    rig.write("d/b", "5");
-    settle();
-    let (second, read) = rig.root_hash();
-    assert_eq!(read, 1);
-    assert_ne!(first, second);
-
-    // Another content of the same size, with the date it had: what an installer that fixes dates writes.
-    let path = rig.project().join("d/c");
+    // Another content of the same size and date, through a mapping that is still there.
+    let path = rig.project().join("d/v");
     set_mtime(&path, 1_000_000_000);
-    settle();
-    let (third, read) = rig.root_hash();
-    assert_eq!((third, read), (second.clone(), 1));
-    std::fs::write(&path, "9").unwrap();
-    set_mtime(&path, 1_000_000_000);
-    settle();
-    let (fourth, read) = rig.root_hash();
-    assert_eq!(read, 1);
-    assert_ne!(second, fourth);
-}
-
-/// Class: a hash kept for bytes that may not be the original's.
-#[test]
-fn a_hash_is_kept_only_for_a_settled_copy_of_the_original() {
-    // Written within the second before the copy began.
-    let rig = Rig::new(&[("a", "1")]);
-    settle();
-    rig.write("b", "2");
-    assert_eq!((rig.root_hash().1, rig.root_hash().1), (2, 1));
-    settle();
-    assert_eq!((rig.root_hash().1, rig.root_hash().1), (1, 0));
-    // Written in the stage in the place of the original, with its size.
-    let stage = rig.stage(&[("a", "x")]);
-    let (contents, read) = rig.hash(&stage, false);
-    assert_eq!(read, 1);
-    assert_eq!(contents.ids["a"], tree::object("blob", b"x").unwrap());
-    drop(stage);
-    let stage = rig.stage(&[]);
-    let (contents, read) = rig.hash(&stage, false);
-    assert_eq!(read, 0);
-    assert_eq!(contents.ids["a"], tree::object("blob", b"1").unwrap());
-    // Changed between the copy and the hashing: the stage has the old bytes, the original a new time.
-    drop(stage);
-    let stage = rig.stage(&[]);
-    rig.write("b", "3");
-    let (contents, _) = rig.hash(&stage, false);
-    assert_eq!(contents.ids["b"], tree::object("blob", b"2").unwrap());
-    drop(stage);
-    settle();
-    let stage = rig.stage(&[]);
-    let (contents, read) = rig.hash(&stage, false);
-    assert_eq!(contents.ids["b"], tree::object("blob", b"3").unwrap());
-    assert_eq!(read, 1);
-}
-
-#[test]
-fn a_secure_run_writes_no_cache() {
-    let rig = Rig::new(&[("a", "1")]);
-    settle();
-    let stage = rig.stage(&[]);
-    assert_eq!(rig.hash(&stage, true).1, 1);
-    assert!(!rig.root.join("cache").exists());
+    let file = File::options().read(true).write(true).open(&path).unwrap();
+    let flags = libc::PROT_READ | libc::PROT_WRITE;
+    // SAFETY: a shared mapping of a five-byte file this test alone writes, unmapped at its end.
+    unsafe {
+        let at = libc::mmap(
+            std::ptr::null_mut(),
+            5,
+            flags,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        );
+        assert_ne!(at, libc::MAP_FAILED);
+        let mut seen = vec![hex(&first)];
+        for last in *b"234" {
+            at.cast::<u8>().add(4).write(last);
+            let (root, read) = rig.root_hash();
+            assert_eq!(read, 3);
+            assert!(!seen.contains(&root));
+            seen.push(root);
+        }
+        libc::munmap(at, 5);
+    }
 }
 
 /// Class: a tree of which a part was not read, given a hash all the same.
 #[test]
 fn a_part_that_was_not_read_leaves_no_hash_above_it() {
     let rig = Rig::new(&[("a", "1"), ("d/b", "2")]);
-    settle();
-    let hash = |stage: &Stage, budget, cancelled| {
-        let reading = Reading {
-            project: Some(&rig.project()),
-            cache: &rig.root.join("cache"),
-            secure: false,
-            cancelled,
-        };
-        stage.hash_now(&reading, budget)
-    };
     let stage = rig.stage(&[]);
-    let late = hash(&stage, Duration::ZERO, NEVER);
+    let late = stage.hash_now(NEVER, Duration::ZERO);
     assert_eq!(late.gap, Some(Gap::OutOfTime));
     assert!(!late.ids.contains_key(""));
     drop(stage);
@@ -233,7 +174,7 @@ fn a_part_that_was_not_read_leaves_no_hash_above_it() {
     let shut = |path: &str| {
         let stage = rig.stage(&[]);
         std::fs::set_permissions(stage.dir().join(path), PermissionsExt::from_mode(0o000)).unwrap();
-        hash(&stage, tree::BUDGET, NEVER)
+        stage.hash_now(NEVER, tree::BUDGET)
     };
     rig.write("d/c", "new");
     let unread = shut("d/c");
@@ -260,7 +201,7 @@ fn a_runs_changes_are_told_by_content_mode_and_target() {
     ]);
     symlink("same", rig.project().join("link")).unwrap();
     let stage = rig.stage(&[]);
-    rig.hash(&stage, false);
+    rig.hash(&stage);
     let dir = stage.dir();
     std::fs::remove_file(dir.join("gone")).unwrap();
     std::fs::write(dir.join("made"), "new").unwrap();
@@ -328,7 +269,7 @@ fn a_runs_changes_are_told_by_content_mode_and_target() {
 fn the_changes_are_all_counted_and_listed_up_to_a_bound() {
     let rig = Rig::new(&[]);
     let stage = rig.stage(&[]);
-    rig.hash(&stage, false);
+    rig.hash(&stage);
     for n in 0..600 {
         std::fs::write(stage.dir().join(format!("{n:03}")), "x").unwrap();
     }
@@ -346,7 +287,7 @@ fn whatever_was_not_seen_after_a_run_is_said() {
     let left = |make: &dyn Fn(&Path)| {
         let rig = Rig::new(&[("a", "1")]);
         let stage = rig.stage(&[]);
-        rig.hash(&stage, false);
+        rig.hash(&stage);
         make(stage.dir());
         let (_, cut) = stage.changed_files(1 << 20);
         let changes = changes(&stage);
@@ -383,7 +324,7 @@ fn whatever_was_not_seen_after_a_run_is_said() {
 
     let rig = Rig::new(&[]);
     let stage = rig.stage(&[]);
-    rig.hash(&stage, false);
+    rig.hash(&stage);
     stage.unsettle();
     stage.changed_files(1024);
     assert_eq!(changes(&stage).incomplete, Some(Gap::Unreadable));

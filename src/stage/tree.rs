@@ -4,7 +4,7 @@
 //!
 //! The rules of the [stage](super) hold here: everything goes through descriptors that follow no symlink.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString};
 use std::io::Read;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 
 use sha1_checked::{Digest, Sha1};
 
-use super::cache::Record;
 use super::{MAX_DEPTH, descend, file_type, fstat_dev, open_regular, stat_at, step_dir};
 use crate::dirs::list_names;
 pub(crate) use crate::state::Incomplete as Gap;
@@ -323,43 +322,25 @@ thread_local! {
     pub(super) static READS: std::sync::Arc<AtomicUsize> = std::sync::Arc::default();
 }
 
-/// The original a stage was made from, as far as its hashes can be known without reading.
-pub(super) struct Original<'a> {
-    pub root: &'a OwnedFd,
-    /// The hashes known, by path.
-    pub known: &'a HashMap<String, Record>,
-    /// When the copy began, less a margin: an original whose `ctime` is before it did not change since.
-    pub settled_ns: i128,
-}
-
 /// The hashes of a listing.
 #[derive(Debug, Default)]
 pub(super) struct Hashes {
     pub ids: HashMap<String, Id>,
     pub gaps: Gaps,
-    /// What the cache can hold of them.
-    pub records: HashMap<String, Record>,
-    /// Whether any record is not one that was known.
-    pub learned: bool,
 }
 
 impl Hashes {
     fn join(&mut self, other: Hashes) {
         self.ids.extend(other.ids);
         self.gaps = self.gaps.or(other.gaps);
-        self.records.extend(other.records);
-        self.learned |= other.learned;
     }
 }
 
 /// Hashes the files and links of `entries`, which lists `root`, on several threads, until `deadline` or until
-/// `cancelled()`. The hash of a file is taken from `original` when it is known there, except for the inodes in
-/// `written`, which are not copies. The project goes before its repository.
+/// `cancelled()`. The project goes before its repository.
 pub(super) fn hash(
     root: &OwnedFd,
     entries: &Entries,
-    written: &HashSet<u64>,
-    original: Option<Original>,
     deadline: Instant,
     cancelled: &dyn Fn() -> bool,
 ) -> Hashes {
@@ -385,15 +366,7 @@ pub(super) fn hash(
         let before = READS.with(|r| r.load(Ordering::Relaxed));
         let mut done = Hashes::default();
         while let Some((folder, files)) = batches.get(next.fetch_add(1, Ordering::Relaxed)) {
-            hash_batch(
-                root,
-                folder,
-                files,
-                written,
-                original.as_ref(),
-                &late,
-                &mut done,
-            );
+            hash_batch(root, folder, files, &late, &mut done);
         }
         #[cfg(test)]
         reads.fetch_add(
@@ -432,8 +405,6 @@ fn hash_batch(
     root: &OwnedFd,
     folder: &str,
     files: &[(&str, &Entry)],
-    written: &HashSet<u64>,
-    original: Option<&Original>,
     late: &dyn Fn() -> bool,
     done: &mut Hashes,
 ) {
@@ -448,36 +419,12 @@ fn hash_batch(
     let Ok(dir) = descend(root, &steps, false) else {
         return done.gaps.add(files[0].0, Gap::Unreadable);
     };
-    let source = original.and_then(|o| Some((o, descend(o.root, &steps, false).ok()?)));
     for (path, entry) in files {
         let name = CString::new(split(path).1).expect("a name the system gave has no NUL");
         let id = if entry.kind == Kind::Link {
             hash_link(&dir, &name)
         } else {
-            // What the original says of the file, when the stage's is a copy of it as it is now.
-            let settled = source
-                .as_ref()
-                .filter(|_| !written.contains(&entry.stat.ino))
-                .and_then(|(original, dir)| {
-                    let st = stat_at(dir, &name).filter(|st| file_type(st) == libc::S_IFREG)?;
-                    let stat = Stat::of(&st);
-                    (stat.size == entry.stat.size && stat.ctime_ns < original.settled_ns)
-                        .then_some((original, stat))
-                });
-            let known = settled
-                .and_then(|(original, stat)| original.known.get(*path).filter(|r| r.is_of(&stat)));
-            if let Some(record) = known {
-                done.records.insert((*path).to_owned(), *record);
-                Ok(record.id)
-            } else {
-                let id = hash_file(&dir, &name, late);
-                if let (Ok(id), Some((_, stat))) = (id, settled) {
-                    done.records
-                        .insert((*path).to_owned(), Record::new(&stat, id));
-                    done.learned = true;
-                }
-                id
-            }
+            hash_file(&dir, &name, late)
         };
         match id {
             Ok(id) => {

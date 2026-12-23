@@ -232,7 +232,6 @@ writes no default in its place.
 | `work/native/`, `work/container/` | Per-run working directories. |
 | `queue/` | Runs waiting for the memory budget. |
 | `journal/` | One line for each run that ended; see [Journal](#journal). |
-| `provenance/` | The paths and hashes of the files of the last 64 projects, so that an unchanged file is not read again; not written by a `secure` run. |
 
 ### Journal
 

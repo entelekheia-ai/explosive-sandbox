@@ -13,7 +13,7 @@ use crate::drive::{Ended, drive};
 use crate::policy::{ContainerService, Policy, Refusal, ResolvedRun};
 use crate::spec::{BackendId, DiskMode};
 use crate::stage::image;
-use crate::stage::{Reading, Stage, millis};
+use crate::stage::{Stage, millis};
 use crate::verdict::Verdict;
 
 /// The shortest a run waits for a queue slot, whatever its own timeout: a short timeout bounds the
@@ -87,7 +87,7 @@ pub fn run_text_unless(
                         cancelled,
                     )?;
                     let waited = started.elapsed().saturating_sub(stage.built());
-                    hash_stage(&stage, &run, context, &data, cancelled);
+                    hash_stage(&stage, &run, context, cancelled);
                     Ok((stage, millis(waited)))
                 },
             )
@@ -113,7 +113,7 @@ pub fn run_text_unless(
                 |id| {
                     let stage =
                         container_stage(&data, id, &run, &policy, &container::stop_run_container)?;
-                    hash_stage(&stage, &run, context, &data, cancelled);
+                    hash_stage(&stage, &run, context, cancelled);
                     Ok((Box::new(stage), 0))
                 },
             )
@@ -158,15 +158,9 @@ fn hash_stage(
     stage: &Stage,
     run: &ResolvedRun,
     context: &RunContext,
-    data: &Path,
     cancelled: &dyn Fn() -> bool,
 ) {
-    stage.hash(&Reading {
-        project: run.project.as_deref(),
-        cache: &data::provenance_dir(data),
-        secure: context.secure,
-        cancelled,
-    });
+    stage.hash(cancelled);
     stage.members(context.subject(), run.project.as_deref(), cancelled);
 }
 

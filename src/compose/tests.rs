@@ -8,7 +8,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::stage::{Reading, Stage};
+use crate::stage::Stage;
 
 pub(crate) struct Rig {
     _temp: tempfile::TempDir,
@@ -66,12 +66,7 @@ impl Rig {
         let none = BTreeMap::new();
         let work = self.at("w");
         let stage = Stage::create_masked(&work, "r", Some(project), &none, None, &masks).unwrap();
-        stage.hash(&Reading {
-            project: Some(project),
-            cache: &self.at("cache"),
-            secure: false,
-            cancelled: &|| false,
-        });
+        stage.hash(&|| false);
         let members = stage
             .members(("folder", "x"), Some(project), &|| false)
             .unwrap();
@@ -489,12 +484,7 @@ fn a_list_that_has_to_be_cut_reads_each_manifest_once() {
     }
     let project = rig.at("p");
     let stage = Stage::create(&rig.at("w"), "r", Some(&project), &BTreeMap::new(), None).unwrap();
-    let contents = stage.hash(&Reading {
-        project: Some(&project),
-        cache: &rig.at("cache"),
-        secure: false,
-        cancelled: &|| false,
-    });
+    let contents = stage.hash(&|| false);
     let read = std::cell::Cell::new(0);
     let manifest = |path: &str| {
         read.set(read.get() + 1);
@@ -516,12 +506,7 @@ fn a_repository_that_is_too_slow_gives_no_list() {
     let rig = Rig::new(&[("a", "1")]);
     let project = rig.at("p");
     let stage = Stage::create(&rig.at("w"), "r", Some(&project), &BTreeMap::new(), None).unwrap();
-    let contents = stage.hash(&Reading {
-        project: Some(&project),
-        cache: &rig.at("cache"),
-        secure: false,
-        cancelled: &|| false,
-    });
+    let contents = stage.hash(&|| false);
     let slow = Repo::of(&project, Duration::ZERO);
     let entries = stage.entries();
     let got = super::compose(("folder", "x"), entries, contents, slow, &|_| None, &|| {
@@ -536,12 +521,7 @@ fn a_stage_that_was_slow_to_hash_still_has_its_members() {
     let rig = Rig::new(&[("a", "1")]);
     let project = rig.at("p");
     let stage = Stage::create(&rig.at("w"), "r", Some(&project), &BTreeMap::new(), None).unwrap();
-    stage.hash(&Reading {
-        project: Some(&project),
-        cache: &rig.at("cache"),
-        secure: false,
-        cancelled: &|| false,
-    });
+    stage.hash(&|| false);
     std::thread::sleep(crate::repo::BUDGET + Duration::from_millis(200));
     let members = stage.members(("folder", "x"), Some(&project), &|| false);
     assert_eq!(members.unwrap().list, [rig.head()]);

@@ -82,11 +82,6 @@ pub fn journal_dir(data: &Path) -> PathBuf {
     data.join("journal")
 }
 
-/// The directory under `data` of the file hashes kept between runs.
-pub fn provenance_dir(data: &Path) -> PathBuf {
-    data.join("provenance")
-}
-
 /// The root container runs work under, `<data>/work/container/`.
 pub fn container_root(data: &Path) -> PathBuf {
     data.join("work").join("container")

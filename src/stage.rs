@@ -20,7 +20,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use crate::compose::{self, Members};
 use crate::dirs::{list_names, own};
@@ -30,7 +30,6 @@ use crate::repo::{self, NoCommit, Repo, hex};
 use crate::state::{ChangeKind, FileChange, FilesChanged, FilesRead, Provenance};
 use crate::verdict::ChangedFile;
 
-mod cache;
 pub(crate) mod image;
 pub(crate) mod tree;
 
@@ -53,10 +52,8 @@ pub struct Stage {
     before: tree::Entries,
     /// What of it could not be listed.
     unlisted: Gaps,
-    /// The inodes of the inline files, which are no copies of the project's.
-    written: HashSet<u64>,
     /// When the stage began to be made.
-    begun: (SystemTime, Instant),
+    begun: Instant,
     /// How long it took.
     built: Duration,
     read: OnceLock<Contents>,
@@ -69,17 +66,6 @@ pub struct Stage {
     project_path: Vec<CString>,
     /// The attached image of a `hard` disk run; detached before the run directory is emptied.
     image: Option<image::DiskImage>,
-}
-
-/// How to hash a stage ([`Stage::hash`]).
-pub(crate) struct Reading<'a> {
-    /// The project the stage was made from.
-    pub project: Option<&'a Path>,
-    /// The directory of the hashes kept between runs.
-    pub cache: &'a Path,
-    /// Whether nothing of this project may be written there.
-    pub secure: bool,
-    pub cancelled: &'a dyn Fn() -> bool,
 }
 
 /// The hashes of what a stage held before its run.
@@ -191,14 +177,14 @@ impl Stage {
         let masks = mask_matcher(masks)?;
         let mut stage = Stage::open_run(work_root, run_id, &["project"])?;
         stage.fill(project, files, cwd, &masks)?;
-        stage.built = stage.begun.1.elapsed();
+        stage.built = stage.begun.elapsed();
         Ok(stage)
     }
 
     /// Creates `<work_root>/<run_id>/` and opens it; from here on dropping the half-built stage
     /// removes it. `project_path` is where `project/` will be, below the run directory.
     fn open_run(work_root: &Path, run_id: &str, project_path: &[&str]) -> Result<Stage, Refusal> {
-        let begun = (SystemTime::now(), Instant::now());
+        let begun = Instant::now();
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -225,7 +211,6 @@ impl Stage {
             run_id: id,
             before: tree::Entries::new(),
             unlisted: Gaps::default(),
-            written: HashSet::new(),
             begun,
             built: Duration::ZERO,
             read: OnceLock::new(),
@@ -265,7 +250,7 @@ impl Stage {
         let masks = mask_matcher(masks)?;
         let mut stage = Stage::open_run(work_root, run_id, &[image::MOUNT_DIR, "project"])?;
         stage.fill_on_image(project, files, cwd, &masks, disk_mib)?;
-        stage.built = stage.begun.1.elapsed();
+        stage.built = stage.begun.elapsed();
         Ok(stage)
     }
 
@@ -330,8 +315,7 @@ impl Stage {
             .map_err(|e| symlink_refusal("project", &e))?;
         apply_masks(&project_fd, "", masks, 0)?;
         for (rel, content) in files {
-            let ino = write_nofollow(&project_fd, rel, content.as_bytes()).map_err(full)?;
-            self.written.insert(ino);
+            write_nofollow(&project_fd, rel, content.as_bytes()).map_err(full)?;
         }
         if let Some(cwd) = cwd {
             make_dirs_nofollow(&project_fd, cwd).map_err(full)?;
@@ -362,8 +346,7 @@ impl Stage {
             .map_err(|e| symlink_refusal("project", &e))?;
         apply_masks(&project_fd, "", masks, 0)?;
         for (rel, content) in files {
-            let ino = write_nofollow(&project_fd, rel, content.as_bytes())?;
-            self.written.insert(ino);
+            write_nofollow(&project_fd, rel, content.as_bytes())?;
         }
         if let Some(cwd) = cwd {
             make_dirs_nofollow(&project_fd, cwd)?;
@@ -386,54 +369,24 @@ impl Stage {
         self.built
     }
 
-    /// Hashes what the stage holds, once, before its run: a second call gives what the first read. Takes the hash of
-    /// a file from the cache when the original is, by inode, size, `mtime` and `ctime`, the one that was hashed. The
-    /// cache is used only for a project on the volume of the data directory, whose times it can compare. Gives up
-    /// after [`tree::BUDGET`] or when cancelled, keeping in the cache what it hashed.
-    pub(crate) fn hash(&self, reading: &Reading) -> &Contents {
+    /// Reads and hashes what the stage holds, once, before its run: a second call gives what the first read. Nothing is
+    /// kept for another run, since a program that has a file mapped can change it and leave no trace in what the system
+    /// says of it. Gives up after [`tree::BUDGET`] or when cancelled.
+    pub(crate) fn hash(&self, cancelled: &dyn Fn() -> bool) -> &Contents {
         self.read
-            .get_or_init(|| self.hash_now(reading, tree::BUDGET))
+            .get_or_init(|| self.hash_now(cancelled, tree::BUDGET))
     }
 
-    fn hash_now(&self, reading: &Reading, budget: Duration) -> Contents {
+    fn hash_now(&self, cancelled: &dyn Fn() -> bool, budget: Duration) -> Contents {
         let started = Instant::now();
-        let original = reading.project.and_then(|project| {
-            let path = std::fs::canonicalize(project).ok()?;
-            let fd = open_dir(&path).ok()?;
-            (fstat_dev(&fd) == fstat_dev(&self.work_fd)).then_some((path, fd))
-        });
-        let known = original
-            .as_ref()
-            .map(|(path, _)| cache::load(reading.cache, path))
-            .unwrap_or_default();
-        // An original whose `ctime` is older than this did not change from before it was copied until now. The
-        // second is for a clock that is read coarser than it is written.
-        let settled = self.begun.0 - Duration::from_secs(1);
-        let settled_ns = settled
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as i128);
         let mut gaps = self.unlisted;
         let mut ids = HashMap::new();
         match self.project_fd() {
             Err(_) => gaps.add("", Gap::Unreadable),
             Ok(root) => {
-                let hashes = tree::hash(
-                    &root,
-                    &self.before,
-                    &self.written,
-                    original.as_ref().map(|(_, fd)| tree::Original {
-                        root: fd,
-                        known: &known,
-                        settled_ns,
-                    }),
-                    started + budget,
-                    reading.cancelled,
-                );
+                let hashes = tree::hash(&root, &self.before, started + budget, cancelled);
                 gaps = gaps.or(hashes.gaps);
                 ids = hashes.ids;
-                if let Some((path, _)) = original.filter(|_| hashes.learned && !reading.secure) {
-                    cache::save(reading.cache, &path, &hashes.records);
-                }
             }
         }
         // Each folder's hash stands for all that is in it, so none is given over a part.
@@ -921,8 +874,8 @@ fn symlink_refusal(rel: &str, e: &std::io::Error) -> Refusal {
 
 /// Writes `content` at `rel` under `root`, creating directories, following no symlink. The file is
 /// opened `O_NONBLOCK` and must be a regular file: a FIFO the project holds at that path is refused
-/// instead of blocking the open. Returns the file's inode.
-fn write_nofollow(root: &OwnedFd, rel: &str, content: &[u8]) -> Result<u64, Refusal> {
+/// instead of blocking the open.
+fn write_nofollow(root: &OwnedFd, rel: &str, content: &[u8]) -> Result<(), Refusal> {
     let parts = components(rel)?;
     let (last, dirs) = parts.split_last().expect("components() is never empty");
     let fd = descend(root, dirs, true).map_err(|e| symlink_refusal(rel, &e))?;
@@ -936,15 +889,14 @@ fn write_nofollow(root: &OwnedFd, rel: &str, content: &[u8]) -> Result<u64, Refu
         )
     };
     let mut f = File::from(own(file_fd).map_err(|e| symlink_refusal(rel, &e))?);
-    let Some(regular) = f.metadata().ok().filter(|m| m.is_file()) else {
+    if !f.metadata().is_ok_and(|m| m.is_file()) {
         return Err(symlink_refusal(
             rel,
             &std::io::Error::other("not a regular file"),
         ));
-    };
+    }
     f.set_len(0)
         .and_then(|()| f.write_all(content))
-        .map(|()| std::os::unix::fs::MetadataExt::ino(&regular))
         .map_err(|e| Refusal::unkeyed(format!("writing {rel:?} failed: {e}")))
 }
 
@@ -1716,7 +1668,7 @@ mod tests {
         let (entries, gaps) = tree::list(&root);
         assert_eq!(gaps, Gaps::default());
         let end = Instant::now() + tree::BUDGET;
-        let hashes = tree::hash(&root, &entries, &HashSet::new(), None, end, &|| false);
+        let hashes = tree::hash(&root, &entries, end, &|| false);
         hashes.ids.into_iter().collect()
     }
 
