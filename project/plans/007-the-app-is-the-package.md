@@ -455,6 +455,11 @@ An update replaces the bundle. Runs at work keep the executable they started wit
 new version. The plugin's own text and hooks change at the next session. One version is written in `Cargo.toml`,
 the plugin's manifest and the app, and the tag must match them.
 
+**The picture in `README.md`.** The app's window takes the place of the icon at the top, in the `<picture>` that
+is there, in a light and a dark version. It shows the main window with the list of runs, `ok`, `oom` and
+`timeout` among their verdicts, and one run open. The runs are made for it, in a data directory of its own, from
+invented projects such as `demo`: no real name, path with a user in it, command or output is in the picture.
+
 ### What moves from Plan-005
 
 | Track | Stays there | Comes here |
@@ -517,10 +522,11 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
       reads as the design says; "verified" is on screen only after `verify` answered it; nothing is asked of the
       network before the notice was seen; and the app's memory with no window open is recorded against the aim.
 - [ ] **Track 7 — The release.** Launchers signed in advance, notarisation, the disk image, Sparkle, the notice
-      in the public marketplace, the removal of the shim, `README.md` and `AGENTS.md`. At the end, a notarised
-      build runs on a clean account a command of each backend without `codesign` having been called there to
-      sign; a custom data directory still gets launchers signed on the machine; it updates itself to a second
-      build while a run works, which ends well; and the notice loads from the public marketplace. A security
+      in the public marketplace, the removal of the shim, `README.md` with the app's picture, and `AGENTS.md`.
+      At the end, a notarised build runs on a clean account a command of each backend without `codesign` having
+      been called there to sign; a custom data directory still gets launchers signed on the machine; it updates
+      itself to a second build while a run works, which ends well; the notice loads from the public marketplace;
+      and `README.md` shows the released app in light and in dark, with invented projects only. A security
       review on the strongest model reads it before it merges.
 - [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file itself is
       kept. Stays unchecked until the plan is actually closed; a track list that is otherwise complete but has
@@ -643,6 +649,12 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
   security review reads it.
   Rationale: version 0.2.0 has the cost too, and the fix is small and touches no format, policy or queue.
   Date / Author: 2026-12-23 / the coordinating session
+
+- Decision: the app's window takes the place of the icon at the top of `README.md`. By coordinator ruling 28,
+  revertible by the maintainer, it comes with the app's release.
+  Rationale: the picture is the maintainer's request. Before the release a reader could not install what it
+  shows, and the certificate's screen is still to change.
+  Date / Author: 2026-12-23 / Danilo Borges, relayed by the coordinating session; the moment is that session's
 
 ## Outcomes & Retrospective
 
