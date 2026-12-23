@@ -16,10 +16,10 @@ vibe-ops-template: plan@3
 
 | Field | Value |
 |---|---|
-| Status | In Progress |
+| Status | Shipped |
 | Created | 2026-12-17 |
 | Author | Danilo Borges |
-| Depends on | [Plan-003](./shipped/003-the-run-state-format.md) |
+| Depends on | [Plan-003](./003-the-run-state-format.md) |
 
 ---
 
@@ -163,25 +163,29 @@ stops the timer and leaves the pane open, so `session.start`, which runs again, 
 
 Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Track 2 adds.
 
-- [x] **Track 1 — The status document.** ([dossier](../tasks/020-the-status-document.md)) Adds `src/status.rs` with `Status` and `status::read`, the
+- [x] **Track 1 — The status document.** (dossier (closed dossier — `git show 0d82bf72a859691d33d37b75da2786b7e0edb561:project/tasks/020-the-status-document.md`)) Adds `src/status.rs` with `Status` and `status::read`, the
       `status` document to `explosive-sandbox schema`, and `tests/fixtures/run-state/status.json`. At
       the end, the fixture validates against the printed schema in the round-trip test, and `read` over
       a data directory holding one `queue-hold` slot and two journal lines returns one holder whose
       `project` and `elapsedMs` agree with its envelope's `id`, no waiter, and both lines newest first.
-- [x] **Track 2 — The command and the tool.** ([dossier](../tasks/021-the-status-command-and-tool.md))
+- [x] **Track 2 — The command and the tool.** (dossier (closed dossier — `git show 0d82bf72a859691d33d37b75da2786b7e0edb561:project/tasks/021-the-status-command-and-tool.md`))
       Adds the `status` subcommand and the `sandbox_status` tool; Plan-003 corrected the `sandbox_run`
       description. At the end, `explosive-sandbox status` prints a
       document that validates; `sandbox_status` answers while four `sandbox_run` calls are in flight,
       checked by an integration test beside `tests/mcp_bounds.rs`; and a data directory with a
       group-writable root gives a refusal and exit code 2.
-- [ ] **Track 3 — The pane.** ([dossier](../tasks/022-the-pane.md); built, and seen in a CLI session; the
-      desktop session is still to be seen) Probes the three open facts in a live session and records them in the
+- [x] **Track 3 — The pane.** (dossier (closed dossier — `git show 0d82bf72a859691d33d37b75da2786b7e0edb561:project/tasks/022-the-pane.md`)) Probes the three open facts in a live session and records them in the
       track's dossier, then adds the command, the render hook and the poll to `hooks/register.ts`, with
       tests in `hooks/pane.test.tsx` that stub both channels. At the end, in a
       desktop and a CLI session with the plugin enabled, the command opens the pane; a `sandbox_run` that
       waits behind a held slot appears under the waiters and then under the holders within two polls of
       each change, and as the newest recent run after it ends. `claude plugin test .` passes.
-- [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
+- [x] **Track 4 — The pane as an app draws it.** (dossier (closed dossier — `git show 0d82bf72a859691d33d37b75da2786b7e0edb561:project/tasks/023-the-pane-as-an-app-draws-it.md`)) Outside
+      the terminal the pane shows what runs now first and large, with the burst of the icon, then the slots, the
+      waiters and one line for each run that ended; a run in a container opens in Orchard where Orchard is
+      installed. The document, the binary and the terminal's drawing do not change. The maintainer
+      approved it in the desktop app on 2026-12-22, and `claude plugin test .` covers both drawings.
+- [x] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
       itself is kept. Stays unchecked until the plan is actually closed; a track list that is otherwise
       complete but has this box open is not finished.
 
@@ -258,9 +262,20 @@ Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Trac
   server is started from, with the same environment, so both read one data directory.
   Date / Author: 2026-12-22 / the coordinating session
 
-## Outcomes & Retrospective
+- Decision: outside the terminal the pane has a drawing of its own, with the current run in evidence, the slots
+  below its box, and a button that opens the run in Orchard. The app of Plan-005 takes a place beside that button
+  when it exists.
+  Rationale: the maintainer saw the first pane in the desktop app, found it the same as the terminal's, and chose
+  this layout among three. The coordinating session set the limits, revertible by the maintainer: the same data, no
+  text of a run in anything that is parsed, no control that acts on a run.
+  Date / Author: 2026-12-22 / Danilo Borges
 
-Written before the closure: the desktop session of Track 3 is still to be seen, and the plan stays open until it is.
+- Decision: the waiters are ordered by how long they have waited and have no position.
+  Rationale: the queue has no order. Each waiting run tries again after a pause, and the first to try when a slot
+  opens gets it, so a position would be a promise the queue does not keep.
+  Date / Author: 2026-12-22 / the running session, revertible by the maintainer
+
+## Outcomes & Retrospective
 
 Against the goals:
 
@@ -274,15 +289,21 @@ Against the goals:
    version still validates.
 4. **One command opens the pane, it refreshes, and closing it stops the refresh** — met in the terminal: seen in
    Claude Code 2.1.354, and by the maintainer on 2026-12-22, with a run that waited, ran and ended, and one ended
-   from outside as `interrupted`. The desktop app is the part still to be seen.
+   from outside as `interrupted`, and the same day in the desktop app.
 
 Against the success criteria:
 
 - `cargo test`, `claude plugin test .` and `./scripts/check.sh` pass. Of the integration suite every target passes
   except `tests/container_service.rs`, which was not run here because it stops every container of the machine. It
   has to be run on what is released.
+- At the closure, two full integration runs failed one disk test each: a run under a soft 128 MiB ceiling took 978
+  and 653 MiB of the disk before it was stopped, against the 640 the tests allow. The verdict was `disk_limit` both
+  times. Alone the tests pass. Plan-003 has the same failure on record and nothing here touches that code. In the
+  run of 978 MiB the sandbox itself had counted 922, so it was the run that wrote them: with the tests in parallel
+  the host looks at the disk late. A soft ceiling allows it, and `hard` is the one that does not.
 - One full integration run failed `a_project_on_another_volume_is_refused_not_copied`: `hdiutil` did not create the
-  test's disk image. The test then passed three times alone and in the next full run. The cause was not found.
+  test's disk image. The test then passed three times alone and in the next full run. Plan-003 had recorded the same command
+  failing now and then in tests; why it does was not found.
 - `queue-hold` with `status` was run as the criterion says. The holder is named `unreadable-spec`, since that
   command has no spec.
 
@@ -295,9 +316,26 @@ What turned out different:
 - Two adversarial reviews of the pane and two of the document and its channels found no blocker. The second pass
   found that the pause counted reads and not time, which the tests of the first had not caught.
 
-Left open: the deferred minors of the dossiers, which are no test of the `ui.close` event, files a first download cut
-at ten seconds may leave, a later version's text beside the verdict, and no limit on the number of waiters. Whether
-the pane should open by itself stays under Open questions.
+- The pane was planned as one drawing for every surface. In the desktop app it looked like the terminal, and the
+  maintainer asked for more: Track 4 gave the apps a drawing of their own, chosen by the maintainer among three and
+  approved in the desktop app on 2026-12-22. It needed nothing new in the document.
+- The drawing of Track 4 had a review of its own, with no blocker. It found the terminal's drawing unchanged, and two
+  gaps in the tests: the burst, and the button of each of several runs. Both have tests now.
+
+Carried to [Plan-005](../005-the-app-and-the-store-spike.md), by the maintainer's decision, to be built with the app:
+how much time a run has left, what a run printed, stopping a run, a notice when a long run ends or fails, and its
+memory while it works. The app's own button goes beside "Open in Orchard".
+
+Before the release: run `tests/container_service.rs` on what is released.
+
+What stays open, none of it blocking:
+
+- No test covers the `ui.close` event, which the test kit cannot raise; it was seen to work in a live session.
+- A first download of the release that the pane cuts at ten seconds may leave files under the plugin's `release/`.
+- Text that a later version adds beside the verdict, in `data` itself, is shown, cut to size.
+- The document has no limit on the number of waiters. Only processes of the same user can add them.
+- For a moment after a run takes its slot its container does not exist, and Orchard may show another one.
+- A native run that waits for the lock of native runs shows that wait as running time.
 
 Demotion check: nothing in `AGENTS.md` or the rules became unnecessary.
 
@@ -306,9 +344,15 @@ Demotion check: nothing in `AGENTS.md` or the rules became unnecessary.
 ## Open questions
 
 - Whether the pane should open on its own at the first `sandbox_run` of a session in a wide enough
-  terminal. Left out of this plan; the live probe in Track 3 shows what it would look like.
+  terminal. Left out of this plan, and not tried.
 
 ## Related
 
-- [Plan-002](./shipped/002-milestone-2.md) — the hooks module this pane joins.
-- [Plan-003](./shipped/003-the-run-state-format.md) — the queue entry, the journal and the run identifier.
+- [Plan-002](./002-milestone-2.md) — the hooks module this pane joins.
+- [Plan-003](./003-the-run-state-format.md) — the queue entry, the journal and the run identifier.
+
+- Task dossiers closed and removed per the task lifecycle (`Planned → In Progress → Done → file removed, git history is the archive`):
+  - `git show 0d82bf72a859691d33d37b75da2786b7e0edb561:project/tasks/020-the-status-document.md`
+  - `git show 0d82bf72a859691d33d37b75da2786b7e0edb561:project/tasks/021-the-status-command-and-tool.md`
+  - `git show 0d82bf72a859691d33d37b75da2786b7e0edb561:project/tasks/022-the-pane.md`
+  - `git show 0d82bf72a859691d33d37b75da2786b7e0edb561:project/tasks/023-the-pane-as-an-app-draws-it.md`
