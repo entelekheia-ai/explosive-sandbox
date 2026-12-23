@@ -87,7 +87,7 @@ Then, in the session:
 
 - Observation: a call through `$.mcp.call` runs the user's `PreToolUse` and `PostToolUse` hooks, and one of them
   can replace the answer: with 32 KB of status the pane got text that was no document and used the command.
-  The question it raises is under the plan's Open questions.
+  So the binary is asked first: the plan's Decision Log, coordinator ruling 7.
 - Observation: a hooks module may pass `$` only to functions declared at the top of a file, so the poll's
   state is the module's own and not a closure of `register`.
 - Observation: the test kit cannot raise `ui.close`. The tests cover the other way out, a poll that finds no
@@ -97,6 +97,6 @@ Then, in the session:
 - Ruling: every text of another run is drawn on one line of at most 60 characters without control, bidirectional
   or invisible characters, and commands are not drawn — the pane shows runs of any project — cost if wrong: a
   person reads the journal to tell two runs of one project apart.
-- Ruling: when neither the server nor the binary answers, the binary is tried again after thirty seconds — the
-  shim downloads the release at its first run, and a new attempt every two seconds would pile up — cost if
-  wrong: the pane is up to thirty seconds late after a repair.
+- Ruling: a binary that does not answer within ten seconds is tried again after thirty, and the server is asked
+  meanwhile — the shim downloads the release at its first run, and a new attempt every two seconds would pile up —
+  cost if wrong: none while the server answers.

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The sandbox pane: who holds a queue slot, who waits and how the last runs ended, beside the chat.
-// `/sandbox-status` opens it. While it is open it asks the plugin's own MCP server for the status document
-// every two seconds, and the binary's `status` command when the server does not answer; it only shows.
+// `/sandbox-status` opens it. While it is open it runs the plugin's own binary for the status document every
+// two seconds, and asks the plugin's MCP server when the binary does not answer; it only shows. The binary
+// comes first because a call to the server also runs the person's tool hooks, which can replace the answer.
 import type { EngineInterface, On } from 'claude-code'
 
 export const PANE = 'sandbox-status'
@@ -14,7 +15,10 @@ export const SERVER = 'plugin:explosive-sandbox:explosive-sandbox'
 const PERIOD_MS = 2000
 const RECENT = 10
 
-/** How many ticks pass before the binary is tried again once neither way answered. */
+/** How long one run of the binary has: on its first run it downloads the release, which the server does too. */
+const BINARY_MS = 10_000
+
+/** How many ticks ask only the server after the binary did not answer. */
 const REST_TICKS = 15
 
 /** An entry of the status document, with the fields the pane reads. Any of them can be missing or odd. */
@@ -107,20 +111,24 @@ export function ended(e: Entry): { kind: string; color?: string; detail: string 
   }
 }
 
-/** Asks the server, then the binary, for the document. */
-async function ask($: EngineInterface, tryBinary: boolean): Promise<Answer> {
+/**
+ * Runs the binary the MCP server is started from, not one of the PATH; it inherits the same environment, so
+ * it reads the same data directory. A refusal is an answer, whatever the exit code.
+ */
+async function askBinary($: EngineInterface): Promise<Answer> {
+  try {
+    const argv = [`${$.plugin.root}/bin/explosive-sandbox`, 'status', '--recent', String(RECENT)]
+    return understand((await $.process.run(argv, { timeoutMs: BINARY_MS })).stdout)
+  } catch {
+    return undefined
+  }
+}
+
+async function askServer($: EngineInterface): Promise<Answer> {
   try {
     const got = await $.mcp.call(SERVER, 'sandbox_status', { recent: RECENT })
     const texts = got.content.map(block => (block as { text?: unknown }).text)
-    const answer = got.isError ? undefined : understand(texts.at(-1))
-    if (answer) return answer
-  } catch {
-    // Not connected, or a server from before the tool: the binary reads the same data directory.
-  }
-  if (!tryBinary) return undefined
-  try {
-    const argv = [`${$.plugin.root}/bin/explosive-sandbox`, 'status', '--recent', String(RECENT)]
-    return understand((await $.process.run(argv, { timeoutMs: 20_000 })).stdout)
+    return got.isError ? undefined : understand(texts.at(-1))
   } catch {
     return undefined
   }
@@ -146,10 +154,16 @@ async function tick($: EngineInterface): Promise<void> {
     // The close event stops the timer; this is for a close no event told of.
     if (!pane) return stop()
     if (!pane.isPlaced) return
-    rest = Math.max(0, rest - 1)
-    const got = await ask($, rest === 0)
-    if (got) rest = 0
-    else if (rest === 0) rest = REST_TICKS
+    let got: Answer
+    if (rest > 0) rest -= 1
+    else {
+      got = await askBinary($)
+      if (!got) rest = REST_TICKS
+    }
+    // Closed meanwhile: nothing more is asked, and what was read is not kept.
+    if (!timer) return
+    got ??= await askServer($)
+    if (!timer) return
     answer = got
     asked = true
     $.ui.invalidate('ui.render')

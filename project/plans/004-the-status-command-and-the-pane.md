@@ -129,8 +129,8 @@ flowchart TD
     C["User runs the pane command"] --> O["$.ui.open: pane opens"]
     O --> T["$.clock.every: start polling"]
     T --> F{"Fetch the status"}
-    F -- "$.mcp.call sandbox_status" --> D["Keep the document in a module variable"]
-    F -- "the call fails" --> P["$.process.run: the binary's status command"]
+    F -- "$.process.run: the binary's status command" --> D["Keep the document in a module variable"]
+    F -- "the call fails" --> P["$.mcp.call sandbox_status"]
     P --> D
     D --> I["$.ui.invalidate ui.render"]
     I --> R["ui.render draws holders, waiters, recent"]
@@ -149,10 +149,10 @@ The pane lives in `hooks/pane.tsx`, which `hooks/register.ts` registers. It is m
   draws from the last document with the components `$.ui.resolve(e)` hands it — a header with the
   budget, one row per holder (project, elapsed time, backend, ceiling), one per waiter, and the recent
   runs with their verdict. Rows the pane cannot fit scroll with it.
-- **A poll** with `$.clock.every`, every two seconds while the pane is open. It asks the plugin's own
-  server through `$.mcp.call` — no process per tick, and no permission prompt. If that call fails, it
-  runs the binary's `status` command with `$.process.run`, which reads the same data directory since
-  Plan-003 made it one. A new document replaces the old and calls `$.ui.invalidate('ui.render')`.
+- **A poll** with `$.clock.every`, every two seconds while the pane is open. It runs the
+  `status` command of the plugin's own binary with `$.process.run`, at most ten seconds, and never two reads
+  at once. If the binary does not answer, it asks the plugin's server through `$.mcp.call`, and the binary
+  again thirty seconds later. Both read the same data directory since Plan-003 made it one. A new document replaces the old and calls `$.ui.invalidate('ui.render')`.
 
 Probed in a live session of Claude Code 2.1.354: `$.mcp.call` takes `plugin:explosive-sandbox:explosive-sandbox`
 and asks no permission; closing the pane raises `ui.close`, where the module stops its timer; a module reload
@@ -176,7 +176,7 @@ Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Trac
 - [ ] **Track 3 — The pane.** ([dossier](../tasks/022-the-pane.md); built, and seen in a CLI session; the
       desktop session is still to be seen) Probes the three open facts in a live session and records them in the
       track's dossier, then adds the command, the render hook and the poll to `hooks/register.ts`, with
-      tests in `hooks/register.test.ts` that stub `$.mcp.call` and `ui.render`. At the end, in a
+      tests in `hooks/pane.test.tsx` that stub both channels. At the end, in a
       desktop and a CLI session with the plugin enabled, the command opens the pane; a `sandbox_run` that
       waits behind a held slot appears under the waiters and then under the holders within two polls of
       each change, and as the newest recent run after it ends. `claude plugin test .` passes.
@@ -248,6 +248,15 @@ Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Trac
   Rationale: those tracks still change the files Track 2 edits.
   Date / Author: 2026-12-22 / the coordinating session
 
+- Decision: the pane runs the plugin's binary first and asks the `sandbox_status` tool when the binary does not
+  answer. This replaces the order the first entry chose. Coordinator ruling 7, revertible by the maintainer.
+  Rationale: the tool was chosen to start no process and ask no permission. Measured in a live session of Claude
+  Code 2.1.354, each call also runs the person's `PreToolUse` and `PostToolUse` hooks: about 100 ms and at least
+  one process a tick where such hooks exist, and one of them replaced a 32 KB answer with text that was no
+  document. The binary run directly passes no hook and took about 56 ms in a debug build. It is the file the MCP
+  server is started from, with the same environment, so both read one data directory.
+  Date / Author: 2026-12-22 / the coordinating session
+
 ## Outcomes & Retrospective
 
 *Not started.*
@@ -256,12 +265,6 @@ Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Trac
 
 ## Open questions
 
-- Track 3: which channel the pane asks first. The Decision Log chose the tool because it starts no process and
-  asks no permission. In a live session each `$.mcp.call` also runs the user's own `PreToolUse` and `PostToolUse`
-  hooks, about 100 ms and one or more processes a tick where such hooks exist, and one of them replaced a 32 KB
-  answer, so the pane fell back to the command. `$.process.run` of the binary runs no hook and took about
-  56 ms in a debug build, one process a tick. Options: (a) the binary first, the tool when it fails (recommended); (b) the tool first, as built.
-  The pane shows the right state either way.
 - Whether the pane should open on its own at the first `sandbox_run` of a session in a wide enough
   terminal. Left out of this plan; the live probe in Track 3 shows what it would look like.
 
