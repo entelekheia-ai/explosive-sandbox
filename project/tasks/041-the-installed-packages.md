@@ -58,8 +58,8 @@ Done means: the acceptance the plan states, with the tests in `src/packages/test
   the tree's hash in a `secure` line, and a cancelled run that waited.
 - Observation: after the fixes the 1,050, 911 and 712 packages confirmed before in three projects still are, and none turned
   altered; one more project has 20 altered, each by a `.DS_Store`.
-- Deferred minor: a `node_modules` that a package publishes among its own files, as `resolve` does in its tests, is not
-  compared with the archive, and its loose files count as such.
+- Observation: a `node_modules` that a package publishes among its own files, as `resolve` does in its tests, counts as its files now; one it
+  bundles at its root, as one archive in 817 did, leaves what is in it without proof.
 - Observation: which files are let through is one list, `TOLERATED` in `src/packages.rs`: `.DS_Store` with the eight bytes that
   all forty looked at on this machine start with.
 - Observation: the settings recorded are those of the project's `.npmrc` files at the moment of the run; the user's own are
