@@ -30,6 +30,11 @@ const MAX_CONTENTS_BYTES: usize = 4 << 20;
 pub struct RunData {
     /// The run as the status document shows it. Its `elapsed_ms` counts to the moment of this read.
     pub entry: StatusEntry,
+    /// Whether the run is in the queue, holding a slot or waiting. The entry alone does not say it: its data is
+    /// dropped when it is over the status document's limit.
+    pub is_live: bool,
+    /// Whether the run waits for a slot; false for one that holds a slot, and for one that ended.
+    pub is_waiting: bool,
     /// The command, cut as [`bounded_argv`] does; `None` when the entry has none, as with `--secure`.
     pub argv: Option<Vec<String>>,
     /// Whether `argv` is not the whole command.
@@ -90,9 +95,11 @@ pub fn read(data: &Path, local_name: &str) -> Result<Option<RunData>, Refusal> {
         |e: &StoredEntry| e.data.get("localName").and_then(Value::as_str) == Some(local_name);
     // The queue first: a run that ends between the two reads is then found in one of them.
     let queue = queue::snapshot(&data::queue_dir(data)).map_err(status::no_queue)?;
-    let live = queue.holders.into_iter().flatten().chain(queue.waiters);
-    if let Some(entry) = live.into_iter().find(named) {
-        return Ok(Some(live_run(entry)));
+    if let Some(entry) = queue.holders.into_iter().flatten().find(named) {
+        return Ok(Some(live_run(entry, false)));
+    }
+    if let Some(entry) = queue.waiters.into_iter().find(named) {
+        return Ok(Some(live_run(entry, true)));
     }
     let ended = journal::find(data, local_name).map_err(status::no_journal)?;
     let Some(ended) = ended else {
@@ -108,10 +115,12 @@ pub fn read(data: &Path, local_name: &str) -> Result<Option<RunData>, Refusal> {
     Ok(Some(run))
 }
 
-fn live_run(entry: StoredEntry) -> RunData {
+fn live_run(entry: StoredEntry, is_waiting: bool) -> RunData {
     let (argv, argv_cut) = command(&entry.data);
     RunData {
         entry: status::queued(Some(entry), &Timestamp::now()),
+        is_live: true,
+        is_waiting,
         argv,
         argv_cut,
         stdout: None,
@@ -161,6 +170,8 @@ fn ended_run(entry: StoredEntry) -> RunData {
     let (stdout, stderr) = (printed("stdout"), printed("stderr"));
     RunData {
         entry: status::ended(entry, &Timestamp::now()),
+        is_live: false,
+        is_waiting: false,
         argv,
         argv_cut,
         stdout,
@@ -295,6 +306,8 @@ mod tests {
         let waiting = read(&data, &live).unwrap().unwrap();
         assert_eq!(waiting.argv.unwrap().len(), 3);
         assert!(waiting.argv_cut, "the entry says that it is cut");
+        assert!(held.is_live && waiting.is_live);
+        assert!(!held.is_waiting && waiting.is_waiting);
     }
 
     /// The entry 0.2.0 writes has no command, no timeout and no start.

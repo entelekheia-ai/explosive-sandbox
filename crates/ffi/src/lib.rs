@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The core as the macOS app calls it, through UniFFI.
 //!
-//! Every function blocks: on the disk, and [`status`] and [`run`] on the locks of the queue and the journal
-//! too. The
-//! doc comments are copied into the Swift source.
+//! Every function but [`is_run_name`] and [`data_dir`] blocks: on the disk, and [`status`] and [`run`] on the
+//! locks of the queue and the journal too. The doc comments are copied into the Swift source.
 
 mod entry;
 mod run;
 
 use std::path::Path;
 
-use explosive_sandbox_core::{data, document, policy, run_data, status as core_status};
+use explosive_sandbox_core::{context, data, document, policy, run_data, status as core_status};
 
 pub use entry::{Enforcement, Entry, Omitted};
 pub use run::{ChangedFile, Run, RunText};
@@ -107,7 +106,8 @@ fn absolute(path: &str) -> Result<&Path, CoreError> {
     })
 }
 
-/// The path of this process's data directory, whether or not it exists.
+/// The path of this process's data directory, whether or not it exists. Reads the environment only, and so does
+/// not block.
 ///
 /// Refuses with key `setup` when the environment names none, or one that is not absolute or not UTF-8.
 #[uniffi::export]
@@ -158,6 +158,13 @@ pub fn run(data_dir: String, local_name: String) -> Result<Option<Run>, CoreErro
     Ok(run_data::read(absolute(&data_dir)?, &local_name)?.map(Run::from))
 }
 
+/// Whether `name` has the form of a run's `local_name`, of this version or an older one. It does not say that
+/// there is such a run. Such a name has only ASCII letters, digits and `-`. Does not block.
+#[uniffi::export]
+pub fn is_run_name(name: String) -> bool {
+    context::is_local_name(&name)
+}
+
 /// What a run of `spec`, the JSON text of a run spec, resolves to under the policy at `policy_path`, as
 /// JSON text. Starts nothing.
 ///
@@ -184,6 +191,16 @@ pub fn read_policy(path: String) -> Result<PolicyText, CoreError> {
             reason: r.reason,
         }),
     })
+}
+
+/// The policy that `text` holds, as JSON text with every key: one that `text` leaves out has the value that applies
+/// without it. Does not block, and touches no file.
+///
+/// Refuses, with key `policy`, what `write_policy` refuses in a text.
+#[uniffi::export]
+pub fn check_policy(text: String) -> Result<String, CoreError> {
+    let policy = document::check_policy(&text)?;
+    Ok(serde_json::to_string(&policy).expect("a policy is always JSON"))
 }
 
 /// Makes `text` the policy file at the absolute `path`, whole or not at all.
@@ -223,6 +240,54 @@ mod tests {
                 assert!(reason.contains("absolute"), "{what} {path:?}: {reason}");
             }
         }
+    }
+
+    /// Class: what a link can carry in place of a name, beside a run's name of both forms.
+    #[test]
+    fn only_the_name_of_a_run_is_one() {
+        let run = explosive_sandbox_core::context::RunContext::mint(
+            explosive_sandbox_core::state::Entry::Cli,
+            None,
+            false,
+        );
+        for name in [run.local_name.as_str(), "r4242-18a3f-7"] {
+            assert!(is_run_name(name.into()), "{name}");
+        }
+        let name = "r4242-0-20261210T140311123456789Z";
+        assert!(is_run_name(name.into()));
+        for part in [
+            "/", "?", "#", "%", "@", ":", ".", " ", "\n", "\0", "/..", "\u{301}",
+        ] {
+            for bad in [format!("{name}{part}"), format!("{part}{name}")] {
+                assert!(!is_run_name(bad.clone()), "{bad:?}");
+            }
+        }
+        for bad in [
+            "",
+            "r",
+            "r1",
+            "slot-0",
+            "..",
+            "r+1-0-20261210T140311123456789Z",
+        ] {
+            assert!(!is_run_name(bad.into()), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_checked_policy_has_the_keys_its_text_leaves_out() {
+        let mut policy: serde_json::Value = serde_json::from_str(&valid_policy()).unwrap();
+        policy.as_object_mut().unwrap().remove("diskMiB");
+        let checked = check_policy(policy.to_string()).unwrap();
+        let checked: serde_json::Value = serde_json::from_str(&checked).unwrap();
+        assert_eq!(checked["diskMiB"]["max"], 8192);
+
+        policy["memoryMiB"]["default"] = 4096.into();
+        let Err(CoreError::Refused { key, reason }) = check_policy(policy.to_string()) else {
+            panic!("a default over its max was accepted");
+        };
+        assert_eq!(key.as_deref(), Some("policy"));
+        assert!(reason.contains("memoryMiB"), "{reason}");
     }
 
     fn valid_policy() -> String {

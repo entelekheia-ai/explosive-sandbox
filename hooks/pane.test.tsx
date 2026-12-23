@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, mock, test } from 'claude-code/testing'
-import { COMMAND, duration, ended, mark, orchardAddress, PANE, plain, queued, SERVER, share, times, understand } from './pane'
+import { appAddress, COMMAND, duration, ended, mark, orchardAddress, PANE, plain, queued, SERVER, share, times, understand } from './pane'
 
 const SURFACES = ['terminal', 'desktop', 'vscode', 'mobile'] as const
+
+const APP = '/Applications/Explosive Sandbox.app'
 
 /** Where the pane is drawn as an app's. */
 const APPS = ['desktop', 'vscode', 'mobile'] as const
@@ -30,7 +32,7 @@ const site = {
 /** What stands beneath the plugin: a surface with panes, a clock the test moves, the binary's answer and the server's. */
 function engine(on: any, first: unknown) {
   const clock = mock.clock(on)
-  const seen = { calls: [] as unknown[][], runs: [] as string[][], limits: [] as unknown[], links: [] as string[][], open: false, placed: true, binary: first, server: undefined as unknown, commands: 0, redraws: 0, hang: false, failed: false, orchard: false, opened: 0, toasts: [] as string[], panes: undefined as Promise<void> | undefined }
+  const seen = { calls: [] as unknown[][], runs: [] as string[][], limits: [] as unknown[], links: [] as string[][], open: false, placed: true, binary: first, server: undefined as unknown, commands: 0, redraws: 0, hang: false, failed: false, orchard: false, app: false, opened: 0, toasts: [] as string[], panes: undefined as Promise<void> | undefined }
   on('command.register', () => {
     seen.commands += 1
     return { value: { command: COMMAND } }
@@ -59,7 +61,7 @@ function engine(on: any, first: unknown) {
     if (seen.server === undefined) throw new Error('not connected')
     return { value: { isError: seen.failed, content: [{ type: 'text', text: JSON.stringify(seen.server) }] } }
   })
-  on('fs.exists', (_: unknown, e: any) => ({ value: seen.orchard && e.path === '/Applications/Orchard.app' }))
+  on('fs.exists', (_: unknown, e: any) => ({ value: (seen.orchard && e.path === '/Applications/Orchard.app') || (seen.app && e.path === APP) }))
   on('ui.toast', (_: unknown, e: any) => {
     seen.toasts.push(e.text)
     return { value: undefined }
@@ -328,8 +330,18 @@ test('the time a run waited is told apart from the time it holds its slot', asyn
 test('only a container this binary could have named has an address', async () => {
   expect(orchardAddress(run('p', held))).toBe('orchard://container/es-r42-0-20261222T100000000000000Z')
   const odd = [{ ...held, backend: 'macos-native' }, slot, {}, null]
-  for (const name of ['x', 'r', 'r1/../../sandboxes', 'r1?x', 'r1 -a Finder', 'r1\n', `r${'1'.repeat(200)}`, 7]) odd.push({ ...held, localName: name } as any)
+  for (const name of ['x', 'r', 'readme', 'r1', 'r0-0-1', 'r1-0-20261222T10Z', 'r1/../../sandboxes', 'r1?x', 'r1 -a Finder', 'r1\n', `r${'1'.repeat(200)}`, 7]) odd.push({ ...held, localName: name } as any)
   for (const data of odd) expect(orchardAddress(run('p', data as any))).toBe(undefined)
+})
+
+test('only a name of a run has an address in the app, whatever its backend', async () => {
+  const link = 'explosive-sandbox://run/r42-0-20261222T100000000000000Z'
+  expect(appAddress(run('p', held))).toBe(link)
+  expect(appAddress(run('p', { ...held, backend: 'macos-native' }))).toBe(link)
+  const odd: any[] = [slot, {}, null]
+  for (const name of ['x', 'r', 'readme', 'r1', 'r0-0-1', 'r1-0-20261222T10Z', 'r1/../../sandboxes', 'r1?x', 'r1#x', 'r1%2f', 'r1 -a Finder', 'r1\n', `r${'1'.repeat(200)}`, 7]) odd.push({ ...held, localName: name })
+  for (const data of odd) expect(appAddress(run('p', data))).toBe(undefined)
+  expect(appAddress(null as any)).toBe(undefined)
 })
 
 test('in an app the slots are drawn one by one, a mark stands beside its word and the longest wait comes first', async ($, on) => {
@@ -382,6 +394,42 @@ test('a run is shown in Orchard where it is installed, and a failure is said', a
   seen.opened = 1
   await ui.press({ key: 'orchard-0' })
   expect(seen.toasts).toEqual(['Orchard could not be opened.'])
+  await ui.unmount()
+})
+
+test('a run that lives or ended is shown in the app where that is installed, beside Orchard for a container', async ($, on) => {
+  const name = (at: number) => `r${at}-0-20261222T100000000000000Z`
+  const { seen, clock } = engine(on, {
+    ...empty,
+    holders: [run('p', { ...held, localName: name(1) }), run('q', { ...held, backend: 'macos-native', localName: name(2) }), {}],
+    recent: [run('r', { ...ok, localName: name(3) }), run('s', { ...ok, localName: '../x' }), null],
+  })
+  seen.app = true
+  seen.orchard = true
+  await openPane($)
+  await clock.advance(0)
+  const ui = await $.ui.mount({ ...site, surface: 'desktop' })
+  const keys = (await ui.findAll({ type: 'Button' })).map((b: any) => [b.key ?? b.props.key, b.props.label])
+  expect(keys.map((k: any) => k[1])).toEqual(['Open in Orchard', 'Open in app', 'Open in app', 'Open in app'])
+  for (const [key, at] of [['app-0', 1], ['app-1', 2], ['app-ended-0', 3]] as const) {
+    seen.links.length = 0
+    await ui.press({ key })
+    expect(seen.links).toEqual([['/usr/bin/open', '-a', APP, `explosive-sandbox://run/${name(at)}`]])
+  }
+  expect(seen.toasts).toEqual([])
+  seen.opened = 1
+  await ui.press({ key: 'app-0' })
+  expect(seen.toasts).toEqual(['Explosive Sandbox could not be opened.'])
+  await ui.unmount()
+})
+
+test('without the app nothing offers it', async ($, on) => {
+  const { seen, clock } = engine(on, { ...empty, holders: [run('p', held)], recent: [run('r', { ...ok, ...held })] })
+  seen.orchard = true
+  await openPane($)
+  await clock.advance(0)
+  const ui = await $.ui.mount({ ...site, surface: 'desktop' })
+  expect((await ui.findAll({ type: 'Button' })).map((b: any) => b.props.label)).toEqual(['Open in Orchard'])
   await ui.unmount()
 })
 

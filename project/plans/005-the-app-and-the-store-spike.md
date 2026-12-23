@@ -27,11 +27,11 @@ vibe-ops-template: plan@3
 
 The product is turning around. It began as a Claude Code plugin that downloads a binary; it becomes a
 macOS app that carries the binary and the plugin, shows the sandbox's queue and history, and does what
-today needs a terminal — setup, editing the policy, starting Apple's container system. As much of the
+today needs a terminal — here, editing the policy and starting Apple's container system. As much of the
 Rust as possible goes into a library bridged to Swift, so that the same bridge can serve Windows and
 Linux later. The app is a Developer ID download: it runs without App Sandbox and uses the `container`
 the developer already has. A spike settled that, and also found that the native launchers can be signed
-before they reach the user, which this plan adopts.
+before they reach the user. That, setup in the app and stopping a run moved to Plan-007.
 
 ## Goals
 
@@ -43,14 +43,14 @@ before they reach the user, which this plan adopts.
    validates a spec and reads and writes the policy.
 4. A SwiftUI app with a menu-bar extra shows the holders, the waiters and the recent runs, and opens a
    window with the history.
-5. In the app, the user runs setup, edits the policy with validation, and starts the container system
-   after a confirmation, without a terminal.
-6. With the default data directory, the native launchers arrive signed and `setup` signs nothing on the
-   user's machine; the isolation they give is the one they give today.
+5. In the app, the user edits the policy with validation, and starts the container system after a
+   confirmation, without a terminal. Setup in the app moved to Plan-007.
+6. *Moved to Plan-007:* with the default data directory, the native launchers arrive signed and `setup` signs
+   nothing on the user's machine; the isolation they give is the one they give today.
 7. The app says how much time a run has left, shows what a finished run printed, and tells the user when a
    long run ends while its window is closed.
-8. The user stops one run, of either backend, and its verdict says it was interrupted; the app shows the
-   memory a run is using while it works.
+8. *Moved to Plan-007:* the user stops one run, of either backend, and its verdict says it was interrupted; the
+   app shows the memory a run is using while it works.
 9. A link opens the app on one run, and can do nothing else.
 
 ## Scope
@@ -60,22 +60,22 @@ before they reach the user, which this plan adopts.
 - The spike, in a throwaway project under `spikes/app-store/`, and its result recorded in this plan.
 - The cargo workspace split: `core`, the `explosive-sandbox` binary, and an `ffi` crate for UniFFI.
 - The build of the XCFramework.
-- The native launchers signed by the release, with `setup` signing only for a custom data directory.
 - The app under `apps/macos/`: the menu-bar extra, the history window, a run's own view, the notice at the
-  end of a long run, setup, the policy editor, and starting the container system.
-- What the app needs from a run: its timeout and start in the queue entry, one journal entry read by name,
-  a request to stop it, and its memory while it works.
+  end of a long run, the policy editor, and starting the container system.
+- What the app needs from a run: its timeout and start in the queue entry, and one journal entry read by name.
 - The app's link in the plugin's pane, beside the one for Orchard.
 
 ### Out of scope
 
+- What moved to Plan-007, which makes the app required and has it carry the binary and the plugin: setup in the
+  app, the launchers signed in advance, stopping a run, and its memory while it works. Their design stays
+  below, for that plan to take or change.
 - Any sandbox backend beyond the two the binary has. The app uses the `container` installation the
   developer already has.
 - The Mac App Store.
 - Notarising, packaging and releasing the app, which follow once it exists.
 - The app installing the Claude Code plugin it carries (see Open questions).
-- Acting on a run from the plugin's pane or from an MCP tool. Plan-004's pane only shows, and stays so;
-  here the app and the command line stop a run.
+- Acting on a run from the plugin's pane or from an MCP tool. Plan-004's pane only shows, and stays so.
 - Raising a run's ceiling or timeout while it works.
 - Windows and Linux builds. The core is shaped so they can come; none is built here.
 - Launch at login. `SMAppService` offers it from macOS 13; it is a later step.
@@ -156,9 +156,17 @@ and Swift 6.4.2 are what this machine has; the deployment target is no lower tha
 `MenuBarExtra` begins.
 
 - **The menu-bar extra**, in its window style, shows the budget, the holders with their elapsed time, the
-  waiters, and the last runs with their verdict, from `status`. It refreshes when the `queue/` or
-  `journal/` directory changes, watched with a dispatch source, and every two seconds while open as a
-  floor, since a held slot's elapsed time changes without any file changing.
+  waiters, and the last runs with their verdict, from `status`. It refreshes when a file under `queue/` or
+  `journal/` changes, watched with FSEvents because both are written in place, which a dispatch source on the
+  directory does not see, and every two seconds while open as a floor, since a held slot's elapsed time changes without any file changing.
+- **What the menu holds, from the top:** the run at work in a card with the icon's burst, how long it has run and
+  has left; the slots as bars, with the memory held; who waits; a timeline of the last 30 minutes; the last runs. The
+  timeline and the list are absent while no run has ended. A click on a run, in either, opens the window on it.
+- **What the window holds, from the top:** the list, running and then ended, beside the run chosen in it; the
+  timeline of 30 minutes, 2 hours or 24 hours; the line that states the limit. The list and the timeline share
+  one selection.
+- **The timeline** draws a run from its start to its end, or to now, in its verdict's colour, and puts runs that
+  overlap in rows of their own. A row is not a slot: the journal does not record which slot a run held.
 - **Open in Orchard**, on a holder in the menu-bar extra, opens `orchard://container/<name>`. Orchard, a
   graphical client for `container`, declares that link and reads the name from its path. Tested on
   2026-12-22 with Orchard 2.8.0 and a live VM, it selected the right container among twelve. The name is the VM's, `es-` followed by the run's local name (`src/backend/container.rs`), and the core builds it, so the app holds no copy of the rule. The action shows only when all
@@ -182,13 +190,13 @@ and Swift 6.4.2 are what this machine has; the deployment target is no lower tha
   view. macOS asks the user for permission when the notice is turned on, and without it the menu bar still shows the run.
 - **The app's link** is `explosive-sandbox://run/<localName>`. Any program and any web page can open it, so
   it is untrusted: the app accepts only a name of the form a run is given (`RunContext::mint`,
-  `crates/core/src/context.rs`: `r`, the pid, a counter and a compact time), ignores any query or further path, and
+  `crates/core/src/context.rs`: `r`, the pid, a counter and a compact time), refuses a link with a query or a further path, and
   only shows that run's view. A name that neither the queue nor the journal has shows "not found". No link
   stops, starts or changes anything. The plugin's pane offers it beside "Open in Orchard"
   (`hooks/pane.tsx`), where the app is installed, for a run of either backend, alive or ended.
-- **Setup** runs the binary the app carries with `setup` and shows each step's result as the CLI reports
+- **Setup** (moved to Plan-007) runs the binary the app carries with `setup` and shows each step's result as the CLI reports
   it, refusals included.
-- **The policy editor** reads `policy.json` through the binding, shows the keys as a form, and saves only
+- **The policy editor** needs no `queue.maxConcurrent`: Plan-007 replaces it by admission on free memory. It reads `policy.json` through the binding, shows the keys as a form, and saves only
   what `write_policy` accepts. It reads the file again before it saves, and asks when the text is not the one
   it opened: `write_policy` replaces whatever is there.
 - **Calls to the core** block, and `status` waits for the queue's lock with no limit, so none runs on the main
@@ -266,9 +274,8 @@ the only one.
 
 ## Tracks
 
-Tracks 1 and 2 are done. The order is 6; then 3 and 4, beside Plan-006; then 5 and 7, after Plan-006. The
-numbers are the order of writing, not of work. Track 6 gives Track 3 its data. Tracks 5 and 7 edit
-`src/backend/`, as Track 6 and Plan-006 do, so none of the four runs beside another.
+Tracks 1, 2, 3 and 6 are done, and 4 is what is left. Tracks 5 and 7 are cut: they moved to Plan-007. The numbers
+are the order of writing, not of work.
 
 - [x] **Track 1 — The spike.** A minimal app in `spikes/app-store/` answered what App Sandbox allows, and
       the maintainer ruled on the channel; both are in the Decision Log.
@@ -281,7 +288,7 @@ numbers are the order of writing, not of work. Track 6 gives Track 3 its data. T
       journal that holds a verdict this build does not know and an `interrupted` run with null peaks: all
       of its lines arrive, the unknown verdict by its name and the peaks as absent. An
       architecture review on the strongest model reads it before it merges.
-- [ ] **Track 3 — The app.** Adds the app under `apps/macos/` with the menu-bar extra and the history
+- [x] **Track 3 — The app.** ([dossier](../tasks/028-the-app.md)) Adds the app under `apps/macos/` with the menu-bar extra and the history
       window over the binding. At the end, `xcodebuild` builds it; with `explosive-sandbox queue-hold`
       holding a slot, the menu-bar extra shows the holder within two seconds and its elapsed time grows;
       a finished run appears in the recent list and in the history window. With Orchard installed and two
@@ -294,14 +301,16 @@ numbers are the order of writing, not of work. Track 6 gives Track 3 its data. T
       with the moment it is timed out. Until the notice is turned on
       no run gives one; then, with the window closed, a run over the threshold gives one
       notification without output in it, a shorter one gives none, and starting the app gives none for old
-      runs. `explosive-sandbox://run/<name>` opens that run from the plugin's pane; a malformed name, an
-      unknown one, and one followed by a query or a path change nothing.
-- [ ] **Track 4 — Setup, policy and the container system in the app.** Adds the three actions. At the
-      end, on a machine with no data directory, the app's setup leaves the same files the CLI's `setup`
-      leaves; a policy edit that validates is saved and an invalid one is refused
-      with the schema's message; and with the container system stopped, confirming the prompt starts it
-      and `container system status` reports it running.
-- [ ] **Track 5 — Launchers signed in advance.** The release signs the launchers with the home-relative
+      runs. `explosive-sandbox://run/<name>` opens that run from the plugin's pane; a malformed name
+      and one followed by a query or a path change nothing, and an unknown one says that the run was not found.
+- [ ] **Track 4 — The policy and the container system in the app.** ([dossier](../tasks/029-the-policy-editor.md)) Adds the policy editor and the start of the
+      container system. At the end, an edit of the policy that validates is saved and an invalid one is refused
+      with the core's message, the file as it was; an edit made elsewhere meanwhile is not overwritten without
+      asking; the editor keeps what it does not show, and needs no `queue.maxConcurrent` to be there; and with
+      the container system stopped, confirming the prompt starts it and `container system status` reports it
+      running. Setup in the app was cut from this track: it moved to Plan-007.
+- [ ] **Track 5 — Launchers signed in advance.** *Cut on 2026-12-23: moved to Plan-007, which has the app carry
+      the binary and so decides who signs and copies the launchers.* The release signs the launchers with the home-relative
       exception; `setup` copies them for the default data directory and signs only for a custom one. At
       the end, the native integration tests pass on both kinds of launcher; a launcher signed in advance
       is refused, naming `setup`, under a custom data directory; a notarised release build runs a native
@@ -316,7 +325,8 @@ numbers are the order of writing, not of work. Track 6 gives Track 3 its data. T
       run is in its entry and nowhere in the status document, is absent with `--secure`, and is gone from the
       disk once the run ends. The binding's `status` gives 250 runs; the command and the MCP tool still give 100
       at most and 20 by default. A security review on the strongest model reads it before it merges.
-- [ ] **Track 7 — Stopping a run, and its memory while it works.** Measures what sampling costs, then adds
+- [ ] **Track 7 — Stopping a run, and its memory while it works.** *Cut on 2026-12-23: moved to Plan-007, since how
+      a run is stopped follows from which process owns it, which that plan changes.* Measures what sampling costs, then adds
       the `stop` command, the request the owner reads, the published sample, and both in the app. At the end,
       on each backend a stopped run ends as `interrupted` with the user named as the cause, its other
       processes gone and the output it had; of four runs of one MCP server, stopping one leaves three
@@ -331,18 +341,16 @@ numbers are the order of writing, not of work. Track 6 gives Track 3 its data. T
 ## Success criteria
 
 - The channel ruling is in the Decision Log, with the spike's evidence.
-- On a Mac with the default data directory, `codesign -dv` on an installed launcher names the release's
-  team, and a native run reports the same `enforced` as before.
 - `cargo test --workspace` passes, and `cargo check -p explosive-sandbox-core --target aarch64-unknown-linux-gnu`
   succeeds.
 - The XCFramework script produces a universal framework, and the Swift test package's tests pass with
   `swift test`.
 - `xcodebuild -project apps/macos/ExplosiveSandbox.xcodeproj -scheme ExplosiveSandbox build` succeeds,
   and the menu-bar extra shows a slot held by `explosive-sandbox queue-hold`.
-- From the app alone, on a fresh account: setup, a policy edit, the container system started, and a run
-  made through the CLI shown in the history window.
-- A run of each backend, started through the plugin, is seen in the app with its time left and its memory,
-  stopped from it, and read afterwards in its own view as `interrupted`.
+- From the app alone, after the CLI's `setup`: a policy edit, the container system started, and a run made
+  through the CLI shown in the history window.
+- A run of each backend, started through the plugin, is seen in the app with its time left, and read afterwards
+  in its own view.
 - `./scripts/check.sh; echo $?` prints `0`.
 
 ---
@@ -492,6 +500,25 @@ numbers are the order of writing, not of work. Track 6 gives Track 3 its data. T
 - Decision: coordinator ruling 11, revertible by the maintainer. Track 6 first; then Tracks 3 and 4 beside
   Plan-006; Tracks 5 and 7 after Plan-006.
   Rationale: Tracks 5, 6 and 7 and Plan-006 all write in `src/backend/`.
+  Date / Author: 2026-12-23 / the coordinating session
+
+- Decision: the menu follows the plugin's pane, with a timeline and then the last runs below what is live; the
+  window has the list beside the chosen run, and the timeline under both, above the line with the limit.
+  Rationale: the maintainer's choice, over a table with an inspector and over a timeline of slots, after seeing
+  the three drawn with the same data.
+  Date / Author: 2026-12-23 / Danilo Borges
+
+- Decision: the app's bundle identifier is `ai.entelekheia.explosive-sandbox`. The launchers keep theirs, under
+  `local.explosive-sandbox` (ADR-0001), and the link keeps its scheme, `explosive-sandbox`.
+  Rationale: the maintainer's choice, made before the first release because macOS keeps an app's preferences and
+  its permission for notices under its identifier: a later change would lose both for every user.
+  Date / Author: 2026-12-23 / Danilo Borges, relayed by the coordinating session
+
+- Decision: coordinator ruling 21, revertible by the maintainer. The app becomes required and carries the binary
+  and the plugin, which Plan-007 designs. Setup in the app and Tracks 5 and 7 move there; Track 4 keeps the policy
+  editor and the start of the container system. Goals 5, 6 and 8, the scope and the success criteria follow.
+  Rationale: who carries the binary decides who signs the launchers and which process owns a run, so building
+  those two here would build them twice.
   Date / Author: 2026-12-23 / the coordinating session
 
 ## Outcomes & Retrospective

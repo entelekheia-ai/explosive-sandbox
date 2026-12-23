@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: Apache-2.0
+import AppKit
+import Combine
+import SandboxKit
+import SandboxUI
+import SwiftUI
+
+/// Owns the models and the two windows, and takes the links and the clicks on notices.
+///
+/// The windows are AppKit's: a scene could only be opened by a view that is there, and one would open for a link
+/// that is refused.
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+  let queue = QueueModel()
+  let run = RunModel()
+  let orchard = Orchard()
+  let dock = DockModel()
+  let policy = PolicyModel()
+  let container = ContainerSystem()
+  let images = LocalImages()
+  private let poster = SystemNotices()
+  private(set) lazy var notices = NoticeModel(poster: poster)
+
+  private var history: NSWindow?
+  private var settings: NSWindow?
+  private var watching: AnyCancellable?
+  private var choosing: AnyCancellable?
+
+  // Before the launch ends: macOS gives the click that started the app only to who is there by then.
+  func applicationWillFinishLaunching(_ notification: Notification) {
+    poster.open = { [weak self] in self?.showRun($0) }
+    poster.start()
+    _ = notices
+    watching = queue.$state.sink { [weak self] state in self?.changed(state) }
+    queue.start()
+    choosing = dock.$choice.sink { [weak self] choice in self?.placeInDock(choice) }
+  }
+
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+  /// A click on the Dock's icon, or the app opened again: with no window to bring back, the history.
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+    guard !hasWindow(but: nil) else { return true }
+    showHistory()
+    return false
+  }
+
+  func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
+
+  /// A link that is refused changes nothing, and opens no window.
+  func application(_ application: NSApplication, open urls: [URL]) {
+    guard let name = urls.lazy.compactMap(RunLink.runName).last else { return }
+    showRun(name)
+  }
+
+  /// Shows the window with the run `localName` chosen. There may be no such run.
+  func showRun(_ localName: String) {
+    choose(localName)
+    showHistory()
+  }
+
+  /// Chooses a run for the window, open or not.
+  func choose(_ localName: String) {
+    var isLive = false
+    if case .current(let status) = queue.state {
+      isLive = (status.holders + status.waiters).contains { $0.localName == localName }
+    }
+    run.select(localName, isLive: isLive)
+  }
+
+  func showHistory() {
+    let window =
+      history
+      ?? window(
+        "Sandbox history", HistoryRoot(app: self, queue: queue, run: run, policy: policy, container: container), size: CGSize(width: 960, height: 680),
+        name: "history")
+    history = window
+    queue.setOpen(.history, true)
+    front(window)
+  }
+
+  func showSettings() {
+    let window = settings ?? window("Sandbox settings", SettingsRoot(notices: notices, dock: dock, policy: policy, images: images), size: nil, name: "settings")
+    settings = window
+    front(window)
+  }
+
+  func windowWillClose(_ notification: Notification) {
+    guard let window = notification.object as? NSWindow else { return }
+    placeInDock(dock.choice, closing: window)
+    guard window === history else { return }
+    queue.setOpen(.history, false)
+    // The window goes with the run it showed, whose text can be large. Its place is remembered under its name,
+    // which the next one takes.
+    history = nil
+    run.clear()
+    window.setFrameAutosaveName("")
+    DispatchQueue.main.async { window.contentViewController = nil }
+  }
+
+  private func changed(_ state: QueueState) {
+    if history != nil { run.stateChanged(state) }
+    if case .current(let status) = state { notices.saw(status) }
+  }
+
+  /// A window that outlives its closing for as long as it is referred to, as large as what it holds when it has no `size`.
+  private func window(_ title: String, _ content: some View, size: CGSize?, name: String) -> NSWindow {
+    let window = NSWindow(contentViewController: NSHostingController(rootView: content))
+    window.title = title
+    window.styleMask = size == nil ? [.titled, .closable] : [.titled, .closable, .miniaturizable, .resizable]
+    window.isReleasedWhenClosed = false
+    window.isRestorable = false
+    window.delegate = self
+    if let size {
+      window.setContentSize(size)
+      window.contentMinSize = HistoryView.leastSize
+    }
+    window.center()
+    window.setFrameAutosaveName(name)
+    return window
+  }
+
+  /// An app with no Dock icon is not brought to the front by its window alone.
+  private func front(_ window: NSWindow) {
+    placeInDock(dock.choice, opening: true)
+    NSApp.activate(ignoringOtherApps: true)
+    window.makeKeyAndOrderFront(nil)
+  }
+
+  /// Whether a window is open, minimized or not, besides `closing`, which is still there while it closes.
+  private func hasWindow(but closing: NSWindow?) -> Bool {
+    [history, settings].contains { window in
+      guard let window, window !== closing else { return false }
+      return window.isVisible || window.isMiniaturized
+    }
+  }
+
+  private func placeInDock(_ choice: DockIcon, opening: Bool = false, closing: NSWindow? = nil) {
+    let policy: NSApplication.ActivationPolicy =
+      choice.isShown(hasWindow: opening || hasWindow(but: closing)) ? .regular : .accessory
+    guard policy != NSApp.activationPolicy() else { return }
+    let key = NSApp.keyWindow
+    NSApp.setActivationPolicy(policy)
+    // macOS takes an app that leaves the Dock from the front, and its windows with it.
+    guard policy == .accessory, let key, key !== closing, key === history || key === settings else { return }
+    DispatchQueue.main.async {
+      NSApp.activate(ignoringOtherApps: true)
+      key.makeKeyAndOrderFront(nil)
+    }
+  }
+}
+
+/// The history over the app's state.
+private struct HistoryRoot: View {
+  let app: AppDelegate
+  @ObservedObject var queue: QueueModel
+  @ObservedObject var run: RunModel
+  @ObservedObject var policy: PolicyModel
+  @ObservedObject var container: ContainerSystem
+  @StateObject private var clock = SecondClock()
+  @StateObject private var orchard: OrchardOffer
+  @State private var isSeen = false
+
+  init(app: AppDelegate, queue: QueueModel, run: RunModel, policy: PolicyModel, container: ContainerSystem) {
+    self.app = app
+    self.queue = queue
+    self.run = run
+    self.policy = policy
+    self.container = container
+    _orchard = StateObject(wrappedValue: OrchardOffer(app.orchard))
+  }
+
+  private var note: String? { orchard.noted == run.selection ? orchard.note : nil }
+
+  var body: some View {
+    HistoryView(
+      state: queue.state, system: StartOffer(container, isUsed: policy.usesContainers), run: run.state,
+      selection: run.selection, now: clock.now,
+      orchard: OrchardAction(offered: orchard.names, note: note, open: orchard.open),
+      startSystem: { installsKernel in Task { await container.start(installsKernel: installsKernel) } },
+      choose: app.choose
+    )
+    .background(
+      WindowSight { isSeen, _ in
+        self.isSeen = isSeen
+        clock.run(isSeen)
+        queue.setCovered(.history, !isSeen)
+      }
+    )
+    .task(id: OrchardQuestion(isSeen: isSeen, state: queue.state)) { await orchard.ask(queue.state, isSeen: isSeen) }
+    .task(id: isSeen) { if isSeen { await watch(container, policy) } }
+    .onChange(of: run.selection) { _ in orchard.forgetNote() }
+  }
+}
+
+/// The settings over the app's preferences.
+private struct SettingsRoot: View {
+  @ObservedObject var notices: NoticeModel
+  @ObservedObject var dock: DockModel
+  let policy: PolicyModel
+  let images: LocalImages
+
+  var body: some View {
+    SettingsTabs {
+      general
+    } policy: {
+      PolicyRoot(model: policy, images: images)
+    }
+  }
+
+  private var general: some View {
+    SettingsView(
+      dockIcon: Binding(get: { dock.choice }, set: { dock.choose($0) }),
+      isOn: Binding(get: { notices.isOn }, set: { isOn in Task { await notices.setOn(isOn) } }),
+      thresholdMs: Binding(get: { notices.thresholdMs }, set: { notices.setThreshold($0) }),
+      isRefused: notices.isRefused,
+      openSystemSettings: {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!)
+      }
+    )
+    .background(WindowSight { isSeen, _ in if isSeen { refresh() } })
+    // Back from System Settings, which need not have covered this window.
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      refresh()
+    }
+  }
+
+  private func refresh() { Task { await notices.refreshPermission() } }
+}
+
+/// The policy's editor over the file.
+private struct PolicyRoot: View {
+  @ObservedObject var model: PolicyModel
+  @ObservedObject var images: LocalImages
+
+  var body: some View {
+    PolicyView(
+      state: model.state,
+      status: .init(
+        refusal: model.refusal, question: model.question, isSaving: model.isSaving, canSave: model.canSave,
+        images: images.list),
+      actions: .init(
+        edit: model.edit, save: { Task { await model.save() } }, confirm: { asked in Task { await model.confirm(asked) } },
+        keepEditing: model.keepEditing, reopen: { Task { await model.reopen() } }, showFile: showFile,
+        chooseFolder: chooseFolder)
+    )
+    .background(WindowSight { isSeen, _ in if isSeen { refresh() } })
+    // Back from an editor, or from a terminal that downloaded an image. The file is not read again over an edit.
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      refresh()
+    }
+  }
+
+  private func refresh() {
+    Task { await model.refresh() }
+    Task { await images.ask() }
+  }
+
+  private func showFile() {
+    guard let path = model.path else { return }
+    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+  }
+
+  private func chooseFolder() -> String? {
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = false
+    panel.canChooseDirectories = true
+    panel.prompt = "Add"
+    return panel.runModal() == .OK ? panel.url?.path : nil
+  }
+}
+
+/// Asks whether the container system runs, every ten seconds until cancelled, when the policy lets a run use it.
+@MainActor func watch(_ container: ContainerSystem, _ policy: PolicyModel) async {
+  while !Task.isCancelled {
+    await policy.refresh()
+    if policy.usesContainers { await container.ask() }
+    try? await Task.sleep(nanoseconds: 10_000_000_000)
+  }
+}
