@@ -457,20 +457,30 @@ pub(crate) fn led_to(path: &str, target: &str) -> Option<String> {
 }
 
 /// What Node can load beside the packages of `stage`, whose folders are `packages`: the loose, and the links to the
-/// project's own folders. npm's own list in a `node_modules` is neither, nor are its links in `.bin` that lead to a file
-/// of a package. An entry of the stage is never reached through a link, so what a link leads to is looked up as it is.
+/// project's own folders. npm's own list in a `node_modules` is neither, nor are its links in `.bin` to a command that
+/// a package declares by that name. An entry of the stage is never reached through a link, so what a link leads to is looked up as it is.
 fn loose(
     stage: &Stage,
     packages: &BTreeMap<&str, Vec<(&str, &str)>>,
     locks: &BTreeMap<String, Lock>,
     late: &dyn Fn() -> bool,
 ) -> Result<(Vec<String>, Vec<PackageLinked>), Incomplete> {
-    let in_package = |path: &str| {
+    // Of the packages, each read once.
+    let mut manifests: HashMap<String, Option<Manifest>> = HashMap::new();
+    let mut in_package = |path: &str| {
         let to = || led_to(path, &(stage.target)(path)?);
         to().is_some_and(|to| {
             let entry = stage.entries.get(&to);
+            let folder = owner(&to).filter(|folder| packages.contains_key(*folder));
             entry.is_some_and(|e| matches!(e.kind, Kind::File { .. }))
-                && owner(&to).is_some_and(|folder| packages.contains_key(folder))
+                && folder.is_some_and(|folder| {
+                    let manifest = manifests.entry(folder.to_owned()).or_insert_with(|| {
+                        let text = (stage.text)(&format!("{folder}/package.json"), MAX_MANIFEST)?;
+                        serde_json::from_str::<Manifest>(&text).ok()
+                    });
+                    let manifest = manifest.as_ref();
+                    manifest.is_some_and(|m| declares(m, split(path).1, &to[folder.len() + 1..]))
+                })
         })
     };
     // The names the manifests of the project's folders declare, each read once.
@@ -516,13 +526,15 @@ fn loose(
         } else if split(folder).1 == ".bin" && split(split(folder).0).1 == MODULES {
             entry.kind != Kind::Link || !in_package(path)
         } else if modules {
-            let npms_own = name == ".package-lock.json" && !is_folder && entry.kind != Kind::Link;
+            let npms_own = is_npms_list(path, entry.kind);
             let scope = is_folder && name.starts_with('@');
             !(npms_own || scope || is_folder && packages.contains_key(path.as_str()))
         } else {
             scoped && !packages.contains_key(path.as_str())
         };
-        if !counts || stage.tolerated.contains(path) {
+        // Beside links to commands a file is let through on no ground: what looks there runs what it finds.
+        let is_command = split(folder).1 == ".bin";
+        if !counts || stage.tolerated.contains(path) && !is_command {
             continue;
         }
         let is_link = entry.kind == Kind::Link && (modules || scoped);
@@ -1247,10 +1259,6 @@ fn hash_entry(
 
 /// The paths of the files npm makes commands of: those `bin` names, else all in the folder `directories.bin` names.
 fn commands(manifest: &Manifest, files: &BTreeMap<String, Unpacked>) -> Vec<String> {
-    let plain = |path: &str| {
-        let steps = path.split('/').filter(|step| !matches!(*step, "" | "."));
-        steps.collect::<Vec<_>>().join("/")
-    };
     match &manifest.bin {
         Some(serde_json::Value::String(one)) => vec![plain(one)],
         Some(serde_json::Value::Object(map)) => map
@@ -1273,6 +1281,41 @@ fn commands(manifest: &Manifest, files: &BTreeMap<String, Unpacked>) -> Vec<Stri
                 .collect()
         }
     }
+}
+
+/// Whether a package with this `manifest` has the command `name` in its file `file`.
+fn declares(manifest: &Manifest, name: &str, file: &str) -> bool {
+    let is = |path: &serde_json::Value| path.as_str().is_some_and(|path| plain(path) == file);
+    match &manifest.bin {
+        Some(one @ serde_json::Value::String(_)) => {
+            let own = manifest.name.as_deref().map(|own| split(own).1);
+            own == Some(name) && is(one)
+        }
+        Some(serde_json::Value::Object(map)) => map
+            .iter()
+            .any(|(key, path)| split(key).1 == name && is(path)),
+        _ => {
+            let folder = manifest.directories.as_ref();
+            let folder = folder.and_then(|d| d.get("bin")?.as_str()).map(plain);
+            folder.is_some_and(|folder| {
+                !folder.is_empty()
+                    && file.starts_with(&format!("{folder}/"))
+                    && split(file).1 == name
+            })
+        }
+    }
+}
+
+/// Whether what is at `path` can be npm's own list of what it installed. What it holds is not looked at.
+pub(crate) fn is_npms_list(path: &str, kind: Kind) -> bool {
+    let (folder, name) = split(path);
+    kind == Kind::File { exec: false } && name == ".package-lock.json" && split(folder).1 == MODULES
+}
+
+/// A path as npm reads it in a manifest.
+fn plain(path: &str) -> String {
+    let steps = path.split('/').filter(|step| !matches!(*step, "" | "."));
+    steps.collect::<Vec<_>>().join("/")
 }
 
 /// Keeps of `items` those that fit in `left` bytes of JSON, and says whether any did not.

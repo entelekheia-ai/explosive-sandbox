@@ -88,6 +88,37 @@ impl<'a> Npm<'a> {
         );
     }
 
+    /// Installs `name` with these files, its manifest one of them and `cmd.js` its command, if any, and leaves its archive in the cache.
+    pub(crate) fn install_files(
+        &self,
+        at: &str,
+        name: &str,
+        version: &str,
+        files: &[(&str, &str)],
+    ) {
+        let entry = |(p, c): &(&str, &str)| (format!("package/{p}"), c.as_bytes().to_vec());
+        let entries: Vec<_> = files.iter().map(entry).collect();
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(p, c)| (p.as_str(), tar::EntryType::Regular, 0o644, &c[..]))
+            .collect();
+        let bytes = archive(&entries);
+        for (path, content) in files {
+            let path = format!("{at}/{path}");
+            self.rig.write(&[(&path, content)]);
+            if path.ends_with("/cmd.js") {
+                let path = self.rig.at("p").join(path);
+                let exec = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+                std::fs::set_permissions(path, exec).unwrap();
+            }
+        }
+        self.cache(&url(name, version), &bytes);
+        let entry = serde_json::json!({
+            "version": version, "resolved": url(name, version), "integrity": integrity(&bytes),
+        });
+        self.locked(at, entry);
+    }
+
     /// Puts `bytes` in the cache as the answer to `url`.
     pub(crate) fn cache(&self, url: &str, bytes: &[u8]) {
         let cache = self.rig.at("npm/_cacache");
@@ -444,7 +475,9 @@ fn the_lists_have_a_bound_and_the_counts_do_not() {
 fn what_stands_beside_the_packages_is_not_passed_over() {
     let rig = Rig::bare();
     let npm = Npm::new(&rig);
-    npm.install("node_modules/react", "react", "1.0.0", &index(), true);
+    let react = r#"{"name":"react","version":"1.0.0","bin":"cmd.js"}"#;
+    let react = [("package.json", react), ("cmd.js", "x")];
+    npm.install_files("node_modules/react", "react", "1.0.0", &react);
     npm.install("node_modules/@s/b", "@s/b", "1.0.0", &index(), true);
     let link = |target: &str, path: &str| {
         let path = rig.at("p").join(path);
@@ -455,7 +488,7 @@ fn what_stands_beside_the_packages_is_not_passed_over() {
         ("node_modules/.package-lock.json", "{}"),
         ("vendor/evil/index.js", "x"),
     ]);
-    link("../react/index.js", "node_modules/.bin/react");
+    link("../react/cmd.js", "node_modules/.bin/react");
     assert_eq!(counts(&npm.found()), [2, 0, 0, 0]);
     rig.write(&[
         ("node_modules/react.js", "x"),

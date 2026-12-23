@@ -10,11 +10,11 @@ use serde::Serialize;
 
 use crate::compose::decode;
 use crate::journal;
-use crate::packages::{Package, led_to};
+use crate::packages::{self, Package, led_to};
 use crate::policy::Refusal;
 use crate::repo::{Mode, NoCommit, Repo, TreeEntry, hex};
 use crate::signed::{self, Proof, Unproven};
-use crate::stage::tree::{Id, object, split};
+use crate::stage::tree::{Id, Kind, object, split};
 use crate::state::{FORMAT_VERSION, PackagesFound, StoredEntry};
 
 /// How long the reading of the repository may take.
@@ -38,8 +38,8 @@ pub(crate) enum Outcome {
     /// Nothing differs, and there was nothing to compare a part with: a file that is neither the commit's nor a
     /// published package's, an installed package that no signature speaks for, or a submodule.
     Unconfirmed,
-    /// Every file the run had is the commit's or of a package npm signed, and every one the commit tracks was there. Only
-    /// what npm itself writes beside the packages is neither: its own list, and the links to their commands.
+    /// Every file the run had is the commit's or of a package npm signed, but for those in [`Report::excepted`], and every one
+    /// the commit tracks was there.
     Verified,
 }
 
@@ -77,8 +77,9 @@ pub(crate) struct Report {
     pub packages: Option<serde_json::Value>,
     /// What npm's signatures say of the packages that were as this machine's cache had them and are not the commit's own.
     pub signatures: Signatures,
-    /// Of the untracked, those let through for what they are: `.DS_Store` files as Finder writes them.
-    pub tolerated: Paths,
+    /// Of the untracked, the files that nothing vouches for and that leave the run verified all the same: `.DS_Store` files as
+    /// Finder writes them, and npm's own list of what it installed.
+    pub excepted: Paths,
     /// There when it ran, and not tracked by the commit. A folder stands for all in it.
     pub untracked: Paths,
 }
@@ -361,7 +362,14 @@ pub(crate) fn verify(
         [first, ..] if first.why.differs() => Outcome::Differs,
         _ => Outcome::Unconfirmed,
     };
-    report.summary = summary(&report, unknown.len(), packages.as_ref());
+    let excepted = excepted(&report.excepted, &content);
+    report.summary = summary(
+        &report,
+        unknown.len(),
+        &excepted,
+        content.unconfirmed,
+        packages.as_ref(),
+    );
     Ok(report)
 }
 
@@ -378,7 +386,14 @@ fn places(unknown: &BTreeMap<Vec<u8>, u64>) -> Vec<At> {
 }
 
 /// The sentence of `report`, whose result and reasons are set: they come first, and of the `all` places three are named.
-fn summary(report: &Report, all: usize, packages: Option<&PackagesFound>) -> String {
+/// `unmatched` packages had no archive when the run compared them.
+fn summary(
+    report: &Report,
+    all: usize,
+    excepted: &str,
+    unmatched: u64,
+    packages: Option<&PackagesFound>,
+) -> String {
     let because: Vec<String> = report
         .reasons
         .iter()
@@ -397,12 +412,21 @@ fn summary(report: &Report, all: usize, packages: Option<&PackagesFound>) -> Str
         .collect();
     let signed = report.signatures.signed;
     let result = match report.result {
-        Outcome::Verified if signed > 0 => {
-            "verified: every file is the commit's or of a package npm signed"
+        Outcome::Verified => {
+            let whose = match signed {
+                0 => "every file is the commit's",
+                _ => "every file is the commit's or of a package npm signed",
+            };
+            match excepted {
+                "" => format!("verified: {whose}"),
+                _ => format!(
+                    "verified, except {excepted}: every other file is{}",
+                    &whose["every file is".len()..]
+                ),
+            }
         }
-        Outcome::Verified => "verified: every file is the commit's",
-        Outcome::Unconfirmed => "unconfirmed: nothing differs, and ",
-        Outcome::Differs => "differs: ",
+        Outcome::Unconfirmed => "unconfirmed: nothing differs, and ".to_owned(),
+        Outcome::Differs => "differs: ".to_owned(),
     };
     let mut says = format!("{result}{}.", because.join("; "));
     says += &format!(
@@ -412,13 +436,18 @@ fn summary(report: &Report, all: usize, packages: Option<&PackagesFound>) -> Str
     if signed > 0 {
         says += &format!(" npm packages with npm's signature: {signed}.");
     }
-    if !report.signatures.unproven.is_empty() {
-        let each = report.signatures.unproven.iter();
-        let each: Vec<_> = each.map(|(why, n)| format!("{n} {}", why.says())).collect();
+    let each = report.signatures.unproven.iter();
+    let mut each: Vec<_> = each.map(|(why, n)| format!("{n} {}", why.says())).collect();
+    if unmatched > 0 {
+        each.push(format!(
+            "{unmatched} the run had no archive to compare with"
+        ));
+    }
+    if !each.is_empty() {
         says += &format!(" Without proof: {}.", each.join(", "));
     }
-    if report.tolerated.count > 0 {
-        says += &format!(" .DS_Store files let through: {}.", report.tolerated.count);
+    if report.result != Outcome::Verified && !excepted.is_empty() {
+        says += &format!(" Besides, {excepted}.");
     }
     if let Some(doubted) = packages.map(|p| p.doubted).filter(|n| *n > 0) {
         says += &format!(" To look at, packages whose name or source does not agree: {doubted}.");
@@ -427,6 +456,44 @@ fn summary(report: &Report, all: usize, packages: Option<&PackagesFound>) -> Str
         says += " The run started from no commit, and was compared by its hashes alone.";
     }
     says + " The project's .git is not covered."
+}
+
+/// How many files `paths` are, and the first three places, a package's by its name; empty for none.
+fn excepted(paths: &Paths, content: &Content) -> String {
+    if paths.count == 0 {
+        return String::new();
+    }
+    let mut places: BTreeMap<String, u64> = BTreeMap::new();
+    for path in &paths.paths {
+        let above = path.match_indices('/').map(|(end, _)| &path[..end]);
+        let package = above
+            .rev()
+            .find_map(|folder| content.intact.get(folder.as_bytes()));
+        // Escaped and cut, since the project chose it.
+        let place = match package {
+            Some((package, _)) => format!("{package} + {}", split(path).1),
+            None => path.chars().take(80).collect(),
+        };
+        *places.entry(place.escape_debug().to_string()).or_default() += 1;
+    }
+    let first: Vec<_> = places
+        .iter()
+        .take(3)
+        .map(|(place, n)| match n {
+            1 => place.clone(),
+            _ => format!("{place} ({n})"),
+        })
+        .collect();
+    let more = match places.len().saturating_sub(3) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    let files = if paths.count == 1 { "file" } else { "files" };
+    format!(
+        "{} {files} not checked, {}{more}",
+        paths.count,
+        first.join(", ")
+    )
 }
 
 /// The counts of packages in `entry`; `None` when it has none.
@@ -567,6 +634,14 @@ fn within(path: &[u8]) -> Result<(), NoCommit> {
     Ok(())
 }
 
+fn is_npms_list(path: &[u8], mode: Mode) -> bool {
+    let kind = match mode {
+        Mode::File { exec } => Kind::File { exec },
+        _ => return false,
+    };
+    std::str::from_utf8(path).is_ok_and(|path| packages::is_npms_list(path, kind))
+}
+
 struct Compare<'a> {
     repo: &'a Repo,
     content: &'a Content,
@@ -656,8 +731,8 @@ impl Compare<'_> {
                 (None, None) => {}
                 (None, Some((mode, _))) => {
                     self.report.untracked.add(&path);
-                    if self.content.tolerated.contains(&path) {
-                        self.report.tolerated.add(&path);
+                    if self.content.tolerated.contains(&path) || is_npms_list(&path, mode) {
+                        self.report.excepted.add(&path);
                     } else if !self.is_npms(&path, mode) {
                         let top = path.split(|b| *b == b'/').next().unwrap_or(&path);
                         *self.unknown.entry(top.to_vec()).or_default() += 1;
@@ -690,7 +765,7 @@ impl Compare<'_> {
         Ok(entries)
     }
 
-    /// Whether what is at `path` is there by npm: its own list, a link beside the packages and the folder
+    /// Whether what is at `path` is there by npm: a link beside the packages and the folder
     /// of links to their commands, both judged when the run was recorded and counted as loose if they were not that.
     fn is_npms(&self, path: &[u8], mode: Mode) -> bool {
         let Ok(path) = std::str::from_utf8(path) else {
@@ -698,12 +773,10 @@ impl Compare<'_> {
         };
         let (folder, name) = split(path);
         let in_modules = |path: &str| split(path).1 == "node_modules";
-        let is_file = matches!(mode, Mode::File { .. });
         let scoped = split(folder).1.starts_with('@') && in_modules(split(folder).0);
         let beside = in_modules(folder) || scoped;
         let command = split(folder).1 == ".bin" && in_modules(split(folder).0);
-        is_file && in_modules(folder) && name == ".package-lock.json"
-            || mode == Mode::Link && (beside || command)
+        mode == Mode::Link && (beside || command)
             || mode == Mode::Dir && in_modules(folder) && name == ".bin"
     }
 

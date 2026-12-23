@@ -194,7 +194,7 @@ lists have the paths. Its `result`, and the exit code, is one of:
 
 | `result` | Exit | |
 |---|---|---|
-| `verified` | 0 | every file the run had is the commit's or of a package npm signed, and every tracked one was there |
+| `verified` | 0 | every file the run had is the commit's or of a package npm signed, except those the first line names, and every tracked one was there |
 | `differs` | 1 | a tracked file is missing or not the commit's, or an npm package was altered or is not the one npm signed |
 | none | 2 | there is no answer: the run or the commit is not there, no command ran, or no list of files was kept |
 | `unconfirmed` | 3 | nothing differs, and some of what the run had could not be compared: built output, a file never committed, a submodule, or a package with no proof |
@@ -211,7 +211,8 @@ its files with those the run had. A package is one of three things:
 - *different*: `packages-altered` when files were changed after npm installed them, with what differs; `packages-not-signed` when
   npm's cache already had another archive in the place of the signed one;
 - *without proof*: `signatures.unproven` says why: no signature, no answer, a key this version does not know, or no signed archive in
-  the cache. Packages of pnpm, yarn and bun always are.
+  the cache. npm empties its cache with time: `npm ci` fills it, and the next run can be proved. Packages of pnpm, yarn and bun are
+  always without proof.
 
 A signature says that npm published the package, not that the package is safe. Names and versions are what the packages
 declare. A workspace is as good as its folder in the commit.
@@ -221,8 +222,14 @@ tells npm the names and versions of those packages. It asks only about packages 
 another registry, a git repository or a folder, and reads no `.npmrc` and no proxy setting. `--offline` asks nothing, and leaves
 those packages without proof.
 
-**`.DS_Store`.** One that starts as Finder writes it alters no package and leaves no run unconfirmed. The answer lists them
-apart. One that holds anything else is a file like any other, since Node can run it.
+**What is let through.** Two kinds of file leave a run `verified` with nothing to vouch for them, and the first line names them, as in
+`verified, except 2 files not checked, react@19.0.0 + .DS_Store, node_modules/.package-lock.json: …`:
+
+- a `.DS_Store` that starts as Finder writes it;
+- npm's own list, `.package-lock.json` in a `node_modules`, whatever it holds.
+
+Neither may be executable, and their hashes are in the run's list. A script that runs every hidden file it finds would run them too. In
+`node_modules/.bin` only links to the commands a package declares are let through.
 
 **What this does not prove:**
 

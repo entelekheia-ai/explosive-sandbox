@@ -556,14 +556,16 @@ fn a_file_that_is_neither_the_commits_nor_a_packages_keeps_a_run_from_being_veri
     use crate::packages::tests::Npm;
     let rig = Rig::new(&[(".gitignore", "node_modules\n"), ("src/x.js", "1")]);
     let npm = Npm::new(&rig);
-    npm.install("node_modules/a", "a", "1.0.0", &[], true);
+    let a = r#"{"name":"a","version":"1.0.0","bin":"cmd.js"}"#;
+    let a = [("package.json", a), ("cmd.js", "x")];
+    npm.install_files("node_modules/a", "a", "1.0.0", &a);
     npm.write_lock();
     git(&rig.at("p"), &["add", "package-lock.json"]);
     git(&rig.at("p"), &["commit", "-qm", "lock"]);
     rig.write(&[("node_modules/.package-lock.json", "{}")]);
     std::fs::create_dir(rig.at("p/node_modules/.bin")).unwrap();
     let bin = rig.at("p/node_modules/.bin/a");
-    std::os::unix::fs::symlink("../a/package.json", bin).unwrap();
+    std::os::unix::fs::symlink("../a/cmd.js", bin).unwrap();
     let result = || {
         let run = record(&rig, &[], false);
         check(&rig, &run, "HEAD").unwrap()
@@ -680,12 +682,12 @@ fn a_ds_store_as_finder_writes_it_is_let_through_and_listed() {
         check(&rig, &run, "HEAD").unwrap()
     };
     let report = of();
-    let says = "verified: every file is the commit's or of a package npm signed.";
+    let says = "verified, except 2 files not checked, .DS_Store, a@1.0.0 + .DS_Store: every other file is the commit's or of a package npm signed.";
     assert!(report.summary.starts_with(says), "{}", report.summary);
     assert_eq!(report.result, Outcome::Verified);
     let both = [".DS_Store", "node_modules/a/.DS_Store"];
     assert_eq!(
-        (&report.tolerated.paths[..], report.tolerated.count),
+        (&report.excepted.paths[..], report.excepted.count),
         (&both.map(str::to_owned)[..], 2)
     );
     rig.write(&[(".DS_Store", "console.log(1)")]);
@@ -694,7 +696,47 @@ fn a_ds_store_as_finder_writes_it_is_let_through_and_listed() {
     rig.write(&[(".DS_Store", FINDER)]);
     git(&rig.at("p"), &["add", "-f", ".DS_Store"]);
     git(&rig.at("p"), &["commit", "-qm", "finder"]);
-    assert_eq!(of().tolerated.paths, ["node_modules/a/.DS_Store"]);
+    assert_eq!(of().excepted.paths, ["node_modules/a/.DS_Store"]);
     rig.write(&[(".DS_Store", &format!("{FINDER}x"))]);
     assert_eq!(of().result, Outcome::Differs);
+}
+
+/// Class: a file taken for npm's by its name and let through unsaid.
+#[test]
+fn what_is_let_through_beside_the_packages_is_named_or_not_let_through() {
+    use crate::packages::tests::{FINDER, Npm};
+    let rig = Rig::new(&[("a", "1"), (".gitignore", "node_modules\n")]);
+    let npm = Npm::new(&rig);
+    let bin = r#"{"name":"a","version":"1.0.0","bin":{"tsc":"./cmd.js"}}"#;
+    let files = [("package.json", bin), ("cmd.js", "x"), ("y.js", "y")];
+    npm.install_files("node_modules/a", "a", "1.0.0", &files);
+    npm.write_lock();
+    git(&rig.at("p"), &["add", "package-lock.json"]);
+    git(&rig.at("p"), &["commit", "-qm", "lock"]);
+    let modules = rig.at("p/node_modules");
+    std::fs::create_dir(modules.join(".bin")).unwrap();
+    std::os::unix::fs::symlink("../a/cmd.js", modules.join(".bin/tsc")).unwrap();
+    let exec = std::fs::Permissions::from_mode(0o755);
+    let of = || {
+        let run = record(&rig, &[], false);
+        check(&rig, &run, "HEAD").unwrap()
+    };
+    assert_eq!(of().result, Outcome::Verified, "{}", of().summary);
+    rig.write(&[("node_modules/.package-lock.json", "echo any")]);
+    let report = of();
+    let says = "verified, except 1 file not checked, node_modules/.package-lock.json: ";
+    assert!(report.summary.starts_with(says), "{}", report.summary);
+    std::fs::set_permissions(modules.join(".package-lock.json"), exec).unwrap();
+    assert_eq!(of().result, Outcome::Unconfirmed);
+    std::fs::remove_file(modules.join(".package-lock.json")).unwrap();
+    rig.write(&[("node_modules/.bin/.DS_Store", FINDER)]);
+    assert_eq!(of().result, Outcome::Unconfirmed);
+    std::fs::remove_file(modules.join(".bin/.DS_Store")).unwrap();
+    for (name, to) in [("tsc", "../a/y.js"), ("node", "../a/cmd.js")] {
+        let at = modules.join(".bin").join(name);
+        let _ = std::fs::remove_file(&at);
+        std::os::unix::fs::symlink(to, &at).unwrap();
+        assert_eq!(of().result, Outcome::Unconfirmed, "{name} to {to}");
+        std::fs::remove_file(&at).unwrap();
+    }
 }

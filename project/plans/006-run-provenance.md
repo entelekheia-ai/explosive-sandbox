@@ -193,7 +193,7 @@ reason in `data`; a repository that is not read in five seconds means `over=unkn
   differences of each, with both hashes, within 64 KiB in all; the counts are never cut.
 - **What stands beside the packages** and Node can load, a file or a link in a `node_modules`, a folder there whose name starts
   with a dot, or Yarn's `.pnp.cjs`, is counted as `loose`. npm's own list and its links in
-  `.bin` to a file of a package are left out.
+  `.bin` to a command a package declares are left out.
 - **A workspace**, a link that the lockfile has as one to a folder of the project whose manifest has the link's name, is counted as `linked` with its
   target. `verify` takes it as confirmed when the list of files has that target and the commit has that folder.
 - **A `.npmrc`** of the project that sets a registry, a proxy or how certificates are checked is recorded by the setting's
@@ -230,8 +230,9 @@ did not move is not read again: they are the copy's, and no process that could h
 
 A run is `verified` only when every file it had is the commit's or of a package npm signed. Whatever is neither leaves it
 `unconfirmed`, wherever it is and whatever it is called: Node, npm and the file system give a meaning to names in more ways
-than a list of them holds. Only npm's own list, its links to the commands of the packages, and the links of workspaces are
-let through, each judged when the run is recorded.
+than a list of them holds. Links are let through when they are to a workspace or, in `.bin`, to a command that a package declares by that name,
+each judged when the run is recorded. Two kinds of file are let through with nothing to vouch for them, and `summary` names them before all
+else: a `.DS_Store` as Finder writes it, and npm's own `.package-lock.json`. Neither may be executable or in a `.bin`.
 
 The run compares a package with what npm's cache has, offline, and calls it `intact`; that proves nothing of the cache. `verify` does
 not go by it. For each package the list names as the registry's it takes npm's signature over the name, the version and the SHA-512 of
@@ -466,6 +467,13 @@ composition.
   clean checkout the tree's hash is a name anyone can look up. Found by the final review.
   Date / Author: 2026-12-23 / ruling of the run
 
+- Decision: `verified` promises that all is proved but for the files its first line names, a package's as `react@19.0.0 + .DS_Store`.
+  Replaces the files let through for their name alone.
+  Rationale: npm's own list was let through whatever it held, and a `.DS_Store` in a `.bin` was not named; both ran as code in a
+  run called `verified`. npm writes that list in every project, so without it named nothing would be verified. Asked again
+  knowing that the `sh` of the containers can run a `.DS_Store`, the maintainer kept `verified` with the file named.
+  Date / Author: 2026-12-23 / Danilo Borges
+
 - Decision: npm's signature is checked in this plan, and `verify` may ask the public registry for it. "As npm's cache has it" is no
   answer any more: a package is signed, different or without proof. Replaces "nothing is asked of the network".
   Rationale: the maintainer's words: if what npm signed is what reached the sandbox, whether the cache is right does not matter; if
@@ -547,13 +555,7 @@ composition.
 
 ## Open questions
 
-1. **What `verified` lets through** (Track 4). npm's own `node_modules/.package-lock.json` was let through by its name, whatever it held,
-   and a `.DS_Store` in a `.bin` without being named; both ran as code in a run called `verified`.
-   - (a) `verified` promises that all is proved but for the files its first line names: a `.DS_Store` as Finder writes it and npm's own
-     list, neither executable. *Recommended.*
-   - (b) A `.DS_Store` leaves the run `unconfirmed`; only npm's own list is named and let through.
-
-The others asked on 2026-12-23 are answered in the Decision Log.
+None. Those asked on 2026-12-23 are answered in the Decision Log.
 
 ## Related
 
