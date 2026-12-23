@@ -99,3 +99,11 @@ machine: only with the maintainer's word.
 - Ruling: the state of the system is asked every ten seconds while the menu or the window is seen, and never
   otherwise — a call of the program costs a process — cost if wrong: the offer comes up to ten seconds late.
 - Ruling: edits not saved are lost when the app quits, without a question — cost if wrong: a few fields typed again.
+- Reviewed: 8ba90c5..4d11531
+- Observation: Swift's `String` equality is by canonical form, so two masks that name different files to the core were
+  one to the editor, and one could go with no question. Everything the editor compares is now an `Exact`, by bytes.
+- Ruling: a change of the default backend to `macos-native` is asked about, unlike a higher usual value — every run
+  that names no backend then gets weaker isolation — cost if wrong: one question more.
+- Deferred minor: a `container` killed at its deadline can leave a process it started (`ContainerProgram.ask`).
+- Ruling: a file that became one this version cannot read is never written over, not even with a yes — the key of a
+  newer version would be lost with it — cost if wrong: the person mends the file by hand before saving here.

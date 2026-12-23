@@ -110,8 +110,48 @@ final class PolicyLooseningTests: XCTestCase {
     check(["masks"], .array([.string("b")]), .unmasked(["a"]))
     check(["containerService"], .string("start"), .startsContainers)
     check(["disk"], .string("soft"), .softDisk)
+    check(["backends", "default"], .string("macos-native"), .usualBackend("macos-native"))
     XCTAssertEqual(seen, Set(keys.keys))
     XCTAssertEqual(PolicyLoosening.all(from: base, to: base), [])
+  }
+
+  func testWhatOpensMacosNativeIsNamedWhicheverKeyDidIt() throws {
+    func policy(_ backends: String, _ disk: String, _ project: String, _ native: String) throws -> JSON {
+      try XCTUnwrap(
+        JSON(
+          text: """
+            {"backends": {"allowed": [\(backends)]}, "disk": "\(disk)", "projectPaths": [\(project)],
+              "nativePaths": [\(native)]}
+            """))
+    }
+    let both = "\"apple-container\", \"macos-native\""
+    let open = try policy(both, "soft", #""/a""#, #""/a/b/", "/ab""#)
+    func opened(_ before: JSON, _ after: JSON) -> [Exact]? {
+      PolicyLoosening.all(from: before, to: after).lazy.compactMap {
+        if case .opensNative(let folders) = $0 { return folders } else { return nil }
+      }.first
+    }
+    XCTAssertEqual(opened(try policy(both, "hard", #""/a""#, #""/a/b/", "/ab""#), open), ["/a/b/"])
+    XCTAssertEqual(opened(try policy(both, "soft", "", #""/a/b/", "/ab""#), open), ["/a/b/"])
+    XCTAssertEqual(opened(try policy(#""apple-container""#, "soft", #""/a""#, #""/a/b/""#), open), ["/a/b/"])
+    // A project folder inside a native one is what both allow.
+    XCTAssertEqual(opened(open, try policy(both, "soft", #""/a", "/ab/c""#, #""/a/b", "/ab""#)), ["/ab/c"])
+    XCTAssertNil(opened(open, try policy(both, "soft", #""/a""#, #""/a/b/c""#)))
+    XCTAssertNil(opened(open, open))
+  }
+
+  /// To the core these are two names of a file, and to Swift one text.
+  func testAWordInAnotherFormIsAnotherWord() throws {
+    let (composed, decomposed) = ("caf\u{E9}", "cafe\u{301}")
+    XCTAssertEqual(composed, decomposed)
+    XCTAssertNotEqual(Exact(composed), Exact(decomposed))
+    let policy = { (mask: String) in JSON.object(["masks": .array([.string(Exact(mask))])]) }
+    XCTAssertEqual(
+      PolicyLoosening.all(from: policy(decomposed), to: policy(composed)), [.unmasked([Exact(decomposed)])])
+    var draft = try XCTUnwrap(PolicyDraft(opened: "{\"masks\":[\"\(decomposed)\"]}", applied: "{}"))
+    draft.set(.masks, to: [Exact(composed)])
+    XCTAssertTrue(draft.isEdited)
+    XCTAssertTrue(Exact(draft.text).text.utf8.elementsEqual(JSON.object(["masks": .array([.string(Exact(composed))])]).text.utf8))
   }
 
   /// The test above covers each key the core knows.
@@ -145,6 +185,112 @@ final class PolicyLooseningTests: XCTestCase {
     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
   }
 
+  private func confirm(_ model: PolicyModel) async {
+    if let question = model.question { await model.confirm(question) }
+  }
+
+  func testAFileWhoseWordsChangedOnlyTheirFormWasChanged() async throws {
+    let first = try String(contentsOf: file, encoding: .utf8)
+    let text = { (mask: String) in first.replacingOccurrences(of: "\"nativePaths\"", with: "\"masks\": [\"\(mask)\"], \"nativePaths\"") }
+    try write(text("caf\u{E9}"))
+    let model = try await opened()
+    model.edit { $0.type("1024", for: .most(.memory)) }
+    await within(2, for: "the check") { model.canSave }
+    try write(text("cafe\u{301}"))
+    await model.save()
+    XCTAssertEqual(model.question?.kind, .changedElsewhere)
+  }
+
+  func testAYesIsOnlyToTheQuestionThatWasShown() async throws {
+    let first = try String(contentsOf: file, encoding: .utf8)
+    let model = try await opened()
+    model.edit { $0.type("3072", for: .most(.memory)) }
+    await within(2, for: "the check") { model.canSave }
+    try write(first + "\n")
+    await model.save()
+    let shown = try XCTUnwrap(model.question)
+    await model.confirm(shown)
+    guard case .loosens = model.question?.kind else { return XCTFail("\(String(describing: model.question))") }
+    // The second click of a double one.
+    await model.confirm(shown)
+    XCTAssertNotNil(model.question)
+    XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), first + "\n")
+  }
+
+  func testAYesAfterACancelWritesNothing() async throws {
+    let first = try Data(contentsOf: file)
+    let model = try await opened()
+    model.edit { $0.type("3072", for: .most(.memory)) }
+    await within(2, for: "the check") { model.canSave }
+    await model.save()
+    let shown = try XCTUnwrap(model.question)
+    model.keepEditing()
+    await model.confirm(shown)
+    XCTAssertEqual(try Data(contentsOf: file), first)
+    XCTAssertTrue(model.isEdited)
+  }
+
+  /// The key of a newer version is not known here, and is never taken out.
+  func testAFileThisVersionCannotReadIsNeverWritten() async throws {
+    let first = try String(contentsOf: file, encoding: .utf8)
+    let newer = first.replacingOccurrences(of: "\"nativePaths\"", with: "\"verifyNetwork\": \"ask\", \"nativePaths\"")
+    XCTAssertNotEqual(newer, first)
+    // While it is edited, before and after the question about another change.
+    for between in [nil, first + "\n"] {
+      try write(first)
+      let model = try await opened()
+      model.edit { $0.type("1024", for: .most(.memory)) }
+      await within(2, for: "the check") { model.canSave }
+      if let between {
+        try write(between)
+        await model.save()
+        XCTAssertEqual(model.question?.kind, .changedElsewhere)
+      }
+      try write(newer)
+      if between == nil { await model.save() } else { await confirm(model) }
+      XCTAssertNil(model.question)
+      XCTAssertTrue(model.refusal?.contains("verifyNetwork") == true, model.refusal ?? "")
+      XCTAssertTrue(model.isEdited)
+      XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), newer)
+    }
+    // Before it is opened.
+    let model = PolicyModel(dataDir: data.path)
+    await model.refresh()
+    guard case .invalid(let reason) = model.state else { return XCTFail("\(model.state)") }
+    XCTAssertTrue(reason.contains("verifyNetwork"), reason)
+  }
+
+  func testNothingElseHappensDuringASaveOrAQuestion() async throws {
+    let gate = DispatchSemaphore(value: 0)
+    let text = try String(contentsOf: file, encoding: .utf8)
+    let reads = Locked(0)
+    let writes = Locked(0)
+    let model = PolicyModel(
+      .init(
+        read: {
+          if reads.with({ $0 += 1; return $0 }) == 2 { gate.wait() }
+          return PolicyText(text: text, refusal: nil)
+        }, check: { $0 }, write: { _ in writes.with { $0 += 1 } }))
+    await model.refresh()
+    model.edit { $0.type("3072", for: .most(.memory)) }
+    await within(2, for: "the check") { model.canSave }
+    let save = Task { await model.save() }
+    await within(2, for: "the save") { reads.now == 2 }
+    let during = model.state
+    model.edit { $0.type("9", for: .most(.memory)) }
+    await model.reopen()
+    await model.save()
+    XCTAssertEqual(model.state, during)
+    gate.signal()
+    await save.value
+    XCTAssertNotNil(model.question)
+    model.edit { $0.type("9", for: .most(.memory)) }
+    XCTAssertEqual(model.state, during)
+    XCTAssertFalse(model.canSave)
+    XCTAssertEqual(writes.now, 0)
+    XCTAssertEqual(reads.now, 2)
+  }
+
   func testAnEditIsSaved() async throws {
     let model = try await opened()
     XCTAssertFalse(model.canSave)
@@ -152,7 +298,7 @@ final class PolicyLooseningTests: XCTestCase {
     XCTAssertFalse(model.canSave, "before the core answered")
     await within(2, for: "the check") { model.canSave }
     await model.save()
-    await model.confirm()
+    await confirm(model)
     XCTAssertFalse(model.isEdited)
     XCTAssertNil(model.refusal)
     let saved = try readPolicy(path: file.path)
@@ -185,14 +331,14 @@ final class PolicyLooseningTests: XCTestCase {
     await within(2, for: "the check") { model.canSave }
     try write(first + "\n")
     await model.save()
-    XCTAssertEqual(model.question, .changedElsewhere)
+    XCTAssertEqual(model.question?.kind, .changedElsewhere)
     XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), first + "\n")
     // It changed again while the question stood.
     try write(first + "\n\n")
-    await model.confirm()
-    XCTAssertEqual(model.question, .changedElsewhere)
+    await confirm(model)
+    XCTAssertEqual(model.question?.kind, .changedElsewhere)
     XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), first + "\n\n")
-    await model.confirm()
+    await confirm(model)
     XCTAssertNil(model.question)
     XCTAssertFalse(model.isEdited)
     XCTAssertTrue(try String(contentsOf: file, encoding: .utf8).contains("1024"))
@@ -204,19 +350,19 @@ final class PolicyLooseningTests: XCTestCase {
     model.edit { $0.type("3072", for: .most(.memory)) }
     await within(2, for: "the check") { model.canSave }
     await model.save()
-    XCTAssertEqual(model.question, .loosens([.more(.most(.memory), from: 2048, to: 3072)]))
+    XCTAssertEqual(model.question?.kind, .loosens([.more(.most(.memory), from: 2048, to: 3072)]))
     XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), first)
     model.keepEditing()
     XCTAssertTrue(model.canSave)
     // The file was made tighter elsewhere: a yes to writing over it is none to what that allows.
     try write(first.replacingOccurrences(of: "\"max\": 1024", with: "\"max\": 512"))
     await model.save()
-    XCTAssertEqual(model.question, .changedElsewhere)
-    await model.confirm()
+    XCTAssertEqual(model.question?.kind, .changedElsewhere)
+    await confirm(model)
     XCTAssertEqual(
-      model.question,
+      model.question?.kind,
       .loosens([.more(.most(.memory), from: 2048, to: 3072), .more(.most(.pids), from: 512, to: 1024)]))
-    await model.confirm()
+    await confirm(model)
     XCTAssertNil(model.question)
     XCTAssertTrue(try String(contentsOf: file, encoding: .utf8).contains("3072"))
   }

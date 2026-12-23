@@ -97,12 +97,14 @@ public struct StartSystemView: View {
       Spacer(minLength: 0)
       Button {
         isAsking = false
+        installsKernel = false
       } label: {
         Text(verbatim: "Cancel")
       }
       Button {
         isAsking = false
         start(installsKernel && !offer.hasKernel)
+        installsKernel = false
       } label: {
         Text(verbatim: "Start")
       }

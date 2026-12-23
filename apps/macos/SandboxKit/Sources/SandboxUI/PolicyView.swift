@@ -23,7 +23,7 @@ public struct PolicyView: View {
   public struct Actions {
     let edit: ((inout PolicyDraft) -> Void) -> Void
     let save: () -> Void
-    let confirm: () -> Void
+    let confirm: (PolicyQuestion) -> Void
     let keepEditing: () -> Void
     let reopen: () -> Void
     let showFile: () -> Void
@@ -32,7 +32,7 @@ public struct PolicyView: View {
     /// `reopen` lets go of the edits. `chooseFolder` asks the person for one, and gives its absolute path.
     public init(
       edit: @escaping ((inout PolicyDraft) -> Void) -> Void, save: @escaping () -> Void,
-      confirm: @escaping () -> Void, keepEditing: @escaping () -> Void, reopen: @escaping () -> Void,
+      confirm: @escaping (PolicyQuestion) -> Void, keepEditing: @escaping () -> Void, reopen: @escaping () -> Void,
       showFile: @escaping () -> Void, chooseFolder: @escaping () -> String?
     ) {
       self.edit = edit
@@ -48,11 +48,18 @@ public struct PolicyView: View {
   private let state: PolicyState
   private let status: Status
   private let actions: Actions
+  /// What was typed for a list and not added to it.
+  @State private var pending: [PolicyList: String]
 
   public init(state: PolicyState, status: Status, actions: Actions) {
+    self.init(state: state, status: status, actions: actions, pending: [:])
+  }
+
+  init(state: PolicyState, status: Status, actions: Actions, pending: [PolicyList: String]) {
     self.state = state
     self.status = status
     self.actions = actions
+    _pending = State(initialValue: pending)
   }
 
   public var body: some View {
@@ -67,15 +74,15 @@ public struct PolicyView: View {
       case .invalid(let reason):
         message(
           Message(
-            title: "The policy file is not valid, so every run is refused.",
-            detail: Shown.plain(reason, max: 600) + "\nMend the file in an editor.", isWarning: true))
+            title: "This version of the app cannot read the policy file.",
+            detail: Shown.plain(reason, max: 600) + "\nIt is left as it is. Mend it in an editor, or update the app if a newer version wrote it.", isWarning: true))
       case .open(let draft): form(draft).disabled(status.isSaving)
       }
       Divider()
       footer
     }
     .sheet(isPresented: Binding(get: { status.question != nil }, set: { if !$0 { actions.keepEditing() } })) {
-      if let question = status.question { PolicyQuestionView(question: question, actions: actions) }
+      if let question = status.question { PolicyQuestionView(question: question, isSaving: status.isSaving, actions: actions) }
     }
   }
 
@@ -92,11 +99,19 @@ public struct PolicyView: View {
         Message(title: "A marked field is not a number.", isWarning: true).font(.callout)
       } else if let refusal = status.refusal {
         Message(title: Shown.plain(refusal, max: 600), isWarning: true).font(.callout).textSelection(.enabled)
+      } else if draft != nil, isPending {
+        Message(title: "Add what you typed in a list, or clear it.", isWarning: true).font(.callout)
       }
       Spacer(minLength: 0)
       if let draft {
-        Button(action: actions.reopen) { Text(verbatim: "Revert") }.disabled(!draft.isEdited || status.isSaving)
-        Button(action: actions.save) { Text(verbatim: "Save") }.disabled(!status.canSave)
+        Button {
+          pending = [:]
+          actions.reopen()
+        } label: {
+          Text(verbatim: "Revert")
+        }
+        .disabled(!(draft.isEdited || isPending) || status.isSaving)
+        Button(action: actions.save) { Text(verbatim: "Save") }.disabled(!status.canSave || isPending)
           .keyboardShortcut("s")
       }
     }
@@ -139,9 +154,7 @@ public struct PolicyView: View {
         }
       }
       folders(draft, .projectPaths, "Folders a project may come from", "With none, no project is copied into a run.")
-      WordList(
-        words: draft.words(of: .masks), prompt: "Another name or pattern", set: { words in actions.edit { $0.set(.masks, to: words) } }
-      ) {
+      wordList(draft, .masks, prompt: "Another name or pattern") {
         Text(verbatim: "Files left out of every run")
       } footer: {
         note("Names or patterns from the project's top folder, such as .env.* or **/*.pem.")
@@ -156,9 +169,7 @@ public struct PolicyView: View {
       folders(
         draft, .nativePaths, "Folders where macos-native may work",
         "Each must be in one of the folders a project may come from.")
-      WordList(
-        words: draft.words(of: .images), prompt: "Another image", set: { words in actions.edit { $0.set(.images, to: words) } }
-      ) {
+      wordList(draft, .images, prompt: "Another image") {
         Text(verbatim: "Images")
       } footer: {
         choice(draft, .image, of: .images, "Used when a run names none")
@@ -181,6 +192,44 @@ public struct PolicyView: View {
     .formStyle(.grouped)
   }
 
+  private var isPending: Bool { pending.values.contains { !$0.trimmed.isEmpty } }
+
+  // Each works on the list as it is when it runs, which need not be the one that was drawn.
+  private func add(_ word: Exact, to list: PolicyList) {
+    actions.edit { draft in
+      let words = draft.words(of: list)
+      if !words.contains(word) { draft.set(list, to: words + [word]) }
+    }
+  }
+
+  private func remove(_ word: Exact, from list: PolicyList) {
+    actions.edit { draft in draft.set(list, to: draft.words(of: list).filter { $0 != word }) }
+  }
+
+  private func wordList(
+    _ draft: PolicyDraft, _ list: PolicyList, prompt: String, @ViewBuilder header: () -> some View,
+    @ViewBuilder footer: () -> some View
+  ) -> some View {
+    let typed = Binding(get: { pending[list] ?? "" }, set: { pending[list] = $0 })
+    let submit = {
+      guard !typed.wrappedValue.trimmed.isEmpty else { return }
+      add(Exact(typed.wrappedValue.trimmed), to: list)
+      pending[list] = nil
+    }
+    return Section {
+      WordRows(words: draft.words(of: list)) { remove($0, from: list) }
+      HStack {
+        TextField(text: typed, prompt: Text(verbatim: prompt)) { Text(verbatim: "Another") }
+          .labelsHidden().textFieldStyle(.roundedBorder).onSubmit(submit)
+        Button(action: submit) { Text(verbatim: "Add") }.controlSize(.small)
+          .disabled(typed.wrappedValue.trimmed.isEmpty)
+      }
+      footer()
+    } header: {
+      header()
+    }
+  }
+
   private func note(_ text: String) -> some View { Note(text).frame(maxWidth: .infinity, alignment: .leading) }
 
   private func number(_ draft: PolicyDraft, _ number: PolicyNumber) -> some View {
@@ -196,19 +245,17 @@ public struct PolicyView: View {
     .accessibilityLabel(Text(verbatim: number.words + (isUnreadable ? ", not a number" : "")))
   }
 
-  private func toggle(_ draft: PolicyDraft, _ list: PolicyList, _ word: String, _ label: String) -> some View {
-    let words = draft.words(of: list)
-    return Toggle(
+  private func toggle(_ draft: PolicyDraft, _ list: PolicyList, _ word: Exact, _ label: String) -> some View {
+    Toggle(
       isOn: Binding(
-        get: { words.contains(word) },
-        set: { isOn in actions.edit { $0.set(list, to: words.filter { $0 != word } + (isOn ? [word] : [])) } })
+        get: { draft.words(of: list).contains(word) }, set: { isOn in isOn ? add(word, to: list) : remove(word, from: list) })
     ) {
       Text(verbatim: label)
     }
   }
 
   private func word(
-    _ draft: PolicyDraft, _ choice: PolicyChoice, on: String, off: String, _ label: String
+    _ draft: PolicyDraft, _ choice: PolicyChoice, on: Exact, off: Exact, _ label: String
   ) -> some View {
     Toggle(
       isOn: Binding(
@@ -220,9 +267,9 @@ public struct PolicyView: View {
 
   /// The one of `list` used by default. One that is not in the list is shown, and the core refuses it.
   private func choice(_ draft: PolicyDraft, _ choice: PolicyChoice, of list: PolicyList, _ label: String) -> some View {
-    let now = draft.word(of: choice) ?? ""
+    let now = draft.word(of: choice) ?? Exact("")
     let words = draft.words(of: list)
-    let all = (words.contains(now) ? words : words + [now]).map { (word: $0, shown: Shown.plain($0, max: 200)) }
+    let all = (words.contains(now) ? words : words + [now]).map { (word: $0, shown: $0.shown) }
     return Picker(selection: Binding(get: { now }, set: { word in actions.edit { $0.set(choice, to: word) } })) {
       ForEach(all, id: \.word) { Text(verbatim: $0.shown).tag($0.word) }
     } label: {
@@ -231,12 +278,10 @@ public struct PolicyView: View {
   }
 
   private func folders(_ draft: PolicyDraft, _ list: PolicyList, _ title: String, _ footer: String) -> some View {
-    let words = draft.words(of: list)
-    return Section {
-      WordRows(words: words) { at in actions.edit { $0.set(list, to: words.without(at)) } }
+    Section {
+      WordRows(words: draft.words(of: list)) { remove($0, from: list) }
       Button {
-        guard let folder = actions.chooseFolder(), !words.contains(folder) else { return }
-        actions.edit { $0.set(list, to: words + [folder]) }
+        if let folder = actions.chooseFolder() { add(Exact(folder), to: list) }
       } label: {
         Text(verbatim: "Add a folder…")
       }
@@ -252,17 +297,17 @@ private let fieldWidth: CGFloat = 92
 
 /// The words of a list, each with a button that takes it out.
 private struct WordRows: View {
-  let words: [String]
-  let remove: (Int) -> Void
+  let words: [Exact]
+  let remove: (Exact) -> Void
 
   var body: some View {
-    ForEach(Array(words.enumerated()), id: \.offset) { at, word in
-      let shown = Shown.plain(word, max: 1024)
+    ForEach(Array(words.enumerated()), id: \.offset) { _, word in
+      let shown = word.shown
       HStack(alignment: .firstTextBaseline) {
         Text(verbatim: shown).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
         Spacer(minLength: 8)
         Button {
-          remove(at)
+          remove(word)
         } label: {
           Text(verbatim: "Remove")
         }
@@ -272,54 +317,26 @@ private struct WordRows: View {
   }
 }
 
-/// A list whose words are typed in.
-private struct WordList<Header: View, Footer: View>: View {
-  let words: [String]
-  let prompt: String
-  let set: ([String]) -> Void
-  @ViewBuilder let header: Header
-  @ViewBuilder let footer: Footer
-  @State private var typed = ""
-
-  var body: some View {
-    Section {
-      WordRows(words: words) { set(words.without($0)) }
-      HStack {
-        TextField(text: $typed, prompt: Text(verbatim: prompt)) { Text(verbatim: "Another") }
-          .labelsHidden().textFieldStyle(.roundedBorder).onSubmit(add)
-        Button(action: add) { Text(verbatim: "Add") }.controlSize(.small).disabled(word.isEmpty)
-      }
-      footer
-    } header: {
-      header
-    }
-  }
-
-  private var word: String { typed.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-  private func add() {
-    guard !word.isEmpty else { return }
-    if !words.contains(word) { set(words + [word]) }
-    typed = ""
-  }
+extension String {
+  fileprivate var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
 }
 
-extension Array {
-  fileprivate func without(_ at: Int) -> [Element] {
-    var rest = self
-    if rest.indices.contains(at) { rest.remove(at: at) }
-    return rest
+extension Exact {
+  /// All of it on one line, with each character that would not be seen written out.
+  var shown: String {
+    Shown.visible(text).replacingOccurrences(of: "\n", with: "⟨U+000A⟩").replacingOccurrences(of: "\t", with: "⟨U+0009⟩")
   }
 }
 
 /// What a save asks before it writes.
 struct PolicyQuestionView: View {
   let question: PolicyQuestion
+  var isSaving = false
   let actions: PolicyView.Actions
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
-      switch question {
+      switch question.kind {
       case .changedElsewhere:
         Message(
           title: "The policy file changed since you opened it.",
@@ -328,7 +345,7 @@ struct PolicyQuestionView: View {
           Button(action: actions.reopen) { Text(verbatim: "Open it again") }
           Spacer(minLength: 24)
           cancel
-          Button(action: actions.confirm) { Text(verbatim: "Write mine") }
+          Button { actions.confirm(question) } label: { Text(verbatim: "Write mine") }
         }
       case .loosens(let more):
         Message(
@@ -347,10 +364,11 @@ struct PolicyQuestionView: View {
         HStack {
           Spacer(minLength: 0)
           cancel
-          Button(action: actions.confirm) { Text(verbatim: "Allow and save") }
+          Button { actions.confirm(question) } label: { Text(verbatim: "Allow and save") }
         }
       }
     }
+    .disabled(isSaving)
     .padding(20).frame(width: 420)
   }
 
@@ -401,7 +419,7 @@ extension PolicyNumber {
 extension PolicyLoosening {
   /// One line that hides nothing of what it names.
   var words: String {
-    func list(_ words: [String]) -> String { words.map { Shown.plain($0, max: 1024) }.joined(separator: ", ") }
+    func list(_ words: [Exact]) -> String { words.map(\.shown).joined(separator: ", ") }
     switch self {
     case .more(let number, let old, let new): return "\(number.words): \(number.words(of: old)) → \(number.words(of: new))"
     case .moreAtOnce(let old, let new): return "Runs at once: \(old) → \(new.map(String.init) ?? "no limit")"
@@ -413,6 +431,8 @@ extension PolicyLoosening {
     case .unmasked(let words): return "No longer left out: \(list(words))"
     case .startsContainers: return "A run may start the container system"
     case .softDisk: return "The limit of the disk may be a soft one"
+    case .usualBackend(let word): return "Used when a run names no backend: \(word.shown), with weaker isolation"
+    case .opensNative(let folders): return "macos-native can now work in: \(list(folders))"
     }
   }
 }

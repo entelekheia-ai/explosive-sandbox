@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import Combine
 import XCTest
 
 @testable import SandboxKit
@@ -79,6 +80,30 @@ final class ContainerSystemProgramTests: XCTestCase {
       if after != .running, let said { XCTAssertEqual(system.failure, said) }
       XCTAssertFalse(system.isStarting)
     }
+  }
+
+  /// What is asked before a start is answered about a system that is gone.
+  func testAnAnswerFromBeforeAStartIsNotShown() async {
+    let gate = DispatchSemaphore(value: 0)
+    let asks = Locked(0)
+    let system = ContainerSystem(
+      .init(
+        state: {
+          guard asks.with({ $0 += 1; return $0 }) == 1 else { return .running }
+          gate.wait()
+          return .stopped
+        }, start: { _ in nil }, hasKernel: { true }))
+    var seen: [ContainerSystem.State?] = []
+    let watching = system.$state.sink { seen.append($0) }
+    let asked = Task { await system.ask() }
+    await within(2, for: "the first question") { asks.now == 1 }
+    let start = Task { await system.start(installsKernel: false) }
+    await within(2, for: "the start") { system.isStarting }
+    gate.signal()
+    await asked.value
+    await start.value
+    XCTAssertEqual(seen, [nil, .running])
+    watching.cancel()
   }
 
   func testASecondClickStartsNothing() async {

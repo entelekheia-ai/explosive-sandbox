@@ -100,14 +100,14 @@ extension ContainerProgram {
 
   static func startSystem(installsKernel: Bool) -> String? { startSystem(of: installed(), installsKernel: installsKernel) }
 
-  /// Starts the system, and gives what `program` said when that failed. A download has ten minutes, and a start
-  /// without one two.
+  /// Starts the system, and gives what `program` said when that failed. A download has an hour, and a start without
+  /// one two minutes.
   static func startSystem(of program: String?, installsKernel: Bool, within seconds: TimeInterval? = nil) -> String? {
     guard let program else { return "The container program is not installed." }
     // Without one of the two it asks, and there is no one to answer.
     let kernel = installsKernel ? "--enable-kernel-install" : "--disable-kernel-install"
     let answer = ask(
-      program, ["system", "start", kernel], within: seconds ?? (installsKernel ? 600 : 120), withErrors: true,
+      program, ["system", "start", kernel], within: seconds ?? (installsKernel ? 3600 : 120), withErrors: true,
       keepsEnd: true)
     guard let answer else { return "The container program did not start or did not end in time." }
     guard answer.status != 0 else { return nil }

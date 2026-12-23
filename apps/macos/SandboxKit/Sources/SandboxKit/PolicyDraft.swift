@@ -91,7 +91,7 @@ public struct PolicyDraft: Equatable, Sendable {
   public var usesContainers: Bool { applied[PolicyList.backends.path]?.words?.contains("apple-container") == true }
 
   /// The text that was opened.
-  public let opened: String
+  let opened: Exact
   private let before: JSON
   /// The policy the core read from `opened`, with every key.
   let applied: JSON
@@ -102,7 +102,7 @@ public struct PolicyDraft: Equatable, Sendable {
   /// The draft of `opened`, for which `check_policy` answered `applied`. Nothing when either is not a JSON object.
   init?(opened: String, applied: String) {
     guard let before = JSON(text: opened), let applied = JSON(text: applied), case .object = before else { return nil }
-    self.opened = opened
+    self.opened = Exact(opened)
     self.before = before
     self.applied = applied
     now = before
@@ -114,7 +114,7 @@ public struct PolicyDraft: Equatable, Sendable {
   public var unreadable: Set<PolicyNumber> { Set(typed.filter { $0.key.value(of: $0.value) == nil }.keys) }
 
   /// The text to write: `opened` itself while nothing is edited.
-  var text: String { now == before ? opened : now.text }
+  var text: String { now == before ? opened.text : now.text }
 
   /// What the field of `number` holds.
   public func text(of number: PolicyNumber) -> String {
@@ -127,13 +127,13 @@ public struct PolicyDraft: Equatable, Sendable {
     if let value = number.value(of: text) { set(.unsigned(value), at: number.path) }
   }
 
-  public func words(of list: PolicyList) -> [String] { self[list.path]?.words ?? [] }
+  public func words(of list: PolicyList) -> [Exact] { self[list.path]?.words ?? [] }
 
-  public mutating func set(_ list: PolicyList, to words: [String]) { set(.array(words.map(JSON.string)), at: list.path) }
+  public mutating func set(_ list: PolicyList, to words: [Exact]) { set(.array(words.map(JSON.string)), at: list.path) }
 
-  public func word(of choice: PolicyChoice) -> String? { self[choice.path]?.word }
+  public func word(of choice: PolicyChoice) -> Exact? { self[choice.path]?.word }
 
-  public mutating func set(_ choice: PolicyChoice, to word: String) { set(.string(word), at: choice.path) }
+  public mutating func set(_ choice: PolicyChoice, to word: Exact) { set(.string(word), at: choice.path) }
 
   private subscript(path: [String]) -> JSON? { now[path] ?? applied[path] }
 
@@ -151,7 +151,7 @@ enum JSON: Equatable, Sendable {
   case unsigned(UInt64)
   case signed(Int64)
   case real(Double)
-  case string(String)
+  case string(Exact)
   case array([JSON])
   case object([String: JSON])
 
@@ -170,9 +170,9 @@ enum JSON: Equatable, Sendable {
 
   var whole: UInt64? { if case .unsigned(let value) = self { return value } else { return nil } }
 
-  var word: String? { if case .string(let word) = self { return word } else { return nil } }
+  var word: Exact? { if case .string(let word) = self { return word } else { return nil } }
 
-  var words: [String]? { if case .array(let items) = self { return items.compactMap(\.word) } else { return nil } }
+  var words: [Exact]? { if case .array(let items) = self { return items.compactMap(\.word) } else { return nil } }
 
   /// What is at `path`; setting it makes no object on the way.
   subscript(path: [String]) -> JSON? {
@@ -207,7 +207,7 @@ extension JSON: Codable {
     } else if let number = try? value.decode(Double.self) {
       self = .real(number)
     } else if let string = try? value.decode(String.self) {
-      self = .string(string)
+      self = .string(Exact(string))
     } else if let items = try? value.decode([JSON].self) {
       self = .array(items)
     } else {
@@ -223,7 +223,7 @@ extension JSON: Codable {
     case .unsigned(let number): try value.encode(number)
     case .signed(let number): try value.encode(number)
     case .real(let number): try value.encode(number)
-    case .string(let string): try value.encode(string)
+    case .string(let string): try value.encode(string.text)
     case .array(let items): try value.encode(items)
     case .object(let members): try value.encode(members)
     }

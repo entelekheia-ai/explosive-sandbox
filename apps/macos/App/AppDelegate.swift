@@ -235,7 +235,7 @@ private struct PolicyRoot: View {
       status: .init(
         refusal: model.refusal, question: model.question, isSaving: model.isSaving, canSave: model.canSave),
       actions: .init(
-        edit: model.edit, save: { Task { await model.save() } }, confirm: { Task { await model.confirm() } },
+        edit: model.edit, save: { Task { await model.save() } }, confirm: { asked in Task { await model.confirm(asked) } },
         keepEditing: model.keepEditing, reopen: { Task { await model.reopen() } }, showFile: showFile,
         chooseFolder: chooseFolder)
     )

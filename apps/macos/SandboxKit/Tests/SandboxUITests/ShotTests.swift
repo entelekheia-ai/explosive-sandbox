@@ -152,7 +152,7 @@ func history(
     var bad = draft
     bad.type("5 min", for: .usual(.time))
     let actions = PolicyView.Actions(
-      edit: { _ in }, save: {}, confirm: {}, keepEditing: {}, reopen: {}, showFile: {}, chooseFolder: { nil })
+      edit: { _ in }, save: {}, confirm: { _ in }, keepEditing: {}, reopen: {}, showFile: {}, chooseFolder: { nil })
     let refusal = "timeoutMs: default (600000) exceeds max (300000)"
     let size = CGSize(width: 580, height: 600)
     for (name, state, status) in [
@@ -163,14 +163,22 @@ func history(
       try shoot("policy-\(name)", PolicyView(state: state, status: status, actions: actions), size: size)
     }
     try shoot(
+      "policy-pending",
+      PolicyView(
+        state: .open(draft), status: .init(canSave: true), actions: actions, pending: [.masks: ".npmrc"]), size: size)
+    try shoot(
       "policy-long", PolicyView(state: .open(draft), status: .init(), actions: actions),
       size: CGSize(width: 580, height: 1750))
     let more: [PolicyLoosening] = [
       .more(.most(.memory), from: 2048, to: 8192), .added(.projectPaths, ["/Users/someone/Development/storefront"]),
       .added(.backends, ["macos-native"]), .unmasked([".env"]), .softDisk, .startsContainers,
+      .usualBackend("macos-native"), .opensNative(["/Users/someone/Development"]),
     ]
-    try shoot("policy-loosens", PolicyQuestionView(question: .loosens(more), actions: actions))
-    try shoot("policy-changed", PolicyQuestionView(question: .changedElsewhere, actions: actions))
+    XCTAssertEqual(
+      PolicyLoosening.added(.projectPaths, ["/a  b\u{200B}\u{202E}\n"]).words,
+      "New folder for projects: /a  b⟨U+200B⟩⟨U+202E⟩⟨U+000A⟩")
+    try shoot("policy-loosens", PolicyQuestionView(question: .init(kind: .loosens(more), about: ""), actions: actions))
+    try shoot("policy-changed", PolicyQuestionView(question: .init(kind: .changedElsewhere, about: ""), actions: actions))
   }
 
   func testTheSettings() throws {

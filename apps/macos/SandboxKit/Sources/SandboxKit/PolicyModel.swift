@@ -13,11 +13,17 @@ public enum PolicyState: Equatable, Sendable {
 }
 
 /// Why a save waits for a person's word.
-public enum PolicyQuestion: Equatable, Sendable {
-  /// The file is not the one that was opened. A yes writes over it.
-  case changedElsewhere
-  /// The draft allows more than the file does: each run on this Mac could use it.
-  case loosens([PolicyLoosening])
+public struct PolicyQuestion: Equatable, Sendable {
+  public enum Kind: Equatable, Sendable {
+    /// The file is not the one that was opened. A yes writes over it.
+    case changedElsewhere
+    /// The draft allows more than the file does: each run on this Mac could use it.
+    case loosens([PolicyLoosening])
+  }
+
+  public let kind: Kind
+  /// The text of the file it is about, so that the same words about another text are another question.
+  let about: Exact
 }
 
 /// The one owner of the edits to a policy file.
@@ -39,8 +45,6 @@ public enum PolicyQuestion: Equatable, Sendable {
   /// What a save waits for: `confirm`, `keepEditing` or `reopen`.
   @Published public private(set) var question: PolicyQuestion?
 
-  /// The text of the file the question is about.
-  private var found: String?
   /// The draft the core last accepted.
   private var accepted: PolicyDraft?
   private var isOpening = false
@@ -112,7 +116,6 @@ public enum PolicyQuestion: Equatable, Sendable {
 
   private func show(_ answer: Result<PolicyState, any Error>) {
     refusal = nil
-    found = nil
     question = nil
     accepted = nil
     switch answer {
@@ -149,51 +152,56 @@ public enum PolicyQuestion: Equatable, Sendable {
     }
   }
 
-  /// Writes the draft, or asks a `question` first and writes nothing.
+  /// Writes the draft, or asks a `question` first and writes nothing. A file that is no longer a valid policy is not
+  /// written over.
   public func save() async {
     guard canSave, case .open(let draft) = state else { return }
     await write(draft, over: draft.opened, allowing: [])
   }
 
-  /// A yes to `question`, and to nothing else: another one can follow, as when the file changed meanwhile.
-  public func confirm() async {
-    guard let question, !isSaving, let found, case .open(let draft) = state else { return }
-    if case .loosens(let more) = question {
-      await write(draft, over: found, allowing: more)
-    } else {
-      await write(draft, over: found, allowing: [])
-    }
+  /// A yes to `asked`, the question that was shown. Does nothing when another one stands by now. Another one can
+  /// follow, as when the file changed meanwhile.
+  public func confirm(_ asked: PolicyQuestion) async {
+    guard asked == question, !isSaving, case .open(let draft) = state else { return }
+    var allowed: [PolicyLoosening] = []
+    if case .loosens(let more) = asked.kind { allowed = more }
+    await write(draft, over: asked.about, allowing: allowed)
   }
 
   /// Goes back to the draft, which is kept, with nothing written.
   public func keepEditing() {
     guard !isSaving else { return }
-    found = nil
     question = nil
   }
 
+  /// The file was changed elsewhere into one that is not a valid policy to this version.
+  private struct Unreadable: Error {
+    let reason: String
+  }
+
   private enum Written: Sendable {
-    case asks(PolicyQuestion, about: String)
+    case asks(PolicyQuestion)
     case saved(PolicyState)
   }
 
-  private func write(_ draft: PolicyDraft, over expected: String, allowing allowed: [PolicyLoosening]) async {
+  private func write(_ draft: PolicyDraft, over expected: Exact, allowing allowed: [PolicyLoosening]) async {
     isSaving = true
     refusal = nil
     let core = core
     let answer = await run { () throws -> Written in
-      let there = try core.read().text
-      guard there == expected else { return .asks(.changedElsewhere, about: there) }
-      let more = try Self.loosened(from: there, by: draft, core)
-      guard more.isEmpty || more == allowed else { return .asks(.loosens(more), about: there) }
+      let file = try core.read()
+      let there = Exact(file.text)
+      // As one with a key of a newer version, which writing over it would take out.
+      if let refusal = file.refusal { throw Unreadable(reason: refusal.reason) }
+      guard there == expected else { return .asks(PolicyQuestion(kind: .changedElsewhere, about: there)) }
+      let more = try Self.loosened(from: there.text, by: draft, core)
+      guard more.isEmpty || more == allowed else { return .asks(PolicyQuestion(kind: .loosens(more), about: there)) }
       try core.write(draft.text)
       return .saved(try Self.open(core))
     }
     isSaving = false
     switch answer {
-    case .success(.asks(let asked, let there)):
-      found = there
-      question = asked
+    case .success(.asks(let asked)): question = asked
     case .success(.saved(let saved)): show(.success(saved))
     case .failure(let error):
       keepEditing()
@@ -201,12 +209,13 @@ public enum PolicyQuestion: Equatable, Sendable {
     }
   }
 
-  /// What `draft` allows more than the file's text `there`, or than what was opened when that is not a valid policy.
+  /// What `draft` allows more than the file's text `there`.
   nonisolated private static func loosened(
     from there: String, by draft: PolicyDraft, _ core: Core
   ) throws -> [PolicyLoosening] {
-    let before = (try? core.check(there)).flatMap(JSON.init(text:)) ?? draft.applied
-    guard let after = JSON(text: try core.check(draft.text)) else { return [] }
+    guard let before = JSON(text: try core.check(there)), let after = JSON(text: try core.check(draft.text)) else {
+      throw Unreadable(reason: "it is not a JSON object")
+    }
     return PolicyLoosening.all(from: before, to: after)
   }
 
@@ -221,6 +230,9 @@ public enum PolicyQuestion: Equatable, Sendable {
 
   nonisolated private static func words(_ error: any Error) -> (key: String?, reason: String) {
     if case CoreError.Refused(let key, let reason) = error { return (key, reason) }
+    if let error = error as? Unreadable {
+      return (nil, "Not saved: the file was changed elsewhere, and this version of the app cannot read it: \(error.reason)")
+    }
     return (nil, "\(error)")
   }
 
