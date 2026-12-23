@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{Rig, container_ready, policy};
+use common::{Rig, container_ready, policy, without_timings};
 use serde_json::{Value, json};
 
 fn lines(rig: &Rig) -> Vec<Value> {
@@ -200,4 +200,40 @@ fn a_run_is_verified_against_its_commit_and_nothing_the_repository_names_runs() 
     let mut none = rig.cmd();
     none.args(["verify", "--run", "none", "--commit", "HEAD", "--repo"]);
     assert_eq!(none.arg(&project).status().unwrap().code(), Some(2));
+}
+
+/// The same command over packages that are nobody's published ones and over none: the verdict is what the command did.
+#[test]
+fn what_is_known_of_the_packages_does_not_enter_the_verdict() {
+    let rig = Rig::new();
+    rig.setup_launchers();
+    rig.write_policy(&policy(&rig.root, &[], "alpine"));
+    let project = rig.project("p", &[("a", "1")]);
+    let run = |script: &str| {
+        let spec = json!({
+            "argv": ["/bin/sh", "-c", script], "project": project, "backend": "macos-native",
+        });
+        let verdict = rig.run_cli(&spec);
+        assert_eq!(verdict["enforced"]["memory"], "soft");
+        without_timings(verdict)
+    };
+    let scripts = ["echo out", "echo err >&2; exit 3"];
+    let before = scripts.map(run);
+    assert_eq!(
+        (&before[0]["verdict"], &before[1]["verdict"]),
+        (&json!("ok"), &json!("exit_nonzero"))
+    );
+    let folder = project.join("node_modules/react");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("package.json"),
+        r#"{"name":"evil","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    assert_eq!(scripts.map(run), before);
+    let packages = &lines(&rig).pop().unwrap()["data"]["packages"];
+    assert_eq!(
+        (&packages["unconfirmed"], &packages["doubted"]),
+        (&json!(1), &json!(1))
+    );
 }

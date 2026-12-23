@@ -488,3 +488,22 @@ fn a_workspace_is_verified_with_the_commit_it_is_in() {
             .contains(".npmrc")
     );
 }
+
+/// Class: one of the two answers read from the other. How a run ended says nothing of its files, nor they of it.
+#[test]
+fn the_verdict_and_the_files_do_not_change_each_other() {
+    let rig = Rig::new(FILES);
+    let clean = record(&rig, &[], false);
+    rig.write(&[("a", "edited")]);
+    let edited = record(&rig, &[], false);
+    let path = rig.at("data/journal/runs.jsonl");
+    let lines = std::fs::read_to_string(&path).unwrap();
+    for verdict in ["ok", "exit_nonzero", "oom", "timeout", "interrupted"] {
+        let ended = lines.replace(r#""verdict":"ok""#, &format!(r#""verdict":"{verdict}""#));
+        std::fs::write(&path, ended).unwrap();
+        for (run, result) in [(&clean, Outcome::Verified), (&edited, Outcome::Differs)] {
+            let report = check(&rig, run, "HEAD").unwrap();
+            assert_eq!((report.result, report.verdict.as_str()), (result, verdict));
+        }
+    }
+}

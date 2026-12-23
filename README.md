@@ -170,9 +170,18 @@ opens it in [Orchard](https://github.com/andrew-waters/orchard), if you have tha
 `explosive-sandbox schema status` prints the document's shape. When the state cannot be read, the answer is
 `{"ok": false, "refusal": …}` and the command exits 2.
 
-### Which files a run read
+### What ran, and what happened
 
-Each line of the journal fixes the content of the files its run started from. To compare it with a commit:
+A run's line in the [journal](#journal) is its certificate, one that nothing signs. It answers two separate questions:
+
+- **What ran:** which commit, which published packages, and which files match neither.
+- **What happened:** the verdict the sandbox observed.
+
+Neither changes the other. An altered package leaves the verdict of its run as it is, and a verdict of `ok` does not say
+that the packages are the published ones. explosive-sandbox observes results; it does not judge whether code is safe. It checks
+what it can against what is on this machine, the project's commit and npm's cache, and names what it could not check.
+
+`verify` answers the first question. It compares the files a run started from with a commit:
 
 ```sh
 explosive-sandbox verify --run <localName> --repo <project> --commit HEAD

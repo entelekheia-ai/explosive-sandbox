@@ -95,6 +95,8 @@ adopted; the comparison shows nothing is missing.
 
 - Comparing two runs, what passed with what failed. The record holds what it takes: the tree, a member for each path and the
   differences of each altered package. A plan of its own.
+- Anything asked of the network. Checking a package with the registry, by npm's signature or its provenance attestation,
+  belongs to the plan of the `signed` state.
 - Signing the envelope. Until then the certificate is the binary's own statement, and says so.
 - The queue entry's identifier keeps Plan-003's form, without `over=`: the queue entry is written before
   the stage exists. The journal's identifier is the same identifier with `over=` added, and the short
@@ -436,6 +438,12 @@ composition.
   Rationale: a link or a file beside intact packages was loaded in the place of one and the run was verified; and of a
   clean checkout the tree's hash is a name anyone can look up. Found by the final review.
   Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: the documentation tells two questions apart: what ran, and what happened. The tool observes results, does not
+  judge whether code is safe, and names what it could not check.
+  Rationale: the maintainer's direction. An altered package does not change a verdict, and `ok` does not say that the
+  packages are the published ones.
+  Date / Author: 2026-12-23 / Danilo Borges
 
 - Decision: workspaces apart from loose code, and the `.npmrc` settings by which npm can be led elsewhere.
   Rationale: without the first no project with workspaces could be verified, and its code is the commit's; the second is a
