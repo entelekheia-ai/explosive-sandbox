@@ -76,7 +76,7 @@ public struct MenuView: View {
   private var content: some View {
     VStack(alignment: .leading, spacing: 14) {
       if let system {
-        // A new one each time the menu opens, so that no question is left from the last time.
+        // A new one each time the menu opens, so that no choice is left from the last time.
         StartSystemView(offer: system, start: actions.startSystem).modifier(Card()).id(isAnimated)
       }
       queue
@@ -273,7 +273,7 @@ private struct Card: ViewModifier {
 }
 
 /// A row that says it can be clicked when the pointer is on it.
-private struct RowButton: ButtonStyle {
+struct RowButton: ButtonStyle {
   /// How far the ground reaches past the row on each side, so that the text stays in line with the titles.
   var inset: CGFloat = 6
 
