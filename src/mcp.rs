@@ -91,7 +91,7 @@ impl Sandbox {
     /// Runs a command in a disposable, memory-capped sandbox and returns the verdict.
     #[tool(
         name = "sandbox_run",
-        description = "Run a command in a disposable sandbox under a memory ceiling and get a typed verdict of how it ended (exit_zero, exit_nonzero, timeout, oom, signal or refused). Limits can only be tightened below the user's policy; a looser request is refused naming the policy key. A verdict whose kind is refused is a result, not a tool error."
+        description = "Run a command in a disposable sandbox under a memory ceiling and get a typed verdict of how it ended (ok, exit_nonzero, oom, timeout, disk_limit, pid_limit, interrupted or refused; interrupted means it started, or may have, and its end was not seen, refused that it never ran). Limits can only be tightened below the user's policy; a looser request is refused naming the policy key. A verdict whose kind is refused is a result, not a tool error."
     )]
     async fn sandbox_run(
         &self,

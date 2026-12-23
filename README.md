@@ -61,7 +61,8 @@ Security tests, fuzzers and code a model just wrote can exhaust memory, fill the
 network, and a crashed host tells you nothing about which one happened. This tool runs them in a
 throwaway environment — an Apple `container` VM with a hard memory ceiling, or a native App Sandbox for
 code that needs macOS binaries — and answers with a verdict a caller can branch on: `ok`,
-`exit_nonzero`, `oom`, `timeout`, `disk_limit`, `pid_limit` or `refused`. Every verdict carries
+`exit_nonzero`, `oom`, `timeout`, `disk_limit`, `pid_limit`, `interrupted` (it started, or may have,
+and its end was not seen: stopped from outside, for one) or `refused` (it never ran). Every verdict carries
 `enforced`, what the sandbox actually guaranteed for that run, so a `soft` ceiling is never mistaken for a
 hard one.
 
@@ -225,7 +226,8 @@ To keep the text out, ask for it in any of these ways; one is enough, and none t
 - the environment variable `EXPLOSIVE_SANDBOX_SECURE` set to anything but `false` or nothing.
 
 A line then keeps none of the text: no
-command, no output, no changed paths or contents, and a refusal keeps the policy key but not its reason.
+command, no output, no changed paths or contents, a refusal keeps the policy key but not its reason, and an
+interrupted run keeps the kind but not what interrupted it.
 It keeps the sizes of what was left out (`omitted`), and also the identifier, which names the project, the
 project's path, the limits, and how the run ended: verdict kind, exit code, durations, peaks and
 `enforced`. The verdict you receive is complete either way, and earlier
