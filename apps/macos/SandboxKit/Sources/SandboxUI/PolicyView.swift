@@ -10,12 +10,18 @@ public struct PolicyView: View {
     var question: PolicyQuestion?
     var isSaving = false
     var canSave = false
+    var images: ImageList?
 
-    public init(refusal: String? = nil, question: PolicyQuestion? = nil, isSaving: Bool = false, canSave: Bool = false) {
+    /// `images` are those on this Mac; nothing when that is not known.
+    public init(
+      refusal: String? = nil, question: PolicyQuestion? = nil, isSaving: Bool = false, canSave: Bool = false,
+      images: ImageList? = nil
+    ) {
       self.refusal = refusal
       self.question = question
       self.isSaving = isSaving
       self.canSave = canSave
+      self.images = images
     }
   }
 
@@ -169,10 +175,11 @@ public struct PolicyView: View {
       folders(
         draft, .nativePaths, "Folders where macos-native may work",
         "Each must be in one of the folders a project may come from.")
-      wordList(draft, .images, prompt: "Another image") {
+      wordList(draft, .images, prompt: "Another, such as node:22-alpine") {
         Text(verbatim: "Images")
       } footer: {
         choice(draft, .image, of: .images, "Used when a run names none")
+        Note("Images a run may use, by the name it asks for. They must already be on this Mac: a run never downloads one.")
       }
       Section {
         toggle(draft, .networks, "offline", "No network")
@@ -217,7 +224,8 @@ public struct PolicyView: View {
       pending[list] = nil
     }
     return Section {
-      WordRows(words: draft.words(of: list)) { remove($0, from: list) }
+      WordRows(words: draft.words(of: list), detail: list == .images ? missing : { _ in nil }) { remove($0, from: list) }
+      if list == .images { imageMenu(draft) }
       HStack {
         TextField(text: typed, prompt: Text(verbatim: prompt)) { Text(verbatim: "Another") }
           .labelsHidden().textFieldStyle(.roundedBorder).onSubmit(submit)
@@ -228,6 +236,39 @@ public struct PolicyView: View {
     } header: {
       header()
     }
+  }
+
+  /// The images on this Mac that the policy does not allow yet.
+  @ViewBuilder private func imageMenu(_ draft: PolicyDraft) -> some View {
+    let allowed = draft.words(of: .images)
+    let choices = (status.images?.choices ?? []).filter { !allowed.contains($0) }.map { (word: $0, shown: $0.shown) }
+    if !choices.isEmpty {
+      Menu {
+        ForEach(choices, id: \.word) { choice in
+          Button {
+            add(choice.word, to: .images)
+          } label: {
+            Text(verbatim: choice.shown)
+          }
+        }
+      } label: {
+        Text(verbatim: "Add one from this Mac")
+      }
+      .fixedSize()
+    }
+  }
+
+  /// What to say of an image that is known not to be on this Mac.
+  private func missing(_ image: Exact) -> String? {
+    guard let images = status.images, !images.has(image) else { return nil }
+    return Self.missingNote(image)
+  }
+
+  /// The command is given only for a name that a shell reads as one word, since it is there to be pasted.
+  static func missingNote(_ image: Exact) -> String {
+    let isPlain = image.text.range(of: #"\A[A-Za-z0-9][A-Za-z0-9._/:@-]*\z"#, options: .regularExpression) != nil
+    return isPlain
+      ? "Not on this Mac. To download it: container image pull \(image.text)" : "Not on this Mac."
   }
 
   private func note(_ text: String) -> some View { Note(text).frame(maxWidth: .infinity, alignment: .leading) }
@@ -298,13 +339,18 @@ private let fieldWidth: CGFloat = 92
 /// The words of a list, each with a button that takes it out.
 private struct WordRows: View {
   let words: [Exact]
+  var detail: (Exact) -> String? = { _ in nil }
   let remove: (Exact) -> Void
 
   var body: some View {
     ForEach(Array(words.enumerated()), id: \.offset) { _, word in
       let shown = word.shown
       HStack(alignment: .firstTextBaseline) {
-        Text(verbatim: shown).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(verbatim: shown)
+          if let detail = detail(word) { Text(verbatim: detail).font(.caption).foregroundStyle(.secondary) }
+        }
+        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
         Spacer(minLength: 8)
         Button {
           remove(word)

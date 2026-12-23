@@ -37,6 +37,25 @@ final class ContainerSystemProgramTests: XCTestCase {
     XCTAssertEqual(ContainerProgram.systemState(of: nil), .notInstalled)
   }
 
+  func testAnImageIsFoundAsTheBinaryFindsIt() throws {
+    let list = try XCTUnwrap(
+      ContainerProgram.images(
+        of: program(
+          #"[ "$*" = "image list --quiet" ] && printf 'alpine:latest\nnode:alpine\nghcr.io/a/b:1\nghcr.io/apple/containerization/vminit:0.54.0\n'"#)))
+    XCTAssertEqual(list.choices, ["alpine", "node:alpine", "ghcr.io/a/b:1"])
+    for image in list.choices { XCTAssertTrue(list.has(image), image.text) }
+    // The cases of the binary's own test.
+    for image in ["alpine:latest", "docker.io/library/alpine", "docker.io/node:alpine"] {
+      XCTAssertTrue(list.has(Exact(image)), image)
+    }
+    for image in ["alpine:3.20", "node", "alpine@sha256:abc", "ghcr.io/a/b", "localhost:5000/alpine", ""] {
+      XCTAssertFalse(list.has(Exact(image)), image)
+    }
+    // What is not known is not said to be missing.
+    XCTAssertNil(ContainerProgram.images(of: program("echo alpine:latest; exit 1")))
+    XCTAssertNil(ContainerProgram.images(of: nil))
+  }
+
   func testAStartSaysWhetherAKernelMayBeDownloadedAndWhyItFailed() {
     let start = { (script: String, kernel: Bool) in
       ContainerProgram.startSystem(of: self.program(script), installsKernel: kernel, within: 1)

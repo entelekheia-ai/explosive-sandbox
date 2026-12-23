@@ -16,6 +16,7 @@ import SwiftUI
   let dock = DockModel()
   let policy = PolicyModel()
   let container = ContainerSystem()
+  let images = LocalImages()
   private let poster = SystemNotices()
   private(set) lazy var notices = NoticeModel(poster: poster)
 
@@ -78,7 +79,7 @@ import SwiftUI
   }
 
   func showSettings() {
-    let window = settings ?? window("Sandbox settings", SettingsRoot(notices: notices, dock: dock, policy: policy), size: nil, name: "settings")
+    let window = settings ?? window("Sandbox settings", SettingsRoot(notices: notices, dock: dock, policy: policy, images: images), size: nil, name: "settings")
     settings = window
     front(window)
   }
@@ -196,12 +197,13 @@ private struct SettingsRoot: View {
   @ObservedObject var notices: NoticeModel
   @ObservedObject var dock: DockModel
   let policy: PolicyModel
+  let images: LocalImages
 
   var body: some View {
     SettingsTabs {
       general
     } policy: {
-      PolicyRoot(model: policy)
+      PolicyRoot(model: policy, images: images)
     }
   }
 
@@ -228,25 +230,30 @@ private struct SettingsRoot: View {
 /// The policy's editor over the file.
 private struct PolicyRoot: View {
   @ObservedObject var model: PolicyModel
+  @ObservedObject var images: LocalImages
 
   var body: some View {
     PolicyView(
       state: model.state,
       status: .init(
-        refusal: model.refusal, question: model.question, isSaving: model.isSaving, canSave: model.canSave),
+        refusal: model.refusal, question: model.question, isSaving: model.isSaving, canSave: model.canSave,
+        images: images.list),
       actions: .init(
         edit: model.edit, save: { Task { await model.save() } }, confirm: { asked in Task { await model.confirm(asked) } },
         keepEditing: model.keepEditing, reopen: { Task { await model.reopen() } }, showFile: showFile,
         chooseFolder: chooseFolder)
     )
     .background(WindowSight { isSeen, _ in if isSeen { refresh() } })
-    // Back from an editor. The file is not read again over an edit.
+    // Back from an editor, or from a terminal that downloaded an image. The file is not read again over an edit.
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
       refresh()
     }
   }
 
-  private func refresh() { Task { await model.refresh() } }
+  private func refresh() {
+    Task { await model.refresh() }
+    Task { await images.ask() }
+  }
 
   private func showFile() {
     guard let path = model.path else { return }

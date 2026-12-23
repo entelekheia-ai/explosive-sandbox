@@ -167,8 +167,14 @@ func history(
       PolicyView(
         state: .open(draft), status: .init(canSave: true), actions: actions, pending: [.masks: ".npmrc"]), size: size)
     try shoot(
-      "policy-long", PolicyView(state: .open(draft), status: .init(), actions: actions),
-      size: CGSize(width: 580, height: 1750))
+      "policy-long", PolicyView(
+        state: .open(draft), status: .init(images: ImageList(names: ["alpine:latest", "node:22-alpine"])), actions: actions),
+      size: CGSize(width: 580, height: 1850))
+    XCTAssertEqual(
+      PolicyView.missingNote("node:22"), "Not on this Mac. To download it: container image pull node:22")
+    for hostile: Exact in ["a; rm -rf x", "$(x)", "-x", "a\nb", "a\n", "é"] {
+      XCTAssertEqual(PolicyView.missingNote(hostile), "Not on this Mac.")
+    }
     let more: [PolicyLoosening] = [
       .more(.most(.memory), from: 2048, to: 8192), .added(.projectPaths, ["/Users/someone/Development/storefront"]),
       .added(.backends, ["macos-native"]), .unmasked([".env"]), .softDisk, .startsContainers,
