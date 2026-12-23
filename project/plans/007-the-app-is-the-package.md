@@ -206,10 +206,19 @@ system. Both get the same three choices, in one place.
 and which the executable reads and enforces. The module never parses the policy: before a run that asks for the
 network it calls `validate`, whose answer says what needs a yes. If that cannot be read, it asks. After a yes
 for this run, it passes a flag that says so. The executable obeys the flag only under "ask", so no flag passes a
-"never", and without it "ask" means offline. The network's key belongs to Plan-006. `containerService` keeps its
-values, `refuse` meaning "ask" and `start` "always allow", and gains `never`. The plugin's `container_service`
-goes, since two settings would decide one thing; until now both had to say `start`, so Connect keeps the
-stricter of the two.
+"never", and without it "ask" means offline. The network's key belongs to Plan-006.
+
+**"Ask" is for tools.** A person who types the command has already asked, so on the command line only "never"
+stops the network. A run that a tool asked for says so with `--entry mcp`, and there "ask" needs the flag.
+
+**The model cannot approve itself.** The flag is no field of the tool's schema, whose unknown fields are
+refused. The module writes it on every call from its own answer, and takes nothing for it from what the model
+sent.
+
+**The container system.** `containerService` keeps its values, `refuse` meaning "ask" and `start` "always
+allow", and gains `never`. The plugin's `container_service` goes, since two settings would decide one thing;
+until now both had to say `start`, so Connect takes to the policy the stricter of the two, which is what holds
+today.
 
 **The question** names the project and says what goes out: names and versions of npm packages to
 `registry.npmjs.org`, with missing archives downloaded from there. Its answers are "Allow this time" and "Stay
@@ -369,6 +378,9 @@ For other harnesses the app shows what to register, `explosive-sandbox mcp`, wit
   entry reads from the default branch, becomes a plugin 0.3.0 with no tool, which says that the product is now
   an app and where to get it. The app's plugin lives in a folder of its own. So the change reaches the default
   branch with the release that has the app, and never before it.
+- **The network of `verify`**: in Plan-006 an absent key means "always allow", because nothing can ask yet. The
+  app changes the default to "ask" with the module that asks. A key already written keeps its value.
+- **`container_service`** is taken to the policy by Connect, before the old plugin is removed.
 - **Processes of old versions** go on until their sessions close. 0.2.0 shares the queue, and its entries are
   read.
 - **What is left over**, `release/` in the data directory and the old plugin's own directory, is named in the
@@ -454,9 +466,10 @@ after the other, after Track 2. Tracks 5 and 6 are the app's and can run beside 
       `stop` refuses a run of 0.2.0, a name that is not alive and a pid whose start is not the entry's; it ends
       one that waits as `refused`; and it fails, killing nothing, when the process is suspended; with `secure`
       on, no text of a run is in the queue or the journal; each choice of "Asking the person" does what its
-      table says, in a session, in `claude -p` and over MCP; and with a session and its pane open and no run, no
-      process of the product exists. It writes ADR-0003: no process at rest, and one for each run. A security
-      review on the strongest model reads it before it merges.
+      table says, in a session, in `claude -p`, over MCP and on the command line; a model that sends the
+      approval as an argument gets none; and with a session and its pane open and no run, no process of the
+      product exists. It writes ADR-0003: no process at rest, and one for each run. A security review on the
+      strongest model reads it before it merges.
 - [ ] **Track 3 — What a run costs.** The trash, the single probe, the journal read from its end. The disk watch
       is fixed before this plan starts, by the rule under "The cost of a run". At the end, on a project of some
       17,000 files, a run answers in half the time of before, measured on the same machine; an idle run uses at
@@ -557,6 +570,12 @@ after the other, after Track 2. Tracks 5 and 6 are the app's and can run beside 
   Rationale: one place to write and one to enforce. Other harnesses, where nothing asks, get the network only
   with "always allow".
   Date / Author: 2026-12-23 / the session writing this plan, revertible by the maintainer
+
+- Decision: coordinator ruling 25, revertible by the maintainer. One key with three values in `policy.json`;
+  "ask" is for tools and not for the command line; the approval stays out of the tool's schema; another harness
+  under "ask" stays offline.
+  Rationale: typing the command is asking, and an approval the model could send would be its own.
+  Date / Author: 2026-12-23 / the coordinating session
 
 - Decision: Apple silicon only.
   Rationale: `container` needs it, `README.md` says it and no release was built for another processor. The app
