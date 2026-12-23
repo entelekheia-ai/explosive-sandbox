@@ -107,3 +107,6 @@ machine: only with the maintainer's word.
 - Deferred minor: a `container` killed at its deadline can leave a process it started (`ContainerProgram.ask`).
 - Ruling: a file that became one this version cannot read is never written over, not even with a yes — the key of a
   newer version would be lost with it — cost if wrong: the person mends the file by hand before saving here.
+- Observation: with `container` 1.8.0 stopped, `container system status` prints that the service is not running and
+  not registered, and exits with 1. The app's code read it as stopped, started the system in 0.4 s, and
+  `container system status` then said `running`. Run on 2026-12-23 through `ContainerSystem` itself, not by a click.
