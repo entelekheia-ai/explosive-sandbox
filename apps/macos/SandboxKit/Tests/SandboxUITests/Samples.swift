@@ -47,6 +47,8 @@ enum Samples {
     entry(1, "handbook", elapsed: 162_000, ceiling: 512, held: 160, timeout: 300_000, started: 154),
     entry(2, long, elapsed: 9000, backend: "macos-native", ceiling: 1024, held: 8, timeout: 60_000),
   ]
+  /// A slot that `queue-hold` holds, or a run of version 0.2.
+  static let reserved = entry(4, "unreadable-spec", elapsed: 41_000, unnamed: "unreadable-spec", ceiling: 512, held: 41)
   static let waiting = [entry(3, "storefront", elapsed: 41_000, ceiling: 512, timeout: 60_000)]
 
   static let ended: [Entry] = [

@@ -17,10 +17,11 @@ func menu(
 
 func history(
   _ state: QueueState = .current(Samples.status()), run: RunState = .none, selection: Int? = nil,
-  range: TimelineRange = .halfHour, part: RunPart = .details
+  range: TimelineRange = .halfHour, part: RunPart = .details, orchard: OrchardAction = OrchardAction()
 ) -> HistoryView {
   HistoryView(
-    state: state, run: run, selection: selection.map(Samples.name), now: Samples.now, range: range, part: part)
+    state: state, run: run, selection: selection.map(Samples.name), now: Samples.now, range: range, part: part,
+    orchard: orchard)
 }
 
 /// Every view over made-up data. Each is drawn; the images are written where SANDBOX_SHOTS says.
@@ -68,7 +69,13 @@ func history(
     ]
     try shoot("window-none", history(), size: least)
     try shoot(
-      "window-live", history(run: Samples.run(Samples.running[0], argv: ["cargo", "test"]), selection: 1), size: least)
+      "window-live",
+      history(
+        run: Samples.run(Samples.running[0], argv: ["cargo", "test"]), selection: 1,
+        orchard: OrchardAction(offered: [Samples.name(1)])), size: least)
+    let reserved = QueueState.current(Samples.status(holders: [Samples.reserved], waiters: []))
+    try shoot("window-reserved", history(reserved, run: Samples.run(Samples.reserved), selection: 4), size: least)
+    try shoot("menu-reserved", menu(reserved))
     try shoot(
       "window-waiting", history(run: Samples.run(Samples.waiting[0], argv: ["npm", "test"]), selection: 3), size: least)
     try shoot("window-failed", history(run: Samples.run(e[1], stderr: "npm ERR!\n"), selection: 11), size: least)
@@ -110,7 +117,7 @@ func history(
   func testTheBarIconSaysWhatIsKnownInItsFormAndInWords() throws {
     let idle = QueueState.current(Samples.status(holders: []))
     let all: [(QueueState, String)] = [
-      (idle, "Sandbox, nothing running"), (.current(Samples.status()), "Sandbox, 2 running"),
+      (idle, "Sandbox, nothing running"), (.current(Samples.status()), "Sandbox, slots in use: 2"),
       (states[0].1, "Sandbox, reading the queue"), (states[1].1, "Sandbox, the queue does not answer"),
       (states[2].1, "Sandbox, the queue cannot be read"),
     ]

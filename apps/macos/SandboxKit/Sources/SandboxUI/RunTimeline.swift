@@ -110,7 +110,9 @@ struct RunTimeline: View, Equatable {
     let marks = [Mark.ok, .error, .neutral, .warning].filter { mark in
       bars.contains { !$0.isLive && $0.mark == mark }
     }
-    let words = (bars.contains(where: \.isLive) ? [(liveColor, "running")] : []) + marks.map { ($0.color, $0.word) }
+    let live = bars.filter(\.isLive)
+    let word = live.allSatisfy(\.hasCommand) ? "running" : "in a slot"
+    let words = (live.isEmpty ? [] : [(liveColor, word)]) + marks.map { ($0.color, $0.word) }
     return ViewThatFits(in: .horizontal) {
       line(words)
       VStack(alignment: .leading, spacing: 2) {

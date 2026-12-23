@@ -22,6 +22,23 @@ public enum TimeLeft: Equatable, Sendable {
   case left(ms: UInt64)
 }
 
+/// What is known of the command of a run that holds a slot.
+public enum Work: Equatable, Sendable {
+  case running
+  /// The command has not started yet.
+  case preparing
+  /// The entry does not say, as one of version 0.2 or of a slot that is only reserved.
+  case unknown
+
+  public var word: String {
+    switch self {
+    case .running: return "running"
+    case .preparing: return "preparing"
+    case .unknown: return "holding a slot"
+    }
+  }
+}
+
 /// What the app says of a run, as text.
 ///
 /// The strings of an entry were written by other processes and by the workload. Everything here returns text
@@ -147,6 +164,18 @@ public enum Shown {
     case "exit_nonzero", "oom", "timeout", "disk_limit", "pid_limit": return .error
     default: return .neutral
     }
+  }
+
+  /// What the entry of a run that holds a slot says of its command. A run writes its timeout before it starts, and
+  /// the start once there is one.
+  public static func work(of entry: Entry) -> Work {
+    if entry.startedAt != nil { return .running }
+    return entry.timeoutMs == nil ? .unknown : .preparing
+  }
+
+  /// A title for the runs that hold a slot: `Running`, unless one of them may be running nothing.
+  public static func title(ofHolders entries: [Entry]) -> String {
+    entries.contains { work(of: $0) == .unknown } ? "In a slot" : "Running"
   }
 
   /// The time a run that holds a slot has left at `now`, never more than its timeout. Nothing for a run that

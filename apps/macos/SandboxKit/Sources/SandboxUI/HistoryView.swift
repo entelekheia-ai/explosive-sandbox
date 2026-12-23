@@ -12,27 +12,32 @@ public struct HistoryView: View {
   private let run: RunState
   private let selection: String?
   private let now: Date
+  private let orchard: OrchardAction
   private let choose: (String) -> Void
   @State private var range: TimelineRange
   @State private var part: RunPart
   /// The last run chosen in the list itself, which then needs no scrolling.
   @State private var chosenInList: String?
 
-  /// `choose` is given the name of the run a person chose in the list or the timeline, which `selection` then is.
+  /// `orchard` is for the run that is shown. `choose` is given the name of the run a person chose in the list or the timeline, which `selection` then is.
   public init(
-    state: QueueState, run: RunState, selection: String?, now: Date, choose: @escaping (String) -> Void
+    state: QueueState, run: RunState, selection: String?, now: Date, orchard: OrchardAction,
+    choose: @escaping (String) -> Void
   ) {
-    self.init(state: state, run: run, selection: selection, now: now, range: .halfHour, part: .details, choose: choose)
+    self.init(
+      state: state, run: run, selection: selection, now: now, range: .halfHour, part: .details, orchard: orchard,
+      choose: choose)
   }
 
   init(
     state: QueueState, run: RunState, selection: String?, now: Date, range: TimelineRange, part: RunPart,
-    choose: @escaping (String) -> Void = { _ in }
+    orchard: OrchardAction = OrchardAction(), choose: @escaping (String) -> Void = { _ in }
   ) {
     self.state = state
     self.run = run
     self.selection = selection
     self.now = now
+    self.orchard = orchard
     self.choose = choose
     _range = State(initialValue: range)
     _part = State(initialValue: part)
@@ -45,7 +50,7 @@ public struct HistoryView: View {
       } else {
         HSplitView {
           list.frame(minWidth: 260, maxWidth: 420, maxHeight: .infinity)
-          RunStateView(state: run, now: now, part: $part)
+          RunStateView(state: run, now: now, orchard: orchard, part: $part)
             .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
             // The list begins at its least width, and the run has the rest.
             .layoutPriority(1)
@@ -95,7 +100,7 @@ public struct HistoryView: View {
           })
         ScrollViewReader { scroll in
           List(selection: chosen) {
-            section("Running", lists.running, isLive: true)
+            section(Shown.title(ofHolders: lists.running.map(\.entry)), lists.running, isLive: true)
             section("Waiting", lists.waiting, isLive: true)
             section("Ended", lists.ended, isLive: false)
           }
@@ -169,7 +174,7 @@ private struct HistoryRow: View {
     let isWaiting = isLive && entry.heldSince == nil && entry.id != nil
     HStack(alignment: .firstTextBaseline, spacing: 8) {
       if isLive {
-        Image(systemName: isWaiting ? "hourglass" : "play.circle.fill")
+        Image(systemName: liveSymbol(entry, isWaiting: isWaiting))
           .foregroundStyle(isWaiting ? Color.secondary : liveColor).frame(width: 16).accessibilityHidden(true)
       } else {
         MarkView(mark: Shown.mark(of: entry))
@@ -182,7 +187,7 @@ private struct HistoryRow: View {
         }
         if isLive {
           let time = Shown.counting(isWaiting ? entry.elapsedMs : Shown.worked(entry, now: now))
-          Small(joined(isWaiting ? "waiting" : "running", time, Shown.plain(entry.backend)))
+          Small(joined(isWaiting ? "waiting" : Shown.work(of: entry).word, time, Shown.plain(entry.backend)))
         } else {
           Small(MenuView.outcome(entry))
           command

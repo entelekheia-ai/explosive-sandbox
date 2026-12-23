@@ -33,6 +33,18 @@ import XCTest
     }
   }
 
+  /// In the drawing `window-live` of `ShotTests`.
+  func testTheWindowOpensInOrchardOnlyARunThatIsOffered() {
+    var asked: [String] = []
+    for offered in [[], [Samples.name(1)]] as [Set<String>] {
+      let action = OrchardAction(offered: offered) { asked.append($0.localName ?? "") }
+      let drawing = Drawing(
+        history(run: Samples.run(Samples.running[0]), selection: 1, orchard: action), size: size)
+      drawing.click(CGPoint(x: 330, y: 81))
+      XCTAssertEqual(asked, Array(offered))
+    }
+  }
+
   func testTheMenuIsAsHighAsItsContentAndNeverPastItsLimit() {
     let low = Drawing(menu(.current(Samples.status(holders: [], waiters: [], recent: []))))
     XCTAssertEqual(low.size.width, 320)

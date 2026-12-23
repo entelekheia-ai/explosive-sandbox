@@ -84,7 +84,7 @@ public enum BarIcon {
     case (.reading, _): return "Sandbox, reading the queue"
     case (.unanswered, _): return "Sandbox, the queue does not answer"
     case (.refused, _): return "Sandbox, the queue cannot be read"
-    case (_, let count?) where count > 0: return "Sandbox, \(count) running"
+    case (_, let count?) where count > 0: return "Sandbox, slots in use: \(count)"
     default: return "Sandbox, nothing running"
     }
   }

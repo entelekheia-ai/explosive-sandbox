@@ -54,14 +54,19 @@ private struct MenuRoot: View {
   @StateObject private var clock = SecondClock()
   @State private var isSeen = false
   @State private var maxHeight: CGFloat = 600
-  @State private var offered: Set<String> = []
-  @State private var note: String?
+  @StateObject private var orchard: OrchardOffer
+
+  init(app: AppDelegate, model: QueueModel) {
+    self.app = app
+    self.model = model
+    _orchard = StateObject(wrappedValue: OrchardOffer(app.orchard))
+  }
 
   var body: some View {
     MenuView(
-      state: model.state, now: clock.now, offered: offered, note: note, maxHeight: maxHeight, isAnimated: isSeen,
+      state: model.state, now: clock.now, offered: orchard.names, note: orchard.note, maxHeight: maxHeight, isAnimated: isSeen,
       actions: .init(
-        openRun: { name in leave { app.showRun(name) } }, openInOrchard: openInOrchard,
+        openRun: { name in leave { app.showRun(name) } }, openInOrchard: orchard.open,
         openHistory: { leave(app.showHistory) }, openSettings: { leave(app.showSettings) },
         quit: { NSApp.terminate(nil) })
     )
@@ -71,39 +76,15 @@ private struct MenuRoot: View {
         self.isSeen = isSeen
         clock.run(isSeen)
         model.setOpen(.menu, isSeen)
-        note = nil
+        orchard.forgetNote()
       }
     )
-    // Asked again with each state while the menu is open, and never while it is not.
-    .task(id: Question(isSeen: isSeen, state: model.state)) {
-      guard isSeen, case .current(let status) = model.state else {
-        offered = []
-        return
-      }
-      let names = await app.orchard.offered(among: status.holders)
-      if !Task.isCancelled { offered = names }
-    }
-  }
-
-  private struct Question: Equatable {
-    let isSeen: Bool
-    let state: QueueState
+    .task(id: OrchardQuestion(isSeen: isSeen, state: model.state)) { await orchard.ask(model.state, isSeen: isSeen) }
   }
 
   /// The menu does not close by itself for a button, and would stand before the window.
   private func leave(_ open: () -> Void) {
     dismiss()
     open()
-  }
-
-  private func openInOrchard(_ entry: Entry) {
-    Task {
-      switch await app.orchard.answer(for: entry) {
-      case .address(let address):
-        note = NSWorkspace.shared.open(address) ? nil : "Orchard could not be opened."
-      case .gone: note = "\(Shown.name(of: entry)): the container is gone."
-      case .unavailable: note = "Orchard cannot show this container."
-      }
-    }
   }
 }

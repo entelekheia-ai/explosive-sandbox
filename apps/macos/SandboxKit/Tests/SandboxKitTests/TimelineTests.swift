@@ -54,6 +54,8 @@ final class TimelineTests: XCTestCase {
     assertPlaces(bars, [(0.2, 1), (0.3, 1), (1, 1)])
     XCTAssertTrue(bars.allSatisfy(\.isLive))
     XCTAssertEqual(bars[0].label, "handbook · running")
+    XCTAssertEqual(bars[1].label, "handbook · holding a slot")
+    XCTAssertEqual(bars.map(\.hasCommand), [true, false, false])
   }
 
   func testARunThatNeverRanOrHasNoDurationIsAMarkAtItsEnd() {

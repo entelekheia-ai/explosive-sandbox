@@ -3,16 +3,37 @@ import ExplosiveSandboxCore
 import SandboxKit
 import SwiftUI
 
+/// "Open in Orchard" for the runs of the window.
+public struct OrchardAction {
+  let offered: Set<String>
+  let note: String?
+  let open: (Entry) -> Void
+
+  /// `offered` names the runs that can be opened, and `note` says why one just was not.
+  public init(offered: Set<String> = [], note: String? = nil, open: @escaping (Entry) -> Void = { _ in }) {
+    self.offered = offered
+    self.note = note
+    self.open = open
+  }
+}
+
+/// The sign of a run in the queue. Only one whose command is known of has the one of a run at work.
+func liveSymbol(_ entry: Entry, isWaiting: Bool) -> String {
+  if isWaiting { return "hourglass" }
+  return Shown.work(of: entry) == .unknown ? "square.dashed" : "play.circle.fill"
+}
+
 /// The run that was chosen, or why it is not shown.
 struct RunStateView: View {
   let state: RunState
   let now: Date
+  let orchard: OrchardAction
   @Binding var part: RunPart
 
   var body: some View {
     switch state {
     case .found(let run):
-      RunView(run: run, now: now, part: $part)
+      RunView(run: run, now: now, orchard: orchard, part: $part)
     case .none:
       centred { Text(verbatim: "Choose a run to see it.").foregroundStyle(.secondary) }
     case .loading:
@@ -59,6 +80,7 @@ enum RunPart: String, CaseIterable {
 struct RunView: View {
   let run: ShownRun
   let now: Date
+  let orchard: OrchardAction
   @Binding var part: RunPart
   /// The chosen file, by its place.
   @State private var file: Int?
@@ -123,14 +145,26 @@ struct RunView: View {
     let isWaiting = entry.heldSince == nil
     let time = Shown.counting(isWaiting ? entry.elapsedMs : Shown.worked(entry, now: now))
     HStack(spacing: 6) {
-      Image(systemName: isWaiting ? "hourglass" : "play.circle.fill")
+      Image(systemName: liveSymbol(entry, isWaiting: isWaiting))
         .foregroundStyle(isWaiting ? Color.secondary : liveColor).accessibilityHidden(true)
-      Text(verbatim: isWaiting ? "waiting for a slot" : "running").fontWeight(.medium)
+      Text(verbatim: isWaiting ? "waiting for a slot" : Shown.work(of: entry).word).fontWeight(.medium)
       Small(joined(time, Shown.plain(entry.backend)))
       Spacer(minLength: 8)
       Small(TimeLeftView.text(left))
     }
     if let left { TimeLeftView(left: left, timeoutMs: entry.timeoutMs ?? 0) }
+    if !isWaiting, Shown.work(of: entry) == .unknown {
+      Note("The slot does not say whether a command runs in it. It is reserved, or an earlier version holds it.")
+    }
+    if let name = entry.localName, orchard.offered.contains(name) {
+      Button {
+        orchard.open(entry)
+      } label: {
+        Text(verbatim: "Open in Orchard")
+      }
+      .controlSize(.small)
+    }
+    if let note = orchard.note { Message(title: note, isWarning: true).font(.callout) }
   }
 
   /// How long it took; nothing for a run that never ran.

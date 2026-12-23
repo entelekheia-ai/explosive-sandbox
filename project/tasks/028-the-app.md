@@ -312,3 +312,8 @@ the app is in `/Applications`, found as Orchard is found. The address is made on
   run loop, and failed the first time the screen was on; it handles events now, and passes.
 - Observation: the app has the icon that was already in `assets/icon`, compiled from there by the project; Part A had
   left it out.
+- Found by the maintainer, 2026-12-23: a slot that is only reserved was shown as running. A slot now is `running` when
+  its entry has the start of its command, `preparing` when it has only its timeout, and `holding a slot` when it has
+  neither, which is also all that a run of version 0.2 says — cost if wrong: one function.
+- Found by the maintainer, 2026-12-23: the window did not offer "Open in Orchard", which only the menu had. Both now
+  do, by the same rule. Orchard 2.8.0 has a link of its own and no way for another app to add one to it.

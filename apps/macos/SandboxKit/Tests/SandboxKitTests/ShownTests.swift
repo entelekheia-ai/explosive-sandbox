@@ -166,6 +166,17 @@ final class ShownTests: XCTestCase {
     XCTAssertNil(Shown.worked(entry(), now: now))
   }
 
+  /// A slot is not a run at work until its entry says so.
+  func testWhatASlotSaysOfItsCommand() {
+    let held = "2026-12-10T14:04:00Z"
+    let reserved = entry(heldSince: held)
+    let preparing = entry(heldSince: held, timeoutMs: 1000)
+    let running = entry(heldSince: held, timeoutMs: 1000, startedAt: held)
+    XCTAssertEqual([reserved, preparing, running].map(Shown.work), [.unknown, .preparing, .running])
+    XCTAssertEqual(Shown.title(ofHolders: [preparing, running]), "Running")
+    XCTAssertEqual(Shown.title(ofHolders: [running, reserved]), "In a slot")
+  }
+
   func testAgo() {
     let now = Shown.moment("2026-12-10T14:05:00Z")!
     XCTAssertEqual(Shown.ago(entry(endedAt: "2026-12-10T14:01:59Z"), now: now), "3 min ago")

@@ -152,14 +152,30 @@ private struct HistoryRoot: View {
   @ObservedObject var queue: QueueModel
   @ObservedObject var run: RunModel
   @StateObject private var clock = SecondClock()
+  @StateObject private var orchard: OrchardOffer
+  @State private var isSeen = false
+
+  init(app: AppDelegate, queue: QueueModel, run: RunModel) {
+    self.app = app
+    self.queue = queue
+    self.run = run
+    _orchard = StateObject(wrappedValue: OrchardOffer(app.orchard))
+  }
 
   var body: some View {
-    HistoryView(state: queue.state, run: run.state, selection: run.selection, now: clock.now, choose: app.choose)
-      .background(
-        WindowSight { isSeen, _ in
-          clock.run(isSeen)
-          queue.setCovered(.history, !isSeen)
-        })
+    HistoryView(
+      state: queue.state, run: run.state, selection: run.selection, now: clock.now,
+      orchard: OrchardAction(offered: orchard.names, note: orchard.note, open: orchard.open), choose: app.choose
+    )
+    .background(
+      WindowSight { isSeen, _ in
+        self.isSeen = isSeen
+        clock.run(isSeen)
+        queue.setCovered(.history, !isSeen)
+      }
+    )
+    .task(id: OrchardQuestion(isSeen: isSeen, state: queue.state)) { await orchard.ask(queue.state, isSeen: isSeen) }
+    .onChange(of: run.selection) { _ in orchard.forgetNote() }
   }
 }
 

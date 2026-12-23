@@ -31,6 +31,8 @@ public struct TimelineBar: Equatable, Identifiable, Sendable {
   public let end: Double
   /// Whether the run holds a slot now, and so has no verdict yet.
   public let isLive: Bool
+  /// Whether it is known that a live run has a command, running or about to.
+  public let hasCommand: Bool
   /// The class of the verdict; neutral for a live run.
   public let mark: Mark
   /// The run's name, how it ended and how long it took, or that it runs, on one line.
@@ -85,8 +87,9 @@ public enum Timeline {
       return TimelineBar(
         id: name.flatMap { ids.insert($0).inserted ? $0 : nil } ?? "#\(at)", localName: name, row: row,
         start: place(run.start), end: place(run.end), isLive: run.isLive,
+        hasCommand: run.isLive && Shown.work(of: run.entry) != .unknown,
         mark: run.isLive ? .neutral : Shown.mark(of: run.entry),
-        label: [Shown.name(of: run.entry), run.isLive ? "running" : Shown.verdict(of: run.entry), Shown.duration(took)]
+        label: [Shown.name(of: run.entry), run.isLive ? Shown.work(of: run.entry).word : Shown.verdict(of: run.entry), Shown.duration(took)]
           .filter { !$0.isEmpty }.joined(separator: " · "))
     }
   }

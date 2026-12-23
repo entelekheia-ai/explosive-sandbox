@@ -111,11 +111,12 @@ public struct MenuView: View {
   private func card(_ row: RunRow, isFirst: Bool) -> some View {
     let entry = row.entry
     let left = Shown.timeLeft(of: entry, now: now)
+    let work = Shown.work(of: entry)
     return VStack(alignment: .leading, spacing: 8) {
       openButton(row) {
         VStack(alignment: .leading, spacing: 8) {
           HStack(spacing: 10) {
-            if isFirst { BurstMark(isRunning: true, isAnimated: isAnimated) }
+            if isFirst { BurstMark(isRunning: work != .unknown, isAnimated: isAnimated) }
             VStack(alignment: .leading, spacing: 2) {
               Text(verbatim: Shown.name(of: entry)).font(isFirst ? .headline : .body.weight(.medium)).lineLimit(1)
               Small(Self.details(entry))
@@ -123,10 +124,10 @@ public struct MenuView: View {
             Spacer(minLength: 0)
           }
           HStack(alignment: .firstTextBaseline) {
-            Text(verbatim: Shown.worked(entry, now: now).map(Shown.counting) ?? "running")
+            Text(verbatim: Shown.worked(entry, now: now).map(Shown.counting) ?? work.word)
               .font(isFirst ? .title2.weight(.medium) : .body.weight(.medium)).monospacedDigit()
             Spacer(minLength: 8)
-            Small(TimeLeftView.text(left))
+            Small(work == .unknown ? work.word : TimeLeftView.text(left))
           }
           if let left { TimeLeftView(left: left, timeoutMs: entry.timeoutMs ?? 0) }
         }
