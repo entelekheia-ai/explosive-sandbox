@@ -887,28 +887,20 @@ fn inspect_one(
     // Whether the file is that of the signed package it is taken from is for `verify` to tell.
     let is_swap = || {
         let (name, path, from) = SWAPS;
-        let own = differences
-            .first
-            .get(path)
-            .filter(|_| differences.count == 1);
+        let own = differences.first.get(path);
+        let own = own.filter(|_| differences.count == 1 && source.package.name == name);
         let own = own.and(stage.ids.get(&format!("{folder}/{path}")));
-        let of_another = stage.ids.iter().any(|(at, id)| {
-            let at = at.strip_suffix(path).and_then(|at| at.strip_suffix('/'));
-            Some(id) == own
-                && at
-                    .and_then(named_by)
-                    .is_some_and(|name| name.starts_with(from))
-        });
-        source.package.name == name && of_another
+        own.is_some_and(|own| {
+            stage.ids.iter().any(|(at, id)| {
+                let at = at.strip_suffix(path).and_then(|at| at.strip_suffix('/'));
+                id == own
+                    && at
+                        .and_then(named_by)
+                        .is_some_and(|name| name.starts_with(from))
+            })
+        })
     };
-    if is_swap() {
-        return Ok(Installed {
-            standing: Standing::Claimed,
-            package: Some(source.package),
-            altered: None,
-            doubted,
-        });
-    }
+    let is_swap = is_swap();
     if differences.count == 0 {
         return Ok(Installed {
             standing: Standing::Intact,
@@ -918,16 +910,23 @@ fn inspect_one(
         });
     }
     Ok(Installed {
-        standing: Standing::Altered,
+        // What differs is told all the same.
+        standing: match is_swap {
+            true => Standing::Claimed,
+            false => Standing::Altered,
+        },
         altered: Some(PackageAltered {
             path: folder.to_owned(),
             claims: declared.as_ref().map(Package::to_string),
             published: source.package.to_string(),
-            integrity: source.integrity,
+            integrity: source.integrity.clone(),
             count: differences.count,
             differences: differences.first.into_values().collect(),
         }),
-        package: declared,
+        package: match is_swap {
+            true => Some(source.package),
+            false => declared,
+        },
         doubted,
     })
 }
@@ -1070,7 +1069,7 @@ pub(crate) struct Published {
     /// The hashes the package's folder can have as the composition gives them, when nothing was done to it since: npm and pnpm do
     /// not make the same of an archive.
     pub contents: Vec<Id>,
-    /// What pnpm makes of it, with its commands executable.
+    /// What pnpm makes of it, with its commands executable; both only for [`Published::swapped`].
     by_pnpm: BTreeMap<String, Unpacked>,
     by_npm: BTreeMap<String, Unpacked>,
 }
@@ -1080,21 +1079,28 @@ pub(crate) struct Published {
 pub(crate) const SWAPS: (&str, &str, &str) = ("esbuild", "bin/esbuild", "@esbuild/");
 
 impl Published {
-    /// [`Published::contents`] with the file of [`SWAPS`] as `other` has it.
-    pub(crate) fn swapped(&self, other: &Published) -> Vec<Id> {
-        let path = SWAPS.1;
+    /// The file of [`SWAPS`], as another package has it to give.
+    pub(crate) fn to_give(&self) -> Option<Given> {
+        let mut file = self.by_npm.get(SWAPS.1)?.clone();
+        // The install script makes it so.
+        file.exec = true;
+        Some(Given(file))
+    }
+
+    /// [`Published::contents`] with the file of [`SWAPS`] that was given.
+    pub(crate) fn swapped(&self, given: &Given) -> Vec<Id> {
         let of = |files: &BTreeMap<String, Unpacked>| {
             let mut files = files.clone();
-            let file = other.by_npm.get(path)?;
-            files.get_mut(path)?.clone_from(file);
-            // The install script makes it so.
-            files.get_mut(path)?.exec = true;
+            files.get_mut(SWAPS.1)?.clone_from(&given.0);
             Some(contents_of(&files))
         };
         let all = [&self.by_npm, &self.by_pnpm].into_iter().filter_map(of);
         all.flatten().flatten().collect()
     }
 }
+
+/// A file one package takes from another.
+pub(crate) struct Given(Unpacked);
 
 /// The hashes of a folder with `files`: without those let through wherever they are, and without any other of such a name,
 /// which Finder writes over.

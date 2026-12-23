@@ -19,7 +19,9 @@ use crate::data;
 use crate::dirs::rename;
 use crate::queue::{self, QueueError};
 use crate::spec::RunSpec;
-use crate::state::{JournalEntry, Provenance, StoredEntry, Verification};
+use crate::state::{
+    JournalEntry, Provenance, StoredEntry, VERIFICATION_VERSION, Verification, VerifyResult,
+};
 use crate::verdict::Verdict;
 
 const FILE: &str = "runs.jsonl";
@@ -318,7 +320,12 @@ pub fn verifications(data: &Path, runs: &[&str]) -> io::Result<HashMap<String, V
         let mut line = Vec::new();
         while reader.read_until(b'\n', &mut line)? > 0 {
             let one = serde_json::from_slice::<Verification>(&line).ok();
-            if let Some(one) = one.filter(|one| runs.contains(&one.run.as_str())) {
+            if let Some(mut one) = one.filter(|one| runs.contains(&one.run.as_str())) {
+                if one.format_version > VERIFICATION_VERSION {
+                    // Its words can have another meaning.
+                    one.result = VerifyResult::None;
+                    one.refusal = Some("a later version of explosive-sandbox answered".to_owned());
+                }
                 found.entry(one.run.clone()).or_default().push(one);
             }
             line.clear();

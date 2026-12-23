@@ -393,12 +393,12 @@ fn verified(
     policy: Option<PathBuf>,
 ) -> (serde_json::Value, u8) {
     let policy = policy.map_or_else(default_policy_path, Ok);
-    let kept_offline = |path: PathBuf| verify::kept_offline(&path, true);
+    let kept_offline = |path: PathBuf| verify::kept_offline(&path, verify::Asker::User);
     let offline = match offline {
         true => Some(verify::Offline::Requested),
         false => policy.map_or(Some(verify::Offline::Policy), kept_offline),
     };
-    match verify::of_user(name, repo, commit, offline).0 {
+    match verify::of_user(name, repo, commit, offline, &|| false).0 {
         Ok(report) => (
             serde_json::to_value(&report).expect("a report is always JSON"),
             match report.result {

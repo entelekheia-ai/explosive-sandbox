@@ -126,8 +126,8 @@ pub struct Policy {
     #[serde(default)]
     pub container_service: ContainerService,
     /// Whether a comparison of a run with npm's signatures may ask npm's public registry, which tells it the names and versions of the
-    /// packages.
-    #[serde(default)]
+    /// packages. Written only when it is not `allow`: a version that does not know the key refuses every run of a policy that has it.
+    #[serde(default, skip_serializing_if = "VerifyNetwork::is_default")]
     pub verify_network: VerifyNetwork,
     /// The weakest disk enforcement a run may get: a spec may ask for `hard` under a `soft` floor,
     /// never for `soft` under a `hard` one. Absent in a policy file written before the key existed:
@@ -151,14 +151,19 @@ pub enum ContainerService {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum VerifyNetwork {
-    /// One asked for over MCP may only when its caller says that the user approved it. This program cannot tell who said so:
-    /// what keeps the network out for good is `never`. One asked for on the command line is the user's own.
+    /// One asked for on the command line may, since the command is the user's own. One asked for over MCP may not: nothing asks the user yet.
     Ask,
     /// It may.
     #[default]
     Allow,
     /// It may not, whoever asks.
     Never,
+}
+
+impl VerifyNetwork {
+    fn is_default(&self) -> bool {
+        *self == VerifyNetwork::default()
+    }
 }
 
 /// The environment variable the plugin sets from its `container_service` setting.
@@ -351,7 +356,16 @@ impl Policy {
             Err(e) => return Err(bad_policy(format!("cannot read {}: {e}", path.display()))),
         };
         let policy: Policy = serde_json::from_str(&text)
-            .map_err(|e| bad_policy(format!("{} is not a valid policy: {e}", path.display())))?;
+            .map_err(|e| {
+                let e = e.to_string();
+                // Passing over what is not known could drop a limit the user set.
+                let newer = e.starts_with("unknown field") || e.starts_with("unknown variant");
+                let hint = match newer {
+                    true => "; if a newer version of explosive-sandbox wrote it, restart this session to use that version",
+                    false => "",
+                };
+                bad_policy(format!("{} is not a valid policy: {e}{hint}", path.display()))
+            })?;
         policy.validate()?;
         Ok(policy)
     }
@@ -1361,5 +1375,60 @@ mod tests {
         v.as_object_mut().unwrap().remove("masks");
         let p = load_str(&v.to_string()).unwrap();
         assert!(p.project_paths.is_empty() && p.masks.is_empty());
+    }
+
+    /// Two versions share one policy file, and the older refuses a key it does not know: `setup` writes none that is new.
+    #[test]
+    fn the_default_policy_has_no_key_an_earlier_version_does_not_know() {
+        let written = serde_json::to_value(Policy::default()).unwrap();
+        let mut keys: Vec<_> = written.as_object().unwrap().keys().cloned().collect();
+        keys.sort_unstable();
+        // Those of 0.2.0.
+        let known = [
+            "backends",
+            "containerService",
+            "cpus",
+            "disk",
+            "diskMiB",
+            "images",
+            "masks",
+            "memoryMiB",
+            "nativePaths",
+            "networks",
+            "outputBytes",
+            "pids",
+            "projectPaths",
+            "queue",
+            "timeoutMs",
+        ];
+        assert_eq!(keys, known);
+        let never = Policy {
+            verify_network: VerifyNetwork::Never,
+            ..Policy::default()
+        };
+        assert_eq!(
+            serde_json::to_value(never).unwrap()["verifyNetwork"],
+            "never"
+        );
+    }
+
+    #[test]
+    fn a_policy_of_a_later_version_is_refused_with_what_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        let refusal = |key: &str, value: &str| {
+            let mut policy = serde_json::to_value(Policy::default()).unwrap();
+            policy[key] = value.into();
+            std::fs::write(&path, policy.to_string()).unwrap();
+            Policy::load(&path).unwrap_err().reason
+        };
+        for (key, value) in [("later", "x"), ("verifyNetwork", "later")] {
+            let reason = refusal(key, value);
+            assert!(
+                reason.contains("later") && reason.contains("restart this session"),
+                "{reason}"
+            );
+        }
+        assert!(!refusal("masks", "x").contains("restart"));
     }
 }

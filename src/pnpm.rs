@@ -136,12 +136,19 @@ pub(crate) fn runs(text: &str) -> Option<&str> {
     if !is_plain(path) || !roots.all(|other| other == Some(root)) {
         return None;
     }
-    let (_, target) = rest.split_once("\"$basedir/node\"  \"$basedir/")?;
-    let (target, _) = target.split_once('"')?;
-    let whole = format!(
+    // One for a script of Node's, and one for a program, as `esbuild` has once it is installed.
+    let (_, after) = rest
+        .split_once("\"$basedir/node\"  \"$basedir/")
+        .unwrap_or_default();
+    let after = Some(after).filter(|after| !after.is_empty());
+    let (target, _) = after
+        .or_else(|| rest.strip_prefix("\"$basedir/"))?
+        .split_once('"')?;
+    let by_node = format!(
         "if [ -x \"$basedir/node\" ]; then\n  exec \"$basedir/node\"  \"$basedir/{target}\" \"$@\"\nelse\n  exec node  \"$basedir/{target}\" \"$@\"\nfi\n"
     );
-    (is_plain(target) && rest == whole).then_some(target)
+    let by_itself = format!("\"$basedir/{target}\"   \"$@\"\nexit $?\n");
+    (is_plain(target) && (rest == by_node || rest == by_itself)).then_some(target)
 }
 
 const SHIM_START: &str = r#"#!/bin/sh

@@ -82,6 +82,7 @@ fn check_at(rig: &Rig, run: &str, project: &Path, commit: &str) -> Result<Report
             fetch: &|_| None,
         }),
         keys: &crate::signed::tests::keys(),
+        stop: &|| false,
     };
     verify(&rig.at("data"), run, project, Some(commit), npm).0
 }
@@ -873,8 +874,21 @@ fn an_answer_is_kept_beside_the_run_and_the_last_one_counts() {
             .unwrap_or_default()
     };
     assert_eq!(all(), []);
-    // A commit that is not there says nothing of the run.
+    // A commit or a folder that is not there says nothing of the run.
     assert!(check(&rig, &run, "none").is_err());
+    let nowhere = Npm {
+        cache: None,
+        registry: Err(Offline::Requested),
+        keys: &[],
+        stop: &|| false,
+    };
+    assert!(verify(&data, &run, &rig.at(""), None, nowhere).0.is_err());
+    // One nobody waits for is not kept, whatever it found.
+    let stopped = Npm {
+        stop: &|| true,
+        ..nowhere
+    };
+    assert!(verify(&data, &run, &rig.at("p"), None, stopped).0.is_err());
     assert_eq!(all(), []);
     check(&rig, &run, "HEAD").unwrap();
     rig.write(&[("a", "2")]);
@@ -885,6 +899,7 @@ fn an_answer_is_kept_beside_the_run_and_the_last_one_counts() {
     assert_eq!(results, [VerifyResult::Differs, VerifyResult::Verified]);
     assert!(kept[0].at > kept[1].at && !kept[0].offline);
     let last = &kept[0];
+    assert_eq!([kept[0].own_commit, kept[1].own_commit], [false, true]);
     assert_eq!(
         (&last.commit, &last.summary),
         (&Some(report.commit), &report.summary)
@@ -898,6 +913,7 @@ fn an_answer_is_kept_beside_the_run_and_the_last_one_counts() {
         cache: None,
         registry: Err(Offline::Requested),
         keys: &[],
+        stop: &|| false,
     };
     let report = verify(&data, &run, &rig.at("p"), None, none).0.unwrap();
     assert_eq!((report.result, all()[0].offline), (Outcome::Verified, true));
@@ -931,6 +947,7 @@ fn a_run_that_cannot_be_compared_keeps_why_and_no_text_of_a_secure_one() {
         cache: None,
         registry: Err(Offline::Requested),
         keys: &[],
+        stop: &|| false,
     };
     let refusal = verify(&bare.at("data"), &run, &bare.at("p"), None, none)
         .0
@@ -947,15 +964,18 @@ fn a_run_that_cannot_be_compared_keeps_why_and_no_text_of_a_secure_one() {
 fn the_policy_keeps_the_network_out_and_says_so() {
     let rig = Rig::bare();
     let path = rig.at("policy.json");
-    assert_eq!(kept_offline(&path, false), None, "no policy says nothing");
+    assert_eq!(
+        kept_offline(&path, Asker::Client),
+        None,
+        "no policy says nothing"
+    );
     let with = |value: Option<&str>| {
         let mut policy = serde_json::to_value(crate::policy::Policy::default()).unwrap();
         let all = policy.as_object_mut().unwrap();
-        all.remove("verifyNetwork").unwrap();
         value.map(|value| all.insert("verifyNetwork".to_owned(), value.into()));
         std::fs::write(&path, policy.to_string()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        [false, true].map(|approved| kept_offline(&path, approved))
+        [Asker::Client, Asker::User].map(|asker| kept_offline(&path, asker))
     };
     assert_eq!(with(None), [None; 2]);
     assert_eq!(with(Some("allow")), [None; 2]);

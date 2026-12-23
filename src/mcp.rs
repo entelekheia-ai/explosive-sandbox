@@ -19,7 +19,7 @@ use crate::spec::RunSpec;
 use crate::state::Entry;
 use crate::status;
 use crate::verdict::Verdict;
-use crate::verify::{self, Offline};
+use crate::verify::{self, Asker, Offline};
 
 /// The most `sandbox_run` calls in flight, waiting or running. Each holds a blocking thread while it
 /// waits for a queue slot, so an unbounded burst would use up the pool `sandbox_validate` needs; the
@@ -45,27 +45,19 @@ struct RunArgs {
     spec: RunSpec,
     /// Whether to compare the run once it has ended.
     verify: bool,
-    /// Whether the caller says the user approved that this asks npm's registry; only looked at when the policy says to ask. It is in no
-    /// schema or description: a client that asks its user sets it, and a model is not to.
-    verify_approved: bool,
 }
 
 impl<'de> serde::Deserialize<'de> for RunArgs {
     fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<RunArgs, D::Error> {
         use serde::de::Error;
         let mut all = serde_json::Map::deserialize(from)?;
-        let mut take = |name: &str| match all.remove(name) {
-            None => Ok(false),
-            Some(serde_json::Value::Bool(value)) => Ok(value),
-            Some(_) => Err(D::Error::custom(format!("{name} is not true or false"))),
+        let verify = match all.remove("verify") {
+            None => false,
+            Some(serde_json::Value::Bool(verify)) => verify,
+            Some(_) => return Err(D::Error::custom("verify is not true or false")),
         };
-        let (verify, verify_approved) = (take("verify")?, take("verifyApproved")?);
         let spec = serde_json::from_value(all.into()).map_err(D::Error::custom)?;
-        Ok(RunArgs {
-            spec,
-            verify,
-            verify_approved,
-        })
+        Ok(RunArgs { spec, verify })
     }
 }
 
@@ -167,11 +159,7 @@ impl Sandbox {
         Parameters(args): Parameters<RunArgs>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let RunArgs {
-            spec,
-            verify,
-            verify_approved,
-        } = args;
+        let RunArgs { spec, verify } = args;
         let text = spec_text(&spec)?;
         let secure = self.secure;
         let Some(place) = Pending::take(&self.pending_runs) else {
@@ -212,11 +200,13 @@ impl Sandbox {
             let answer = (verify && !cancel.is_cancelled()).then(|| {
                 let policy = crate::data::policy_path_from_env();
                 let offline = policy.map_or(Some(Offline::Policy), |path| {
-                    verify::kept_offline(&path, verify_approved)
+                    verify::kept_offline(&path, Asker::Client)
                 });
                 // One with no project has no commit either, which the answer says.
                 let project = spec.project.as_deref().unwrap_or(std::path::Path::new("/"));
-                verify::of_user(&context.local_name, project, None, offline)
+                verify::of_user(&context.local_name, project, None, offline, &|| {
+                    cancel.is_cancelled()
+                })
             });
             (ended.verdict, answer)
         })
@@ -315,22 +305,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_argument_a_client_sets_for_its_user_is_shown_to_no_model() {
+    fn a_run_takes_one_argument_beside_its_spec() {
         let schema = serde_json::to_string(&schemars::schema_for!(RunArgs)).unwrap();
-        assert!(schema.contains(r#""verify":"#) && !schema.to_lowercase().contains("approved"));
+        assert!(schema.contains(r#""verify":"#));
         let of = |more: &str| {
             let text = format!(r#"{{"argv":["true"]{more}}}"#);
-            serde_json::from_str::<RunArgs>(&text).map(|a| (a.verify, a.verify_approved))
+            serde_json::from_str::<RunArgs>(&text).map(|args| args.verify)
         };
-        assert_eq!(of("").unwrap(), (false, false));
-        assert_eq!(
-            of(r#","verify":true,"verifyApproved":true"#).unwrap(),
-            (true, true)
-        );
+        assert!(!of("").unwrap());
+        assert!(of(r#","verify":true"#).unwrap());
         assert!(of(r#","verify":"yes""#).is_err());
-        assert!(
-            of(r#","verified":true"#).is_err(),
-            "what no spec has is an error still"
-        );
+        // A model cannot say for the user that the network is approved.
+        assert!(of(r#","verify":true,"verifyApproved":true"#).is_err());
     }
 }

@@ -126,6 +126,27 @@ fn a_script_is_pnpms_to_the_last_character_or_not_at_all() {
     assert_eq!(runs(&two), None);
 }
 
+#[test]
+fn a_script_for_a_program_is_known_too() {
+    let by_node = script("../a/bin/a");
+    let start = by_node.find("if [ -x").unwrap();
+    let good = format!(
+        "{}\"$basedir/../a/bin/a\"   \"$@\"\nexit $?\n",
+        &by_node[..start]
+    );
+    assert_eq!(runs(&good), Some("../a/bin/a"));
+    for (from, to) in [
+        ("exit $?\n", "exit $?\necho evil\n"),
+        ("   \"$@\"", "   \"$@\"; evil"),
+        ("\"$basedir/../a", "evil \"$basedir/../a"),
+        ("../a/bin/a", "../a/$(evil)"),
+    ] {
+        let bad = good.replace(from, to);
+        assert_ne!(bad, good);
+        assert_eq!(runs(&bad), None, "{to:?}");
+    }
+}
+
 /// A project as pnpm installs it, and what a project can do to that.
 #[test]
 fn the_packages_are_known_where_pnpm_keeps_them_and_the_links_to_them_have_one_member() {

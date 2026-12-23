@@ -44,6 +44,9 @@ Done means: the acceptance the plan states, with the tests in `src/pnpm/tests.rs
 
 - Observation: in five real projects 109 of 109, 100 of 100, 26 of 26 and 225 of 225 packages of pnpm, and 426 of 427 of npm, were signed. The one was
   `esbuild`, whose install script puts another file in the place of one of its own; it is told apart now, 427 of 427. `verify` took 2 to 16 s.
+- Observation: for a program, as `esbuild` has once it is installed, pnpm writes another form of script. Evidence: a project with Vite.
+- Observation: `esbuild` was `differs` when the archive that explains its file could not be fetched; it is without proof then, and the run
+  keeps what differs from npm's cache.
 - Observation: all 68 scripts in the `.bin` folders of real projects had the one form that is let through.
 - Observation: some archives have one file twice, as `package/./x` and `package/x`. Evidence: four packages of Rollup's.
 - Observation: a member written for a package was used for the whole folder at its path when the list was made coarser. Evidence:

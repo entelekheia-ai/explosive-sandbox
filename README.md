@@ -207,7 +207,7 @@ takes is not the run's. Over MCP it is `"verify": true` in `sandbox_run`, and th
 
 **Answers are kept**, by either way of asking, in `journal/verifications.jsonl`: the result, the sentence, the reasons and counts, the commit, when,
 by which version, and whether it was `--offline`. `status` shows one for each run: the last that found it `verified` or `differs` from its own commit, else the last that could
-not tell. An answer about another commit is kept, and stands for nothing. None shown means that nobody asked. Asking again adds an answer, and the run's own line is
+not tell. An answer about another commit is kept, and stands for nothing. None shown means that nobody asked, or that the answer was rotated out. Asking again adds an answer, and the run's own line is
 never written again. When the run leaves the journal its answers are shown no more. A run with no
 commit and a `secure` one have no answer, and why is kept.
 
@@ -239,9 +239,9 @@ cases escape: a private package installed by pnpm before its registry was taken 
 public addresses for private packages. Use `--offline` for these. It uses
 no proxy. `--offline` asks nothing, and leaves without proof what npm's cache does not prove.
 
-The policy has the last word on it, `verifyNetwork`: `allow`, the default; `never`, which keeps every comparison offline; and `ask`, for which one asked for over
-MCP is offline unless the client says that the user approved it, with `"verifyApproved": true`. Any client can say so, and this program cannot tell who did:
-`ask` is for a client that asks you, and only `never` is a guard. The answer says that it was offline, and why.
+The policy has the last word on it, `verifyNetwork`: `allow`, the default; `never`, which keeps every comparison offline; and `ask`, for which one asked for
+over MCP is offline, and a command of yours is not. The answer says that it was offline, and why. Versions up to 0.2.0 refuse every run of a policy with this key: restart the sessions that still
+use one before you write it.
 
 **What is let through.** What npm and pnpm put beside the packages, links to them and to their commands and the scripts pnpm writes for these,
 is checked one by one when it runs, and one that is not theirs is a file like any other. Two kinds of file leave a run `verified` with nothing to vouch for them, and the first line names them, as in

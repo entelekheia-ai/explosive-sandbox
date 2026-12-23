@@ -3,7 +3,7 @@
 //! archive of each. The signature is taken from the user's cache, else asked of the registry, and the archive from the
 //! cache. Neither is trusted: what counts is a signature by a key held here, and the archive it is over.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -19,8 +19,8 @@ use p256::pkcs8::DecodePublicKey;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::packages::{Given, MAX_ARCHIVE, Published, SWAPS, checked, unpacked, url_of};
 use crate::packages::{Hash, Package, REGISTRY, cached, came_as, is_name, is_version, sha512_of};
-use crate::packages::{MAX_ARCHIVE, SWAPS, checked, unpacked, url_of};
 use crate::stage::tree::Id;
 
 /// The keys of npm's registry, by their identifier, as <https://registry.npmjs.org/-/npm/v1/keys> had them on
@@ -123,6 +123,9 @@ struct Signed {
     sig: String,
 }
 
+/// Whether nobody waits for the answer any more: nothing more is asked or read then.
+pub(crate) type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
+
 /// The answer of a registry about a version.
 pub(crate) enum Answer {
     Record(Record),
@@ -224,6 +227,7 @@ pub(crate) fn prove(
     cache: Option<&Path>,
     registry: Option<Registry>,
     keys: &[(&str, &str)],
+    stop: Stop,
 ) -> Vec<Proof> {
     let cache = cache.map(|cache| cache.join("_cacache"));
     let cache = cache.as_deref();
@@ -233,7 +237,7 @@ pub(crate) fn prove(
     names.sort_by_key(|p| (&p.name, &p.version));
     names.dedup();
     let from_cache = each(&names, |package| {
-        if Instant::now() >= end {
+        if Instant::now() >= end || stop() {
             return None;
         }
         signed_hash(package, &in_cache(cache?, package)?, keys).ok()
@@ -251,7 +255,7 @@ pub(crate) fn prove(
             None => open.push(*package),
         }
     }
-    if let Some(registry) = registry.filter(|_| !open.is_empty()) {
+    if let Some(registry) = registry.filter(|_| !open.is_empty() && !stop()) {
         let mut answers = (registry.ask)(&open);
         // Once more for the few whose connection broke; when it is most of them, there is no network.
         let is_lost = |answer: &Answer| matches!(answer, Answer::Unreachable);
@@ -276,7 +280,7 @@ pub(crate) fn prove(
         }
     }
     let end = Instant::now() + READING + registry.map_or(Duration::ZERO, |_| FETCHING);
-    let late = || Instant::now() >= end;
+    let late = || Instant::now() >= end || stop();
     // The content of an archive, once for each: the same package is often installed in many places.
     let content = |hash: &Hash| Some(unpacked(cache?, hash, &late)?.contents);
     let fetch = registry.map(|registry| registry.fetch);
@@ -297,46 +301,93 @@ pub(crate) fn prove(
         let given = cache.and_then(|cache| came_as(cache, &url_of(package)));
         let other = given.filter(|given| *given != signed);
         let other = other.and_then(|other| content(&other));
-        Ok((original(package, &signed).map(|p| p.contents), other))
+        let found = original(package, &signed);
+        // Kept only of the few that take a file of another, and of these.
+        let (own, given) = match &package.name {
+            name if name == SWAPS.0 => (true, None),
+            name if name.starts_with(SWAPS.2) => (false, found.as_ref().and_then(|p| p.to_give())),
+            _ => (false, None),
+        };
+        let contents = found.as_ref().map(|p| p.contents.clone());
+        Ok(Archive {
+            contents,
+            other,
+            whole: found.filter(|_| own),
+            given,
+        })
     });
     let archives: BTreeMap<_, _> = names
         .iter()
         .map(|p| (&p.name[..], &p.version[..]))
         .zip(archives)
         .collect();
-    let prove = |(package, id): &(Package, Id)| match &archives
-        [&(&package.name[..], &package.version[..])]
-    {
-        Err(why) => Proof::Unproven(*why),
-        Ok((Some(original), _)) if original.contains(id) => Proof::Signed,
-        Ok((_, Some(other))) if other.contains(id) => Proof::OtherInCache,
-        Ok((Some(_), _)) => Proof::Other,
-        Ok((None, _)) if late() => Proof::Unproven(Unproven::OutOfTime),
-        Ok((None, _)) => Proof::Unproven(Unproven::NoArchive),
+    let of = |n: usize| {
+        let (package, _) = &packages[n];
+        &archives[&(&package.name[..], &package.version[..])]
     };
-    let mut proofs: Vec<_> = packages.iter().map(prove).collect();
-    let (name, _, from) = SWAPS;
-    for n in 0..packages.len() {
+    let prove = |n: usize| {
+        let (_, id) = &packages[n];
+        let is_it = |ids: &Option<Vec<Id>>| ids.as_ref().is_some_and(|ids| ids.contains(id));
+        match of(n) {
+            Err(why) => Proof::Unproven(*why),
+            Ok(one) if is_it(&one.contents) => Proof::Signed,
+            Ok(one) if is_it(&one.other) => Proof::OtherInCache,
+            Ok(one) if one.contents.is_some() => Proof::Other,
+            Ok(_) if late() => Proof::Unproven(Unproven::OutOfTime),
+            Ok(_) => Proof::Unproven(Unproven::NoArchive),
+        }
+    };
+    let mut proofs: Vec<_> = (0..packages.len()).map(prove).collect();
+    // Of each version of the one package, the hashes it has with the file of each that can give one, by the first place of that one.
+    let mut swapped: BTreeMap<&str, Vec<(usize, Vec<Id>)>> = BTreeMap::new();
+    let takes = |n: usize| packages[n].0.name == SWAPS.0 && proofs[n] == Proof::Other;
+    for n in (0..packages.len())
+        .filter(|n| takes(*n))
+        .collect::<Vec<_>>()
+    {
         let (package, id) = &packages[n];
-        if proofs[n] != Proof::Other || package.name != name {
-            continue;
-        }
-        let archive = |package: &Package| {
-            let signed = hashes.get(&(&package.name, &package.version))?.ok()?;
-            original(package, &signed)
-        };
-        let own = archive(package);
-        let with = (0..packages.len()).find(|m| {
+        let gives = |m: &usize| {
             let (other, _) = &packages[*m];
-            let is_one = other.name.starts_with(from) && other.version == package.version;
-            let swapped = || Some(own.as_ref()?.swapped(&archive(other)?));
-            is_one && proofs[*m] == Proof::Signed && swapped().is_some_and(|ids| ids.contains(id))
+            other.name.starts_with(SWAPS.2) && other.version == package.version
+        };
+        let all = swapped.entry(&package.version).or_insert_with(|| {
+            let mut met = HashSet::new();
+            let signed = |m: &usize| gives(m) && proofs[*m] == Proof::Signed;
+            let givers = (0..packages.len()).filter(signed);
+            let givers = givers.filter(|m| met.insert(&packages[*m].0.name));
+            let with = |m: usize| {
+                let whole = of(n).as_ref().ok()?.whole.as_ref()?;
+                let given = of(m).as_ref().ok()?.given.as_ref()?;
+                Some((m, whole.swapped(given)))
+            };
+            givers.filter_map(with).collect()
         });
-        if let Some(with) = with {
-            proofs[n] = Proof::SignedWith(with);
-        }
+        let unproven = |m: usize| match proofs[m] {
+            Proof::Unproven(why) => Some(why),
+            _ => None,
+        };
+        proofs[n] = match all.iter().find(|(_, ids)| ids.contains(id)) {
+            Some((m, _)) => Proof::SignedWith(*m),
+            // Of one that could have given it nothing is known, and so nothing of this.
+            None => (0..packages.len())
+                .filter(gives)
+                .find_map(unproven)
+                .map_or(Proof::Other, Proof::Unproven),
+        };
     }
     proofs
+}
+
+/// What is known of the archive of one version.
+struct Archive {
+    /// The hashes the content of the signed one can have; `None` when it could not be had.
+    contents: Option<Vec<Id>>,
+    /// Those of the one the cache has in its place.
+    other: Option<Vec<Id>>,
+    /// The archive, of the package that takes a file of another.
+    whole: Option<Published>,
+    /// The file, of one it can take it from.
+    given: Option<Given>,
 }
 
 /// What `of` gives for each of `items`, in their order, over a few threads.
@@ -365,11 +416,11 @@ fn each<T: Sync, R: Send>(items: &[T], of: impl Fn(&T) -> R + Sync) -> Vec<R> {
 
 /// Asks npm's public registry, and no other: the address is this program's, and no setting of the project or the user is
 /// read, a proxy's included. What is sent is the name and the version of each package.
-pub(crate) fn ask_registry(packages: &[&Package]) -> Vec<Answer> {
+pub(crate) fn ask_registry(packages: &[&Package], stop: Stop) -> Vec<Answer> {
     let end = Instant::now() + ASKING;
     let size = packages.len().div_ceil(MAX_THREADS).max(1);
     let parts: Vec<_> = packages.chunks(size).collect();
-    each(&parts, |part| ask_some(part, end))
+    each(&parts, |part| ask_some(part, end, stop))
         .into_iter()
         .flatten()
         .collect()
@@ -377,12 +428,12 @@ pub(crate) fn ask_registry(packages: &[&Package]) -> Vec<Answer> {
 
 /// Asks about each of `packages` in turn, a few with each `curl`, until `end`. One that outlives this process ends at its first
 /// address without an answer.
-fn ask_some(packages: &[&Package], end: Instant) -> Vec<Answer> {
+fn ask_some(packages: &[&Package], end: Instant, stop: Stop) -> Vec<Answer> {
     let mut answers = Vec::with_capacity(packages.len());
-    while answers.len() < packages.len() && Instant::now() < end {
+    while answers.len() < packages.len() && Instant::now() < end && !stop() {
         let next = &packages[answers.len()..];
         let next = &next[..next.len().min(MAX_AT_ONCE)];
-        let got = run_curl(&config(next), next.len(), end).unwrap_or_default();
+        let got = run_curl(&config(next), next.len(), end, stop).unwrap_or_default();
         // The one it stopped at is passed over.
         let none = got.is_empty();
         answers.extend(got.into_iter().take(next.len()));
@@ -454,7 +505,7 @@ fn curl(args: &[&str], config: &str) -> Option<Child> {
     Some(child)
 }
 
-fn run_curl(config: &str, count: usize, end: Instant) -> Option<Vec<Answer>> {
+fn run_curl(config: &str, count: usize, end: Instant, stop: Stop) -> Option<Vec<Answer>> {
     // After each answer a line with its status, 000 for none: a body is JSON and has no line break of its own.
     let most = MAX_RECORD.to_string();
     let args = [
@@ -471,7 +522,7 @@ fn run_curl(config: &str, count: usize, end: Instant) -> Option<Vec<Answer>> {
     let mut text = Vec::new();
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            while !ended.load(Ordering::Relaxed) && Instant::now() < end {
+            while !ended.load(Ordering::Relaxed) && Instant::now() < end && !stop() {
                 std::thread::sleep(Duration::from_millis(20));
             }
             let _ = child.kill();

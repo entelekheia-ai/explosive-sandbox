@@ -17,8 +17,8 @@ use crate::repo::{Mode, NoCommit, Repo, TreeEntry, hex};
 use crate::signed::{self, Proof, Unproven};
 use crate::stage::tree::{Id, Kind, object, split};
 use crate::state::{
-    FORMAT_VERSION, PackagesFound, StoredEntry, VERIFICATION_VERSION, Verification, VerifyPlace,
-    VerifyReason, VerifyResult,
+    FORMAT_VERSION, PackageAltered, PackagesFound, StoredEntry, VERIFICATION_VERSION, Verification,
+    VerifyPlace, VerifyReason, VerifyResult,
 };
 
 /// How long the reading of the repository may take.
@@ -250,38 +250,48 @@ impl Offline {
     /// Its name in the answer, and in the sentence.
     fn says(self) -> (&'static str, &'static str) {
         match self {
-            Offline::Requested => ("requested", "as was asked"),
+            Offline::Requested => ("requested", "as `--offline` says"),
             Offline::Policy => ("policy", "by the policy's `verifyNetwork`"),
             Offline::NotApproved => (
                 "not-approved",
-                "since the policy's `verifyNetwork` is `ask` and nobody approved it",
+                "since the policy's `verifyNetwork` is `ask` and no user was asked",
             ),
         }
     }
 }
 
-/// Why the user's policy at `path` keeps a comparison offline, if it does. `approved` is whether the user is known to want it: who asks on the
-/// command line does. A policy that is not there says nothing, and one that cannot be read keeps the network out.
-pub(crate) fn kept_offline(path: &Path, approved: bool) -> Option<Offline> {
+/// Who asks for a comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asker {
+    /// The user, by a command.
+    User,
+    /// A client of the MCP server, for a model.
+    Client,
+}
+
+/// Why the user's policy at `path` keeps a comparison for `asker` offline, if it does. Under `ask` a command is the asking, and nobody can say for
+/// the user that a client may. A policy that is not there says nothing, and one that cannot be read keeps the network out.
+pub(crate) fn kept_offline(path: &Path, asker: Asker) -> Option<Offline> {
     use crate::policy::{Policy, VerifyNetwork};
     if std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         return None;
     }
     match Policy::load(path).map(|policy| policy.verify_network) {
         Ok(VerifyNetwork::Allow) => None,
-        Ok(VerifyNetwork::Ask) if approved => None,
+        Ok(VerifyNetwork::Ask) if asker == Asker::User => None,
         Ok(VerifyNetwork::Ask) => Some(Offline::NotApproved),
         Ok(VerifyNetwork::Never) | Err(_) => Some(Offline::Policy),
     }
 }
 
-/// Asks about the run `name` of the data directory of this process as [`verify`] does, with the user's npm cache, and asks npm's registry unless
+/// Asks, until `stop()`, after which there is no answer and none is kept, about the run `name` of the data directory of this process as [`verify`] does, with the user's npm cache, and asks npm's registry unless
 /// `offline`.
 pub(crate) fn of_user(
     name: &str,
     project: &Path,
     rev: Option<&str>,
     offline: Option<Offline>,
+    stop: signed::Stop,
 ) -> (Result<Report, Refusal>, Option<Verification>) {
     let cache = crate::packages::npm_cache();
     let npm = Npm {
@@ -289,11 +299,12 @@ pub(crate) fn of_user(
         registry: match offline {
             Some(why) => Err(why),
             None => Ok(signed::Registry {
-                ask: &signed::ask_registry,
+                ask: &|packages| signed::ask_registry(packages, stop),
                 fetch: &signed::fetch_from_registry,
             }),
         },
         keys: signed::KEYS,
+        stop,
     };
     match crate::data::data_dir() {
         Ok(data) => verify(&data, name, project, rev, npm),
@@ -307,6 +318,7 @@ pub(crate) struct Npm<'a> {
     pub cache: Option<&'a Path>,
     pub registry: Result<signed::Registry<'a>, Offline>,
     pub keys: &'a [(&'a str, &'a str)],
+    pub stop: signed::Stop<'a>,
 }
 
 /// Compares the run `name` of the data directory `data`, by its local name or its identifier, with the commit `rev`
@@ -335,8 +347,16 @@ pub(crate) fn verify(
         Err(refusal) => return (Err(refusal), None),
     };
     let answer = compare(&entry, project, rev, npm);
-    // An answer that is about what was asked, a commit that is not there for one, is none about the run.
-    let about_run = answer.is_ok() || rev.is_none() || content_of(&entry).is_err();
+    if (npm.stop)() {
+        let refusal = Refusal::unkeyed("the comparison was cancelled");
+        return (Err(refusal), None);
+    }
+    // A refusal that is about what was asked, a folder or a commit that is not there for one, says nothing of the run.
+    let is_the_runs = || match content_of(&entry) {
+        Ok(content) => rev.is_none() && content.commit.is_none(),
+        Err(_) => true,
+    };
+    let about_run = answer.is_ok() || is_the_runs();
     let kept = about_run.then(|| kept(&entry, &answer, npm.registry.err()));
     if let Some(kept) = &kept
         && let Err(e) = journal::record_verification(data, kept)
@@ -479,11 +499,14 @@ fn compare(
         .map_err(|e| unread("a folder of the repository", e))?;
     report.packages = entry.data.get("packages").cloned();
     let (at, asked): (Vec<_>, Vec<_>) = to_prove.into_iter().unzip();
-    let proofs = signed::prove(&asked, npm.cache, npm.registry.ok(), npm.keys);
+    // The packages whose one difference is known for what it is.
+    let mut explained = BTreeSet::new();
+    let proofs = signed::prove(&asked, npm.cache, npm.registry.ok(), npm.keys, npm.stop);
     for ((path, (package, _)), proof) in at.iter().zip(&asked).zip(proofs) {
         match proof {
             Proof::Signed => report.signatures.signed += 1,
             Proof::SignedWith(from) => {
+                explained.insert(&path[..]);
                 report.signatures.signed += 1;
                 let with = format!("{}, with a file from {}", package, asked[from].0);
                 if !report.signatures.with.contains(&with) {
@@ -546,6 +569,19 @@ fn compare(
         (content.unconfirmed, coarse),
         packages.as_ref(),
     );
+    let listed = packages
+        .iter()
+        .flat_map(|p| p.altered_list.iter().flatten());
+    let changed = |p: &&PackageAltered| {
+        let path = p.path.as_bytes();
+        content.named.contains_key(path) && !explained.contains(path)
+    };
+    let changed = listed.filter(changed).count();
+    if changed > 0 {
+        report.summary += &format!(
+            " Not as npm's cache has them, as `packages.alteredList` says, and perhaps by their own install script: {changed}."
+        );
+    }
     if let Some(why) = offline {
         let (name, says) = why.says();
         report.offline_because = Some(name);

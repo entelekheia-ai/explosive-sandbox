@@ -71,7 +71,7 @@ pub struct Verification {
 impl Verification {
     /// The one of `all`, the answers about one run with the newest first, that stands for the run. Only one about the run's own commit does, and
     /// what a run started from does not change: so the newest that proved something, `verified` or `differs`, stands before any that could
-    /// not tell. A run nobody compared with its own commit has none.
+    /// not tell, and that before none at all. A run nobody compared with its own commit has none.
     pub fn standing(all: &[Verification]) -> Option<&Verification> {
         let own = || {
             let is_own = |one: &&Verification| one.own_commit || one.result == VerifyResult::None;
@@ -80,7 +80,11 @@ impl Verification {
         let proved = |one: &&Verification| {
             matches!(one.result, VerifyResult::Verified | VerifyResult::Differs)
         };
-        own().find(proved).or_else(|| own().next())
+        let compared = |one: &&Verification| one.result != VerifyResult::None;
+        own()
+            .find(proved)
+            .or_else(|| own().find(compared))
+            .or_else(|| own().next())
     }
 }
 
@@ -1046,6 +1050,7 @@ mod tests {
             (vec![(Verified, true), (Differs, true)], Some(0)),
             // None that did.
             (vec![(Unconfirmed, true), (No, false)], Some(0)),
+            (vec![(No, false), (Unconfirmed, true)], Some(1)),
             (vec![(No, false)], Some(0)),
         ] {
             let all: Vec<_> = all

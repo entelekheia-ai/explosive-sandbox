@@ -207,7 +207,13 @@ fn a_run_is_verified_against_its_commit_and_nothing_the_repository_names_runs() 
     let spec_file = rig.root.join("failing.json");
     std::fs::write(&spec_file, failing.to_string()).unwrap();
     let mut both = rig.cmd();
-    both.args(["run", "--verify", "--offline", "--spec"]);
+    // The policy of the run is the one that is asked.
+    let mut other = policy(&rig.root, &[], "alpine");
+    other["verifyNetwork"] = json!("never");
+    let other_file = rig.root.join("other.json");
+    std::fs::write(&other_file, other.to_string()).unwrap();
+    both.args(["run", "--verify", "--policy"]);
+    both.arg(&other_file).arg("--spec");
     let out = both.arg(&spec_file).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
@@ -231,13 +237,15 @@ fn a_run_is_verified_against_its_commit_and_nothing_the_repository_names_runs() 
         (&kept["result"], &kept["offline"]),
         (&json!("differs"), &json!(true))
     );
+    let answers = std::fs::read_to_string(rig.data.join("journal/verifications.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(answers.lines().last().unwrap()).unwrap();
+    assert_eq!(last["offlineBecause"], "policy");
     // Over MCP, with a policy that keeps the network out.
     let mut never = policy(&rig.root, &[], "alpine");
     never["verifyNetwork"] = json!("never");
     rig.write_policy(&never);
     let mut asked = failing.clone();
     asked["verify"] = json!(true);
-    asked["verifyApproved"] = json!(true);
     let answer = rig.run_mcp(&asked);
     assert_eq!(answer["exitCode"], 3, "{answer}");
     let kept = &answer["verification"];

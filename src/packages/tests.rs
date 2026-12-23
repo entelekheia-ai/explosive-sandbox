@@ -957,10 +957,26 @@ fn a_file_esbuild_takes_from_its_own_packages_is_left_to_the_signatures() {
     assert_eq!(counts(&npm.found()), [2, 0, 0, 0]);
     let at = "node_modules/esbuild/bin/esbuild";
     rig.write(&[(at, "native")]);
-    assert_eq!(counts(&npm.found()), [1, 0, 1, 0]);
+    let found = npm.found();
+    assert_eq!(counts(&found), [1, 0, 1, 0]);
+    // What differs is told, for the case that no signature can be had.
+    let told = &found.altered_list.unwrap()[0];
+    assert_eq!(
+        (told.count, &told.differences[0].path[..]),
+        (1, "bin/esbuild")
+    );
     rig.write(&[(at, "evil")]);
     assert_eq!(counts(&npm.found()), [1, 1, 0, 0]);
     rig.write(&[(at, "native"), ("node_modules/esbuild/more", "x")]);
+    assert_eq!(counts(&npm.found()), [1, 1, 0, 0]);
+    // No other package takes a file.
+    let other = [
+        ("package.json", r#"{"name":"other","version":"1.0.0"}"#),
+        ("bin/esbuild", "script"),
+    ];
+    std::fs::remove_dir_all(rig.at("p/node_modules/esbuild")).unwrap();
+    npm.install_files("node_modules/other", "other", "1.0.0", &other);
+    rig.write(&[("node_modules/other/bin/esbuild", "native")]);
     assert_eq!(counts(&npm.found()), [1, 1, 0, 0]);
 }
 

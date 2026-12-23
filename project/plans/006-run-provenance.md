@@ -506,8 +506,9 @@ composition.
   Rationale: the maintainer's words: "an agent can, yes; that can be approved in the mod later".
   Date / Author: 2026-12-23 / Danilo Borges
 
-- Decision: one policy key, `verifyNetwork`, with `allow`, `ask` and `never`, absent meaning `allow`; under `ask` the approval is an argument that is in no schema.
-  Rationale: the plugin is not there for every client, and the binary is. An argument a model could see it could set.
+- Decision: one policy key, `verifyNetwork`, with `allow`, `ask` and `never`, absent meaning `allow`. Under `ask` a comparison over MCP is offline, always.
+  Rationale: the plugin is not there for every client, and the binary is. An argument that says the user approved was built and taken out: until something asks the
+  user, only a model could set it.
   Date / Author: 2026-12-23 / ruling 25 of the coordination, reversible by the maintainer
 
 - Decision: the answer that stands for a run is about the commit it recorded, and one that proved something stands before a later one that could not tell. The rule is

@@ -117,7 +117,7 @@ pub struct StatusEntry {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clipped: bool,
     /// The answer kept that stands for the run ([`Verification::standing`]), to whether what ran is its commit's and npm's; absent when
-    /// nobody asked that, or it was rotated out. It says nothing
+    /// nobody asked that, it was rotated out, or the file of answers cannot be read. It says nothing
     /// of how the run ended. [`run_data::read`](crate::run_data::read) gives it whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<VerificationBrief>,
@@ -140,7 +140,8 @@ pub fn read(data: &Path, recent: usize) -> Result<Status, Refusal> {
     let queue = queue::snapshot(&data::queue_dir(data)).map_err(no_queue)?;
     let last = journal::recent(data, recent).map_err(no_journal)?;
     let ids: Vec<&str> = last.iter().map(|e| e.id.as_str()).collect();
-    let verified = journal::verifications(data, &ids).map_err(no_journal)?;
+    // Beside what is asked: a file of answers that cannot be read hides no run.
+    let verified = journal::verifications(data, &ids).unwrap_or_default();
     let taken_at = Timestamp::now();
     let with_answer = |entry: StoredEntry| {
         let all = verified.get(&entry.id);
@@ -1064,5 +1065,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(shown().verification.unwrap().result, VerifyResult::None);
+        // Nor is a word of a later form taken in the sense it has here.
+        let later = text.replace(r#""formatVersion":1"#, r#""formatVersion":2"#);
+        assert_ne!(later, text);
+        std::fs::write(&path, later).unwrap();
+        assert_eq!(shown().verification.unwrap().result, VerifyResult::None);
+        // Answers that cannot be read hide no run.
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("/nowhere", &path).unwrap();
+        assert_eq!(shown().verification, None);
     }
 }

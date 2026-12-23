@@ -131,8 +131,15 @@ fn a_content_is_proved_by_the_signed_archive_and_by_nothing_else() {
         let answer = |p: &&Package| Answer::Record(record(p, &integrity(&good)));
         asked.iter().map(answer).collect()
     };
-    let one =
-        |id: Id, ask: Option<Ask>| prove(&[(a.clone(), id)], Some(&cache), ask.map(only), &keys)[0];
+    let one = |id: Id, ask: Option<Ask>| {
+        prove(
+            &[(a.clone(), id)],
+            Some(&cache),
+            ask.map(only),
+            &keys,
+            &|| false,
+        )[0]
+    };
     let unproven = Proof::Unproven;
     assert_eq!(
         one(content, Some(&signs_good)),
@@ -182,7 +189,7 @@ fn an_archive_that_is_fetched_counts_only_with_the_signed_hash() {
             ask: &ask,
             fetch: &fetch,
         };
-        prove(&[(a.clone(), id)], None, Some(registry), &keys())[0]
+        prove(&[(a.clone(), id)], None, Some(registry), &keys(), &|| false)[0]
     };
     assert_eq!(one(content, &good), Proof::Signed);
     assert_eq!(one(bad_content, &good), Proof::Other);
@@ -217,7 +224,7 @@ fn a_signature_in_the_cache_is_used_and_no_one_is_asked() {
     let cache = rig.at("npm");
     // Installed twice, it is asked about once.
     let twice = [(scoped.clone(), content), (scoped.clone(), content)];
-    let proofs = || prove(&twice, Some(&cache), Some(only(&ask)), &keys());
+    let proofs = || prove(&twice, Some(&cache), Some(only(&ask)), &keys(), &|| false);
     assert_eq!(proofs(), [Proof::Signed; 2]);
     assert_eq!(*asked.lock().unwrap(), 0);
     npm.cache(&address, all("eA==").as_bytes());
@@ -235,7 +242,7 @@ fn no_name_that_is_none_is_asked_about() {
         package("a", "../../b"),
     ];
     for one in hostile {
-        let proof = prove(&[(one, [0; 20])], None, Some(only(&ask)), KEYS);
+        let proof = prove(&[(one, [0; 20])], None, Some(only(&ask)), KEYS, &|| false);
         assert_eq!(proof, [Proof::Unproven(Unproven::NoSignature)]);
     }
     let config = config(&[&package("@s/a", "1.0.0+b")]);
@@ -325,6 +332,7 @@ fn what_an_archive_holds_is_the_same_however_npm_lays_it_out() {
                 Some(&rig.at("npm")),
                 Some(only(&ask)),
                 &keys(),
+                &|| false,
             )
         };
         assert_eq!(of(id), [Proof::Signed], "{at}");
@@ -379,7 +387,7 @@ fn a_file_taken_from_another_signed_package_is_told_and_any_other_is_a_differenc
     let judge = |text: &[u8], beside: &[(Package, Id)]| {
         let mut packages = vec![(package("esbuild", "1.0.0"), installed(text))];
         packages.extend(beside.iter().cloned());
-        prove(&packages, None, Some(registry), &keys())[0]
+        prove(&packages, None, Some(registry), &keys(), &|| false)[0]
     };
     let content = |n: usize| (all[n].0.clone(), crate::packages::content_of(&all[n].1));
     let beside = [content(3), content(2), content(1)];
@@ -390,6 +398,83 @@ fn a_file_taken_from_another_signed_package_is_told_and_any_other_is_a_differenc
     assert_eq!(judge(b"older", &beside), Proof::Other);
     assert_eq!(judge(b"another", &beside), Proof::Other);
     assert_eq!(judge(b"native", &beside[..2]), Proof::Other);
+    // Only the one package takes a file.
+    let other = |name: &str| {
+        let packages = [(package(name, "1.0.0"), installed(b"native")), content(1)];
+        let of = |p: &Package| {
+            if p.name == name {
+                of(&package("esbuild", "1.0.0"))
+            } else {
+                of(p)
+            }
+        };
+        let ask = |asked: &[&Package]| -> Vec<Answer> {
+            let answer = |p: &&Package| Answer::Record(record(p, &integrity(&of(p).unwrap())));
+            asked.iter().map(answer).collect()
+        };
+        let fetch =
+            |p: &Package| -> Option<Box<dyn Read>> { Some(Box::new(std::io::Cursor::new(of(p)?))) };
+        let registry = Registry {
+            ask: &ask,
+            fetch: &fetch,
+        };
+        prove(&packages, None, Some(registry), &keys(), &|| false)[0]
+    };
+    assert_eq!(other("esbuild"), Proof::SignedWith(1));
+    assert_eq!(other("esbuilt"), Proof::Other);
+    // One whose archive cannot be had could have given it.
+    let lost = |p: &Package| -> Option<Box<dyn Read>> {
+        Some(Box::new(std::io::Cursor::new(
+            of(p).filter(|_| p.name == "esbuild")?,
+        )))
+    };
+    let registry_lost = Registry {
+        ask: &ask,
+        fetch: &lost,
+    };
+    let packages = [
+        (package("esbuild", "1.0.0"), installed(b"native")),
+        content(1),
+    ];
+    let proof = prove(&packages, None, Some(registry_lost), &keys(), &|| false)[0];
+    assert_eq!(proof, Proof::Unproven(Unproven::NoArchive));
     let changed = (package("@esbuild/x", "1.0.0"), [0; 20]);
     assert_eq!(judge(b"native", &[changed]), Proof::Other);
+}
+
+/// Class: a comparison that goes on when nobody waits for it, and one that reads an archive again for each place it is in.
+#[test]
+fn each_archive_is_fetched_once_and_nothing_when_it_was_stopped() {
+    let (good, content) = packed("good");
+    let ask = |asked: &[&Package]| -> Vec<Answer> {
+        let answer = |p: &&Package| Answer::Record(record(p, &integrity(&good)));
+        asked.iter().map(answer).collect()
+    };
+    let fetched = AtomicUsize::new(0);
+    let fetch = |_: &Package| -> Option<Box<dyn Read>> {
+        fetched.fetch_add(1, Ordering::Relaxed);
+        Some(Box::new(std::io::Cursor::new(good.clone())))
+    };
+    let registry = Registry {
+        ask: &ask,
+        fetch: &fetch,
+    };
+    // Twenty tampered, and as many that could have given the file.
+    let one = |name: &str, id: Id| (package(name, "1.0.0"), id);
+    let mut packages = vec![one("esbuild", [0; 20]); 20];
+    packages.extend(vec![one("@esbuild/x", content); 20]);
+    let proofs = prove(&packages, None, Some(registry), &keys(), &|| false);
+    assert_eq!((proofs[0], proofs[20]), (Proof::Other, Proof::Signed));
+    assert_eq!(fetched.swap(0, Ordering::Relaxed), 2);
+    let asked = AtomicBool::new(false);
+    let ask = |_: &[&Package]| -> Vec<Answer> {
+        asked.store(true, Ordering::Relaxed);
+        Vec::new()
+    };
+    let registry = Registry {
+        ask: &ask,
+        fetch: &fetch,
+    };
+    prove(&packages, None, Some(registry), &keys(), &|| true);
+    assert!(!asked.load(Ordering::Relaxed) && fetched.load(Ordering::Relaxed) == 0);
 }

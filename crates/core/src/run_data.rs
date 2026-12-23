@@ -98,7 +98,7 @@ pub fn read(data: &Path, local_name: &str) -> Result<Option<RunData>, Refusal> {
     let Some(ended) = ended else {
         return Ok(None);
     };
-    let all = journal::verifications(data, &[&ended.id]).map_err(status::no_journal)?;
+    let all = journal::verifications(data, &[&ended.id]).unwrap_or_default();
     let all: Vec<_> = all.into_values().flatten().collect();
     let verification = Verification::standing(&all).cloned();
     let mut run = ended_run(ended);
