@@ -53,7 +53,7 @@ waiters, longest wait first; a line for each run that ended, and a second one wh
 ## Implementation order
 
 - [x] P0 — the drawing
-- [ ] P0 — the maintainer's approval in the desktop app
+- [x] P0 — the maintainer's approval in the desktop app, on 2026-12-22
 
 ## Surprises & Discoveries
 
