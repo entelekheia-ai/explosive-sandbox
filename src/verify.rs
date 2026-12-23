@@ -150,8 +150,12 @@ pub(crate) fn verify(
         + report.folders.count
         + report.submodules.count;
     report.verified = bad == 0;
+    let from = match report.run_commit {
+        Some(_) => "",
+        None => "the run started from no commit, and was compared by its hashes alone: ",
+    };
     report.summary = format!(
-        "{} tracked files ran with the commit's content, {} differ, {} are missing, {} folders differ, {} submodules cannot be compared, {} paths are not tracked; the project's .git is not covered",
+        "{from}{} tracked files ran with the commit's content, {} differ, {} are missing, {} folders differ, {} submodules cannot be compared, {} paths are not tracked; the project's .git is not covered",
         report.matched,
         report.differing.count,
         report.missing.count,

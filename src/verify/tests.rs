@@ -90,6 +90,7 @@ fn a_clean_checkout_verifies_however_the_run_and_the_commit_are_named() {
         assert_eq!(report.run_commit.as_ref(), Some(&head));
         assert_eq!(lists(&report), [const { Vec::<&str>::new() }; 4]);
         assert!(report.summary.contains(".git is not covered"));
+        assert!(!report.summary.contains("no commit"));
     }
     for commit in [
         "main",
@@ -179,6 +180,7 @@ fn a_run_outside_any_repository_is_compared_by_its_folders() {
     rig.commit();
     let report = check(&rig, &run, "main").unwrap();
     assert!(report.verified, "{report:?}");
+    assert!(report.summary.contains("started from no commit"));
     assert_eq!((report.matched, report.run_commit), (5, None));
     rig.write(&[("src/b", "x")]);
     rig.commit();
