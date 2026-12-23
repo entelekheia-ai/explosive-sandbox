@@ -8,7 +8,7 @@ private let other = "r1-0-20261210T140310123456789Z"
 
 func oneRun(_ entry: Entry, stdout: String? = nil, argv: [String]? = nil) -> Run {
   Run(
-    entry: entry, isLive: entry.heldSince != nil, argv: argv, argvCut: false, stdout: stdout.map { RunText(text: $0, whole: true) }, stderr: nil,
+    entry: entry, isLive: entry.heldSince != nil, isWaiting: false, argv: argv, argvCut: false, stdout: stdout.map { RunText(text: $0, whole: true) }, stderr: nil,
     changedFiles: [], changedFilesLeftOut: 0)
 }
 
@@ -128,6 +128,53 @@ func oneRun(_ entry: Entry, stdout: String? = nil, argv: [String]? = nil) -> Run
     await within(1, for: "the run") { model.state == .found(ShownRun(ended)) }
     await pause(0.3)
     XCTAssertEqual(model.state, .found(ShownRun(ended)))
+  }
+
+  /// Class: patience that outlives what it waited for.
+  func testPatienceEndsWithWhatItWaitedForAndBeginsWithEachRead() async {
+    let gate = DispatchSemaphore(value: 0)
+    let isStuck = Locked(true)
+    let live = live
+    let model = RunModel(
+      read: { _ in
+        if isStuck.now { gate.wait() }
+        return live
+      }, times: .init(patience: 0.2))
+    model.select(runName)
+    model.clear()
+    await pause(0.4)
+    XCTAssertEqual(model.state, .none)
+    isStuck.with { $0 = false }
+    gate.signal()
+    model.select(runName)
+    await within(2, for: "the live run") { model.state == .found(ShownRun(live)) }
+    // The queue still answers when this read begins, and only then does the lock stay held.
+    isStuck.with { $0 = true }
+    model.stateChanged(answered)
+    await within(1, for: "the end of patience") { model.state == .unanswered }
+    gate.signal()
+  }
+
+  func testAnEndedRunStaysShownWhenAReadWasDueAfterIt() async {
+    let gate = DispatchSemaphore(value: 0)
+    let (count, live, ended) = (Locked(0), live, ended)
+    let model = RunModel(
+      read: { _ in
+        count.with { $0 += 1 }
+        if count.now == 1 { return live }
+        gate.wait()
+        return ended
+      }, times: .init(patience: 0.2))
+    model.select(runName)
+    await within(2, for: "the live run") { model.state == .found(ShownRun(live)) }
+    model.stateChanged(answered)
+    model.stateChanged(answered)
+    gate.signal()
+    await within(2, for: "the end") { model.state == .found(ShownRun(ended)) }
+    await pause(0.4)
+    XCTAssertEqual(model.state, .found(ShownRun(ended)))
+    XCTAssertEqual(count.now, 2)
+    gate.signal()
   }
 
   func testARunLetGoOfDoesNotComeBack() async {

@@ -8,6 +8,8 @@ import SandboxKit
   /// The `localName` of each run that can be opened now.
   @Published private(set) var names: Set<String> = []
   @Published private(set) var note: String?
+  /// The `localName` of the run the note is about, since another can be chosen before the answer.
+  private(set) var noted: String?
 
   private let orchard: Orchard
 
@@ -27,7 +29,9 @@ import SandboxKit
 
   func open(_ entry: Entry) {
     Task {
-      switch await orchard.answer(for: entry) {
+      let answer = await orchard.answer(for: entry)
+      noted = entry.localName
+      switch answer {
       case .address(let address):
         note = NSWorkspace.shared.open(address) ? nil : "Orchard could not be opened."
       case .gone: note = "\(Shown.name(of: entry)): the container is gone."

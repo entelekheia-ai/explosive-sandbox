@@ -13,6 +13,8 @@ pub struct Run {
     pub entry: Entry,
     /// Whether the run is in the queue, holding a slot or waiting, and not ended.
     pub is_live: bool,
+    /// Whether the run waits for a slot; false for one that holds a slot, and for one that ended.
+    pub is_waiting: bool,
     /// The command, cut to 8 KiB. Absent when it was not stored, as for a run with `--secure`, or an older
     /// version wrote the entry. The `argv` of `entry` can be shorter: show this one.
     pub argv: Option<Vec<String>>,
@@ -55,6 +57,7 @@ impl From<RunData> for Run {
         Run {
             entry: run.entry.into(),
             is_live: run.is_live,
+            is_waiting: run.is_waiting,
             argv: run.argv,
             argv_cut: run.argv_cut,
             stdout: run.stdout.map(RunText::from),

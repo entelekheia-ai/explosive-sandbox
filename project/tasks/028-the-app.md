@@ -317,3 +317,9 @@ the app is in `/Applications`, found as Orchard is found. The address is made on
   neither, which is also all that a run of version 0.2 says — cost if wrong: one function.
 - Found by the maintainer, 2026-12-23: the window did not offer "Open in Orchard", which only the menu had. Both now
   do, by the same rule. Orchard 2.8.0 has a link of its own and no way for another app to add one to it.
+- The maintainer used the app and accepted it on the screen, 2026-12-23, before the fixes below.
+- Reviewed: `2d83648..8ba90c5`, adversarial, with the security lens: no BLOCKER, no MAJOR, 3 MINOR, 5 NOTE. Seven are
+  fixed: among them, each closed window kept the run it had shown, and a run that holds a slot was shown as waiting
+  when its data was left out, so the core's `RunData` says which it is. These fixes were not reviewed again.
+- Deferred minor: a slot's start is written only when the queue is free within 250 ms, and not tried again, so a run
+  at work can stay `preparing`. The fix belongs to the core's queue.

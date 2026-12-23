@@ -162,10 +162,12 @@ private struct HistoryRoot: View {
     _orchard = StateObject(wrappedValue: OrchardOffer(app.orchard))
   }
 
+  private var note: String? { orchard.noted == run.selection ? orchard.note : nil }
+
   var body: some View {
     HistoryView(
       state: queue.state, run: run.state, selection: run.selection, now: clock.now,
-      orchard: OrchardAction(offered: orchard.names, note: orchard.note, open: orchard.open), choose: app.choose
+      orchard: OrchardAction(offered: orchard.names, note: note, open: orchard.open), choose: app.choose
     )
     .background(
       WindowSight { isSeen, _ in

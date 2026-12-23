@@ -90,10 +90,12 @@ struct RunView: View {
   private var entry: Entry { run.run.entry }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 0) {
+    // Not made in the loop: SwiftUI keeps the picker's closure after the window is gone, and it would keep the run.
+    let names = RunPart.allCases.map { (part: $0, name: name($0)) }
+    return VStack(alignment: .leading, spacing: 0) {
       header.padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 10)
       Picker(selection: $part) {
-        ForEach(RunPart.allCases, id: \.self) { Text(verbatim: name($0)).tag($0) }
+        ForEach(names, id: \.part) { Text(verbatim: $0.name).tag($0.part) }
       } label: {
         Text(verbatim: "Part")
       }
@@ -142,7 +144,7 @@ struct RunView: View {
 
   @ViewBuilder private var live: some View {
     let left = Shown.timeLeft(of: entry, now: now)
-    let isWaiting = entry.heldSince == nil
+    let isWaiting = run.run.isWaiting
     let time = Shown.counting(isWaiting ? entry.elapsedMs : Shown.worked(entry, now: now))
     HStack(spacing: 6) {
       Image(systemName: liveSymbol(entry, isWaiting: isWaiting))

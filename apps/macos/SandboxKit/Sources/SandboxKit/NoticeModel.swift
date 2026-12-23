@@ -31,6 +31,8 @@ import Foundation
   private var seen: Set<String>?
   /// The notices due while the person is being asked, since macOS shows none before the answer.
   private var held: [Notice]?
+  /// The question the person has not answered, shared by all who ask meanwhile.
+  private var asking: Task<Bool, Never>?
 
   public init(poster: any NoticePoster, preferences: UserDefaults = .standard) {
     self.poster = poster
@@ -46,6 +48,8 @@ import Foundation
     self.isOn = isOn
     preferences.set(isOn, forKey: Self.onKey)
     guard isOn else {
+      // What ended before it is turned on again is not told.
+      if held != nil { held = [] }
       isRefused = false
       return
     }
@@ -54,8 +58,12 @@ import Foundation
   }
 
   private func ask() async -> Bool {
-    held = held ?? []
-    let isAllowed = await poster.ask()
+    if let asking { return await asking.value }
+    held = []
+    let question = Task { await poster.ask() }
+    asking = question
+    let isAllowed = await question.value
+    asking = nil
     let due = held ?? []
     held = nil
     if isAllowed, isOn { due.forEach(poster.post) }

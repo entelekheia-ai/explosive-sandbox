@@ -98,6 +98,40 @@ import XCTest
     }
   }
 
+  /// The settings ask again while macOS has no answer yet, and the person turns it off and on.
+  func testThereIsOneQuestionAndOffForgetsWhatWasHeld() async {
+    let answer = Locked<CheckedContinuation<Void, Never>?>(nil)
+    final class Slow: NoticePoster {
+      let answer: Locked<CheckedContinuation<Void, Never>?>
+      var (asked, posted) = (0, [String]())
+      init(_ answer: Locked<CheckedContinuation<Void, Never>?>) { self.answer = answer }
+      func ask() async -> Bool {
+        asked += 1
+        await withCheckedContinuation { waiting in answer.with { $0 = waiting } }
+        return true
+      }
+      func isAllowed() async -> Bool? { nil }
+      func post(_ notice: Notice) { posted.append(notice.id) }
+    }
+    let slow = Slow(answer)
+    let model = NoticeModel(poster: slow, preferences: preferences)
+    model.saw(emptyStatus())
+    let first = Task { await model.setOn(true) }
+    await within(1, for: "the question") { answer.now != nil }
+    model.saw(ended("14:01:00", took: 90, id: "a"))
+    await model.setOn(false)
+    let second = Task { await model.setOn(true) }
+    let third = Task { await model.refreshPermission() }
+    await within(1, for: "on again") { model.isOn }
+    model.saw(ended("14:02:00", took: 90, id: "b"))
+    answer.now?.resume()
+    await first.value
+    await second.value
+    await third.value
+    XCTAssertEqual(slow.asked, 1)
+    XCTAssertEqual(slow.posted, ["b"])
+  }
+
   func testThatMacOSSaysNoIsSaidAndSeenToChange() async {
     poster.allows = false
     let model = model()

@@ -167,7 +167,8 @@ public enum Shown {
   }
 
   /// What the entry of a run that holds a slot says of its command. A run writes its timeout before it starts, and
-  /// the start once there is one.
+  /// the start once there is one. The start is written only if the queue is free at that moment, so one that runs can
+  /// stay `preparing`.
   public static func work(of entry: Entry) -> Work {
     if entry.startedAt != nil { return .running }
     return entry.timeoutMs == nil ? .unknown : .preparing

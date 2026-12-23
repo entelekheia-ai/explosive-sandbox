@@ -100,9 +100,9 @@ public struct HistoryView: View {
           })
         ScrollViewReader { scroll in
           List(selection: chosen) {
-            section(Shown.title(ofHolders: lists.running.map(\.entry)), lists.running, isLive: true)
-            section("Waiting", lists.waiting, isLive: true)
-            section("Ended", lists.ended, isLive: false)
+            section(Shown.title(ofHolders: lists.running.map(\.entry)), lists.running, .holder)
+            section("Waiting", lists.waiting, .waiter)
+            section("Ended", lists.ended, .ended)
           }
           .listStyle(.inset)
           .accessibilityLabel(Text(verbatim: "Runs"))
@@ -132,10 +132,10 @@ public struct HistoryView: View {
     }
   }
 
-  @ViewBuilder private func section(_ name: String, _ rows: [RunRow], isLive: Bool) -> some View {
+  @ViewBuilder private func section(_ name: String, _ rows: [RunRow], _ place: HistoryRow.Place) -> some View {
     if !rows.isEmpty {
       Section {
-        ForEach(rows) { HistoryRow(entry: $0.entry, isLive: isLive, now: now) }
+        ForEach(rows) { HistoryRow(entry: $0.entry, place: place, now: now) }
       } header: {
         Text(verbatim: name)
       }
@@ -166,12 +166,15 @@ public struct HistoryView: View {
 /// A run in the list: its name, how it stands, and its command when the status has it.
 private struct HistoryRow: View {
   let entry: Entry
-  /// Whether it is in the queue. The entry alone does not say it when its data is missing.
-  let isLive: Bool
+  /// The list it is in. The entry alone does not say it when its data is missing.
+  let place: Place
   let now: Date
 
+  enum Place { case holder, waiter, ended }
+
   var body: some View {
-    let isWaiting = isLive && entry.heldSince == nil && entry.id != nil
+    let isWaiting = place == .waiter
+    let isLive = place != .ended
     HStack(alignment: .firstTextBaseline, spacing: 8) {
       if isLive {
         Image(systemName: liveSymbol(entry, isWaiting: isWaiting))

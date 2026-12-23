@@ -45,6 +45,22 @@ import XCTest
     }
   }
 
+  /// The window goes when it is closed, and nothing of SwiftUI's may keep the run it showed.
+  func testAWindowThatIsGoneKeepsNothingOfItsRun() {
+    final class Token {}
+    weak var kept: Token?
+    autoreleasepool {
+      let token = Token()
+      kept = token
+      let action = OrchardAction { _ in _ = token }
+      let drawing = Drawing(history(run: Samples.run(Samples.ended[0]), selection: 10, orchard: action), size: size)
+      drawing.window.contentView = nil
+      drawing.settle()
+    }
+    for _ in 0..<20 where kept != nil { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    XCTAssertNil(kept)
+  }
+
   func testTheMenuIsAsHighAsItsContentAndNeverPastItsLimit() {
     let low = Drawing(menu(.current(Samples.status(holders: [], waiters: [], recent: []))))
     XCTAssertEqual(low.size.width, 320)

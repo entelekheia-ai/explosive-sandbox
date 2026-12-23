@@ -289,7 +289,7 @@ numbers are the order of writing, not of work. Track 6 gives Track 3 its data. T
       journal that holds a verdict this build does not know and an `interrupted` run with null peaks: all
       of its lines arrive, the unknown verdict by its name and the peaks as absent. An
       architecture review on the strongest model reads it before it merges.
-- [ ] **Track 3 — The app.** ([dossier](../tasks/028-the-app.md)) Adds the app under `apps/macos/` with the menu-bar extra and the history
+- [x] **Track 3 — The app.** ([dossier](../tasks/028-the-app.md)) Adds the app under `apps/macos/` with the menu-bar extra and the history
       window over the binding. At the end, `xcodebuild` builds it; with `explosive-sandbox queue-hold`
       holding a slot, the menu-bar extra shows the holder within two seconds and its elapsed time grows;
       a finished run appears in the recent list and in the history window. With Orchard installed and two

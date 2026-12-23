@@ -182,6 +182,8 @@ public enum RunState: Equatable, Sendable {
     if localName == selection {
       patience?.cancel()
       show(answer)
+      // Nothing about it changes any more, and a second read could meet a lock and hide it.
+      if case .found(let run) = state, !run.isLive { isReadDue = false }
     }
     if isReadDue || localName != selection {
       isReadDue = false
