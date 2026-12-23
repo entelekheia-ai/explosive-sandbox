@@ -310,6 +310,7 @@ the app is in `/Applications`, found as Orchard is found. The address is made on
   one opens with no run chosen — cost if wrong: one function. That the memory comes back was not measured.
 - Observation: macOS says that a window can be seen through the app's events. The test over a real panel only ran the
   run loop, and failed the first time the screen was on; it handles events now, and passes.
+  > Promoted to learning on 2026-12-23
 - Observation: the app has the icon that was already in `assets/icon`, compiled from there by the project; Part A had
   left it out.
 - Found by the maintainer, 2026-12-23: a slot that is only reserved was shown as running. A slot now is `running` when
