@@ -2,8 +2,9 @@
 import SandboxKit
 import SwiftUI
 
-/// The app's settings: the notice of a long run, and the acknowledgements.
+/// The app's settings: the icon in the Dock, the notice of a long run, and the acknowledgements.
 public struct SettingsView: View {
+  @Binding private var dockIcon: DockIcon
   @Binding private var isOn: Bool
   @Binding private var thresholdMs: UInt64
   private let isRefused: Bool
@@ -11,8 +12,10 @@ public struct SettingsView: View {
 
   /// `isRefused` says that macOS does not let the app show notices.
   public init(
-    isOn: Binding<Bool>, thresholdMs: Binding<UInt64>, isRefused: Bool, openSystemSettings: @escaping () -> Void
+    dockIcon: Binding<DockIcon>, isOn: Binding<Bool>, thresholdMs: Binding<UInt64>, isRefused: Bool,
+    openSystemSettings: @escaping () -> Void
   ) {
+    _dockIcon = dockIcon
     _isOn = isOn
     _thresholdMs = thresholdMs
     self.isRefused = isRefused
@@ -21,6 +24,13 @@ public struct SettingsView: View {
 
   public var body: some View {
     Form {
+      Section {
+        Picker(selection: $dockIcon) {
+          ForEach(DockIcon.allCases, id: \.self) { Text(verbatim: words($0)).tag($0) }
+        } label: {
+          Text(verbatim: "Show the icon in the Dock")
+        }
+      }
       Section {
         Toggle(isOn: $isOn) { Text(verbatim: "Tell me when a long run ends") }
         Picker(selection: $thresholdMs) {
@@ -59,6 +69,14 @@ public struct SettingsView: View {
     .formStyle(.grouped)
     .frame(width: 480)
     .fixedSize(horizontal: false, vertical: true)
+  }
+
+  private func words(_ choice: DockIcon) -> String {
+    switch choice {
+    case .never: return "Never"
+    case .withWindow: return "While a window is open"
+    case .always: return "Always"
+    }
   }
 
   /// The thresholds to choose from, with the one chosen when a preference holds another.

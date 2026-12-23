@@ -99,7 +99,9 @@ func history(
 
   func testTheSettings() throws {
     func settings(_ isOn: Bool, isRefused: Bool) -> SettingsView {
-      SettingsView(isOn: .constant(isOn), thresholdMs: .constant(60_000), isRefused: isRefused, openSystemSettings: {})
+      SettingsView(
+        dockIcon: .constant(.withWindow), isOn: .constant(isOn), thresholdMs: .constant(60_000), isRefused: isRefused,
+        openSystemSettings: {})
     }
     try shoot("settings", settings(false, isRefused: false))
     try shoot("settings-refused", settings(true, isRefused: true))

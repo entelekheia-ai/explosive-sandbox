@@ -303,5 +303,10 @@ the app is in `/Applications`, found as Orchard is found. The address is made on
   not verified — cost if wrong: one list.
 - Ruling: the core's `RunData` says whether the run is live, because an entry whose data was left out for its size has
   neither a verdict nor an end and was shown as waiting — cost if wrong: one field of the binding, not yet released.
+- Decision of the maintainer, 2026-12-23: the settings say when the app has an icon in the Dock — never, while a
+  window is open, always — and it is while a window is open until chosen. A minimized window is open.
+- Ruling: a click on the Dock's icon with no window open shows the history — cost if wrong: one function.
 - Ruling: closing the history window lets go of the window and of the run it showed, which kept up to 284 MB; the next
   one opens with no run chosen — cost if wrong: one function. That the memory comes back was not measured.
+- Observation: macOS says that a window can be seen through the app's events. The test over a real panel only ran the
+  run loop, and failed the first time the screen was on; it handles events now, and passes.

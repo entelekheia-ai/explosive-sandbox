@@ -19,6 +19,14 @@ import XCTest
 
   private func settle(_ seconds: TimeInterval = 0.05) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
 
+  /// As the app does while it runs: what macOS says of a real window comes with its events.
+  private func handleEvents(_ seconds: TimeInterval) {
+    let end = Date().addingTimeInterval(seconds)
+    while let event = NSApp.nextEvent(matching: .any, until: end, inMode: .default, dequeue: true) {
+      NSApp.sendEvent(event)
+    }
+  }
+
   private func put(in window: NSWindow) {
     window.isReleasedWhenClosed = false
     window.contentView = NSHostingView(
@@ -50,7 +58,7 @@ import XCTest
 
   /// A panel that comes and goes as the menu's does, its content kept.
   func testAPanelOnTheScreenIsSeenAndOneTakenOffIsNot() throws {
-    _ = NSApplication.shared
+    NSApplication.shared.finishLaunching()
     try XCTSkipIf(CGDisplayIsAsleep(CGMainDisplayID()) != 0, "needs a screen that is on")
     let session = CGSessionCopyCurrentDictionary() as? [String: Any]
     try XCTSkipIf(session?["CGSSessionScreenIsLocked"] as? Bool == true, "needs a screen that is not locked")
@@ -62,11 +70,11 @@ import XCTest
     XCTAssertEqual(seen, [false])
     for round in 1...2 {
       panel.orderFrontRegardless()
-      settle(1)
+      handleEvents(1)
       XCTAssertEqual(seen.count, round * 2)
       XCTAssertEqual(seen.last, true)
       panel.orderOut(nil)
-      settle(1)
+      handleEvents(1)
       XCTAssertEqual(seen.count, round * 2 + 1)
       XCTAssertEqual(seen.last, false)
     }

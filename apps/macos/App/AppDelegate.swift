@@ -13,12 +13,14 @@ import SwiftUI
   let queue = QueueModel()
   let run = RunModel()
   let orchard = Orchard()
+  let dock = DockModel()
   private let poster = SystemNotices()
   private(set) lazy var notices = NoticeModel(poster: poster)
 
   private var history: NSWindow?
   private var settings: NSWindow?
   private var watching: AnyCancellable?
+  private var choosing: AnyCancellable?
 
   // Before the launch ends: macOS gives the click that started the app only to who is there by then.
   func applicationWillFinishLaunching(_ notification: Notification) {
@@ -27,9 +29,17 @@ import SwiftUI
     _ = notices
     watching = queue.$state.sink { [weak self] state in self?.changed(state) }
     queue.start()
+    choosing = dock.$choice.sink { [weak self] choice in self?.placeInDock(choice) }
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+  /// A click on the Dock's icon, or the app opened again: with no window to bring back, the history.
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+    guard !hasWindow(but: nil) else { return true }
+    showHistory()
+    return false
+  }
 
   func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
 
@@ -66,13 +76,15 @@ import SwiftUI
   }
 
   func showSettings() {
-    let window = settings ?? window("Sandbox settings", SettingsRoot(notices: notices), size: nil, name: "settings")
+    let window = settings ?? window("Sandbox settings", SettingsRoot(notices: notices, dock: dock), size: nil, name: "settings")
     settings = window
     front(window)
   }
 
   func windowWillClose(_ notification: Notification) {
-    guard let window = notification.object as? NSWindow, window === history else { return }
+    guard let window = notification.object as? NSWindow else { return }
+    placeInDock(dock.choice, closing: window)
+    guard window === history else { return }
     queue.setOpen(.history, false)
     // The window goes with the run it showed, whose text can be large. Its place is remembered under its name,
     // which the next one takes.
@@ -106,8 +118,31 @@ import SwiftUI
 
   /// An app with no Dock icon is not brought to the front by its window alone.
   private func front(_ window: NSWindow) {
+    placeInDock(dock.choice, opening: true)
     NSApp.activate(ignoringOtherApps: true)
     window.makeKeyAndOrderFront(nil)
+  }
+
+  /// Whether a window is open, minimized or not, besides `closing`, which is still there while it closes.
+  private func hasWindow(but closing: NSWindow?) -> Bool {
+    [history, settings].contains { window in
+      guard let window, window !== closing else { return false }
+      return window.isVisible || window.isMiniaturized
+    }
+  }
+
+  private func placeInDock(_ choice: DockIcon, opening: Bool = false, closing: NSWindow? = nil) {
+    let policy: NSApplication.ActivationPolicy =
+      choice.isShown(hasWindow: opening || hasWindow(but: closing)) ? .regular : .accessory
+    guard policy != NSApp.activationPolicy() else { return }
+    let key = NSApp.keyWindow
+    NSApp.setActivationPolicy(policy)
+    // macOS takes an app that leaves the Dock from the front, and its windows with it.
+    guard policy == .accessory, let key, key !== closing, key === history || key === settings else { return }
+    DispatchQueue.main.async {
+      NSApp.activate(ignoringOtherApps: true)
+      key.makeKeyAndOrderFront(nil)
+    }
   }
 }
 
@@ -131,9 +166,11 @@ private struct HistoryRoot: View {
 /// The settings over the app's preferences.
 private struct SettingsRoot: View {
   @ObservedObject var notices: NoticeModel
+  @ObservedObject var dock: DockModel
 
   var body: some View {
     SettingsView(
+      dockIcon: Binding(get: { dock.choice }, set: { dock.choose($0) }),
       isOn: Binding(get: { notices.isOn }, set: { isOn in Task { await notices.setOn(isOn) } }),
       thresholdMs: Binding(get: { notices.thresholdMs }, set: { notices.setThreshold($0) }),
       isRefused: notices.isRefused,
