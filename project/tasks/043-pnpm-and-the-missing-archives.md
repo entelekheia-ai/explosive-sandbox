@@ -65,4 +65,4 @@ Done means: the acceptance the plan states, with the tests in `src/pnpm/tests.rs
 - Observation: a folder outside of quotes in a script let commands through, in a run called `verified`. Evidence: a review ran two. Every folder is
   between quotes in each form now, and a test puts 17 texts at each place of a script of each form.
 - Reviewed: 7fd5c1d..761faf3, with the security lens, on the strongest model.
-- Reviewed: f7be173..f1c96b4, with the security lens, on the strongest model.
+- Reviewed: f7be173..fc91cfe, with the security lens, on the strongest model.

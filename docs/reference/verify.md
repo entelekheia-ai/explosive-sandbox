@@ -44,7 +44,8 @@ endings or large-file storage, is one that differs. A folder in which nothing wa
 answer does not say which file in it is new.
 
 Two forms of a repository are not read, and the answer says which: one that names its objects by SHA-256, and one that
-keeps its references in reftables. In the second, `--commit` with the full name of a commit works.
+keeps its references in reftables. In the second, `--commit` with the full name of a commit works. There git does not go by its `HEAD` file: whoever
+changes that one, in the `.git` that is not covered, chooses the commit `HEAD` stands for. The answer names the commit it used.
 
 ## npm packages
 

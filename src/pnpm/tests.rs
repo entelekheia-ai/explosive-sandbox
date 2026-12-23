@@ -354,8 +354,8 @@ fn a_name_is_public_when_the_public_registrys_word_on_the_archive_is_at_hand() {
     }
 }
 
-/// What a shell reads of `text` as more than words: without its comments and what is between its quotes. Between double quotes a `$` or a
-/// backquote is still read.
+/// What a shell reads of `text` as more than words: without its comments and what is between its quotes. Between double quotes what follows a `$`
+/// or a backquote is kept.
 fn skeleton(text: &str) -> String {
     let mut out = String::new();
     let mut all = text.chars().peekable();
@@ -369,12 +369,11 @@ fn skeleton(text: &str) -> String {
             }
             '"' => {
                 out.push('Q');
+                let mut read = false;
                 while let Some(c) = all.next().filter(|c| *c != '"') {
-                    if matches!(c, '$' | '`' | '\\') {
+                    read |= matches!(c, '$' | '`' | '\\');
+                    if read {
                         out.push(c);
-                        while let Some(c) = all.next_if(|c| c.is_alphanumeric() || *c == '_') {
-                            out.push(c);
-                        }
                     }
                 }
             }
@@ -454,8 +453,15 @@ fn nothing_put_anywhere_in_a_script_is_read_by_a_shell() {
             "$basedir_abs;evil;/node_modules",
             "$basedir_abs/;evil;/node_modules",
             "$(evil)/node_modules/.pnpm/node_modules",
+            "/$(evil)/node_modules/.pnpm/node_modules",
         ] {
             for quote in ["", "'", "\""] {
+                // As the first form has it, with those set before between the same quotes. A folder from the script's own is let through so.
+                if !folder.starts_with("$basedir_abs/") {
+                    let more = format!("{quote}{folder}:$NODE_PATH{quote}");
+                    let word = format!("{quote}{folder}{quote}");
+                    judge(&good.replace(&second, &more).replace(&first, &word));
+                }
                 let word = format!("{quote}{folder}{quote}");
                 judge(
                     &good
