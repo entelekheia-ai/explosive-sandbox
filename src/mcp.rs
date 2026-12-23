@@ -171,9 +171,9 @@ impl Sandbox {
         let text = spec_text(&spec)?;
         let value = blocking(move || {
             let resolved = crate::data::policy_path_from_env()
-                .and_then(|policy| crate::validate_text(&text, &policy))
+                .and_then(|policy| crate::document::validate_text(&text, &policy))
                 .map(|(_, resolved)| resolved);
-            crate::validate_output(resolved).0
+            crate::document::validate_output(resolved).0
         })
         .await?;
         Ok(CallToolResult::structured(value))

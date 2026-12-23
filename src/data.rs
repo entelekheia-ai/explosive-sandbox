@@ -86,6 +86,13 @@ pub fn container_root(data: &Path) -> PathBuf {
     data.join("work").join("container")
 }
 
+/// The root native runs work under, `<data_dir>/work/native/`: the launchers' only read-write
+/// exception, and emptied before every native stage. `data_dir` must be canonical (`/private/var`, not
+/// `/var`), because the sandbox matches the exception against real paths.
+pub fn native_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("work").join("native")
+}
+
 /// Creates `data` and the directories of the layout, mode 0700 (an existing directory keeps its
 /// mode), and returns the canonical path of `data`.
 pub fn create_layout(data: &Path) -> std::io::Result<PathBuf> {
@@ -99,7 +106,7 @@ pub fn create_layout(data: &Path) -> std::io::Result<PathBuf> {
     let data = canonical(data);
     for sub in [
         data.join("launchers"),
-        crate::backend::native::native_root(&data),
+        native_root(&data),
         container_root(&data),
         queue_dir(&data),
         journal_dir(&data),

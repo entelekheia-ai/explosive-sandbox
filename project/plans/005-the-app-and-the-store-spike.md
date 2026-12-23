@@ -258,7 +258,7 @@ Tracks 6 and 7 do, so it runs after 6 and before 7.
 
 - [x] **Track 1 — The spike.** A minimal app in `spikes/app-store/` answered what App Sandbox allows, and
       the maintainer ruled on the channel; both are in the Decision Log.
-- [ ] **Track 2 — The core and the binding.** Splits the package into the three crates, moves the
+- [ ] **Track 2 — The core and the binding.** ([dossier](../tasks/025-the-core-crate.md)) Splits the package into the three crates, moves the
       portable code into `core` with no behaviour change, adds the `ffi` crate and the XCFramework
       script. At the end, `cargo test` passes for the workspace; `core` uses no Darwin-only symbol, checked
       by `cargo check -p core --target aarch64-unknown-linux-gnu`; the binary's integration tests pass

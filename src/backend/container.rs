@@ -1182,6 +1182,8 @@ impl Gated<'_> {
 }
 
 impl Backend for ContainerBackend {
+    type Stage = Stage;
+
     fn id(&self) -> BackendId {
         BackendId::AppleContainer
     }

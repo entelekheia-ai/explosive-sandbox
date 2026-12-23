@@ -16,12 +16,14 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+use crate::dirs::{list_names, own};
+pub(crate) use crate::dirs::{names_in, open_dir};
 use crate::policy::Refusal;
 use crate::verdict::ChangedFile;
 
@@ -541,26 +543,6 @@ fn components(rel: &str) -> Result<Vec<CString>, Refusal> {
     Ok(out)
 }
 
-fn own(fd: libc::c_int) -> std::io::Result<OwnedFd> {
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: fd is a fresh descriptor the caller just got from open(2) or openat(2).
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-/// Opens the directory at `path`, refusing a symlink as its last component.
-pub(crate) fn open_dir(path: &Path) -> std::io::Result<OwnedFd> {
-    let c = CString::new(path.as_os_str().as_encoded_bytes())?;
-    // SAFETY: a valid C string and flags; the returned fd is owned by `own`.
-    own(unsafe {
-        libc::open(
-            c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    })
-}
-
 fn mkdir_at(parent: &OwnedFd, name: &CStr) -> std::io::Result<()> {
     // SAFETY: valid fd and C string.
     if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } < 0 {
@@ -663,35 +645,6 @@ fn open_regular(parent: &OwnedFd, name: &CStr) -> Option<File> {
     };
     let f = File::from(own(fd).ok()?);
     f.metadata().ok()?.is_file().then_some(f)
-}
-
-/// The names in the directory `dir`, without `.` and `..`.
-fn list_names(dir: &OwnedFd) -> std::io::Result<Vec<CString>> {
-    // fdopendir takes ownership of the descriptor it is given, so it gets a duplicate.
-    let dup = dir.try_clone()?;
-    // SAFETY: the duplicate is valid; on success the DIR owns it and closedir releases it.
-    let d = unsafe { libc::fdopendir(std::os::fd::IntoRawFd::into_raw_fd(dup)) };
-    if d.is_null() {
-        return Err(std::io::Error::last_os_error());
-    }
-    let mut names = Vec::new();
-    // SAFETY: `d` is a live DIR; each entry's name is a NUL-terminated array valid until the next
-    // readdir, and is copied out at once.
-    unsafe {
-        libc::rewinddir(d);
-        loop {
-            let e = libc::readdir(d);
-            if e.is_null() {
-                break;
-            }
-            let n = CStr::from_ptr((*e).d_name.as_ptr());
-            if n != c"." && n != c".." {
-                names.push(n.to_owned());
-            }
-        }
-        libc::closedir(d);
-    }
-    Ok(names)
 }
 
 fn stat_at(parent: &OwnedFd, name: &CStr) -> Option<libc::stat> {
@@ -1252,14 +1205,6 @@ fn is_mirror_link(parent: &OwnedFd, name: &CStr, rel: &str) -> bool {
     };
     let ups = rel.split('/').count() + 3;
     buf[..n] == *format!("{}{rel}", "../".repeat(ups)).as_bytes()
-}
-
-/// The names in the directory `dir` (no `.`, no `..`), as strings; a name that is not UTF-8 is lossy.
-pub(crate) fn names_in(dir: &Path) -> std::io::Result<Vec<String>> {
-    Ok(list_names(&open_dir(dir)?)?
-        .iter()
-        .map(|n| n.to_string_lossy().into_owned())
-        .collect())
 }
 
 /// Makes `dir` an empty plain directory at 0700 whatever the workload left there: a regular file or a

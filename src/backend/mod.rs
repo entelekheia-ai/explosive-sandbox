@@ -9,7 +9,6 @@ pub mod openfiles;
 
 use crate::policy::{Refusal, ResolvedRun};
 use crate::spec::BackendId;
-use crate::stage::Stage;
 use crate::verdict::{Enforced, Observations, RunOutcome};
 
 /// What one run produced: the facts `decide()` reads, and the outcome the verdict carries.
@@ -20,6 +19,9 @@ pub struct RunReport {
 }
 
 pub trait Backend {
+    /// The run directory this backend runs in.
+    type Stage;
+
     fn id(&self) -> BackendId;
     /// Refuses, naming `setup`, when the backend cannot run on this machine as configured.
     fn probe(&self) -> Result<(), Refusal>;
@@ -29,5 +31,5 @@ pub trait Backend {
     ///
     /// Refuses only what never ran. From the moment the command may have started, whatever goes wrong
     /// is an `Ok` whose observations carry an `interruption`, with everything that could be measured.
-    fn run(&self, run: &ResolvedRun, stage: &Stage) -> Result<RunReport, Refusal>;
+    fn run(&self, run: &ResolvedRun, stage: &Self::Stage) -> Result<RunReport, Refusal>;
 }

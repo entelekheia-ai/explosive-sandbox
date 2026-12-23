@@ -203,6 +203,37 @@ impl Timestamp {
     }
 }
 
+/// Whether the host that made the run directory or queue waiting file `name` (a run's
+/// [`local_name`](RunContext::local_name)) may still run: its pid names a
+/// live process. A pid reused since by another process keeps the stage until that process ends too —
+/// a stage kept too long is a leak, and one removed under a live run breaks it. Neither the process's
+/// start time nor the name's timestamp is compared: both are wall-clock, and a clock stepped back would
+/// make a live host look like a reused pid. The form
+/// `r<pid>-<nanos hex>-<counter>` is what versions up to 0.1.2 left behind. `None` for any other name:
+/// such a directory is never touched.
+pub fn owner_alive(name: &str) -> Option<bool> {
+    let mut parts = name.strip_prefix('r')?.split('-');
+    let pid: libc::pid_t = parts.next()?.parse().ok()?;
+    let (second, third) = (parts.next()?, parts.next()?);
+    let compact_when = |s: &str| {
+        s.len() == 25
+            && s.bytes().enumerate().all(|(i, b)| match i {
+                8 => b == b'T',
+                24 => b == b'Z',
+                _ => b.is_ascii_digit(),
+            })
+    };
+    let current = second.parse::<u64>().is_ok() && compact_when(third);
+    let old = u128::from_str_radix(second, 16).is_ok() && third.parse::<u64>().is_ok();
+    if !(current || old) || parts.next().is_some() || pid <= 0 {
+        return None;
+    }
+    // SAFETY: signal 0 checks existence and permission only.
+    let alive = unsafe { libc::kill(pid, 0) } == 0
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    Some(alive)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,5 +392,30 @@ mod tests {
         }
         let distinct: std::collections::HashSet<_> = threads.iter().flatten().collect();
         assert_eq!(distinct.len(), 4000);
+    }
+
+    #[test]
+    fn only_a_run_id_has_an_owner() {
+        assert_eq!(
+            owner_alive(&RunContext::mint(Entry::Cli, None).local_name),
+            Some(true)
+        );
+        // A pid this user may not signal (launchd, root's) is alive all the same: EPERM is not ESRCH.
+        assert_eq!(owner_alive("r1-189f3c6a5b7d1e00-0"), Some(true));
+        for name in [
+            "",
+            "r",
+            "r12",
+            "rx-1-0",
+            "r12-zz-0",
+            "r12-1-0-extra",
+            "r0-1-0",
+            "r0-1-20261210T140311123456789Z",
+            "r12-1-20261210T140311123456789",
+            "r12-1-20261210X140311123456789Z",
+            "q12-1-0",
+        ] {
+            assert_eq!(owner_alive(name), None, "{name}");
+        }
     }
 }

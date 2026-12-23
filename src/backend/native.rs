@@ -27,6 +27,7 @@ use libproc::processes::{ProcFilter, pids_by_type};
 
 use super::capture::{capped_reader, collect};
 use super::{Backend, RunReport};
+use crate::data::native_root;
 use crate::policy::{Refusal, ResolvedRun};
 use crate::spec::{BackendId, NetworkProfile};
 use crate::stage::Stage;
@@ -102,13 +103,6 @@ const PROFILES: [NetworkProfile; 3] = [
     NetworkProfile::NetClient,
     NetworkProfile::NetServer,
 ];
-
-/// The root native runs work under, `<data_dir>/work/native/`: the launchers' only read-write
-/// exception, and emptied before every native stage. `data_dir` must be canonical (`/private/var`, not
-/// `/var`), because the sandbox matches the exception against real paths.
-pub fn native_root(data_dir: &Path) -> PathBuf {
-    data_dir.join("work").join("native")
-}
 
 /// Copies the unsigned launchers from `unsigned_dir` into `<data_dir>/launchers/` and signs each
 /// ad-hoc with its profile's entitlements. [`native_root`]`(data_dir)` gets the read-write exception;
@@ -908,6 +902,8 @@ fn held() -> std::sync::MutexGuard<'static, Option<Held>> {
 }
 
 impl Backend for NativeBackend {
+    type Stage = Stage;
+
     fn id(&self) -> BackendId {
         BackendId::MacosNative
     }

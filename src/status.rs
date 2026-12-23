@@ -352,10 +352,10 @@ mod tests {
 
     use super::*;
     use crate::context::RunContext;
+    use crate::document::{Document, schema_errors, schema_of};
     use crate::queue::{Queue, Slot};
     use crate::spec::BackendId;
     use crate::state::{Entry, QueueEntry};
-    use crate::{Document, schema_errors, schema_of};
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/run-state");
 

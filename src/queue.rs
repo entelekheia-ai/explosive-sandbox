@@ -17,8 +17,7 @@ use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use crate::context::Timestamp;
-use crate::run::owner_alive;
+use crate::context::{Timestamp, owner_alive};
 use crate::state::{QueueEntry, StoredEntry};
 
 const FIRST_SLEEP: Duration = Duration::from_millis(20);
@@ -81,7 +80,7 @@ impl std::error::Error for QueueError {}
 /// with no group or other access: a directory anyone else can write to would let them swap a slot
 /// file for a link, and one they can read would let them watch the reservations.
 pub(crate) fn open_queue_dir(dir: &std::path::Path) -> Result<OwnedFd, QueueError> {
-    let fd = crate::stage::open_dir(dir)?;
+    let fd = crate::dirs::open_dir(dir)?;
     // SAFETY: a valid descriptor; `st` is fully written when the call returns 0.
     let st = unsafe {
         let mut st: libc::stat = std::mem::zeroed();
@@ -232,7 +231,7 @@ fn waiting_owner(file: &str) -> Option<&str> {
 /// its name, and [`snapshot`] passes over dead pids by itself.
 fn sweep(queue: &Path) {
     let path = queue.join(WAITING_DIR);
-    let (Ok(dir), Ok(names)) = (open_queue_dir(&path), crate::stage::names_in(&path)) else {
+    let (Ok(dir), Ok(names)) = (open_queue_dir(&path), crate::dirs::names_in(&path)) else {
         return;
     };
     for name in names {
@@ -273,7 +272,7 @@ pub fn snapshot(dir: &Path) -> Result<Snapshot, QueueError> {
     mutex.lock()?;
     let mut snapshot = Snapshot::default();
 
-    let mut slots: Vec<(u32, String)> = crate::stage::names_in(dir)?
+    let mut slots: Vec<(u32, String)> = crate::dirs::names_in(dir)?
         .into_iter()
         .filter_map(|n| Some((n.strip_prefix("slot-")?.parse().ok()?, n)))
         .collect();
@@ -292,7 +291,7 @@ pub fn snapshot(dir: &Path) -> Result<Snapshot, QueueError> {
         Err(QueueError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(snapshot),
         other => other?,
     };
-    let mut names = crate::stage::names_in(&path)?;
+    let mut names = crate::dirs::names_in(&path)?;
     names.sort();
     snapshot.waiters = names
         .iter()
@@ -544,7 +543,7 @@ mod tests {
     }
 
     fn waiting_names(q: &std::path::Path) -> Vec<String> {
-        let mut names = crate::stage::names_in(&q.join("waiting")).unwrap_or_default();
+        let mut names = crate::dirs::names_in(&q.join("waiting")).unwrap_or_default();
         names.sort();
         names
     }
@@ -757,7 +756,7 @@ mod tests {
         std::fs::write(elsewhere.join(&dead), "keep").unwrap();
         std::os::unix::fs::symlink(&elsewhere, path.join("waiting")).unwrap();
         drop(q.acquire(&entry(1), None).unwrap());
-        assert_eq!(crate::stage::names_in(&elsewhere).unwrap(), [dead]);
+        assert_eq!(crate::dirs::names_in(&elsewhere).unwrap(), [dead]);
     }
 
     #[test]

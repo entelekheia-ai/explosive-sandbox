@@ -2,21 +2,18 @@
 //! The one function that takes a spec to a verdict. The CLI's `run` and the MCP server's `sandbox_run`
 //! both call it, so a spec yields the same verdict whichever way it arrives.
 
-use std::ops::Deref;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::backend::Backend;
 use crate::backend::container::{self, ContainerBackend};
 use crate::backend::native::NativeBackend;
-use crate::context::RunContext;
+use crate::context::{RunContext, owner_alive};
 use crate::data;
+use crate::drive::drive;
 use crate::policy::{ContainerService, Policy, Refusal, ResolvedRun};
-use crate::queue::{Queue, QueueError};
 use crate::spec::{BackendId, DiskMode};
 use crate::stage::Stage;
 use crate::stage::image;
-use crate::state::QueueEntry;
 use crate::verdict::Verdict;
 
 /// The shortest a run waits for a queue slot, whatever its own timeout: a short timeout bounds the
@@ -57,7 +54,7 @@ pub fn run_text_unless(
     {
         return Verdict::refused(refusal, None, None);
     }
-    let (policy, run) = match crate::validate_text(text, policy_path) {
+    let (policy, run) = match crate::document::validate_text(text, policy_path) {
         Ok(ok) => ok,
         Err(refusal) => return Verdict::refused(refusal, None, None),
     };
@@ -158,37 +155,6 @@ fn elapsed_ms(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Whether the host that made the run directory or queue waiting file `name` (a run's
-/// [`local_name`](RunContext::local_name)) may still run: its pid names a
-/// live process. A pid reused since by another process keeps the stage until that process ends too —
-/// a stage kept too long is a leak, and one removed under a live run breaks it. Neither the process's
-/// start time nor the name's timestamp is compared: both are wall-clock, and a clock stepped back would
-/// make a live host look like a reused pid. The form
-/// `r<pid>-<nanos hex>-<counter>` is what versions up to 0.1.2 left behind. `None` for any other name:
-/// such a directory is never touched.
-pub(crate) fn owner_alive(name: &str) -> Option<bool> {
-    let mut parts = name.strip_prefix('r')?.split('-');
-    let pid: libc::pid_t = parts.next()?.parse().ok()?;
-    let (second, third) = (parts.next()?, parts.next()?);
-    let compact_when = |s: &str| {
-        s.len() == 25
-            && s.bytes().enumerate().all(|(i, b)| match i {
-                8 => b == b'T',
-                24 => b == b'Z',
-                _ => b.is_ascii_digit(),
-            })
-    };
-    let current = second.parse::<u64>().is_ok() && compact_when(third);
-    let old = u128::from_str_radix(second, 16).is_ok() && third.parse::<u64>().is_ok();
-    if !(current || old) || parts.next().is_some() || pid <= 0 {
-        return None;
-    }
-    // SAFETY: signal 0 checks existence and permission only.
-    let alive = unsafe { libc::kill(pid, 0) } == 0
-        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-    Some(alive)
-}
-
 /// Removes every run directory under `root` whose host is gone ([`owner_alive`] is `Some(false)`):
 /// a CLI or MCP process killed in the middle of a run leaves its stage behind. For each, `stop` is
 /// called with the run id first, so a container the dead host started does not run on unwatched; then
@@ -262,78 +228,14 @@ fn detach_orphan_images(root: &Path, attached: &[image::Attached], detach: &dyn 
     }
 }
 
-/// Probes, queues, stages and runs; a failure before the run starts is a refused verdict. `make_stage` returns the stage
-/// and the milliseconds it spent waiting for a lock, which count as queue time.
-#[allow(clippy::too_many_arguments)]
-fn drive<B, S>(
-    backend: &B,
-    policy: &Policy,
-    run: &ResolvedRun,
-    context: &RunContext,
-    data: &Path,
-    wait: Duration,
-    cancelled: &dyn Fn() -> bool,
-    make_stage: impl FnOnce(&str) -> Result<(S, u64), Refusal>,
-) -> Verdict
-where
-    B: Backend,
-    S: Deref<Target = Stage>,
-{
-    let enforced = backend.enforced(run);
-    let refused = |r: Refusal| Verdict::refused(r, Some(backend.id()), Some(enforced));
-    // Before the queue and the stage: a backend that cannot run must not wait, take the native lock,
-    // or clone a project.
-    if let Err(r) = backend.probe() {
-        return refused(r);
-    }
-    let queue = Queue::new(
-        data::queue_dir(data),
-        policy.queue.memory_budget_mib,
-        policy.queue.max_concurrent,
-    );
-    let entry = QueueEntry::waiting(context, backend.id(), run.limits.memory_mib);
-    let deadline = Instant::now() + wait;
-    let (_slot, queue_ms) = match queue.acquire_unless(&entry, Some(deadline), cancelled) {
-        Ok(got) => got,
-        Err(QueueError::TimedOut) => {
-            return refused(Refusal::unkeyed(format!(
-                "queue wait ended after {:.1} s without a free slot",
-                wait.as_secs_f64()
-            )));
-        }
-        Err(e) => return refused(Refusal::unkeyed(e.to_string())),
-    };
-    if cancelled() {
-        return refused(Refusal::unkeyed("cancelled before the stage"));
-    }
-    let (stage, lock_ms) = match make_stage(&context.local_name) {
-        Ok(got) => got,
-        Err(r) => return refused(r),
-    };
-    if cancelled() {
-        return refused(Refusal::unkeyed("cancelled before the run"));
-    }
-    match backend.run(run, &stage) {
-        Ok(mut report) => {
-            report.outcome.queued_ms = queue_ms.saturating_add(lock_ms);
-            Verdict::finished(&report.observations, backend.id(), enforced, report.outcome)
-        }
-        Err(r) => refused(r),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::atomic::Ordering;
 
     use super::*;
-    use crate::backend::RunReport;
     use crate::policy::ResolvedLimits;
     use crate::spec::NetworkProfile;
-    use crate::verdict::{
-        Enforced, FilesystemEnforcement, NetworkEnforcement, Strength, TreeEnforcement, VerdictKind,
-    };
+    use crate::verdict::VerdictKind;
 
     fn context() -> RunContext {
         RunContext::mint(crate::state::Entry::Cli, None)
@@ -412,50 +314,16 @@ mod tests {
     }
 
     #[test]
-    fn only_a_run_id_has_an_owner() {
-        assert_eq!(owner_alive(&run_id()), Some(true));
-        // A pid this user may not signal (launchd, root's) is alive all the same: EPERM is not ESRCH.
-        assert_eq!(owner_alive(&id_of(1, now_nanos())), Some(true));
-        for name in [
-            "",
-            "r",
-            "r12",
-            "rx-1-0",
-            "r12-zz-0",
-            "r12-1-0-extra",
-            "r0-1-0",
-            "r0-1-20261210T140311123456789Z",
-            "r12-1-20261210T140311123456789",
-            "r12-1-20261210X140311123456789Z",
-            "q12-1-0",
-        ] {
-            assert_eq!(owner_alive(name), None, "{name}");
-        }
-    }
-
-    /// A backend whose probe fails; its `run` must never be reached.
-    struct Unprobed;
-
-    impl Backend for Unprobed {
-        fn id(&self) -> BackendId {
-            BackendId::AppleContainer
-        }
-        fn probe(&self) -> Result<(), Refusal> {
-            Err(Refusal::keyed("setup", "not set up"))
-        }
-        fn enforced(&self, _: &ResolvedRun) -> Enforced {
-            Enforced {
-                memory: Strength::Hard,
-                network: NetworkEnforcement::Blocked,
-                filesystem: FilesystemEnforcement::Clone,
-                pids: Strength::Hard,
-                disk: Strength::Soft,
-                tree: TreeEnforcement::Contained,
-            }
-        }
-        fn run(&self, _: &ResolvedRun, _: &Stage) -> Result<RunReport, Refusal> {
-            panic!("a backend whose probe failed was run");
-        }
+    fn a_missing_policy_is_refused_naming_setup_with_no_backend() {
+        let t = tempfile::tempdir().unwrap();
+        let v = run_text(
+            r#"{"argv":["true"],"files":{"a":"b"}}"#,
+            &t.path().join("policy.json"),
+            &context(),
+        );
+        assert_eq!(v.verdict, VerdictKind::Refused);
+        assert_eq!(v.refusal.unwrap().key.as_deref(), Some("setup"));
+        assert_eq!(v.backend, None);
     }
 
     fn resolved() -> ResolvedRun {
@@ -478,162 +346,6 @@ mod tests {
                 disk: crate::spec::DiskMode::Soft,
             },
         }
-    }
-
-    #[test]
-    fn a_failed_probe_refuses_before_the_queue_and_the_stage() {
-        let t = tempfile::tempdir().unwrap();
-        let v = drive(
-            &Unprobed,
-            &Policy::default(),
-            &resolved(),
-            &context(),
-            t.path(),
-            Duration::from_secs(1),
-            &|| false,
-            |_| -> Result<(Box<Stage>, u64), Refusal> { panic!("a stage was built") },
-        );
-        assert_eq!(v.verdict, VerdictKind::Refused);
-        assert_eq!(v.refusal.unwrap().key.as_deref(), Some("setup"));
-        assert_eq!(v.backend, Some(BackendId::AppleContainer));
-        assert_eq!(v.enforced.unwrap().memory, Strength::Hard);
-        assert!(!data::queue_dir(t.path()).exists(), "the queue was touched");
-    }
-
-    #[test]
-    fn a_missing_policy_is_refused_naming_setup_with_no_backend() {
-        let t = tempfile::tempdir().unwrap();
-        let v = run_text(
-            r#"{"argv":["true"],"files":{"a":"b"}}"#,
-            &t.path().join("policy.json"),
-            &context(),
-        );
-        assert_eq!(v.verdict, VerdictKind::Refused);
-        assert_eq!(v.refusal.unwrap().key.as_deref(), Some("setup"));
-        assert_eq!(v.backend, None);
-    }
-
-    /// A backend that probes fine and must not run: the tests below end in the queue.
-    struct Probed;
-
-    impl Backend for Probed {
-        fn id(&self) -> BackendId {
-            BackendId::AppleContainer
-        }
-        fn probe(&self) -> Result<(), Refusal> {
-            Ok(())
-        }
-        fn enforced(&self, r: &ResolvedRun) -> Enforced {
-            Unprobed.enforced(r)
-        }
-        fn run(&self, _: &ResolvedRun, _: &Stage) -> Result<RunReport, Refusal> {
-            panic!("a run that never got a slot was run");
-        }
-    }
-
-    fn no_stage(_: &str) -> Result<(Box<Stage>, u64), Refusal> {
-        panic!("a stage was built for a run that never got a slot");
-    }
-
-    /// Holds the only slot of `dir`'s queue, as another process would.
-    fn hold_only_slot(dir: &Path) -> crate::queue::Slot {
-        let policy = Policy::default();
-        let (slot, _) = Queue::new(data::queue_dir(dir), policy.queue.memory_budget_mib, 1)
-            .acquire(
-                &QueueEntry::waiting(&context(), BackendId::AppleContainer, 1),
-                None,
-            )
-            .unwrap();
-        slot
-    }
-
-    /// The stage directory is what ties a run's files to its records.
-    #[test]
-    fn the_stage_is_named_by_the_runs_local_name() {
-        let t = tempfile::tempdir().unwrap();
-        let context = context();
-        let got = std::cell::RefCell::new(String::new());
-        let v = drive(
-            &Probed,
-            &Policy::default(),
-            &resolved(),
-            &context,
-            t.path(),
-            Duration::from_secs(1),
-            &|| false,
-            |id| -> Result<(Box<Stage>, u64), Refusal> {
-                got.replace(id.to_owned());
-                Err(Refusal::unkeyed("enough"))
-            },
-        );
-        assert_eq!(v.enforced.unwrap().memory, Strength::Hard);
-        assert_eq!(got.into_inner(), context.local_name);
-    }
-
-    fn one_slot_policy() -> Policy {
-        let mut policy = Policy::default();
-        policy.queue.max_concurrent = 1;
-        policy
-    }
-
-    #[test]
-    fn a_queue_wait_past_its_deadline_is_refused_naming_the_queue() {
-        let t = tempfile::tempdir().unwrap();
-        let _held = hold_only_slot(t.path());
-        let started = Instant::now();
-        let v = drive(
-            &Probed,
-            &one_slot_policy(),
-            &resolved(),
-            &context(),
-            t.path(),
-            Duration::from_millis(300),
-            &|| false,
-            no_stage,
-        );
-        assert_eq!(v.verdict, VerdictKind::Refused);
-        assert!(v.refusal.unwrap().reason.contains("queue"));
-        assert!(started.elapsed() < Duration::from_secs(5));
-    }
-
-    #[test]
-    fn a_cancelled_run_leaves_the_queue_and_never_takes_the_slot() {
-        let t = tempfile::tempdir().unwrap();
-        let held = hold_only_slot(t.path());
-        let flag = std::sync::atomic::AtomicBool::new(false);
-        let v = std::thread::scope(|scope| {
-            let waiter = scope.spawn(|| {
-                drive(
-                    &Probed,
-                    &one_slot_policy(),
-                    &resolved(),
-                    &context(),
-                    t.path(),
-                    Duration::from_secs(60),
-                    &|| flag.load(Ordering::Relaxed),
-                    no_stage,
-                )
-            });
-            std::thread::sleep(Duration::from_millis(300));
-            flag.store(true, Ordering::Relaxed);
-            let v = waiter.join().unwrap();
-            drop(held);
-            v
-        });
-        assert_eq!(v.verdict, VerdictKind::Refused);
-        assert!(v.refusal.unwrap().reason.contains("cancelled"));
-        let queue = data::queue_dir(t.path());
-        let slot = std::fs::read_to_string(queue.join("slot-0")).unwrap();
-        let slot: crate::state::StoredEntry = serde_json::from_str(&slot).unwrap();
-        assert_eq!(
-            slot.data["ceilingMiB"], 1,
-            "the cancelled run wrote its entry"
-        );
-        let waiting = crate::stage::names_in(&queue.join("waiting")).unwrap();
-        assert!(
-            waiting.is_empty(),
-            "the cancelled run left {waiting:?} behind"
-        );
     }
 }
 
