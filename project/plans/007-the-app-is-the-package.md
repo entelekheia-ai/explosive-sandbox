@@ -1,0 +1,471 @@
+---
+vibe-ops-template: plan@3
+---
+
+<!--
+ Copyright (c) 2026 Danilo Borges (https://github.com/daniloborges)
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+ https://www.apache.org/licenses/LICENSE-2.0
+-->
+
+# Plan-007: The app is the package — one executable, no idle process, one process per run
+
+| Field | Value |
+|---|---|
+| Status | Backlog |
+| Created | 2026-12-23 |
+| Author | Danilo Borges |
+| Depends on | [Plan-005](./005-the-app-and-the-store-spike.md) (Tracks 2, 3 and 6), [Plan-006](./006-run-provenance.md) |
+| Related | [ADR-0001](../adr/0001-launcher-bundle-ids-under-local-explosive-sandbox.md); ADR-0003 is reserved for this plan |
+
+---
+
+## Summary
+
+Today the product is three pieces that are installed and updated apart: a Claude Code plugin with a shell
+shim, a binary the shim downloads, and a macOS app that only reads the data directory. This plan makes the
+app the one package. It carries the plugin, the command line and the MCP server, and all of them are one
+executable. In Claude Code nothing stays running between runs, and every run is a process of its own, so what
+falls takes one run with it. The plan also removes the waste that was measured on the way: the answer that
+waits for a copy to be deleted, half a processor core spent watching a quiet disk, and a queue that never
+looks at the machine's memory. Runs work with the app closed.
+
+## Goals
+
+1. One download, `Explosive Sandbox.app`, gives the app, the plugin, the command line and the MCP server, at
+   one version. The shim, its pins and the separate binary are gone.
+2. In Claude Code no process of the product exists while no run does. Ending one run, by any means, changes no
+   other.
+3. A run answers before its copy is deleted, and an idle run costs at most 5% of a core on the host.
+4. How many runs work at once follows the machine's memory, and the app shows what the sandbox uses of it.
+5. The app connects itself to Claude Code after one click that says what it will do, and moves a user of
+   version 0.2.0 over without losing the policy, the history or the plugin's options.
+6. The app shows a run's certificate, and the word "verified" appears only as the answer of `verify`.
+7. The app updates itself, and the next run of every client uses the new version.
+
+## Scope
+
+### In scope
+
+- The single executable, the bundle's layout, and the app as a Developer ID release: signed, notarised, updated.
+- The plugin's tools served by its hooks module, one process per run, cancellation and stopping.
+- The cost of a run outside its command, admission by memory, and the usage the app shows.
+- Connecting to Claude Code, the command on the terminal's path, and the migration from 0.2.0.
+- The certificate screen, and `verify` from the app.
+- From Plan-005: the app's setup (part of its Track 4), and its Tracks 5 and 7. See "What moves from Plan-005".
+
+### Out of scope
+
+- A server without a graphical interface, and CI: no binary is published on its own any more. The command
+  works over a remote shell on a Mac that has the app.
+- An MCP server over HTTP. It can be added later, for a harness that takes nothing else or for another machine.
+- Configuring other harnesses by a button. The app shows the command to register; the button is for Claude Code.
+- Reusing or keeping warm a virtual machine, and keeping hashes between runs. Both are rejected below.
+- Intel Macs. Apple's `container` needs Apple silicon, and no release was ever built for another processor.
+- Homebrew. A cask can come later: its `binary` stanza links the command.
+- Launch at login.
+
+## Design
+
+### What was measured
+
+On 2026-12-23, on an Apple silicon Mac with 12 cores and 24 GB, `container` 1.8.0, Claude Code 2.1.354 and the
+code of Plan-006 at `788251c`. The project has 16,837 files and 227 MB. "Footprint" is what macOS charges to a
+process, compressed memory included.
+
+| What | Measured |
+|---|---|
+| The MCP server of 0.2.0, idle | 2.2 MB and 14 threads, one per open session; 14 were open, 8 of them still 0.1.0 |
+| The least a stdio process can cost | 1.1 MB, 1 thread |
+| The app, no window seen | 46 MB; a menu-bar app with nothing in it is 15 MB |
+| The app on disk | 34 MB, of which 30 MB the executable for two processors and 5.6 MB the icon's catalogue |
+| The binary, as built today | 12.8 MB; stripped 10.4; with LTO and one codegen unit 8.3; the same at `opt-level=s` 6.7, no slower |
+| The same at `opt-level=z` with `panic=abort` | 4.1 MB, and the hashing took 2.4 times as long, one run on a busy machine |
+| Rust code inside the app, one processor | 6.5 MB, the core a second time |
+| A command inside an executable that links SwiftUI | 1.8 ms and 0.5 MB more than in one that does not |
+| A virtual machine that does nothing | 206 MB with a ceiling of 256 MB, 228 with 512, 269 with 2 GB |
+| A virtual machine that used 500 MB and freed them | 766 MB, until it ends |
+| Starting, running `true` and removing a container | 0.5 s |
+| The process of a run, at its peak | 24 to 28 MB |
+
+A run of `sleep 0`, mean of three:
+
+| Phase | Today | After this plan |
+|---|---|---|
+| Asking `container` whether it is ready, twice | 0.30 s | 0.05 s |
+| Clone, hashes, packages, composition | 1.13 s | 1.13 s |
+| The virtual machine, from start to stop | 0.97 s | 0.97 s |
+| Deleting the clone | 2.13 s | after the answer |
+| **Until the answer** | **4.6 s** | **2.2 s, estimated** |
+
+A run of `sleep 10` used 4.9 s of processor more than one of `sleep 0`: the soft disk limit walks the whole clone
+every 100 ms (`DISK_POLL`, `src/backend/container.rs`).
+
+### What is worth centralising
+
+Almost nothing needs a process that lives. The gains come from having no idle process and from doing less in each
+run, and both hold with the app closed.
+
+| Candidate | Gain | Cost, and with the app closed | Verdict |
+|---|---|---|---|
+| Tools served by the plugin's hooks module, a process per run | all of it: 34 MB and 196 threads with 14 sessions | needs a Claude Code that loads such modules; works | **chosen for Claude Code** |
+| A small stdio process that forwards | half: 1.1 MB a session | works | rejected: an idle process that does nothing |
+| MCP over HTTP from the app | the same as the first | an open port, a secret, and no tools | rejected |
+| One executable for app and command | the second copy of the core, some 6 MB | 1.8 ms a run; works | **chosen** |
+| The core as a shared library | the same | one more thing to sign, and an interface between two versions | rejected |
+| The app without the core, reading through the command | the same | a process for each reading | rejected: the single executable gives it for nothing |
+| Hashes kept between runs | 0.7 s of 4.6 s | a kept hash was already recorded wrong once (Plan-006) | rejected |
+| A virtual machine reused or kept warm | about 0.5 s | 206 to 766 MB held, and one run sees what another left | rejected |
+| A lower ceiling | 63 MB between 256 MB and 2 GB | none | rejected as a saving: what is touched is what costs |
+| Admission by free memory | several runs where there is room, none where there is not | works | **chosen** |
+| One observer of the virtual machine: the run itself | the app's `container list` every 2 s | works | **chosen** |
+
+### One executable
+
+```text
+Explosive Sandbox.app/Contents/
+  MacOS/Explosive Sandbox         the only product executable, Apple silicon
+  MacOS/explosive-sandbox         a relative symlink to it
+  Helpers/launchers/              the three native launchers, signed by the release
+  Resources/marketplace/          a Claude Code marketplace with the one plugin
+  Frameworks/Sparkle.framework    without its XPC services, which only a sandboxed app needs
+```
+
+The entry point looks at the name it was started by. `explosive-sandbox` goes to the command line, before any
+AppKit or SwiftUI call; any other name starts the app. The binary's package gains a library whose one function
+takes the arguments and returns the exit code, and the static library that the app already links exports it beside
+the UniFFI interface. `cargo build` still makes a plain binary for development and tests; no release publishes it.
+
+The release profile is `opt-level = "s"`, fat LTO, one codegen unit and stripped symbols. `panic` stays `unwind`:
+with `abort` a panic would leave a virtual machine running and no line in the journal, and in the app it would
+close the app. The package should be some 20 MB, where the app and the binary are 47 today. That is an estimate:
+11 MB of executable, 5.6 of icon catalogue and 2.6 of Sparkle.
+
+`current_exe`, with its links resolved, gives the place of the launchers, so `setup` needs no `--launchers`. The
+command looks for `container` in `PATH` and then in the fixed places `ContainerProgram.swift` has today, and both
+sides use the core's one function: an app opened from the Finder has no shell's `PATH`.
+
+### The tools in Claude Code
+
+A Claude Code plugin can hold a hooks module, code that runs inside Claude Code itself; this plugin has one for its
+pane. The module registers `sandbox_run`, `sandbox_validate` and `sandbox_status` with `$.tool.register`, and serves
+each from `tool.run`, which fires after the permission check, by starting the app's executable with
+`$.process.spawn`. The plugin declares no MCP server.
+
+The names, descriptions and schemas come from the executable (`explosive-sandbox tools`), which the MCP server uses
+too. So the app defines what the plugin offers, and an open session that holds an older definition still calls the
+new executable. For that the command line keeps accepting what the previous release's plugin passes.
+
+A throwaway module proved what the design rests on: calls of 75, 345 and 660 s ended well, the last being about the
+longest legitimate one, five minutes in the queue and five of command with its preparation; a subagent sees the tool;
+an interruption sends `SIGTERM` to that child alone, which then had ten seconds and was not killed; a child of a
+Claude Code that is itself killed goes on. `$.process.run` does not serve: it ends at ten minutes. The answer of a
+registered tool must be text, so the verdict goes as its JSON.
+
+The tools' names change to `mcp__explosive-sandbox__sandbox_run` and the like, so a permission given to the old name
+must be given again. The module does not load where an organisation allows only its own, in the desktop app's
+sessions over SSH, or in a Claude Code older than the version the manifest will name. There, and in every other harness,
+`explosive-sandbox mcp` over stdio is registered by hand. It is the same server as today on a single-threaded
+runtime, 3 threads in place of 15, and it too starts a process for each run.
+
+### A run is a process, and can be ended
+
+Today a call cancelled after its command started goes on to its end, and a server that dies takes up to four runs
+with it and leaves no line in the journal. With a process per run, that process has to end its own run well.
+
+```mermaid
+flowchart TD
+    A["Caller interrupts: SIGTERM, SIGINT, SIGHUP"] --> E
+    B["explosive-sandbox stop: SIGUSR1"] --> E
+    C["The parent process ended"] --> E
+    E{"Has the command started?"}
+    E -- no --> R["refused: it never ran"]
+    E -- yes --> K["End the workload as a timeout does"]
+    K --> I["interrupted, with who asked and the output so far"]
+    R --> J["Journal"]
+    I --> J
+    J --> F["Release the slot, answer, exit"]
+```
+
+- A handler only sets a flag; `watch` and `wait_watching`, which look at the run on every turn, act on it. Before
+  the command, the flag is the `cancelled` that `drive` already asks.
+- The end of the parent is watched with `kqueue`, as `launcher/launcher.c` does, and only when the caller asks for it
+  with a flag: a run started in a terminal and left alone keeps going.
+- `run --entry mcp` lets the journal say that a tool asked; today the command always writes `cli`.
+- The mutex around `hdiutil` becomes a file lock, since the runs it separates are now in different processes.
+- The bound of four pending runs per session stays, in the hooks module and in the MCP server.
+
+**Stopping from the app or the terminal.** Plan-005 chose a request file, because one server owned up to four runs and
+a signal would end them all. That reason is gone. `explosive-sandbox stop <localName>` reads the live entry under
+`queue.lock`, while the slot's lock proves that its owner lives, and signals that pid. The entry says that its owner
+takes the signal; an entry of 0.2.0 does not, and `stop` then refuses and says that the run ends with its session.
+There is no file to plant and nothing to poll. The app uses the same command.
+
+### The cost of a run
+
+- **The answer comes first.** After the virtual machine or the last process of the run is gone, the stage is renamed
+  into `work/trash/`, the slot is released, the line is written, the verdict printed. Then a detached process with low
+  priority deletes what is in the trash, one at a time under a lock. The next run and the app's start finish what it
+  left. It deletes with the stage's own helpers, which follow no link. The slot is free sooner too: today it is held
+  through the deletion.
+- **One probe.** `container system status` and the image list are asked before the queue, and again only when the run
+  had to wait. `image ls -q` takes 0.02 s where `image ls` takes 0.12.
+- **The disk is looked at when something changed.** FSEvents on the clone says when to look, and a look is never
+  more than a twentieth of the time: after one that took 40 ms the next waits 800. The virtual machine's own files,
+  cheap to ask, keep the 100 ms. The limit stays `soft`, and the track measures how far a fast writer passes it, before
+  and after.
+- **The journal is read from its end.** The status reads the whole file at every change, and with Plan-006 a line can
+  have 190 KB.
+
+### How many runs at once
+
+The default is one slot and the machine is never asked. The rule becomes:
+
+1. The first run enters unless macOS reports critical memory pressure.
+2. Another enters when pressure is normal, and the memory available covers the ceilings of the runs at work and its
+   own, with 128 MB more for each, and a tenth of the machine left over.
+3. Never more than four, or than the processors allow, and never past `queue.memoryBudgetMiB`, which now counts the
+   128 MB each virtual machine is given beyond its ceiling.
+
+`queue.maxConcurrent` in the policy becomes optional: absent means this rule, a number is a limit below it. A new
+policy omits it. An existing one keeps its number, since the policy is the user's, and the app offers "automatic".
+Pressure comes from `kern.memorystatus_vm_pressure_level` and availability from `kern.memorystatus_level`; the
+binary reads them and hands the numbers to the core, which stays free of macOS. A run that waits says what for, and
+one that waited too long is `refused` naming memory.
+
+### What the sandbox uses
+
+The process of a run publishes, by rename, a small file beside the queue every two seconds: the memory of the
+workload as Plan-005 defined it, and the footprint of the virtual machine on the host, which it can ask of the kernel without starting
+a process. The status document adds it, with the machine's memory, pressure and how many more fit. The app no longer
+asks `container list` at intervals; it asks once, at the click that opens Orchard.
+
+```text
+Sandbox   2 runs · 510 MB in use · 1.3 GB reserved
+Mac       24 GB · memory pressure normal · room for 2 more
+Waiting   1 · for memory
+```
+
+The app itself has to shrink. What its 46 MB hold beyond the 15 MB of an empty one is not known; Track 6 finds
+out, and the aim is 25 MB with no window open.
+
+| At rest and at work | Today | After |
+|---|---|---|
+| 14 Claude Code sessions, no run | 34 MB, 196 threads | nothing |
+| Each session of another harness | 2.2 MB | 2.1 MB |
+| The app | 46 MB | 25 MB, the aim |
+| Host memory of a run that does nothing | some 230 MB of virtual machine, 7 to 21 of runtime, 25 of its process | the same |
+| Processor of a run that does nothing, this project | half a core | 5% of a core at most |
+| On disk | 47 MB | some 20 MB, estimated |
+
+### Connecting to Claude Code
+
+The app never configures itself unasked. "Connect to Claude Code" lists the steps, and does them after a click:
+
+1. Refuse, with an offer to move the app, when it runs from a disk image or from the temporary place macOS gives a
+   quarantined app: the path would not last.
+2. `claude plugin marketplace add` of the folder in the bundle. The marketplace is
+   `entelekheia-explosive-sandbox`. It cannot be `entelekheia`, the public one: a second marketplace of a name replaces the
+   first, and in a test another plugin of that one stopped loading. For the same reason it is not a name for several apps.
+3. `claude plugin install`, passing on the options of the old plugin, and `uninstall` of
+   `explosive-sandbox@entelekheia`: with two plugins of one name only one's hooks load.
+4. `setup`, and the link `~/.local/bin/explosive-sandbox` to the command, with the line to add when that folder is not
+   in the path.
+5. Say that sessions already open keep the old version until they are opened again.
+
+Every step goes through the `claude` command, found in its known places or chosen by the user, and its JSON answer; the
+app edits no file of Claude Code. With no `claude` at hand it shows the two commands to paste in a session. At each start the app
+compares the registered folder with its own and offers to repair it, since a moved app stops the plugin from loading.
+Claude Code loads the plugin from the bundle and wrote nothing there: the files and the signature were the same after every
+plugin command and after a session.
+
+For other harnesses the app shows what to register, `explosive-sandbox mcp`, with a button to copy it.
+
+### Who has 0.2.0
+
+- **The data** stay where they are, in the same format: policy, journal, launchers.
+- **The public marketplace** `entelekheia` goes on, with its other plugins. This repository's root, which its entry
+  reads from the default branch, becomes a plugin 0.3.0 with no tool, which says that the product is now an app and
+  where to get it. The app's plugin lives in a folder of its own. So the change reaches the default branch
+  with the release that has the app, and never before it.
+- **Processes of old versions** go on until their sessions close. 0.2.0 shares the queue, and its entries are read;
+  0.1.0 has a data directory of its own, which the app cannot count, and says so when it finds one alive.
+- **What is left over**, `release/` in the data directory and the old plugin's own directory, the app offers to remove,
+  with their size, when no process runs from them.
+- `bin/explosive-sandbox`, `bin/release.sha256`, `install.sh` and `scripts/package-plugin.sh` are removed.
+
+### The certificate
+
+A run's view answers two questions apart, as Plan-006 has them: what happened, and what ran.
+
+```text
+WHAT HAPPENED   ok · 4.1 s · peak 180 MB
+WHAT RAN        commit 2d00fbf and 3 files that differ
+  Packages      711 the same as npm's cache
+                1 changed · 47 not checked yet
+  Changed       1 created · 1 deleted
+                                              [Verify…]
+```
+
+- "The same as npm's cache" is `data.packages.intact`, and is never called proof. `unconfirmed` reads "not checked
+  yet" and has no warning colour: it includes packages that only the lockfile vouches for, and with pnpm all are there
+  before `verify`.
+- Names come from the project and are drawn as the app draws all untrusted text.
+- A `secure` run, one that never reached a stage, one with no commit and one whose files were not read whole say why they
+  cannot be verified.
+- **Verify** runs `explosive-sandbox verify` against the run's own commit in the project's folder. Beside the
+  button, before its first use, the app says that names and versions of packages go to `registry.npmjs.org` and that
+  missing archives are downloaded from there, with a choice to stay offline.
+- The answer is `verified`, `unconfirmed` or `differs`, with its reasons first, then the files that are the same,
+  differ or are missing, and the packages signed, different and without proof. What a verified run lets through is named
+  in the first line, as `verify` does.
+
+### Packaging and updating
+
+The release builds the app for Apple silicon, signs from the inside out (launchers with their own entitlements,
+Sparkle, the app), notarises it, staples the ticket and publishes one disk image. The app updates itself with Sparkle 2,
+which reads a feed attached to the latest GitHub release, so there is no server. The feed is signed with a key of its
+own, which joins the secrets of the release environment; losing it means every user downloads the next version by hand.
+
+An update replaces the bundle. Runs at work keep the executable they started with, and the next run is of the new
+version. The plugin's own text and hooks change at the next session. One version is written in `Cargo.toml`, the plugin's
+manifest and the app, and the tag must match them.
+
+### What moves from Plan-005
+
+| Track | Stays there | Comes here |
+|---|---|---|
+| 4 | the policy editor, starting the container system | setup from the app, which needs the executable in the bundle |
+| 5 | nothing | the launchers signed by the release: only the app's release has a place for them |
+| 7 | nothing | stopping a run, by signal in place of a request file; memory while it works, with the host's side added |
+
+It is a proposal to the session that coordinates both plans; Plan-005 is not edited from here.
+
+## Tracks
+
+Track 1 comes first, and Track 2 needs it. Tracks 3 and 4 write in `src/backend/` and the queue, so they run one after
+the other, after Track 2. Tracks 5 and 6 are the app's and can run beside them. Track 7 is last.
+
+- [ ] **Track 1 — One executable.** The binary's library, the two modes, the release profile, the bundle's layout, the
+      core's one search for `container`. At the end, the command inside the bundle passes the binary's integration tests;
+      it starts within 5 ms of the plain binary; the app opens as before; the bundle is for Apple silicon only; and its
+      size is recorded.
+- [ ] **Track 2 — A process per run, that ends well.** The signals, the end of the parent, `--entry`, `stop`, the MCP
+      server that starts a process per run, and the tools in the hooks module. At the end, on each backend, an
+      interrupted run ends as `interrupted` with its output and a line in the journal, its virtual machine or processes
+      gone; killing Claude Code does the same; of four runs, killing one process leaves three; `stop` refuses a run of
+      0.2.0 and a name that is not alive; and with a session open and no run, no process of the product exists. A
+      security review on the strongest model reads it before it merges.
+- [ ] **Track 3 — What a run costs.** The trash, the single probe, the disk watch, the journal read from its end. At the
+      end, on a project of some 17,000 files, a run answers in half the time of before, measured on the same machine;
+      an idle run uses at most 5% of a core; a deletion that was killed is finished by the next run; a link planted in a
+      stage is not followed by the deletion; and how far a fast writer passes the soft limit is written down, before and
+      after. A security review on the strongest model reads it before it merges.
+- [ ] **Track 4 — Admission and usage.** The rule, the optional `maxConcurrent`, the published sample, the status document.
+      At the end, with room, four runs work at once and a fifth waits; under simulated pressure a second waits and says
+      so; an existing policy with `maxConcurrent: 1` still means one; and the usage shown is within 10% of what
+      macOS reports for the virtual machines.
+- [ ] **Track 5 — The app, setup and Claude Code.** The usage panel, stopping, setup, Connect, the repair of the path, the
+      migration. At the end, an account with 0.2.0 connects with one click and keeps its policy, history and options; the
+      other plugins of the public marketplace still load; after an interactive session `codesign --verify --deep
+      --strict` accepts the bundle; and a moved app is repaired from the app.
+- [ ] **Track 6 — The certificate, and the app's memory.** The screen, the button, and what the 46 MB are. At the end,
+      a run of each kind reads as the design says; "verified" is on screen only after `verify` answered it; nothing is asked of
+      the network before the notice was seen; and the app's memory with no window open is recorded against the aim.
+- [ ] **Track 7 — The release.** Launchers signed in advance, notarisation, the disk image, Sparkle, the notice in the public
+      marketplace, the removal of the shim, `README.md` and `AGENTS.md`. At the end, a notarised build runs on a clean
+      account a command of each backend without `codesign` having been called there; it updates itself to a second build while a
+      run works, which ends well; and the notice loads from the public marketplace. A security review on the
+      strongest model reads it before it merges.
+- [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file itself is kept.
+      Stays unchecked until the plan is actually closed; a track list that is otherwise complete but has this box open
+      is not finished.
+
+## Success criteria
+
+- On a clean account, the disk image, "Connect to Claude Code" and one request in a new session give a verdict, with
+  nothing typed in a terminal.
+- With that session open and no run, `pgrep -f explosive-sandbox` prints nothing once the app is closed, and a run asked
+  then works.
+- `/usr/bin/time -l` of a run of `sleep 10` shows at most 0.5 s of processor more than one of `sleep 0`.
+- `cargo test --workspace`, `cargo test --features integration`, `claude plugin test` on the plugin's folder and the Swift
+  packages' tests pass.
+- `codesign --verify --deep --strict` and `spctl --assess` accept the released app, and `lipo -archs` prints `arm64`.
+- `git grep -n release.sha256` finds only records under `project/`.
+- `./scripts/check.sh; echo $?` prints `0`.
+
+---
+
+## Decision Log
+
+- Decision: the app is required. It defines the plugin's functions, and the download of a separate binary ends. The app
+  can configure itself in the harness, what falls takes only its own run, and the user sees how much of the machine the
+  sandbox uses.
+  Rationale: the maintainer's ruling, with less waste as its aim: nothing is spent twice because there is memory for it.
+  Date / Author: 2026-12-23 / Danilo Borges
+
+- Decision: in Claude Code the tools are served by the plugin's hooks module, with no process at rest. MCP stays, over
+  stdio, for the other harnesses. No HTTP.
+  Rationale: the maintainer asked whether HTTP was worth it and accepted the answer: with Claude Code served otherwise
+  it would save some 2 MB for each session of another harness, against a port, a secret and no tools while the app is
+  closed.
+  Date / Author: 2026-12-23 / Danilo Borges
+
+- Decision: the separate binary is no longer published; the app gives the command to the terminal. Servers and CI without
+  the app are not supported.
+  Rationale: the maintainer's ruling. One way to install, sign and update.
+  Date / Author: 2026-12-23 / Danilo Borges
+
+- Decision: runs at once follow the machine's memory, up to four, in place of a fixed one.
+  Rationale: the maintainer's choice. A fixed number waits with memory free and starts under pressure.
+  Date / Author: 2026-12-23 / Danilo Borges
+
+- Decision: the app updates itself with Sparkle.
+  Rationale: the maintainer's choice over a notice with a link and over Homebrew alone. Of 14 processes found open, 8
+  were of an old version.
+  Date / Author: 2026-12-23 / Danilo Borges
+
+- Decision: the plugin in the public marketplace becomes a notice that points to the app. The app's own marketplace has
+  another name, `entelekheia-explosive-sandbox`.
+  Rationale: the maintainer's choice, over freezing 0.2.0 and over removing the entry. Two names were offered; the other,
+  one for all apps, would have each app replace the one before.
+  Date / Author: 2026-12-23 / Danilo Borges
+
+- Decision: `verify` runs from the app only at a click, with the notice about the network beside it.
+  Rationale: the maintainer's choice over running it after every run, which would use the network and may take minutes.
+  Date / Author: 2026-12-23 / Danilo Borges
+
+- Decision: Apple silicon only.
+  Rationale: `container` needs it, `README.md` says it and no release was built for another processor. The app stops carrying the
+  second half of its executable.
+  Date / Author: 2026-12-23 / the session writing this plan, told to the maintainer, who can revert it
+
+- Decision: one executable with two modes, `opt-level = "s"`, `panic` kept as `unwind`.
+  Rationale: the measurements under Design. The two modes cost 1.8 ms; `z` made the hashing 2.4 times as slow.
+  Date / Author: 2026-12-23 / the session writing this plan, revertible by the maintainer
+
+- Decision: a run is stopped by a signal to its own process. Replaces the request file of Plan-005.
+  Rationale: the reason against a signal was one process that owned four runs.
+  Date / Author: 2026-12-23 / the session writing this plan, revertible by the maintainer
+
+## Outcomes & Retrospective
+
+*Not started.*
+
+---
+
+## Open questions
+
+1. **`run --verify`, with its answer kept.** Proposed to the maintainer, not answered yet. The run ends, `verify` follows, and
+   the answer is kept beside the journal and shown in the app, which would keep the answers of its button there too.
+   Asked by an agent, it would stay offline unless the policy allows the registry. Without it, an answer is shown and lost.
+2. **How the plan is run**: which tracks go to a subagent.
+
+## Related
+
+- [Plan-005](./005-the-app-and-the-store-spike.md) — the app, and the tracks this plan takes over.
+- [Plan-006](./006-run-provenance.md) — the certificate and `verify`.
