@@ -42,6 +42,8 @@ enum What {
     Dir(Id),
     /// A package, by the hash of its own files: what is installed in it is not in it.
     Package(Id),
+    /// A file that is let through wherever it is.
+    Tolerated(Id),
     Absent,
 }
 
@@ -60,6 +62,7 @@ struct Tree<'a> {
     entries: &'a Entries,
     ids: &'a HashMap<String, Id>,
     packages: &'a BTreeMap<String, Installed>,
+    tolerated: &'a HashSet<String>,
     /// The names in each folder.
     names: HashMap<&'a str, Vec<&'a str>>,
 }
@@ -75,6 +78,7 @@ impl<'a> Tree<'a> {
             entries,
             ids: &contents.ids,
             packages: &contents.packages.packages,
+            tolerated: &contents.tolerated,
             names,
         }
     }
@@ -86,21 +90,24 @@ impl<'a> Tree<'a> {
             return self.own(path).map(What::Package);
         }
         Some(match self.entries.get(path)?.kind {
+            _ if self.tolerated.contains(path) => What::Tolerated(id),
             Kind::File { exec } => What::File { id, exec },
             Kind::Link => What::Link(id),
             Kind::Dir => What::Dir(id),
         })
     }
 
-    /// The hash of the folder at `path` without the `node_modules` in it, so that a package has one hash wherever it
-    /// is and whatever is installed in it.
+    /// The hash of the folder at `path` without the `node_modules` in it and the files that are tolerated anywhere, so
+    /// that a package has one hash wherever it is and whatever is installed in it. Both have members of their own.
     fn own(&self, path: &str) -> Option<Id> {
         let below = format!("{path}/");
         let mut inside = self.entries.range(below.clone()..);
         let nested = inside
             .by_ref()
             .take_while(|(path, _)| path.starts_with(&below))
-            .any(|(path, _)| split(path).1 == "node_modules");
+            .any(|(path, _)| {
+                split(path).1 == "node_modules" || self.tolerated.contains(path.as_str())
+            });
         if !nested {
             return self.ids.get(path).copied();
         }
@@ -108,7 +115,10 @@ impl<'a> Tree<'a> {
             .entries
             .range(below.clone()..)
             .take_while(|(path, _)| path.starts_with(&below))
-            .filter(|(path, _)| !path[below.len()..].split('/').any(|s| s == "node_modules"))
+            .filter(|(path, _)| {
+                let mut steps = path[below.len()..].split('/');
+                !steps.any(|step| step == "node_modules") && !self.tolerated.contains(path.as_str())
+            })
             .map(|(path, entry)| (path[below.len()..].to_owned(), *entry))
             .collect();
         let ids = own.keys().filter_map(|rest| {
@@ -143,7 +153,7 @@ impl<'a> Tree<'a> {
     fn below(&self, path: &str, out: &mut Vec<Difference>) {
         for name in self.names.get(path).into_iter().flatten() {
             let path = format!("{path}/{name}");
-            if *name == "node_modules" {
+            if *name == "node_modules" || self.tolerated.contains(&path) {
                 self.add(path, out);
             } else if matches!(self.what(&path), Some(What::Dir(_))) {
                 self.below(&path, out);
@@ -179,6 +189,7 @@ impl<'a> Tree<'a> {
             };
             let same = match (entry.mode, what) {
                 (Mode::File { exec }, What::File { id, exec: is }) => id == entry.id && is == exec,
+                (Mode::File { exec: false }, What::Tolerated(id)) => id == entry.id,
                 (Mode::Link, What::Link(id)) | (Mode::Dir, What::Dir(id)) => id == entry.id,
                 _ => false,
             };
@@ -229,6 +240,7 @@ impl<'a> Tree<'a> {
                 exec.then_some("exec"),
             ),
             What::Link(id) => (swhid(Kind::Link, id), Some("link")),
+            What::Tolerated(id) => (swhid(Kind::File { exec: false }, id), Some("tolerated")),
             What::Dir(id) => (swhid(Kind::Dir, id), Some("dir")),
             What::Package(id) => {
                 let state = swhid(Kind::Dir, id);
@@ -240,7 +252,7 @@ impl<'a> Tree<'a> {
         build(subject, &state, Some(&encode(path)), kind, None)
     }
 
-    /// The member of the package at `path`. Only an intact one is named as the registry's; any other is a folder of the
+    /// The member of the package at `path`. Only one that is as published is named as the registry's; any other is a folder of the
     /// project, with what is known of it and the name its manifest declares.
     fn package(&self, subject: (&str, &str), path: &str, state: &str) -> Option<String> {
         let installed = self.packages.get(path)?;

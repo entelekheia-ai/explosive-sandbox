@@ -52,12 +52,26 @@ const MAX_THREADS: usize = 8;
 /// The registry that `pkg:npm/` names.
 const REGISTRY: &str = "https://registry.npmjs.org";
 const MODULES: &str = "node_modules";
-/// The names of files that may be in a package, or beside one, without its being called altered or loose for it. None: a
-/// package with one file more is not the one that was published. This is the one place that says so.
-const TOLERATED: &[&str] = &[];
+/// The files that are let through wherever they are, by their exact name and their first bytes: they do not alter a
+/// package, nor leave a run unconfirmed. The bytes are there because the name proves nothing: a loader that requires
+/// all there is in a folder runs a `.DS_Store` that holds text as code. Each has a member of its own, so its content is
+/// recorded all the same. This is the one place that says which.
+const TOLERATED: &[(&str, &[u8])] = &[
+    // What Finder leaves in every folder it shows. With these bytes neither Node, Python nor `sh` runs it.
+    (".DS_Store", b"\0\0\0\x01Bud1"),
+];
+/// The most bytes [`is_tolerated`] looks at.
+pub(crate) const MAX_MAGIC: usize = 8;
 
-pub(crate) fn is_tolerated(path: &str) -> bool {
-    TOLERATED.contains(&split(path).1)
+/// Whether the regular file at `path`, which starts with `first`, is one of them. One that is executable is not.
+pub(crate) fn is_tolerated(
+    path: &str,
+    kind: Kind,
+    first: impl FnOnce() -> Option<Vec<u8>>,
+) -> bool {
+    let known = TOLERATED.iter().find(|(name, _)| *name == split(path).1);
+    kind == Kind::File { exec: false }
+        && known.is_some_and(|(_, magic)| first().is_some_and(|first| first.starts_with(magic)))
 }
 
 /// The name and the version a package's manifest declares.
@@ -76,7 +90,7 @@ impl std::fmt::Display for Package {
 /// What is known of the folder of a package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Standing {
-    /// Its files are those of the published archive, all of them and no other.
+    /// Its files are those of the copy npm's cache has of the published archive, all of them and no other.
     Intact,
     /// They are not.
     Altered,
@@ -87,7 +101,7 @@ pub(crate) enum Standing {
 #[derive(Debug, Clone)]
 pub(crate) struct Installed {
     pub standing: Standing,
-    /// What the package is, by the registry, when it is intact; what its manifest says when not.
+    /// What the package is, by the registry, when it is as that copy; what its manifest says when not.
     pub package: Option<Package>,
     pub altered: Option<PackageAltered>,
     pub doubted: Option<PackageDoubted>,
@@ -221,6 +235,8 @@ pub(crate) struct Stage<'a> {
     pub ids: &'a HashMap<String, Id>,
     /// The paths a mask removed from it.
     pub masked: &'a [String],
+    /// The files that are let through ([`is_tolerated`]).
+    pub tolerated: &'a HashSet<String>,
     pub text: Text<'a>,
     /// The text of the target of a link.
     pub target: &'a dyn Fn(&str) -> Option<String>,
@@ -502,7 +518,7 @@ fn loose(
         } else {
             scoped && !packages.contains_key(path.as_str())
         };
-        if !counts || is_tolerated(path) {
+        if !counts || stage.tolerated.contains(path) {
             continue;
         }
         let is_link = entry.kind == Kind::Link && (modules || scoped);
@@ -558,6 +574,7 @@ struct Shared<'a> {
     entries: &'a Entries,
     ids: &'a HashMap<String, Id>,
     masked: &'a [String],
+    tolerated: &'a HashSet<String>,
     text: Text<'a>,
 }
 
@@ -567,6 +584,7 @@ impl<'a> Shared<'a> {
             entries: stage.entries,
             ids: stage.ids,
             masked: stage.masked,
+            tolerated: stage.tolerated,
             text: stage.text,
         }
     }
@@ -614,7 +632,10 @@ fn inspect_one(
     let mut seen = HashSet::new();
     let mut filled: HashSet<&str> = HashSet::new();
     for (path, _) in files {
-        filled.insert(split(path).0);
+        // A folder with nothing but what is let through is one more than was published.
+        if !stage.tolerated.contains(*path) {
+            filled.insert(split(path).0);
+        }
     }
     for (path, rest) in files.iter().filter(|(_, rest)| !is_nested(rest)) {
         let (kind, id) = (stage.entries[*path].kind, stage.ids.get(*path));
@@ -622,7 +643,7 @@ fn inspect_one(
         if kind == Kind::Dir && (filled.contains(path) || published.folders.contains(*rest)) {
             continue;
         }
-        if is_tolerated(rest) {
+        if stage.tolerated.contains(*path) {
             continue;
         }
         let want = published.files.get(*rest);
@@ -642,7 +663,7 @@ fn inspect_one(
         }
     }
     for (rest, (id, _)) in &published.files {
-        if !seen.contains(rest.as_str()) && !is_tolerated(rest) {
+        if !seen.contains(rest.as_str()) {
             let path = format!("{folder}/{rest}");
             let masked = |m: &String| {
                 path.strip_prefix(m.as_str())

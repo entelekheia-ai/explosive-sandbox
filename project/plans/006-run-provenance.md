@@ -187,6 +187,9 @@ reason in `data`; a repository that is not read in five seconds means `over=unkn
   archive for that name and version. The lockfile and the manifest are text of the project, and alone prove nothing.
   Nothing is downloaded. The archive is unpacked in memory, within bounds, as `npm install` would, and each file is
   compared: one more, one less, another content, or another executable bit, and it is not the package.
+- **`.DS_Store`**, a regular file of that exact name, not executable, whose first eight bytes are those Finder writes, alters
+  nothing wherever it is: `kind=tolerated`. It is left out of its package's hash and has a member of its own, so what is
+  in it is recorded. Without the bytes it is a file like any other.
 - **An altered package** is a folder of the project with what it claims to be. `data.packages` has the first fifty
   differences of each, with both hashes, within 64 KiB in all; the counts are never cut.
 - **What stands beside the packages** and Node can load, a file or a link in a `node_modules`, a folder there whose name starts
@@ -424,7 +427,9 @@ composition.
   followed one rule: the archive's, or a command the manifest names.
   Date / Author: 2026-12-23 / ruling of the run
 
-- Decision: `verify` answers `verified`, `unconfirmed` or `differs`, with an exit code each. Replaces a yes or no.
+- Decision: `verify` answers `verified`, `unconfirmed` or `differs`, with an exit code each, and opens with the reasons: how many files are
+  neither the commit's nor a package's and in which folders at the root, how many packages have no original, and so on.
+  Replaces a yes or no.
   Rationale: a package with nothing to compare with is neither what was published nor a sign of tampering, and most
   projects have some; a submodule is the same case.
   Date / Author: 2026-12-23 / ruling of the run, asked by the coordination
@@ -444,11 +449,22 @@ composition.
   clean checkout the tree's hash is a name anyone can look up. Found by the final review.
   Date / Author: 2026-12-23 / ruling of the run
 
+- Decision: the record's form, with `verified`, `differs` and `unconfirmed`; and a `.DS_Store` alters nothing, the package
+  stays intact.
+  Rationale: confirmed by the maintainer over the real example.
+  Date / Author: 2026-12-23 / Danilo Borges
+
+- Decision: a `.DS_Store` is let through by its first bytes, not by its name alone.
+  Rationale: a loader that requires all there is in a folder ran one that held text, with nobody naming it. With
+  Finder's first bytes Node, `sh`, `bash`, Python and Perl refuse the file; `zsh` goes on to its next line, so a script that
+  sources every hidden file could still run one.
+  Date / Author: 2026-12-23 / ruling of the run
+
 - Decision: `verified` means that no file of the run is of unknown origin, in place of the tracked files and the packages
   being right.
   Rationale: three reviews in a row found code beside what was compared that Node loads, each by another name or link. The
   cost: a project with build output, or any file never committed, is `unconfirmed`.
-  Date / Author: 2026-12-23 / ruling of the run
+  Date / Author: 2026-12-23 / ruling of the run, 16 of the coordination, reversible by the maintainer
 
 - Decision: the documentation tells two questions apart: what ran, and what happened. The tool observes results, does not
   judge whether code is safe, and names what it could not check.
@@ -496,16 +512,16 @@ composition.
 
 ## Open questions
 
-1. **What "as published" may claim** (Packages). npm's index says that the registry gave an archive, and a project's `.npmrc`,
-   with a proxy and no check of certificates, can have had npm write that of another archive, by one `npm ci` outside the
-   sandbox. It was reproduced. npm also signs each version with the registry's key; of the packages with an archive at hand in
-   three projects, 15%, 36% and 34% had the signature in the cache.
-   - (a) Say it in the README and the ADR, as they do now. *Recommended for this plan.*
-   - (b) Give the registry's name only with a signature checked against keys kept in the binary; the others are
-     unconfirmed.
-   - (c) Both words: `signed` beside `intact`, in a plan of its own. *Recommended after it.*
+1. **What a package was compared with** (Packages). `intact` rests on npm's cache on this machine, which npm can have been led
+   to fill with another archive, and which can have been changed since. npm also signs each version with the registry's key;
+   of the packages with an archive at hand in three projects, 15%, 36% and 34% had the signature in the cache.
+   - (a) Keep the three words, write no source, and let the plan that checks signatures add a field in `data.packages` for how
+     the archive's origin was proved. No field means npm's cache. *Recommended.*
+   - (b) Write that field now, with npm's cache as its only value.
+   - (c) One list of levels, `signed`, `local`, `unconfirmed` and `altered`. It does not say what an altered package was
+     compared with.
 
-The others are answered. The four asked on 2026-12-23 are answered in the Decision Log.
+The others asked on 2026-12-23 are answered in the Decision Log.
 
 ## Related
 

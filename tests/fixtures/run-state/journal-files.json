@@ -34,7 +34,48 @@
       "count": 14760,
       "bytes": 3736000000,
       "hashMs": 95,
-      "git": "swh:1:dir:e19e5ee22b312505eeb62d9ea3a51d066e472472"
+      "git": "swh:1:dir:e19e5ee22b312505eeb62d9ea3a51d066e472472",
+      "tree": "swh:1:dir:6201a65856377a609e01aecf93192e4576c25afc"
+    },
+    "packages": {
+      "intact": 711,
+      "altered": 1,
+      "unconfirmed": 47,
+      "doubted": 1,
+      "loose": 0,
+      "linked": 0,
+      "npmrc": [
+        "proxy"
+      ],
+      "alteredList": [
+        {
+          "path": "node_modules/typescript",
+          "claims": "typescript@7.0.2",
+          "published": "typescript@7.0.2",
+          "integrity": "sha512-8FYau96o3NKOhbjKi/qNvG/W5jhzxkbdm5sj9AbZ/5T5sWqn3hJgLfGx27sRKZWTvyzCP8dLRBTf5tBTSRVUNA==",
+          "count": 1,
+          "differences": [
+            {
+              "path": "lib/tsc.js",
+              "kind": "modified",
+              "state": "swh:1:cnt:4ef50e65c23cf5998984e69316493b3d4eba0b55",
+              "original": "swh:1:cnt:eb869b715737e45fcf1af33d1af3157b59ba08de"
+            }
+          ]
+        }
+      ],
+      "doubtedList": [
+        {
+          "path": "node_modules/@acme/tool",
+          "claims": "@acme/tool@0.2.0",
+          "lockfile": "@acme/tool@0.2.0",
+          "why": [
+            "other-source"
+          ]
+        }
+      ],
+      "looseList": [],
+      "linkedList": []
     },
     "changed": {
       "created": 1,

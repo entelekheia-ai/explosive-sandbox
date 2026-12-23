@@ -238,7 +238,7 @@ fn ends(members: &[String]) -> Vec<String> {
 
 /// Class: a package that reads as the published one and is not. The three standings, each in a form of its own.
 #[test]
-fn only_an_intact_package_has_the_registrys_name() {
+fn only_a_package_as_published_has_the_registrys_name() {
     let rig = Rig::new(&[(".gitignore", "node_modules\n"), ("a", "1")]);
     let npm = Npm::new(&rig);
     let files = |name: &str| vec![("index.js".to_owned(), format!("// {name}"))];

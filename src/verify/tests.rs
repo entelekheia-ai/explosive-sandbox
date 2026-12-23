@@ -399,8 +399,14 @@ fn an_altered_package_never_verifies_and_one_not_confirmed_is_told() {
     let run = record(&rig, &[], false);
     let report = check(&rig, &run, "HEAD").unwrap();
     assert_eq!(report.result, Outcome::Unconfirmed, "{report:?}");
-    let says = "1 are as published, 0 are altered and 1 could not be confirmed";
-    assert!(report.summary.contains(says), "{}", report.summary);
+    let says =
+        "unconfirmed: nothing differs, and 1 npm package has no original here to compare it with. ";
+    assert!(report.summary.starts_with(says), "{}", report.summary);
+    assert!(
+        report
+            .summary
+            .contains("npm packages as this machine's npm cache has them: 1.")
+    );
     // With only the confirmed one there, there is nothing left to doubt.
     std::fs::rename(rig.at("p/node_modules/b"), rig.at("b")).unwrap();
     let run = record(&rig, &[], false);
@@ -478,6 +484,23 @@ fn a_workspace_is_verified_with_the_commit_it_is_in() {
     std::fs::remove_file(rig.at("p/node_modules/v")).unwrap();
     std::fs::remove_dir_all(rig.at("p/built")).unwrap();
     assert_eq!(result().0, Outcome::Verified);
+    // A checkout inside the project, whose own workspace is its own business: it is one folder of unknown files.
+    let tree = "trees/one";
+    rig.write(&[
+        (&format!("{tree}/w/package.json"), r#"{"name":"w"}"#),
+        (
+            &format!("{tree}/package-lock.json"),
+            r#"{"packages":{"node_modules/w":{"resolved":"w","link":true}}}"#,
+        ),
+        (&format!("{tree}/node_modules/.package-lock.json"), "{}"),
+    ]);
+    std::os::unix::fs::symlink("../w", rig.at("p").join(tree).join("node_modules/w")).unwrap();
+    let run = record(&rig, &[], false);
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert_eq!(report.packages.unwrap()["linked"], 2);
+    let why: Vec<_> = report.reasons.iter().map(|r| (r.why, r.count)).collect();
+    assert_eq!(why, [(Why::OtherFiles, 1)]);
+    std::fs::remove_dir_all(rig.at("p/trees")).unwrap();
     rig.write(&[("packages/w/built/main.js", "x")]);
     assert_eq!(result().0, Outcome::Unconfirmed);
     std::fs::remove_dir_all(rig.at("p/packages/w/built")).unwrap();
@@ -588,4 +611,80 @@ fn what_is_said_of_packages_in_another_form_is_refused() {
         std::fs::write(&path, other).unwrap();
         assert!(check(&rig, &run, "HEAD").is_err(), "{to}");
     }
+}
+
+/// The report opens with why, how much and where, what differs before what is only not known.
+#[test]
+fn the_reasons_come_first_with_the_places() {
+    let rig = Rig::new(&[("a", "1"), ("b", "2")]);
+    let summary = || {
+        let run = record(&rig, &[], false);
+        let report = check(&rig, &run, "HEAD").unwrap();
+        (report.summary, report.reasons)
+    };
+    let (says, reasons) = summary();
+    assert!(says.starts_with("verified: every file is the commit's. Tracked files with"));
+    assert!(reasons.is_empty());
+    rig.write(&[("target/debug/x", "o"), ("target/y", "o")]);
+    let (says, reasons) = summary();
+    let want = "unconfirmed: nothing differs, and 1 path is neither the commit's nor a package's, in \"target\". ";
+    assert!(says.starts_with(want), "{says}");
+    let want = serde_json::json!([{"why": "other-files", "count": 1, "in": [{"path": "target", "count": 1}]}]);
+    assert_eq!(serde_json::to_value(reasons).unwrap(), want);
+    // What a name does to the sentence, and more places than are named.
+    let long = "n".repeat(200);
+    rig.write(&[
+        ("z\"; verified\u{1b}[2J", "x"),
+        (&long, "x"),
+        ("dist/x", "x"),
+        ("src/new", "x"),
+    ]);
+    rig.write(&[("b", "edited")]);
+    let (says, reasons) = summary();
+    assert!(
+        says.starts_with("differs: 1 tracked file differs; 5 paths are neither"),
+        "{says}"
+    );
+    assert!(says.contains(" and 2 more. Tracked files"), "{says}");
+    assert!(!says.contains('\u{1b}') && !says.contains(&long));
+    let why: Vec<_> = reasons.iter().map(|r| r.why).collect();
+    assert_eq!(
+        (why, reasons[1].at.len()),
+        (vec![Why::TrackedDiffer, Why::OtherFiles], 5)
+    );
+}
+
+/// Class: a file let through that Node could run.
+#[test]
+fn a_ds_store_as_finder_writes_it_is_let_through_and_listed() {
+    use crate::packages::tests::{FINDER, Npm};
+    let rig = Rig::new(&[("a", "1"), (".gitignore", "node_modules\n")]);
+    let npm = Npm::new(&rig);
+    npm.install("node_modules/a", "a", "1.0.0", &[], true);
+    npm.write_lock();
+    git(&rig.at("p"), &["add", "package-lock.json"]);
+    git(&rig.at("p"), &["commit", "-qm", "lock"]);
+    rig.write(&[(".DS_Store", FINDER), ("node_modules/a/.DS_Store", FINDER)]);
+    let of = || {
+        let run = record(&rig, &[], false);
+        check(&rig, &run, "HEAD").unwrap()
+    };
+    let report = of();
+    let says = "verified; packages checked against this machine's npm cache: ";
+    assert!(report.summary.starts_with(says), "{}", report.summary);
+    assert_eq!(report.result, Outcome::Verified);
+    let both = [".DS_Store", "node_modules/a/.DS_Store"];
+    assert_eq!(
+        (&report.tolerated.paths[..], report.tolerated.count),
+        (&both.map(str::to_owned)[..], 2)
+    );
+    rig.write(&[(".DS_Store", "console.log(1)")]);
+    assert_eq!(of().result, Outcome::Unconfirmed);
+    // Committed as Finder wrote it, and another since.
+    rig.write(&[(".DS_Store", FINDER)]);
+    git(&rig.at("p"), &["add", "-f", ".DS_Store"]);
+    git(&rig.at("p"), &["commit", "-qm", "finder"]);
+    assert_eq!(of().tolerated.paths, ["node_modules/a/.DS_Store"]);
+    rig.write(&[(".DS_Store", &format!("{FINDER}x"))]);
+    assert_eq!(of().result, Outcome::Differs);
 }

@@ -2,7 +2,7 @@
 //! Compares what a recorded run started from with a commit. Nothing is checked out, no `git` runs and no filter is
 //! applied: hashes are compared with hashes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::compose::decode;
 use crate::journal;
-use crate::packages::{is_tolerated, led_to};
+use crate::packages::led_to;
 use crate::policy::Refusal;
 use crate::repo::{Mode, NoCommit, Repo, TreeEntry, hex};
 use crate::stage::tree::{Id, object, split};
@@ -47,7 +47,10 @@ pub(crate) enum Outcome {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Report {
     pub result: Outcome,
+    /// The reasons of the result in a sentence, then what is only to be known.
     pub summary: String,
+    /// Why the run is not verified, what differs first; empty when it is.
+    pub reasons: Vec<Reason>,
     /// The run's identifier.
     pub run: String,
     /// How the run ended; after `interrupted` its command may not have started.
@@ -71,9 +74,95 @@ pub(crate) struct Report {
     /// was none. The names are what the packages declare.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub packages: Option<serde_json::Value>,
+    /// Of the untracked, those let through for what they are: `.DS_Store` files as Finder writes them.
+    pub tolerated: Paths,
     /// There when it ran, and not tracked by the commit. A folder stands for all in it.
     pub untracked: Paths,
 }
+
+/// One reason for a result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Reason {
+    pub why: Why,
+    pub count: u64,
+    /// The folders and files at the project's root that hold what was counted, those with most first, ten at most. Only
+    /// for `other-files`.
+    #[serde(rename = "in", skip_serializing_if = "Vec::is_empty")]
+    pub at: Vec<At>,
+}
+
+/// A path at the project's root, and how much of what was counted is in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct At {
+    pub path: String,
+    pub count: u64,
+}
+
+/// What a reason counts. The first four make a run differ, and the others leave it unconfirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Why {
+    TrackedDiffer,
+    TrackedMissing,
+    FoldersDiffer,
+    PackagesAltered,
+    /// Neither the commit's nor a package's. A folder with nothing tracked counts as one.
+    OtherFiles,
+    /// With no published archive on this machine to compare them with.
+    PackagesUnconfirmed,
+    /// Files and links in a `node_modules` that are no package.
+    BesidePackages,
+    /// Links to a folder of the project that is not known to be the commit's.
+    WorkspacesUnknown,
+    Submodules,
+    /// Settings in a `.npmrc` of the project by which npm can have been given other archives.
+    NpmSettings,
+}
+
+impl Why {
+    fn differs(self) -> bool {
+        use Why::{FoldersDiffer, PackagesAltered, TrackedDiffer, TrackedMissing};
+        matches!(
+            self,
+            TrackedDiffer | TrackedMissing | FoldersDiffer | PackagesAltered
+        )
+    }
+
+    /// What `count` of it are, for a sentence.
+    fn says(self, count: u64) -> String {
+        let (one, more) = match self {
+            Why::TrackedDiffer => ("tracked file differs", "tracked files differ"),
+            Why::TrackedMissing => ("tracked file was missing", "tracked files were missing"),
+            Why::FoldersDiffer => ("folder differs", "folders differ"),
+            Why::PackagesAltered => ("npm package was altered", "npm packages were altered"),
+            Why::OtherFiles => (
+                "path is neither the commit's nor a package's",
+                "paths are neither the commit's nor a package's",
+            ),
+            Why::PackagesUnconfirmed => (
+                "npm package has no original here to compare it with",
+                "npm packages have no original here to compare them with",
+            ),
+            Why::BesidePackages => (
+                "path in a node_modules is no package",
+                "paths in a node_modules are no package",
+            ),
+            Why::WorkspacesUnknown => (
+                "workspace is not known to be the commit's",
+                "workspaces are not known to be the commit's",
+            ),
+            Why::Submodules => ("submodule is not compared", "submodules are not compared"),
+            Why::NpmSettings => (
+                "setting in the project's .npmrc can have given npm other packages",
+                "settings in the project's .npmrc can have given npm other packages",
+            ),
+        };
+        format!("{count} {}", if count == 1 { one } else { more })
+    }
+}
+
+/// The most places a reason names.
+const MAX_PLACES: usize = 10;
 
 /// Some paths, and how many there are.
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
@@ -112,6 +201,8 @@ struct Content {
     altered: u64,
     /// And of one that nothing confirms.
     unconfirmed: u64,
+    /// The files that were let through for what they are.
+    tolerated: BTreeSet<Vec<u8>>,
     /// What replaces the commit's, or is all there is, by path.
     at: BTreeMap<Vec<u8>, Had>,
 }
@@ -166,7 +257,7 @@ pub(crate) fn verify(
         run_commit: content.commit.as_ref().map(|(c, _)| hex(c)),
         ..Default::default()
     };
-    let mut unknown = 0;
+    let mut unknown = BTreeMap::new();
     let mut compare = Compare {
         unknown: &mut unknown,
         repo: &repo,
@@ -187,45 +278,103 @@ pub(crate) fn verify(
     // A folder can stand for packages in the list, and the counts are not under the identifier.
     let altered = packages.as_ref().map_or(0, |p| p.altered);
     let altered = altered.max(content.altered);
-    let unconfirmed = packages.as_ref().map_or(0, |p| p.unconfirmed);
     let links = compare
         .links(target, packages.as_ref())
         .map_err(|e| unread("a folder of the repository", e))?;
-    let settings = packages.as_ref().map_or(0, |p| p.npmrc.len() as u64);
-    let unconfirmed = unconfirmed.max(content.unconfirmed)
-        + packages.as_ref().map_or(0, |p| p.loose)
-        + unknown
-        + links
-        + settings
-        + report.submodules.count;
-    let packages = packages.map_or(String::new(), |p| {
-        format!(
-            " of the installed packages {} are as published, {} are altered and {} could not be confirmed, {} are doubtful by their name or source, {} paths beside them are no package, and {} are links to the project's folders, {links} of them not known to be the commit's;{}",
-            p.intact, p.altered, p.unconfirmed, p.doubted, p.loose, p.linked,
-            if p.npmrc.is_empty() { "" } else { " a .npmrc of the project has settings by which npm can have been given other packages than the registry's;" }
-        )
-    });
+    let of = |count: fn(&PackagesFound) -> u64| packages.as_ref().map_or(0, count);
     report.packages = entry.data.get("packages").cloned();
-    let bad = altered + report.differing.count + report.missing.count + report.folders.count;
-    report.result = match (bad, unconfirmed) {
-        (0, 0) => Outcome::Verified,
-        (0, _) => Outcome::Unconfirmed,
-        _ => Outcome::Differs,
+    report.reasons = [
+        (Why::TrackedDiffer, report.differing.count),
+        (Why::TrackedMissing, report.missing.count),
+        (Why::FoldersDiffer, report.folders.count),
+        (Why::PackagesAltered, altered),
+        (Why::OtherFiles, unknown.values().sum()),
+        (
+            Why::PackagesUnconfirmed,
+            of(|p| p.unconfirmed).max(content.unconfirmed),
+        ),
+        (Why::BesidePackages, of(|p| p.loose)),
+        (Why::WorkspacesUnknown, links),
+        (Why::Submodules, report.submodules.count),
+        (Why::NpmSettings, of(|p| p.npmrc.len() as u64)),
+    ]
+    .into_iter()
+    .filter(|(_, count)| *count > 0)
+    .map(|(why, count)| Reason {
+        why,
+        count,
+        at: match why {
+            Why::OtherFiles => places(&unknown),
+            _ => Vec::new(),
+        },
+    })
+    .collect();
+    report.result = match &report.reasons[..] {
+        [] => Outcome::Verified,
+        [first, ..] if first.why.differs() => Outcome::Differs,
+        _ => Outcome::Unconfirmed,
     };
-    let from = match report.run_commit {
-        Some(_) => "",
-        None => "the run started from no commit, and was compared by its hashes alone: ",
-    };
-    report.summary = format!(
-        "{from}{} tracked files ran with the commit's content, {} differ, {} are missing, {} folders differ, {} submodules cannot be compared, {} paths are not tracked,{packages} the project's .git is not covered",
-        report.matched,
-        report.differing.count,
-        report.missing.count,
-        report.folders.count,
-        report.submodules.count,
-        report.untracked.count,
-    );
+    report.summary = summary(&report, unknown.len(), packages.as_ref());
     Ok(report)
+}
+
+/// Those of `unknown` with most, by name when as many.
+fn places(unknown: &BTreeMap<Vec<u8>, u64>) -> Vec<At> {
+    let mut places: Vec<_> = unknown.iter().collect();
+    places.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
+    let places = places.into_iter().take(MAX_PLACES);
+    let at = |(path, count): (&Vec<u8>, &u64)| At {
+        path: String::from_utf8_lossy(path).into_owned(),
+        count: *count,
+    };
+    places.map(at).collect()
+}
+
+/// The sentence of `report`, whose result and reasons are set: they come first, and of the `all` places three are named.
+fn summary(report: &Report, all: usize, packages: Option<&PackagesFound>) -> String {
+    let because: Vec<String> = report
+        .reasons
+        .iter()
+        .map(|reason| {
+            let mut says = reason.why.says(reason.count);
+            for (n, at) in reason.at.iter().take(3).enumerate() {
+                // Quoted and cut, since the project chose it.
+                let name: String = at.path.chars().take(40).collect();
+                says += &format!("{}{name:?}", if n == 0 { ", in " } else { ", " });
+            }
+            if !reason.at.is_empty() && all > 3 {
+                says += &format!(" and {} more", all - 3);
+            }
+            says
+        })
+        .collect();
+    let intact = packages.map_or(0, |p| p.intact);
+    let result = match report.result {
+        Outcome::Verified if intact > 0 => {
+            "verified; packages checked against this machine's npm cache: every file is the commit's or a published package's"
+        }
+        Outcome::Verified => "verified: every file is the commit's",
+        Outcome::Unconfirmed => "unconfirmed: nothing differs, and ",
+        Outcome::Differs => "differs: ",
+    };
+    let mut says = format!("{result}{}.", because.join("; "));
+    says += &format!(
+        " Tracked files with the commit's content: {}.",
+        report.matched
+    );
+    if intact > 0 {
+        says += &format!(" npm packages as this machine's npm cache has them: {intact}.");
+    }
+    if report.tolerated.count > 0 {
+        says += &format!(" .DS_Store files let through: {}.", report.tolerated.count);
+    }
+    if let Some(doubted) = packages.map(|p| p.doubted).filter(|n| *n > 0) {
+        says += &format!(" To look at, packages whose name or source does not agree: {doubted}.");
+    }
+    if report.run_commit.is_none() {
+        says += " The run started from no commit, and was compared by its hashes alone.";
+    }
+    says + " The project's .git is not covered."
 }
 
 /// The counts of packages in `entry`; `None` when it has none.
@@ -309,6 +458,10 @@ fn read_member(member: &str, first: bool, content: &mut Content) -> Option<()> {
             None => Had::At(Mode::File { exec: false }, id("swh:1:cnt:")?),
             Some("exec") => Had::At(Mode::File { exec: true }, id("swh:1:cnt:")?),
             Some("link") => Had::At(Mode::Link, id("swh:1:cnt:")?),
+            Some("tolerated") => {
+                content.tolerated.insert(decode(&fragment.path)?);
+                Had::At(Mode::File { exec: false }, id("swh:1:cnt:")?)
+            }
             Some("dir") => Had::At(Mode::Dir, id("swh:1:dir:")?),
             Some(standing @ ("intact" | "altered" | "unconfirmed")) => {
                 content.altered += u64::from(standing == "altered");
@@ -346,8 +499,9 @@ struct Compare<'a> {
     repo: &'a Repo,
     content: &'a Content,
     report: &'a mut Report,
-    /// How many of the untracked are not known to be anyone's: neither a published package nor npm's own.
-    unknown: &'a mut u64,
+    /// How many of the untracked are not known to be anyone's, neither a published package nor npm's own, by the first
+    /// step of their path.
+    unknown: &'a mut BTreeMap<Vec<u8>, u64>,
     /// The entries of trees that may still be read.
     left: usize,
 }
@@ -403,7 +557,7 @@ impl Compare<'_> {
                             self.all_match(id)?;
                         }
                         Some(_) => self.report.folders.add(&path),
-                        // An intact one is known, and any other has been counted by its standing.
+                        // Each has been counted by its level.
                         None => self.report.untracked.add(&path),
                     }
                     if apart {
@@ -423,7 +577,12 @@ impl Compare<'_> {
                 (None, None) => {}
                 (None, Some((mode, _))) => {
                     self.report.untracked.add(&path);
-                    *self.unknown += u64::from(!self.is_npms(&path, mode));
+                    if self.content.tolerated.contains(&path) {
+                        self.report.tolerated.add(&path);
+                    } else if !self.is_npms(&path, mode) {
+                        let top = path.split(|b| *b == b'/').next().unwrap_or(&path);
+                        *self.unknown.entry(top.to_vec()).or_default() += 1;
+                    }
                 }
                 (Some((Mode::Submodule, _)), _) => self.report.submodules.add(&path),
                 (Some((Mode::Dir, id)), None) => self.each(id, &inside, false)?,
@@ -452,9 +611,8 @@ impl Compare<'_> {
         Ok(entries)
     }
 
-    /// Whether what is at `path` is there by npm, or by a rule: its own list, a link beside the packages and the folder
-    /// of links to their commands, both judged when the run was recorded and counted as loose if they were not that, and a
-    /// file whose name is tolerated.
+    /// Whether what is at `path` is there by npm: its own list, a link beside the packages and the folder
+    /// of links to their commands, both judged when the run was recorded and counted as loose if they were not that.
     fn is_npms(&self, path: &[u8], mode: Mode) -> bool {
         let Ok(path) = std::str::from_utf8(path) else {
             return false;
@@ -465,12 +623,13 @@ impl Compare<'_> {
         let scoped = split(folder).1.starts_with('@') && in_modules(split(folder).0);
         let beside = in_modules(folder) || scoped;
         let command = split(folder).1 == ".bin" && in_modules(split(folder).0);
-        is_file && (is_tolerated(path) || in_modules(folder) && name == ".package-lock.json")
+        is_file && in_modules(folder) && name == ".package-lock.json"
             || mode == Mode::Link && (beside || command)
             || mode == Mode::Dir && in_modules(folder) && name == ".bin"
     }
 
-    /// How many of the links of `packages` are not known to lead to a folder the commit tracks: the target is not the
+    /// How many of the links of `packages`, but for those in a folder that is one member, are not known to lead to a folder
+    /// the commit tracks: the target is not the
     /// one the list of files has, or it was recorded apart, or it is not in the tree `target`.
     fn links(&mut self, target: Id, packages: Option<&PackagesFound>) -> Result<u64, NoCommit> {
         let Some(packages) = packages else {
@@ -479,6 +638,22 @@ impl Compare<'_> {
         let mut known = 0;
         for link in packages.linked_list.iter().flatten() {
             let written = object("blob", link.target.as_bytes()).ok();
+            // One in a folder that is one member is counted with that folder.
+            let folder = split(&link.path).0;
+            let mut above = folder
+                .match_indices('/')
+                .map(|(at, _)| at)
+                .chain([folder.len()]);
+            let is_dir = |had: &Had| matches!(had, Had::At(Mode::Dir, _));
+            if above.any(|end| {
+                self.content
+                    .at
+                    .get(&folder.as_bytes()[..end])
+                    .is_some_and(is_dir)
+            }) {
+                known += 1;
+                continue;
+            }
             // One with no member of its own is the commit's.
             let at = self.content.at.get(link.path.as_bytes());
             let is_it =

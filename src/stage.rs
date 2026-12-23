@@ -76,6 +76,8 @@ pub struct Stage {
 pub(crate) struct Contents {
     /// The installed packages, as they compare with what was published, and what stands beside them.
     pub packages: packages::Found,
+    /// The files that are let through wherever they are ([`packages::is_tolerated`]).
+    pub tolerated: HashSet<String>,
     /// By path, of every file, symlink and folder that has one. The root's, under the empty path, does not
     /// cover the project's own `.git`.
     pub ids: HashMap<String, Id>,
@@ -428,6 +430,12 @@ impl Stage {
         let started = Instant::now();
         let mut gaps = self.unlisted;
         let mut packages = packages::Found::default();
+        let tolerated: HashSet<String> = self
+            .before
+            .iter()
+            .filter(|(path, e)| packages::is_tolerated(path, e.kind, || self.first_bytes(path)))
+            .map(|(path, _)| path.clone())
+            .collect();
         let mut ids = HashMap::new();
         match self.project_fd() {
             Err(_) => gaps.add("", Gap::Unreadable),
@@ -450,6 +458,7 @@ impl Stage {
                 entries: &self.before,
                 ids: &ids,
                 masked: &self.masked,
+                tolerated: &tolerated,
                 text: &|path, most| self.text(path, most),
                 target: &|path| self.target(path),
             };
@@ -467,6 +476,7 @@ impl Stage {
         }
         Contents {
             packages,
+            tolerated,
             gap: gaps.project,
             files,
             bytes,
@@ -536,6 +546,14 @@ impl Stage {
         let dir = descend(&self.project_fd().ok()?, dirs, false).ok()?;
         let (bytes, cut) = read_at(&dir, name, most)?;
         String::from_utf8(bytes).ok().filter(|_| !cut)
+    }
+
+    /// The first bytes of the file at `path` in `project/`, as many as [`packages::is_tolerated`] looks at.
+    fn first_bytes(&self, path: &str) -> Option<Vec<u8>> {
+        let parts = components(path).ok()?;
+        let (name, dirs) = parts.split_last()?;
+        let dir = descend(&self.project_fd().ok()?, dirs, false).ok()?;
+        Some(read_at(&dir, name, packages::MAX_MAGIC as u64)?.0)
     }
 
     /// The target's text of the link at `path` in `project/`; `None` when it is no link or no text.

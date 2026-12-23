@@ -13,7 +13,7 @@ use crate::data;
 use crate::journal;
 use crate::policy::{Policy, Refusal};
 use crate::queue::{self, QueueError};
-use crate::state::{MAX_ID_BYTES, Omitted, StoredEntry};
+use crate::state::{MAX_ID_BYTES, NpmSetting, Omitted, StoredEntry};
 
 /// The version of the document. It rises when a field is removed or changes meaning; a new field keeps
 /// it, and a reader ignores what it does not know.
@@ -210,14 +210,35 @@ pub(crate) fn ended(mut entry: StoredEntry, taken_at: &Timestamp) -> StatusEntry
     }
     // What a later version adds to these may be a name too.
     let mut unknown = false;
-    for (name, shown) in [
-        ("files", &FILES_TEXT[..]),
-        ("changed", &FILES_TEXT[..]),
-        ("packages", &[][..]),
-    ] {
+    for (name, shown) in [("files", &FILES_TEXT[..]), ("changed", &FILES_TEXT[..])] {
         if let Some(map) = entry.data.get_mut(name).and_then(Value::as_object_mut) {
             unknown |= drop_unknown_text(map, shown);
         }
+    }
+    if let Some(packages) = entry
+        .data
+        .get_mut("packages")
+        .and_then(Value::as_object_mut)
+    {
+        // The names of settings are ours; any other text is not known to be.
+        let ours = |name: &str, value: &mut Value| match (name, value) {
+            ("npmrc", settings) => {
+                let known = serde_json::from_value::<Vec<NpmSetting>>(settings.clone()).is_ok();
+                known.then_some(false)
+            }
+            _ => None,
+        };
+        packages.retain(|name, value| match ours(name, value) {
+            Some(cut) => {
+                unknown |= cut;
+                true
+            }
+            None => {
+                let keep = !holds_text(value);
+                unknown |= !keep;
+                keep
+            }
+        });
     }
     let shown = view(Some(entry), taken_at);
     StatusEntry {
@@ -846,13 +867,14 @@ mod tests {
         line["data"]["changed"] = json!({"created": 1, "modified": 0, "deleted": 0, "files": [
             {"path": "MARK", "kind": "created", "size": 1},
         ]});
-        line["data"]["packages"] = json!({"intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1, "loose": 1,
+        line["data"]["packages"] = json!({"intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1, "loose": 1, "npmrc": ["proxy"],
             "looseList": ["MARK"],
             "alteredList": [{"path": "MARK", "published": "MARK", "integrity": "", "count": 0, "differences": []}],
             "doubtedList": [{"path": "MARK", "why": ["no-name"]}],
         });
         let mut later = line.clone();
         later["data"]["files"]["largest"] = json!("MARK");
+        later["data"]["packages"]["npmrc"] = json!(["MARK"]);
         later["data"]["changed"]["renamed"] = json!([{"from": "MARK"}]);
         let mut unnamed = fixture("journal-refused-unnamed-project.json");
         let id = unnamed["id"].as_str().unwrap();
@@ -865,7 +887,7 @@ mod tests {
         let data = &shown.envelope.as_ref().unwrap().data;
         assert_eq!(
             data["packages"],
-            json!({"intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1, "loose": 1})
+            json!({"intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1, "loose": 1, "npmrc": ["proxy"]})
         );
         assert_eq!(
             (&data["files"]["count"], &data["changed"]["created"]),

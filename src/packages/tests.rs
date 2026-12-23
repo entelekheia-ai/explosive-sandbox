@@ -173,7 +173,7 @@ fn whatever_differs_from_the_archive_is_listed_with_both_hashes() {
     let at = |path: &str| rig.at("p/node_modules/a").join(path);
     rig.write(&[
         ("node_modules/a/edited", "evil"),
-        ("node_modules/a/.DS_Store", "d"),
+        ("node_modules/a/more", "d"),
     ]);
     std::fs::remove_file(at("gone")).unwrap();
     std::fs::create_dir(at("empty")).unwrap();
@@ -193,28 +193,28 @@ fn whatever_differs_from_the_archive_is_listed_with_both_hashes() {
         .map(|d| (d.path.as_str(), d.kind))
         .collect();
     let want = [
-        (".DS_Store", Added),
         ("edited", Modified),
         ("empty", Added),
         ("gone", Missing),
         ("mode", Modified),
+        ("more", Added),
         ("turned", Modified),
     ];
     assert_eq!(got, want);
     let id = |text: &str| Some(original(&object("blob", text.as_bytes()).unwrap()));
-    let edited = &altered.differences[1];
+    let edited = &altered.differences[0];
     assert_eq!(
         (&edited.state, &edited.original),
         (&id("evil"), &id("edited"))
     );
     assert_eq!(
-        altered.differences[4].state,
-        altered.differences[4].original
+        altered.differences[3].state,
+        altered.differences[3].original
     );
     // What a mask took away is told from what the project did.
     std::fs::remove_file(at("turned")).unwrap();
     npm.install("node_modules/a", "a", "1.0.0", &files, true);
-    std::fs::remove_file(at(".DS_Store")).unwrap();
+    std::fs::remove_file(at("more")).unwrap();
     std::fs::remove_dir(at("empty")).unwrap();
     std::fs::set_permissions(
         at("mode"),
@@ -791,5 +791,75 @@ fn a_link_that_goes_up_again_after_a_name_is_not_followed() {
         "x/..",
     ] {
         assert_eq!(led_to(at, bad), None, "{bad}");
+    }
+}
+
+/// The first bytes of a `.DS_Store` as Finder writes it.
+pub(crate) const FINDER: &str = "\0\0\0\u{1}Bud1\0";
+
+/// Class: a file let through by its name, and what else bears the name.
+#[test]
+fn a_ds_store_file_alters_no_package_and_is_recorded_apart() {
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    let files = ["index.js", "lib/x"].map(|f| (f.to_owned(), "x".to_owned()));
+    npm.install("node_modules/a", "a", "1.0.0", &files, true);
+    let of = || {
+        npm.write_lock();
+        let (members, found) = rig.composed(&rig.at("p"), &[]);
+        let end = "corpus=node_modules/a/package.json";
+        let package = members.list.iter().find(|m| m.ends_with(end)).cloned();
+        (package, members, counts(&found.unwrap()))
+    };
+    let (package, before, _) = of();
+    for path in [
+        "node_modules/a/.DS_Store",
+        "node_modules/.DS_Store",
+        "node_modules/a/lib/.DS_Store",
+    ] {
+        rig.write(&[(path, FINDER)]);
+    }
+    let (same, after, found) = of();
+    // The package has the hash of what was published, and the file one of its own.
+    assert_eq!(
+        (package.is_some(), &same, found),
+        (true, &package, [1, 0, 0, 0])
+    );
+    assert_ne!(after.root, before.root);
+    assert!(
+        after
+            .list
+            .iter()
+            .any(|m| m.ends_with("#node_modules/a/lib/.DS_Store;kind=tolerated"))
+    );
+    rig.write(&[("node_modules/a/more/.DS_Store", FINDER)]);
+    assert_eq!(of().2, [0, 1, 0, 0], "a folder that was not published");
+    std::fs::remove_dir_all(rig.at("p/node_modules/a/more")).unwrap();
+    let at = rig.at("p/node_modules/a/.DS_Store");
+    for spoil in ["link", "folder", "command", "case", "code"] {
+        std::fs::remove_file(&at).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        let mut made = at.clone();
+        match spoil {
+            "link" => std::os::unix::fs::symlink("index.js", &at).unwrap(),
+            "folder" => rig.write(&[("node_modules/a/.DS_Store/index.js", "x")]),
+            "command" => {
+                rig.write(&[("node_modules/a/.DS_Store", FINDER)]);
+                std::fs::set_permissions(&at, mode).unwrap();
+            }
+            // What a loader that requires all there is in a folder runs.
+            "code" => rig.write(&[("node_modules/a/.DS_Store", "console.log(1)")]),
+            _ => {
+                rig.write(&[("node_modules/a/.ds_store", FINDER)]);
+                made = rig.at("p/node_modules/a/.ds_store");
+            }
+        }
+        assert_eq!(of().2, [0, 1, 0, 0], "{spoil}");
+        if spoil == "folder" {
+            std::fs::remove_dir_all(&made).unwrap();
+        } else {
+            std::fs::remove_file(&made).unwrap();
+        }
+        rig.write(&[("node_modules/a/.DS_Store", FINDER)]);
     }
 }

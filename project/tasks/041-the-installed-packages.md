@@ -60,8 +60,8 @@ Done means: the acceptance the plan states, with the tests in `src/packages/test
   altered; one more project has 20 altered, each by a `.DS_Store`.
 - Deferred minor: a `node_modules` that a package publishes among its own files, as `resolve` does in its tests, is not
   compared with the archive, and its loose files count as such.
-- Ruling: whether a stray file, a `.DS_Store` for one, makes a package altered is one list, `TOLERATED` in
-  `src/packages.rs`, empty for now — the maintainer was asked — cost if wrong: one name goes into it.
+- Observation: which files are let through is one list, `TOLERATED` in `src/packages.rs`: `.DS_Store` with the eight bytes that
+  all forty looked at on this machine start with.
 - Observation: the settings recorded are those of the project's `.npmrc` files at the moment of the run; the user's own are
   not looked at.
 - Observation: the two tests of the `soft` disk that sample the free space of the whole machine fail in most full runs here,

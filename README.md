@@ -189,7 +189,8 @@ explosive-sandbox verify --run <localName> --repo <project> --commit HEAD
 
 `--run` takes the `localName` that `status` shows, or the run's identifier. `--repo` is the folder that ran, in a checkout
 with both the commit asked for and the one the project was at. `--commit` takes `HEAD`, a branch, a tag or an object name.
-The answer is JSON, with the paths behind each count. Its `result`, and the exit code, is one of:
+The answer is JSON. Its `summary` opens with the reasons, how many of each and where, `reasons` has the same in fields, and the
+lists have the paths. Its `result`, and the exit code, is one of:
 
 | `result` | Exit | |
 |---|---|---|
@@ -203,14 +204,21 @@ by line endings or large-file storage, is one that differs. A folder in which no
 answer does not say which file in it is new.
 
 **npm packages.** Each is compared, file by file, with the archive that npm's cache on this machine has from the public
-registry. Nothing is downloaded. The answer tells apart the packages that are as published, the *altered* ones, with what
-they claim to be and what differs, and the *unconfirmed* ones, for which there is no archive. Packages of pnpm, yarn and
-bun are always unconfirmed. Names and versions are what the packages declare. A workspace is as good as its folder in the
-commit.
+registry, and is one of three things:
+
+- *intact*: every file is that of the archive, and there is no other;
+- *altered*: it is not, and the answer has what it claims to be and what differs;
+- *unconfirmed*: there is no archive here to compare it with. Packages of pnpm, yarn and bun always are.
+
+Nothing is downloaded. A `verified` run with packages says in its first line that they were checked against this machine's
+npm cache. Names and versions are what the packages declare. A workspace is as good as its folder in the commit.
+
+**`.DS_Store`.** One that starts as Finder writes it alters no package and leaves no run unconfirmed. The answer lists them
+apart. One that holds anything else is a file like any other, since Node can run it.
 
 **What this does not prove:**
 
-- "Published" is what npm was given. A project whose `.npmrc` sent npm through a proxy can have had it store another archive
+- *Intact* is as good as npm's cache: that has what npm was given, and can have been changed since. A project whose `.npmrc` sent npm through a proxy can have had it store another archive
   under the registry's name, so do not install a project you do not trust outside the sandbox. While such a setting is in
   the project, the answer is `unconfirmed` and names it; that there is none proves nothing, since it can have been removed.
 - The project's own `.git` is not covered, although the run could read it.
