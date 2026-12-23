@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+import SandboxKit
+import SwiftUI
+
+/// The app's settings: the notice of a long run, and the acknowledgements.
+public struct SettingsView: View {
+  @Binding private var isOn: Bool
+  @Binding private var thresholdMs: UInt64
+  private let isRefused: Bool
+  private let openSystemSettings: () -> Void
+
+  /// `isRefused` says that macOS does not let the app show notices.
+  public init(
+    isOn: Binding<Bool>, thresholdMs: Binding<UInt64>, isRefused: Bool, openSystemSettings: @escaping () -> Void
+  ) {
+    _isOn = isOn
+    _thresholdMs = thresholdMs
+    self.isRefused = isRefused
+    self.openSystemSettings = openSystemSettings
+  }
+
+  public var body: some View {
+    Form {
+      Section {
+        Toggle(isOn: $isOn) { Text(verbatim: "Tell me when a long run ends") }
+        Picker(selection: $thresholdMs) {
+          ForEach(choices, id: \.self) { Text(verbatim: Shown.duration($0)).tag($0) }
+        } label: {
+          Text(verbatim: "A run is long when it takes more than")
+        }
+        .disabled(!isOn)
+        if isRefused {
+          HStack(alignment: .firstTextBaseline) {
+            Message(
+              title: "macOS does not let this app show notices.", detail: "Allow them in System Settings.",
+              isWarning: true)
+            Spacer(minLength: 8)
+            Button(action: openSystemSettings) { Text(verbatim: "Open System Settings") }
+          }
+        }
+      } header: {
+        Text(verbatim: "Notices")
+      } footer: {
+        Note("A notice has the project's name, the verdict and the duration. It never has the command or the output.")
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+      Section {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(verbatim: "UniFFI")
+          Text(verbatim: "Mozilla Public License 2.0").font(.callout).foregroundStyle(.secondary)
+          Link(destination: URL(string: "https://github.com/mozilla/uniffi-rs")!) {
+            Text(verbatim: "github.com/mozilla/uniffi-rs").font(.callout)
+          }
+        }
+      } header: {
+        Text(verbatim: "Acknowledgements")
+      }
+    }
+    .formStyle(.grouped)
+    .frame(width: 480)
+    .fixedSize(horizontal: false, vertical: true)
+  }
+
+  /// The thresholds to choose from, with the one chosen when a preference holds another.
+  private var choices: [UInt64] { Set(NoticeModel.thresholds + [thresholdMs]).sorted() }
+}

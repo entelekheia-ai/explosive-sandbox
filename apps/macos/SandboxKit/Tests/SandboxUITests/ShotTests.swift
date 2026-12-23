@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: Apache-2.0
+import ExplosiveSandboxCore
+import SandboxKit
+import SwiftUI
+import XCTest
+
+@testable import SandboxUI
+
+func menu(
+  _ state: QueueState, offered: Set<String> = [], note: String? = nil, maxHeight: CGFloat = 900,
+  actions: MenuView.Actions? = nil
+) -> MenuView {
+  MenuView(
+    state: state, now: Samples.now, offered: offered, note: note, maxHeight: maxHeight, isAnimated: false,
+    actions: actions ?? .init(openRun: { _ in }, openInOrchard: { _ in }, openHistory: {}, openSettings: {}, quit: {}))
+}
+
+func history(
+  _ state: QueueState = .current(Samples.status()), run: RunState = .none, selection: Int? = nil,
+  range: TimelineRange = .halfHour, part: RunPart = .details
+) -> HistoryView {
+  HistoryView(
+    state: state, run: run, selection: selection.map(Samples.name), now: Samples.now, range: range, part: part)
+}
+
+/// Every view over made-up data. Each is drawn; the images are written where SANDBOX_SHOTS says.
+@MainActor final class ShotTests: XCTestCase {
+  private func shoot(_ name: String, _ view: some View, size: CGSize? = nil) throws {
+    for isDark in [false, true] {
+      let drawing = Drawing(view, size: size, isDark: isDark)
+      let image = drawing.image()
+      XCTAssertGreaterThan(image.pixelsWide, 0)
+      guard let shots else { continue }
+      try FileManager.default.createDirectory(atPath: shots, withIntermediateDirectories: true)
+      let png = try XCTUnwrap(image.representation(using: .png, properties: [:]))
+      try png.write(to: URL(fileURLWithPath: "\(shots)/\(name)-\(isDark ? "dark" : "light").png"))
+    }
+  }
+
+  private let states: [(String, QueueState)] = [
+    ("reading", .reading), ("unanswered", .unanswered(since: Samples.now)),
+    (
+      "refused",
+      .refused(
+        key: "policy", reason: "The policy file is not valid JSON at line 3: expected a comma or a closing brace.")
+    ),
+  ]
+
+  func testTheMenu() throws {
+    let all = QueueState.current(Samples.status())
+    try shoot("menu", menu(all, offered: [Samples.name(1)]))
+    try shoot("menu-note", menu(all, note: "handbook: the container is gone."))
+    try shoot("menu-empty", menu(.current(Samples.status(holders: [], waiters: [], recent: []))))
+    try shoot("menu-idle", menu(.current(Samples.status(holders: [], waiters: []))))
+    let many = Samples.status(
+      holders: (0..<12).map { Samples.entry($0 + 100, "holder \($0)", ceiling: 256, held: 5) },
+      waiters: (0..<40).map { Samples.entry($0 + 200, "waiter \($0)", elapsed: UInt64($0) * 1000) }, slots: 13)
+    try shoot("menu-many", menu(.current(many), maxHeight: 700))
+    for (name, state) in states { try shoot("menu-\(name)", menu(state)) }
+  }
+
+  func testTheWindow() throws {
+    let least = CGSize(width: 760, height: 560)
+    let e = Samples.ended
+    let files = [
+      ChangedFile(path: "target/report.txt", content: "12 passed\n", whole: true),
+      ChangedFile(path: "logo.png", content: nil, whole: true), ChangedFile(path: nil, content: "x", whole: false),
+    ]
+    try shoot("window-none", history(), size: least)
+    try shoot(
+      "window-live", history(run: Samples.run(Samples.running[0], argv: ["cargo", "test"]), selection: 1), size: least)
+    try shoot(
+      "window-waiting", history(run: Samples.run(Samples.waiting[0], argv: ["npm", "test"]), selection: 3), size: least)
+    try shoot("window-failed", history(run: Samples.run(e[1], stderr: "npm ERR!\n"), selection: 11), size: least)
+    try shoot("window-cut", history(run: Samples.run(e[2]), selection: 12), size: least)
+    try shoot("window-refused-run", history(run: Samples.run(e[3]), selection: 13), size: least)
+    try shoot("window-secure", history(run: Samples.run(e[4]), selection: 14, range: .twoHours), size: least)
+    try shoot("window-secure-output", history(run: Samples.run(e[4]), selection: 14, part: .output), size: least)
+    try shoot("window-unknown", history(run: Samples.run(e[5]), selection: 15), size: least)
+    try shoot("window-interrupted", history(run: Samples.run(e[7]), selection: 17, range: .day), size: least)
+    try shoot("window-hostile", history(run: Samples.run(e[8]), selection: 18), size: least)
+    try shoot(
+      "window-output",
+      history(run: Samples.run(e[0], stdout: Samples.megabyte, whole: false), selection: 10, part: .output),
+      size: least)
+    try shoot(
+      "window-files", history(run: Samples.run(e[0], files: files, leftOut: 4), selection: 10, part: .files),
+      size: least)
+    try shoot(
+      "window-large", history(run: Samples.run(e[0], stdout: Samples.output), selection: 10, part: .output),
+      size: CGSize(width: 1300, height: 900))
+    try shoot("window-empty", history(.current(Samples.status(holders: [], waiters: [], recent: []))), size: least)
+    try shoot("window-not-found", history(run: .notFound(wasLive: false)), size: least)
+    try shoot("window-gone", history(run: .notFound(wasLive: true)), size: least)
+    try shoot("window-loading", history(run: .loading, selection: 10), size: least)
+    for (name, state) in states { try shoot("window-\(name)", history(state), size: least) }
+  }
+
+  func testTheSettings() throws {
+    func settings(_ isOn: Bool, isRefused: Bool) -> SettingsView {
+      SettingsView(isOn: .constant(isOn), thresholdMs: .constant(60_000), isRefused: isRefused, openSystemSettings: {})
+    }
+    try shoot("settings", settings(false, isRefused: false))
+    try shoot("settings-refused", settings(true, isRefused: true))
+  }
+
+  func testTheBarIconSaysWhatIsKnownInItsFormAndInWords() throws {
+    let idle = QueueState.current(Samples.status(holders: []))
+    let all: [(QueueState, String)] = [
+      (idle, "Sandbox, nothing running"), (.current(Samples.status()), "Sandbox, 2 running"),
+      (states[0].1, "Sandbox, reading the queue"), (states[1].1, "Sandbox, the queue does not answer"),
+      (states[2].1, "Sandbox, the queue cannot be read"),
+    ]
+    for (state, words) in all {
+      XCTAssertEqual(BarIcon.words(state), words)
+      XCTAssertTrue(BarIcon.image(state).isTemplate)
+    }
+    XCTAssertEqual(Set(all.map { BarIcon.image($0.0).tiffRepresentation }).count, 3)
+    try shoot(
+      "bar-icon",
+      HStack(spacing: 10) {
+        ForEach(0..<3, id: \.self) { Image(nsImage: BarIcon.image(all[$0].0)).foregroundStyle(.primary) }
+      }
+      .padding(8))
+  }
+}

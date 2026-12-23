@@ -103,6 +103,16 @@ public enum Shown {
     return "\(seconds / 86_400) d"
   }
 
+  /// `24 s`, `1 min 24 s`, `3 h 5 min`, `2 d 1 h`, rounded down, for a time that is counting; empty for none.
+  public static func counting(_ ms: UInt64?) -> String {
+    guard let ms else { return "" }
+    let seconds = ms / 1000
+    if seconds < 60 { return "\(seconds) s" }
+    if seconds < 3600 { return "\(seconds / 60) min \(seconds % 60) s" }
+    if seconds < 86_400 { return "\(seconds / 3600) h \(seconds % 3600 / 60) min" }
+    return "\(seconds / 86_400) d \(seconds % 86_400 / 3600) h"
+  }
+
   /// A peak of memory or disk; `not measured` when it is absent, which is not zero.
   public static func peak(_ mib: UInt64?) -> String {
     mib.map { "\($0) MiB" } ?? "not measured"
@@ -150,13 +160,55 @@ public enum Shown {
     return .left(ms: timeout - Swift.min(timeout, passed))
   }
 
+  /// How long a run that holds a slot has worked at `now`, in milliseconds: from the start of its command, or from
+  /// the moment it got its slot while it has none. With neither, what the core counted from the run's start.
+  public static func worked(_ entry: Entry, now: Date) -> UInt64? {
+    guard let start = began(entry) else { return entry.elapsedMs }
+    return UInt64(Swift.max(0, now.timeIntervalSince(start) * 1000))
+  }
+
+  /// When a run in the queue began to work, or got its slot; nothing for one that waits.
+  static func began(_ entry: Entry) -> Date? { moment(entry.startedAt) ?? moment(entry.heldSince) }
+
+  /// `3 min ago` for a run that ended, `just now` within a second; empty when its end is not known.
+  public static func ago(_ entry: Entry, now: Date) -> String {
+    guard let ended = moment(entry.endedAt) else { return "" }
+    let passed = now.timeIntervalSince(ended)
+    return passed < 1 ? "just now" : duration(UInt64(passed * 1000)) + " ago"
+  }
+
+  /// When a run ended, in this machine's time; what the entry says when that is no moment.
+  public static func moment(of entry: Entry) -> String {
+    guard let ended = moment(entry.endedAt) else { return plain(entry.endedAt) }
+    return ended.formatted(date: .abbreviated, time: .standard)
+  }
+
+  /// `512 bytes`, `1.5 KiB`, `3.0 MiB`, rounded down.
+  public static func size(_ bytes: UInt64) -> String {
+    if bytes < 1024 { return bytes == 1 ? "1 byte" : "\(bytes) bytes" }
+    let (unit, name): (UInt64, String) = bytes < 1 << 20 ? (1 << 10, "KiB") : (1 << 20, "MiB")
+    return "\(bytes / unit).\(bytes % unit * 10 / unit) \(name)"
+  }
+
+  /// The command as one text, as a shell would take it: an item that is empty or has more than letters, digits and
+  /// `@%+=:,./_-` stands in single quotes, so that where each item ends can be seen. It still is to go through
+  /// `plain` or `visible`.
+  public static func command(_ argv: [String]) -> String {
+    argv.map { item in
+      let isBare = !item.isEmpty && item.utf8.allSatisfy { bare.contains($0) }
+      return isBare ? item : "'" + item.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }.joined(separator: " ")
+  }
+
+  private static let bare = Set(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@%+=:,./_-".utf8)
+
   /// The moment `text` says in the one form the core writes: RFC 3339 in UTC with a `Z`, with no fraction or one
   /// of one to nine digits. Nothing for any other text.
   static func moment(_ text: String?) -> Date? {
     guard let text, text.utf8.last == UInt8(ascii: "Z") else { return nil }
     let parts = text.dropLast().split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
     let whole = parts[0] + "Z"
-    let format = ISO8601DateFormatter()
     // Written back and compared, since the formatter also takes other forms.
     guard let date = format.date(from: String(whole)), format.string(from: date) == whole else { return nil }
     guard parts.count == 2 else { return date }
@@ -166,6 +218,9 @@ public enum Shown {
     else { return nil }
     return date.addingTimeInterval(fraction)
   }
+
+  /// Kept, since making one costs more than all it is then asked. It may be used from any thread.
+  private nonisolated(unsafe) static let format = ISO8601DateFormatter()
 
   private static let marksKept = 2
 

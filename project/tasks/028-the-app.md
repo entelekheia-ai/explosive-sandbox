@@ -95,6 +95,41 @@ for the scheme, and `container list` names it as running. Asked again at the cli
 "the container is gone". The `container` program is looked for as the binary looks for it, by absolute path in the
 end, since an app has no shell's `PATH`; the call has a deadline. Tests replace the program and the lookup.
 
+### B1. The views — P0
+
+The plan's "What the menu holds", "What the window holds" and "The timeline" are the maintainer's choice; the order
+of the parts is theirs and stays. System controls, fonts and materials; light and dark; macOS 13.
+
+- **Where they live**: a second library of the package, `SandboxUI`, each view fed by values, so that a test draws
+  it to an image with no window. The app target keeps the scenes, the link, the notice's delivery and the wiring.
+- **Timeline rows** are a pure function in `SandboxKit` of the entries, now and the range. An ended run goes from its
+  end minus its duration to its end, a live one from `startedAt`, or `heldSince`, to now; one that never ran is a mark at
+  its end. Runs that overlap have rows of their own, six at most, and what is past that is drawn in the last.
+  An entry with no end is not drawn. With the menu open a read asks for 100 runs, so that 30 minutes are there.
+- **The menu**: a card for each holder, the first with the burst of `hooks/pane.tsx`; how long it has run, the time it
+  has left as text and as a bar, "Open in Orchard" by A6; the slots; who waits, longest first; "History"; "Last runs",
+  four; "Open history", "Settings" and "Quit". States other than `current` say what is wrong and show no list. The
+  icon in the bar is the burst as a template image, and says whether something runs.
+- **The window**: as the plan says. "Showing the last 250 runs" stays at the foot. A run chosen that is no longer in
+  the list stays shown.
+- **A run's view** reads `run` off the main thread when a run is chosen, and again when the state changes while it is
+  live. Loading, not found, refused and found are different states; a run that was live and is in neither place is
+  asked for again for two seconds before it is said to be gone. It shows the command, a cut one marked; duration, peaks,
+  exit code or signal, wait; the refusal or interruption with its reason; `enforced`, whole; the output, each text not
+  whole marked; the changed files; for a `--secure` run the sizes and that the text was never stored. A megabyte of
+  output scrolls: it goes through `visible` into a text view with no link detection and no rich text.
+- **The link** comes in through the application, not a scene, so that a refused one opens no window.
+- **The notice** is posted by A5's rule; a click opens the run. Settings turn it on, which is when macOS is asked, and
+  set the threshold; when macOS says no, the setting says so. What was told is kept only in memory: A5's moment
+  already leaves old runs out.
+- **Acknowledgements**, in the settings: UniFFI, MPL-2.0.
+- Colour never stands alone: a word is beside it. Bars and rows have accessibility labels, and the list works by keyboard.
+
+### B2. The pane — P1
+
+`hooks/pane.tsx` offers "Open in app" beside "Open in Orchard", for a live or an ended run of either backend, when
+the app is in `/Applications`, found as Orchard is found. The address is made only from a name of a run's form.
+
 ## Acceptance
 
 - `scripts/build-xcframework.sh`, `swift test` of both packages, and `xcodebuild` of the app all pass; the Rust
@@ -117,8 +152,8 @@ end, since an app has no shell's `PATH`; the call has a deadline. Tests replace 
 ## Implementation order
 
 - [x] A1 to A6
-- [ ] The maintainer's choice, in the plan's Decision Log
-- [ ] B1 and B2
+- [x] The maintainer's choice, in the plan's Decision Log
+- [x] B1 and B2
 - [ ] The acceptance above, and a review
 
 ## Surprises & Discoveries
@@ -186,3 +221,74 @@ end, since an app has no shell's `PATH`; the call has a deadline. Tests replace 
   the build is deleted or `lsregister -u` is run on it.
 - Observation: the built app holds paths of the machine that built it, from the Rust library and Swift. The plan that
   releases the app has to deal with them.
+- Observation: `onAppear` and `onDisappear` of the menu do follow it opening and closing on macOS 27.3. A test app
+  opened and closed its own menu six times through the status item's session: each came once, in order, and the
+  window's `didChangeOcclusionState` with them. The content is made once and stays in the hidden window.
+- Ruling: what is open is still told from the window, seen or not, and not from `onAppear` — one mechanism serves the
+  menu and the history on every macOS from 13, a covered window stops its reads too, and a test proves it on a real
+  panel, where the other was seen on one system — cost if wrong: one view.
+- Observation: `Entry.id` holds the moment of the run (`when=`), so two runs of one project have two identifiers and
+  the notice's list of runs told is right.
+- Observation: a repeating SwiftUI animation goes on in a menu that is closed, at 1.5% of a processor, although its
+  value was set back without one. The burst that glows is now a view of its own, gone with the menu: the app then
+  takes 0.01 s of processor in ten seconds with a slot held, as before the menu was first opened.
+- Observation: the system's monospaced font has no `⟨` nor `␛`, and a line of a megabyte with a font to find for each
+  took over a minute to lay out. Output is drawn in Menlo, with TextKit 1 and layout by parts: the forms of a megabyte
+  tested, one line of hidden characters or of marks among them, are drawn in 0.7 s at most, and their end at once.
+- Ruling: the windows are AppKit's, made by the application's delegate, and the menu is the only scene — a scene is
+  opened from a view, which a link or a notice may come before, and may open for a link that is refused — cost if
+  wrong: one file.
+- Ruling: a window that is open and covered still reads 250 runs when something changes, and not by the clock — with
+  10 its list would be made again each time it is seen — cost if wrong: one method.
+- Ruling: a run's view has four parts to choose from, details, output, errors and files, and keeps the one chosen from
+  run to run — each text then has all the room and scrolls alone — cost if wrong: one view.
+- Ruling: the runs that wait stand in the window's list, between those that run and those that ended — the plan names
+  two groups, and nowhere else in the window would they be — cost if wrong: one section.
+- Ruling: a run refused, or whose duration is not known, is a mark on the timeline — neither has a start to draw from
+  — cost if wrong: one condition.
+- Ruling: a line under the timeline says each colour in words, and each bar says its run when pointed at — cost if
+  wrong: one view.
+- Ruling: a change of the threshold counts as the notice being turned on again — a lower one would tell at once of
+  runs that ended before — cost if wrong: one line.
+- Ruling: the threshold is one of seven, from 10 seconds to 30 minutes, and not typed — cost if wrong: one control.
+- Ruling: a run not found is said at once when nothing showed it live, and after two seconds when the queue had it —
+  cost if wrong: one condition.
+- Ruling: the command is shown as a shell would take it, each item that needs them in quotes — joined by spaces alone,
+  two commands could look the same — cost if wrong: one function.
+- Ruling: "the container is gone" stands under the cards until the menu closes, and not in the run's card — the card
+  can go in the same second — cost if wrong: one line.
+- Observation: the plan's Track 3 says that an unknown name in a link changes nothing, and this dossier that it is said
+  not to be found. The window says so.
+- Observation: a SwiftUI view gives its accessibility tree only to an assistive program, so no test reads the labels.
+- Observation: the static library also holds the crates of the core, whose licences ask for notices of their own when
+  the app is released. The settings name UniFFI only.
+- Measured: the app itself was driven from inside, by a library loaded into a debug build, over a data directory of its
+  own, with the screen locked; the library told the windows that they are seen, which macOS did not. The menu showed a slot of `queue-hold` with its time growing. With two
+  `apple-container` runs, "Open in Orchard" on each gave the address of its own container, which was caught and not
+  opened; with the VM of one stopped and its slot still held, the click gave no address and "the container is gone".
+- Measured: four malformed links opened no window, in an app that runs and in one the link starts; an unknown name
+  opened the window on "Run not found".
+- Measured: a run with nine seconds was recorded as timed out 0.26 s after `startedAt` plus `timeoutMs`, where the time
+  left reaches zero.
+- Observation: macOS does not say that a window is seen while the screen is locked, so the test over a real panel skips
+  itself then, as it did here. The same sequence was seen on the screen earlier, in the test app.
+- Observation: nobody has seen a notice. macOS asks a person before the first one, so only the rule, the settings and
+  what is handed over are tested.
+- Observation: `README.md` tells of the pane's button for Orchard and not yet of the one for the app.
+- Measured: with 260 runs refused in the last minutes, one run at work and an optimised build, the open menu takes 5% of
+  a processor and the open window 4 to 6%. The timeline is drawn again only when it moves by a 720th of its range.
+- Ruling: the icon in the menu bar has a third form, a broken outline, for a queue that cannot be read — the outline of
+  "nothing runs" would claim what nobody knows — cost if wrong: one condition.
+- Ruling: the menu closes when it opens a window — its button does not close it, and it would stand before the window —
+  cost if wrong: one line.
+- Ruling: with the notice on and macOS never asked, as after its record of the app is lost, the settings ask again —
+  no notice would come and nothing would say so — cost if wrong: one line.
+- Ruling: the pane offers "Open in app" where it is drawn as an app's, as it does Orchard's, and not in the terminal —
+  cost if wrong: one place.
+- The menu's reads went from 10 runs to 100, as B1 says, and the test that expected 10 with it. `AGENTS.md` names the
+  library `SandboxUI`, the test that needs a screen and the variable that writes the images.
+- Ruling: a time that counts is shown to the second under an hour, `1 min 24 s`, and one that ended as the pane shows
+  it — the maintainer chose the drawing that had it so — cost if wrong: one function.
+- Ruling: a window with no run has neither list nor timeline, only a message, but beside a run a link chose; and the
+  window's timeline is titled "History" as the menu's — both as in the drawing the maintainer chose — cost if wrong:
+  one condition and one word.

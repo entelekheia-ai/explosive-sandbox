@@ -12,10 +12,10 @@ func entry(
   id: String? = "ref:folder:handbook", project: String? = "handbook", localName: String? = runName,
   backend: String? = nil, containerName: String? = nil, unnamed: String? = nil,
   heldSince: String? = nil, timeoutMs: UInt64? = nil, startedAt: String? = nil, endedAt: String? = nil,
-  verdict: String? = nil, refusalReason: String? = nil, durationMs: UInt64? = nil
+  verdict: String? = nil, refusalReason: String? = nil, durationMs: UInt64? = nil, elapsedMs: UInt64? = nil
 ) -> Entry {
   Entry(
-    project: project, elapsedMs: nil, clipped: false, omitted: nil, neverStored: nil, id: id, dataJson: nil,
+    project: project, elapsedMs: elapsedMs, clipped: false, omitted: nil, neverStored: nil, id: id, dataJson: nil,
     localName: localName, backend: backend, containerName: containerName, entry: nil, unnamed: unnamed,
     ceilingMib: nil, heldSince: heldSince, timeoutMs: timeoutMs, startedAt: startedAt, endedAt: endedAt,
     argv: ["secret-command"], verdict: verdict, interruption: nil, refusalKey: nil,
@@ -23,10 +23,12 @@ func entry(
     durationMs: durationMs, queuedMs: nil, enforced: nil)
 }
 
-func emptyStatus(takenAt: String = "2026-12-10T14:03:12Z", recent: [Entry] = []) -> Status {
+func emptyStatus(
+  takenAt: String = "2026-12-10T14:03:12Z", holders: [Entry] = [], waiters: [Entry] = [], recent: [Entry] = []
+) -> Status {
   Status(
     formatVersion: 1, takenAt: takenAt,
-    budget: Budget(memoryBudgetMib: 4096, maxConcurrent: 2, heldMib: 0), holders: [], waiters: [],
+    budget: Budget(memoryBudgetMib: 4096, maxConcurrent: 2, heldMib: 0), holders: holders, waiters: waiters,
     recent: recent)
 }
 

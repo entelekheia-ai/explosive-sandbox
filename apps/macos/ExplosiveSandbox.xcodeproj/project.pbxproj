@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		E50000000000000000000001 /* SandboxKit in Frameworks */ = {isa = PBXBuildFile; productRef = E50000000000000000000002 /* SandboxKit */; };
+		E50000000000000000000016 /* SandboxUI in Frameworks */ = {isa = PBXBuildFile; productRef = E50000000000000000000017 /* SandboxUI */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -30,6 +31,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				E50000000000000000000001 /* SandboxKit in Frameworks */,
+				E50000000000000000000016 /* SandboxUI in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -75,6 +77,7 @@
 			name = ExplosiveSandbox;
 			packageProductDependencies = (
 				E50000000000000000000002 /* SandboxKit */,
+				E50000000000000000000017 /* SandboxUI */,
 			);
 			productName = ExplosiveSandbox;
 			productReference = E50000000000000000000003 /* Explosive Sandbox.app */;
@@ -227,6 +230,10 @@
 		E50000000000000000000002 /* SandboxKit */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = SandboxKit;
+		};
+		E50000000000000000000017 /* SandboxUI */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = SandboxUI;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

@@ -302,8 +302,8 @@ numbers are the order of writing, not of work. Track 6 gives Track 3 its data. T
       with the moment it is timed out. Until the notice is turned on
       no run gives one; then, with the window closed, a run over the threshold gives one
       notification without output in it, a shorter one gives none, and starting the app gives none for old
-      runs. `explosive-sandbox://run/<name>` opens that run from the plugin's pane; a malformed name, an
-      unknown one, and one followed by a query or a path change nothing.
+      runs. `explosive-sandbox://run/<name>` opens that run from the plugin's pane; a malformed name
+      and one followed by a query or a path change nothing, and an unknown one says that the run was not found.
 - [ ] **Track 4 — Setup, policy and the container system in the app.** Adds the three actions. At the
       end, on a machine with no data directory, the app's setup leaves the same files the CLI's `setup`
       leaves; a policy edit that validates is saved and an invalid one is refused

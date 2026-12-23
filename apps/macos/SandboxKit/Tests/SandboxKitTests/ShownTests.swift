@@ -80,6 +80,14 @@ final class ShownTests: XCTestCase {
     for (ms, text) in cases { XCTAssertEqual(Shown.duration(ms), text) }
   }
 
+  func testATimeThatCountsChangesEachSecondUnderAnHour() {
+    let cases: [(UInt64?, String)] = [
+      (nil, ""), (0, "0 s"), (999, "0 s"), (59_999, "59 s"), (60_000, "1 min 0 s"), (84_000, "1 min 24 s"),
+      (3_599_999, "59 min 59 s"), (3_600_000, "1 h 0 min"), (86_399_999, "23 h 59 min"), (90_000_000, "1 d 1 h"),
+    ]
+    for (ms, text) in cases { XCTAssertEqual(Shown.counting(ms), text) }
+  }
+
   func testAPeakThatIsAbsentIsNotZero() {
     XCTAssertEqual(Shown.peak(nil), "not measured")
     XCTAssertEqual(Shown.peak(0), "0 MiB")
@@ -145,5 +153,38 @@ final class ShownTests: XCTestCase {
       "1970-01-01T00:00:01.-5Z", "1970-02-31T00:00:01Z", "1970-01-01T00:00:01+01:00Z", "1970-01-01 00:00:01Z",
       "1970-01-01T00:00:01.٣Z",
     ] { XCTAssertNil(Shown.moment(bad), bad ?? "nil") }
+  }
+
+  func testHowLongARunWorkedCountsFromItsCommandThenItsSlotThenTheCore() {
+    let now = Shown.moment("2026-12-10T14:05:00Z")!
+    let started = "2026-12-10T14:04:30Z"
+    let held = "2026-12-10T14:04:00Z"
+    XCTAssertEqual(Shown.worked(entry(heldSince: held, startedAt: started, elapsedMs: 7), now: now), 30_000)
+    XCTAssertEqual(Shown.worked(entry(heldSince: held, elapsedMs: 7), now: now), 60_000)
+    XCTAssertEqual(Shown.worked(entry(heldSince: "odd", elapsedMs: 7), now: now), 7)
+    XCTAssertEqual(Shown.worked(entry(heldSince: "2027-01-01T00:00:00Z"), now: now), 0)
+    XCTAssertNil(Shown.worked(entry(), now: now))
+  }
+
+  func testAgo() {
+    let now = Shown.moment("2026-12-10T14:05:00Z")!
+    XCTAssertEqual(Shown.ago(entry(endedAt: "2026-12-10T14:01:59Z"), now: now), "3 min ago")
+    XCTAssertEqual(Shown.ago(entry(endedAt: "2026-12-10T15:00:00Z"), now: now), "just now")
+    XCTAssertEqual(Shown.ago(entry(endedAt: "odd"), now: now), "")
+  }
+
+  func testSizes() {
+    let sizes: [UInt64] = [0, 1, 1023, 1024, 1536, (1 << 20) - 1, 1 << 20, 3 << 20]
+    XCTAssertEqual(
+      sizes.map(Shown.size),
+      ["0 bytes", "1 byte", "1023 bytes", "1.0 KiB", "1.5 KiB", "1023.9 KiB", "1.0 MiB", "3.0 MiB"])
+  }
+
+  func testACommandSaysWhereEachItemEnds() {
+    XCTAssertEqual(Shown.command(["cargo", "test", "--jobs=2", "./a_b"]), "cargo test --jobs=2 ./a_b")
+    XCTAssertEqual(
+      Shown.command(["sh", "-c", "echo it's; rm x", "", "é"]), #"sh -c 'echo it'\''s; rm x' '' 'é'"#)
+    XCTAssertNotEqual(Shown.command(["a b"]), Shown.command(["a", "b"]))
+    XCTAssertEqual(Shown.command([]), "")
   }
 }

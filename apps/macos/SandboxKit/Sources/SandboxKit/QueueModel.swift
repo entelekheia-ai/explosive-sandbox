@@ -20,7 +20,7 @@ public enum QueueState: Equatable, Sendable {
 /// The one owner of the state of a data directory.
 ///
 /// It reads when something under `queue/` or `journal/` changes, and every two seconds while a surface of the app
-/// is open. The core's calls block, so they run on one thread that is not the main one, and one at a time: what
+/// can be seen. The core's calls block, so they run on one thread that is not the main one, and one at a time: what
 /// comes during a read causes one more read after it.
 @MainActor public final class QueueModel: ObservableObject {
   /// A part of the app that shows the state.
@@ -50,6 +50,7 @@ public enum QueueState: Equatable, Sendable {
   private var watcher: AnyObject?
   private var isStarted = false
   private var open: Set<Surface> = []
+  private var covered: Set<Surface> = []
   private var clock: Task<Void, Never>?
   private var isReading = false
   private var isReadDue = false
@@ -94,12 +95,26 @@ public enum QueueState: Equatable, Sendable {
     refresh()
   }
 
-  /// Says that `surface` is or is not on the screen. One that opens causes a read at once. While the history is
-  /// open a read gives its 250 runs, otherwise 10.
+  /// Says that `surface` is or is not open. One that opens causes a read at once. While the history is open a read
+  /// gives its 250 runs, while the menu alone is 100, so that its timeline has them, and otherwise 10.
   public func setOpen(_ surface: Surface, _ isOpen: Bool) {
     guard open.contains(surface) != isOpen else { return }
     if isOpen { open.insert(surface) } else { open.remove(surface) }
-    if open.isEmpty {
+    keepTime()
+    if isOpen { refresh() }
+  }
+
+  /// Says that nothing of `surface` can be seen although it is open, as behind another window. It then does not
+  /// keep the clock going, and a read gives as many runs as before. One seen again causes a read at once.
+  public func setCovered(_ surface: Surface, _ isCovered: Bool) {
+    guard covered.contains(surface) != isCovered else { return }
+    if isCovered { covered.insert(surface) } else { covered.remove(surface) }
+    keepTime()
+    if !isCovered, open.contains(surface) { refresh() }
+  }
+
+  private func keepTime() {
+    if open.subtracting(covered).isEmpty {
       clock?.cancel()
       clock = nil
     } else if clock == nil {
@@ -107,7 +122,6 @@ public enum QueueState: Equatable, Sendable {
         while (try? await Task.sleep(nanoseconds: UInt64(floor * 1e9))) != nil { self?.tick() }
       }
     }
-    if isOpen { refresh() }
   }
 
   /// The turn of the clock. A read at work is as good as the one it would cause.
@@ -127,7 +141,8 @@ public enum QueueState: Equatable, Sendable {
       guard (try? await Task.sleep(nanoseconds: UInt64(patience * 1e9))) != nil, !Task.isCancelled else { return }
       self?.state = .unanswered(since: since)
     }
-    queue.async { [weak self, read, recent = open.contains(.history) ? 250 : 10 as UInt32] in
+    let recent: UInt32 = open.contains(.history) ? 250 : open.contains(.menu) ? 100 : 10
+    queue.async { [weak self, read] in
       let answer = Result { try read(recent) }
       Task { @MainActor in self?.finished(answer) }
     }

@@ -56,7 +56,7 @@ import XCTest
     XCTAssertEqual(model.state, .current(emptyStatus()))
   }
 
-  func testItReads250OnlyWhileTheHistoryIsOpen() async {
+  func testItReadsTheRunsThatWhatIsOpenShows() async {
     let reads = Reads()
     let model = model(reads)
     func open(_ surface: QueueModel.Surface, _ isOpen: Bool, _ expected: [UInt32]) async {
@@ -66,13 +66,38 @@ import XCTest
       XCTAssertEqual(reads.asked.now, expected)
     }
     await within(2, for: "the first read") { reads.asked.now == [10] }
-    await open(.menu, true, [10, 10])
-    await open(.menu, true, [10, 10])
-    await open(.history, true, [10, 10, 250])
-    await open(.menu, false, [10, 10, 250])
-    await open(.history, false, [10, 10, 250])
+    await open(.menu, true, [10, 100])
+    await open(.menu, true, [10, 100])
+    await open(.history, true, [10, 100, 250])
+    await open(.menu, false, [10, 100, 250])
+    await open(.history, false, [10, 100, 250])
     changed?()
-    await within(2, for: "a read of the change") { reads.asked.now == [10, 10, 250, 10] }
+    await within(2, for: "a read of the change") { reads.asked.now == [10, 100, 250, 10] }
+  }
+
+  func testACoveredWindowReadsOnlyChangesAndAllItsRuns() async {
+    let reads = Reads()
+    let model = model(reads, floor: 0.05)
+    model.setOpen(.history, true)
+    await within(2, for: "reads by the clock") { reads.asked.now.count >= 4 }
+    model.setCovered(.history, true)
+    await pause(0.1)
+    let covered = reads.asked.now.count
+    await pause(0.3)
+    XCTAssertEqual(reads.asked.now.count, covered)
+    changed?()
+    await within(2, for: "a read of the change") { reads.asked.now.count == covered + 1 }
+    XCTAssertEqual(reads.asked.now.last, 250)
+    model.setCovered(.history, false)
+    await within(2, for: "reads by the clock again") { reads.asked.now.count >= covered + 4 }
+    // One that is closed while it is covered, and opened later, is not covered by itself.
+    model.setCovered(.history, true)
+    model.setOpen(.history, false)
+    model.setCovered(.history, false)
+    await pause(0.1)
+    let closed = reads.asked.now.count
+    await pause(0.2)
+    XCTAssertEqual(reads.asked.now.count, closed)
   }
 
   func testItReadsByTheClockOnlyWhileSomethingIsOpen() async {
