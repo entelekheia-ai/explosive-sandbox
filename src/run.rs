@@ -12,8 +12,8 @@ use crate::data;
 use crate::drive::drive;
 use crate::policy::{ContainerService, Policy, Refusal, ResolvedRun};
 use crate::spec::{BackendId, DiskMode};
-use crate::stage::Stage;
 use crate::stage::image;
+use crate::stage::{Reading, Stage};
 use crate::verdict::Verdict;
 
 /// The shortest a run waits for a queue slot, whatever its own timeout: a short timeout bounds the
@@ -82,12 +82,13 @@ pub fn run_text_unless(
                         run.project.as_deref(),
                         &run.files,
                         run.cwd.as_deref(),
-                        run.limits.output_bytes,
                         &policy.masks,
                         Some(started + wait),
                         cancelled,
                     )?;
-                    Ok((stage, elapsed_ms(started)))
+                    let waited = started.elapsed().saturating_sub(stage.built());
+                    hash_stage(&stage, &run, context, &data, cancelled);
+                    Ok((stage, millis(waited)))
                 },
             )
         }
@@ -112,6 +113,7 @@ pub fn run_text_unless(
                 |id| {
                     let stage =
                         container_stage(&data, id, &run, &policy, &container::stop_run_container)?;
+                    hash_stage(&stage, &run, context, &data, cancelled);
                     Ok((Box::new(stage), 0))
                 },
             )
@@ -137,7 +139,6 @@ fn container_stage(
             run.project.as_deref(),
             &run.files,
             run.cwd.as_deref(),
-            run.limits.output_bytes,
             &policy.masks,
             run.limits.disk_mib,
         );
@@ -148,13 +149,28 @@ fn container_stage(
         run.project.as_deref(),
         &run.files,
         run.cwd.as_deref(),
-        run.limits.output_bytes,
         &policy.masks,
     )
 }
 
-fn elapsed_ms(since: Instant) -> u64 {
-    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+/// Hashes what `stage` holds, before the run changes it.
+fn hash_stage(
+    stage: &Stage,
+    run: &ResolvedRun,
+    context: &RunContext,
+    data: &Path,
+    cancelled: &dyn Fn() -> bool,
+) {
+    stage.hash(&Reading {
+        project: run.project.as_deref(),
+        cache: &data::provenance_dir(data),
+        secure: context.secure,
+        cancelled,
+    });
+}
+
+fn millis(of: Duration) -> u64 {
+    u64::try_from(of.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Removes every run directory under `root` whose host is gone ([`owner_alive`] is `Some(false)`):

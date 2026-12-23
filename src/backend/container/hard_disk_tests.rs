@@ -147,7 +147,6 @@ mod on_container {
                 r.project.as_deref(),
                 &r.files,
                 None,
-                r.limits.output_bytes,
                 &[],
                 r.limits.disk_mib,
             )
@@ -221,7 +220,6 @@ mod on_container {
                 None,
                 &r.files,
                 None,
-                r.limits.output_bytes,
                 &[],
                 r.limits.disk_mib,
             )
@@ -251,7 +249,7 @@ mod on_container {
 #[test]
 fn a_hard_run_on_a_stage_without_an_image_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
-    let stage = Stage::create(tmp.path(), "r1-a-0", None, &BTreeMap::new(), None, 1 << 20).unwrap();
+    let stage = Stage::create(tmp.path(), "r1-a-0", None, &BTreeMap::new(), None).unwrap();
     let refusal = ContainerBackend::new("alpine")
         .run(&run(DiskMode::Hard), &stage, &|| ())
         .expect_err("a hard run on a plain stage was not refused");

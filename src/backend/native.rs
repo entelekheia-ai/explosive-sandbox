@@ -217,19 +217,9 @@ impl NativeBackend {
         project: Option<&Path>,
         files: &std::collections::BTreeMap<String, String>,
         cwd: Option<&str>,
-        output_cap: u64,
         masks: &[String],
     ) -> Result<NativeStage, Refusal> {
-        self.stage_until(
-            run_id,
-            project,
-            files,
-            cwd,
-            output_cap,
-            masks,
-            None,
-            &|| false,
-        )
+        self.stage_until(run_id, project, files, cwd, masks, None, &|| false)
     }
 
     /// Builds the stage of a native run — the only way to get one [`Backend::run`] accepts. It waits
@@ -255,7 +245,6 @@ impl NativeBackend {
         project: Option<&Path>,
         files: &std::collections::BTreeMap<String, String>,
         cwd: Option<&str>,
-        output_cap: u64,
         masks: &[String],
         deadline: Option<Instant>,
         cancelled: &dyn Fn() -> bool,
@@ -270,7 +259,7 @@ impl NativeBackend {
         // Under the lock, so nothing else is in the root: whatever the workload made of it (a file, a
         // link, a frozen directory) is replaced by an empty one, or the run is refused naming the fix.
         crate::stage::reset_dir(&root)?;
-        let stage = Stage::create_masked(&root, run_id, project, files, cwd, output_cap, masks)?;
+        let stage = Stage::create_masked(&root, run_id, project, files, cwd, masks)?;
         let token = TOKENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         *held() = Some(Held {
             _lock: lock,
@@ -1761,7 +1750,6 @@ mod acceptance {
                 run.project.as_deref(),
                 &run.files,
                 run.cwd.as_deref(),
-                run.limits.output_bytes,
                 &[],
             )
             .unwrap();
@@ -1782,7 +1770,7 @@ mod acceptance {
             let run = spec(&[program], None, 512, 10_000);
             let stage = rig
                 .backend
-                .stage("start", None, &run.files, None, 65536, &[])
+                .stage("start", None, &run.files, None, &[])
                 .unwrap();
             let starts = std::cell::Cell::new(0);
             let ran = rig
@@ -1939,7 +1927,6 @@ mod acceptance {
                 run.project.as_deref(),
                 &run.files,
                 run.cwd.as_deref(),
-                run.limits.output_bytes,
                 &[],
             )
             .unwrap();
@@ -2211,14 +2198,7 @@ int main(int argc, char **argv) {
         let backend = rig.backend.clone();
         let first = std::thread::spawn(move || {
             let stage = backend
-                .stage(
-                    "hopper",
-                    run.project.as_deref(),
-                    &run.files,
-                    None,
-                    65536,
-                    &[],
-                )
+                .stage("hopper", run.project.as_deref(), &run.files, None, &[])
                 .unwrap();
             staged_tx.send(()).unwrap();
             let r = backend.run(&run, &stage, &|| ());
@@ -2239,14 +2219,7 @@ int main(int argc, char **argv) {
         let next = std::thread::spawn(move || {
             let run = spec(&["./hopper", "now"], Some(p), 512, 10_000);
             let stage = backend
-                .stage(
-                    "after",
-                    run.project.as_deref(),
-                    &run.files,
-                    None,
-                    65536,
-                    &[],
-                )
+                .stage("after", run.project.as_deref(), &run.files, None, &[])
                 .unwrap();
             let report = backend.run(&run, &stage, &|| ()).unwrap();
             Verdict::finished(
@@ -2302,9 +2275,7 @@ int main(int argc, char **argv) {
         let backend = a.backend.clone();
         let slow = std::thread::spawn(move || {
             let run = spec(&["/bin/sleep", "2"], None, 512, 10_000);
-            let stage = backend
-                .stage("slow", None, &run.files, None, 65536, &[])
-                .unwrap();
+            let stage = backend.stage("slow", None, &run.files, None, &[]).unwrap();
             staged_tx.send(()).unwrap();
             backend.run(&run, &stage, &|| ()).unwrap()
         });
@@ -2350,14 +2321,14 @@ int main(int argc, char **argv) {
         );
 
         let run = spec(&["/bin/echo", "hi"], None, 512, 10_000);
-        let outside = Stage::create(&rig.work, "outside", None, &run.files, None, 65536).unwrap();
+        let outside = Stage::create(&rig.work, "outside", None, &run.files, None).unwrap();
         let err = rig.backend.run(&run, &outside, &|| ()).unwrap_err();
         assert!(err.reason.contains("NativeBackend::stage"), "{err:?}");
 
         // A native stage dropped unrun releases the lock: the next one, from another thread, is built.
         drop(
             rig.backend
-                .stage("unrun", None, &run.files, None, 65536, &[])
+                .stage("unrun", None, &run.files, None, &[])
                 .unwrap(),
         );
         let (tx, rx) = channel();
@@ -2365,7 +2336,7 @@ int main(int argc, char **argv) {
         std::thread::spawn(move || {
             let _ = tx.send(
                 backend
-                    .stage("again", None, &BTreeMap::new(), None, 65536, &[])
+                    .stage("again", None, &BTreeMap::new(), None, &[])
                     .is_ok(),
             );
         });

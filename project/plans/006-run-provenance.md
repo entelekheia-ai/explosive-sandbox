@@ -154,7 +154,7 @@ each later one replaces what the base has at its path, a folder replacing all th
 | a file that differs from the commit, or that it does not track | `ref:folder:x;state=swh:1:cnt:<hash>#src/main.rs` |
 | the same, executable, or a symlink | the same with `;kind=exec` or `;kind=link`; a link's content is its target's text |
 | a tracked path that is not in the stage, by a mask or a deletion | `ref:folder:x;state=none#.env;kind=absent` |
-| a folder in which nothing is tracked, `target` or `.git` for one | `ref:folder:x;state=swh:1:dir:<hash>#target;kind=dir` |
+| a folder in which nothing is tracked, `target` for one | `ref:folder:x;state=swh:1:dir:<hash>#target;kind=dir` |
 | an installed package, in a folder of `node_modules` | `ref:pkg:npm/react@19.0.0;state=swh:1:dir:<hash>;corpus=node_modules/react/package.json` |
 
 `swh:1:cnt` and `swh:1:dir` are SWHIDs (ISO/IEC 18670), the scheme's own form for frozen content and a frozen
@@ -172,10 +172,13 @@ reason in `data`.
 
 - **No commit**: a member per entry of the root folder, packages apart as above.
 - **Submodule**: its folder is a `kind=dir` member whatever its commit, which names another repository's content.
-- **Git worktree**: `HEAD` is the worktree's own and the objects are the common repository's; `.git` is a file member.
+- **Git worktree**: `HEAD` is the worktree's own and the objects are the common repository's.
 - **A repository nested in the project**: part of the folder that holds it, or a `kind=dir` member of its own.
-- **`.git`** is a member as any other, since the run can read it. A `git fetch` between two runs changes that member.
+- **`.git`**, a folder or the file of a worktree, is not in the root, although the run can read it: a `git status`
+  already changes the index, and the same code would have two roots. Its hash is apart, in `data.files.git`, for a
+  `secure` run too, and `verify` says that the root does not cover it.
 - **A filtered file**, by line endings or large-file storage, differs from its blob: a member with the hash of what ran.
+- **A folder committed later without a change** has the hash its member has, and `verify` recognises it.
 - **A package** is named by the `name` and `version` of its `package.json`, which it claims; the hash fixes the content
   and `corpus` says where it was. Without a name and version the scheme takes, it is a `kind=dir` member. What is
   installed inside a package is part of its hash. A scope folder and `.pnpm` are opened as `node_modules` is.
@@ -198,7 +201,8 @@ A run with no project is `ref:unknown:explosive-sandbox:inline-files`, and its f
 
 After the run, the second snapshot `changed_files` already takes (`src/stage.rs`, line 319) is compared
 with the first, and the journal's `data.changed` counts the created, modified and deleted files and lists them,
-up to 64 KiB, with their kind and, for the first two, their hash and size. A file whose inode, size, mtime and ctime
+up to 64 KiB, with their kind and, for the first two, their hash and size. Hashing them takes two seconds at most, since the workload
+chooses the files. A file whose inode, size, mtime and ctime
 did not move is not read again. Deletions are new: the verdict's
 `changedFiles` lists only created and modified files (test at `src/stage.rs`, line 1721).
 
@@ -218,11 +222,11 @@ have carried advisories; Track 4 verifies that the read path spawns nothing befo
 Track 1 decides the numbers. Track 2 builds on them, the composition on Track 2, and Tracks 3 and 4 on the
 composition.
 
-- [ ] **Track 1 — The measurement.** ([dossier](../tasks/035-the-provenance-measurement.md)) Times the hash walk over
+- [x] **Track 1 — The measurement.** ([dossier](../tasks/035-the-provenance-measurement.md)) Times the hash walk over
       clones of three projects, first and again, and the composition of the list, and records them. At the end, the
       budget and the rule for a file that changes around the clone are fixed from the numbers, and
       [ADR-0002](../adr/0002-the-commit-and-what-differs-from-it.md) states them.
-- [ ] **Track 2 — The hashes and their cache.** Extends the stage's walk with a hash of every file and folder, adds the
+- [x] **Track 2 — The hashes and their cache.** ([dossier](../tasks/037-the-hashes-and-their-cache.md)) Extends the stage's walk with a hash of every file and folder, adds the
       cache and the budget. At the end, a warm run of an unchanged project reads no file's content, before or after
       the command (counted by a test hook), touching one file re-hashes only that file, two versions of a file with
       the same path, size and mtime have two hashes, a file changed around the clone is read again, a symlink is hashed
@@ -343,9 +347,19 @@ composition.
   was the same within the noise, 4.4 s for 2.9 GB on eight threads. It is reversible by the maintainer until released.
   Date / Author: 2026-12-23 / ruling of the run
 
-- Decision: the workspace's minimum Rust rises from 1.89 to 1.95 with `gix`, in the track that adds it.
-  Rationale: `gix` 0.91 declares it, and only a build from source notices.
+- Decision: git's SHA-1 with collision detection for files, folders and the commit; `.git` out of the root, with its hash in
+  a field of its own; a folder with nothing tracked as one member.
+  Rationale: confirmed by the maintainer over the measured example. `.git` was a member in the proposal, and he took it
+  out: the same code must have the same root.
+  Date / Author: 2026-12-23 / Danilo Borges
+
+- Decision: Track 2 is done by the main session and not by a lead, with its security review by an agent of its own.
+  Rationale: it is one coupled change to a file this session had read whole for the design.
   Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: the workspace's minimum Rust rises from 1.89 to 1.95 with `gix`, in the track that adds it.
+  Rationale: `gix` 0.91 declares it, and only a build from source notices. Coordinator ruling 12, revertible.
+  Date / Author: 2026-12-23 / ruling of the coordination
 
 - Decision: the cache is keyed by path, device, inode, size, mtime **and ctime of the original file**, read after the
   clone, and an entry is stored only when that ctime is older than the start of the clone. This replaces "path, size and mtime".

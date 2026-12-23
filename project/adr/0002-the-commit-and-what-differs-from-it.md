@@ -16,7 +16,7 @@ vibe-ops-template: adr@2
 
 | Field | Value |
 |---|---|
-| Status | Proposed |
+| Status | Accepted |
 | Date | 2026-12-23 |
 | Deciders | Danilo Borges |
 
@@ -37,7 +37,7 @@ Measured on an Apple M4 Pro with 12 cores, one run each, on clones of three proj
 | Metadata of every file | 0.11 s | 0.63 s | 2.4 s |
 | Hash of every file, 8 threads | 1.4 s | 1.8 s | 4.4 s |
 | Compare with the commit | 1 ms | 1 ms | 2 ms |
-| Members | 5 | 397 | 1,316 |
+| Members, `.git` among them | 5 | 397 | 1,316 |
 | The list in the journal's line | 0.6 KB | 56 KB | 191 KB |
 | The same with a member per file | 2.6 MB | 11 MB | 27 MB |
 
@@ -75,7 +75,8 @@ differs from it, and put the list's digest in the identifier as `over=sha256:`, 
 - To list what a run read by file, the repository must still have the commit.
 - The strength is that of git's SHA-1 with collision detection. A repository of SHA-256 gets no commit member until
   the scheme has a form for it.
-- `.git` is a member, because the run can read it, so a `git fetch` between two runs changes the root.
+- The root does not cover the project's `.git`, although the run can read it: a `git status` changes the index, and the
+  same code would have two roots. Its hash is recorded apart.
 - A build from source needs Rust 1.95, which `gix` 0.91 asks for.
 
 ## Related

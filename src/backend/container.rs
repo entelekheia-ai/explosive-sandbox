@@ -2103,7 +2103,6 @@ mod acceptance {
             run.project.as_deref(),
             &run.files,
             run.cwd.as_deref(),
-            run.limits.output_bytes,
             masks,
         )
         .unwrap();
@@ -2708,16 +2707,8 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
         std::fs::write(p.join("big"), vec![1u8; 200 << 20]).unwrap();
         let run = with_disk(spec(&["true"], Some(p), 256, 60_000), 128);
         let id = unique("oversize");
-        let stage = Stage::create_masked(
-            &work,
-            &id,
-            run.project.as_deref(),
-            &run.files,
-            None,
-            run.limits.output_bytes,
-            &[],
-        )
-        .unwrap();
+        let stage = Stage::create_masked(&work, &id, run.project.as_deref(), &run.files, None, &[])
+            .unwrap();
         let r = ContainerBackend::new("alpine")
             .run(&run, &stage, &|| ())
             .unwrap_err();
@@ -2801,7 +2792,6 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
             run.project.as_deref(),
             &run.files,
             None,
-            run.limits.output_bytes,
             &[],
         )
         .unwrap();
@@ -2831,16 +2821,8 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
         let id = unique("changed");
         let name = format!("es-{id}");
         MINE.with(|m| m.borrow_mut().push(name.clone()));
-        let stage = Stage::create_masked(
-            &work,
-            &id,
-            run.project.as_deref(),
-            &run.files,
-            None,
-            run.limits.output_bytes,
-            &[],
-        )
-        .unwrap();
+        let stage = Stage::create_masked(&work, &id, run.project.as_deref(), &run.files, None, &[])
+            .unwrap();
         let mut inv = invocations(&run, &name, stage.dir(), None).unwrap();
         change(&mut inv, &name);
         let backend = ContainerBackend::new("alpine");

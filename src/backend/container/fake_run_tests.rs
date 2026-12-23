@@ -108,7 +108,7 @@ fn the_run_itself() {
     );
     let backend = ContainerBackend::new("alpine");
     let enforced = backend.enforced(&run);
-    let stage = Stage::create(&rig.join("work"), "fake", None, &run.files, None, 65536).unwrap();
+    let stage = Stage::create(&rig.join("work"), "fake", None, &run.files, None).unwrap();
     let starts = std::cell::Cell::new(0);
     let verdict = match backend.run(&run, &stage, &|| starts.set(starts.get() + 1)) {
         Ok(r) => Verdict::finished(&r.observations, backend.id(), enforced, r.outcome),
