@@ -206,14 +206,17 @@ system. Both get the same three choices, in one place.
 and which the executable reads and enforces. The module never parses the policy: before a run that asks for the
 network it calls `validate`, whose answer says what needs a yes. If that cannot be read, it asks. After a yes
 for this run, it passes a flag that says so. The executable obeys the flag only under "ask", so no flag passes a
-"never", and without it "ask" means offline. The network's key belongs to Plan-006.
+"never", and without it "ask" means offline. The network's key is Plan-006's `verifyNetwork`: `ask`, `allow` or
+`never`.
 
 **"Ask" is for tools.** A person who types the command has already asked, so on the command line only "never"
 stops the network. A run that a tool asked for says so with `--entry mcp`, and there "ask" needs the flag.
 
 **The model cannot approve itself.** The flag is no field of the tool's schema, whose unknown fields are
 refused. The module writes it on every call from its own answer, and takes nothing for it from what the model
-sent.
+sent. In Plan-006 the module speaks to the MCP server and sends the approval as `verifyApproved`, an argument
+outside the schema. Here it starts the process itself, so the MCP server stops taking that argument: a model in
+another harness, where no module rewrites the call, could send it.
 
 **The container system.** `containerService` keeps its values, `refuse` meaning "ask" and `start` "always
 allow", and gains `never`. The plugin's `container_service` goes, since two settings would decide one thing;
@@ -378,9 +381,17 @@ For other harnesses the app shows what to register, `explosive-sandbox mcp`, wit
   entry reads from the default branch, becomes a plugin 0.3.0 with no tool, which says that the product is now
   an app and where to get it. The app's plugin lives in a folder of its own. So the change reaches the default
   branch with the release that has the app, and never before it.
-- **The network of `verify`**: in Plan-006 an absent key means "always allow", because nothing can ask yet. The
-  app changes the default to "ask" with the module that asks. A key already written keeps its value.
-- **`container_service`** is taken to the policy by Connect, before the old plugin is removed.
+- **The network of `verify`**: in Plan-006 an absent key means `allow`, because nothing asks by itself yet. Here
+  absent means `ask`, so nothing is written to change it. A key already written keeps its value.
+- **`container_service`** is taken to the policy by Connect, before the old plugin is removed, and only when it
+  is the stricter: a policy with `start` and an option of `refuse` becomes `refuse`, a value 0.2.0 knows.
+- **A policy 0.2.0 cannot read.** It shares the file, and refuses every run over a key or a value it does not
+  know, or without `queue.maxConcurrent`; the three were tried with the published binary. So Connect and `setup`
+  write none of them to a policy that exists: every default of this plan is the meaning of an absent key, and a
+  number of slots already there stays. Only the user's change of a setting writes one. Before that the app looks
+  for processes that run from `release/` in the data directory, and says how many open sessions will refuse runs
+  until they are opened again, with "Save" and "Cancel". An old session that is missed refuses, with the policy
+  named, and runs nothing with less than was asked.
 - **Processes of old versions** go on until their sessions close. 0.2.0 shares the queue, and its entries are
   read.
 - **What is left over**, `release/` in the data directory and the old plugin's own directory, is named in the
@@ -410,8 +421,9 @@ WHAT RAN        commit 2d00fbf and 3 files that differ
   why they cannot be verified.
 - **An answer that exists is shown** with its date and commit, and the button then reads "Verify again".
   Plan-006 keeps the answers of `verify` and adds `run --verify`; the app reads what it keeps, and has no store
-  of its own. Which answer stands for a run is the core's to say, never the app's. A run nobody checked has
-  none, and the screen says "not checked yet". The lists of runs show the result alone.
+  of its own. Which answer stands for a run is the core's to say, never the app's. A run nobody checked says
+  "not checked yet". One that was checked only against a commit chosen by hand, having none of its own, has
+  answers and none that stands for it, and says that. The lists of runs show the result alone.
 - **Verify** runs `explosive-sandbox verify` against the run's own commit in the project's folder, so its answer
   is kept the same way. Beside the button, before its first use, the app says that names and versions of
   packages go to `registry.npmjs.org` and that missing archives are downloaded from there, with a choice to stay
@@ -467,9 +479,9 @@ after the other, after Track 2. Tracks 5 and 6 are the app's and can run beside 
       one that waits as `refused`; and it fails, killing nothing, when the process is suspended; with `secure`
       on, no text of a run is in the queue or the journal; each choice of "Asking the person" does what its
       table says, in a session, in `claude -p`, over MCP and on the command line; a model that sends the
-      approval as an argument gets none; and with a session and its pane open and no run, no process of the
-      product exists. It writes ADR-0003: no process at rest, and one for each run. A security review on the
-      strongest model reads it before it merges.
+      approval as an argument gets none, in Claude Code and over MCP; and with a session and its pane open and
+      no run, no process of the product exists. It writes ADR-0003: no process at rest, and one for each run. A
+      security review on the strongest model reads it before it merges.
 - [ ] **Track 3 — What a run costs.** The trash, the single probe, the journal read from its end. The disk watch
       is fixed before this plan starts, by the rule under "The cost of a run". At the end, on a project of some
       17,000 files, a run answers in half the time of before, measured on the same machine; an idle run uses at
@@ -482,7 +494,8 @@ after the other, after Track 2. Tracks 5 and 6 are the app's and can run beside 
       shown is within 10% of what macOS reports for the virtual machines.
 - [ ] **Track 5 — The app, setup and Claude Code.** The usage panel, stopping, the two permissions in the
       settings, setup, Connect, the repair of the path, the migration. At the end, an account with 0.2.0
-      connects with one click and keeps its policy, history and options; the other plugins of the public
+      connects with one click and keeps its policy, history and options, while a session of 0.2.0 left open
+      still runs; changing a setting that one cannot read warns first; the other plugins of the public
       marketplace still load; after an interactive session `codesign --verify --deep --strict` accepts the
       bundle; and a moved app is repaired from the app.
 - [ ] **Track 6 — The certificate, and the app's memory.** The screen, the button, and what the 46 MB are. At
