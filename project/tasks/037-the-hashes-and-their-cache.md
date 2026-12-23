@@ -64,3 +64,7 @@ Done means: the acceptance the plan states for the track, each line with a test 
 - Observation: what a run adds outside its command, release build, version 0.2.0 against this one with and without the cache:
   about 12 s, 1 s and 3.5 s for 29,600 files of 6.4 GB; 12 s, 3.2 s and 4.2 s for 61,600 files of 1 GB; 28 s, 6.7 s and
   9.4 s for 152,000 files of 2.9 GB. The machine was in use. 0.2.0 read on one thread, twice.
+- Reviewed: b6c42a5, second pass. Fixed: a `.git` over the listing's bound hid files of the project from the root and said
+  nothing; it is now listed last, with a bound of its own.
+- Deferred minor: past the listing's bound, 64 MiB of paths, files the run creates are not in `changedFiles`; `truncated` and
+  `incomplete` say so.

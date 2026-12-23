@@ -600,7 +600,7 @@ impl Stage {
             }
             let before = self.before.get(rel).filter(|b| b.kind != Kind::Dir);
             // Past where the listing before the run stopped, a file may have been there all along.
-            if before.is_none() && self.unlisted.any() == Some(Gap::TooMany) {
+            if before.is_none() && self.unlisted.of(rel) == Some(Gap::TooMany) {
                 cut = true;
                 return;
             }

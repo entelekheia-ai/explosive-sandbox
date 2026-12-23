@@ -510,6 +510,26 @@ fn a_list_that_has_to_be_cut_reads_each_manifest_once() {
     assert_eq!(compose(&|| true), Err(Incomplete::OutOfTime));
 }
 
+/// Class: the same files with two roots, by how fast the machine was.
+#[test]
+fn a_repository_that_is_too_slow_gives_no_list() {
+    let rig = Rig::new(&[("a", "1")]);
+    let project = rig.at("p");
+    let stage = Stage::create(&rig.at("w"), "r", Some(&project), &BTreeMap::new(), None).unwrap();
+    let contents = stage.hash(&Reading {
+        project: Some(&project),
+        cache: &rig.at("cache"),
+        secure: false,
+        cancelled: &|| false,
+    });
+    let slow = Repo::of(&project, Duration::ZERO);
+    let entries = stage.entries();
+    let got = super::compose(("folder", "x"), entries, contents, slow, &|_| None, &|| {
+        false
+    });
+    assert_eq!(got, Err(Incomplete::OutOfTime));
+}
+
 /// Class: a repository that sends the reader elsewhere on the disk.
 #[test]
 fn a_link_inside_a_repository_is_not_followed() {

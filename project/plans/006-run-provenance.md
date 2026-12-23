@@ -169,7 +169,7 @@ commit `HEAD` names is then read in the original's repository, in this process (
 stage's hashes entry by entry. The index is never read and no configuration is obeyed. Each commit and tree object read
 is hashed again and must be the one asked for, so a repository cannot pass its own tree off as a known commit. What
 cannot be read within the bounds — an object, a format, a repository of SHA-256 — means a list with no commit, and the
-reason in `data`. Alternate stores are not followed.
+reason in `data`; a repository that is not read in five seconds means `over=unknown`, since the next run may read it. Alternate stores are not followed.
 
 - **No commit**: a member per entry of the root folder, packages apart as above.
 - **Submodule**: its folder is a `kind=dir` member whatever its commit, which names another repository's content.

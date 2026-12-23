@@ -14,9 +14,9 @@ use crate::state::Incomplete;
 /// The most bytes the members have together as JSON. With as many and a full list of changes, some 200 runs stay in the
 /// journal just after it was rotated.
 const MAX_BYTES: usize = 256 << 10;
-/// The most entries of the commit's trees that are looked at, and the longest path of one: those the stage lacks are
-/// held in memory.
-const MAX_TRACKED: usize = 1_000_000;
+/// The most entries of the commit's trees that are looked at, the most bytes their paths have together, and the longest
+/// path of one: those the stage lacks are held in memory.
+const MAX_TRACKED: (usize, usize) = (1_000_000, 64 << 20);
 const MAX_PATH: usize = 4096;
 /// The most bytes of a package's name, and of its version.
 const MAX_CLAIM: usize = 256;
@@ -108,15 +108,16 @@ impl<'a> Tree<'a> {
         repo: &Repo,
         tree: Id,
         path: &str,
-        left: &mut usize,
+        left: &mut (usize, usize),
         out: &mut Vec<Difference>,
     ) -> Result<(), NoCommit> {
         let mut tracked = HashSet::new();
         for entry in repo.tree(tree)? {
-            *left = left.checked_sub(1).ok_or(NoCommit::Unreadable)?;
-            if path.len() + 1 + entry.name.len() > MAX_PATH {
-                return Err(NoCommit::Unreadable);
-            }
+            let len = path.len() + 1 + entry.name.len();
+            let rest = left.0.checked_sub(1).zip(left.1.checked_sub(len));
+            *left = rest
+                .filter(|_| len <= MAX_PATH)
+                .ok_or(NoCommit::Unreadable)?;
             let mut bytes = path.as_bytes().to_vec();
             if !path.is_empty() {
                 bytes.push(b'/');
@@ -214,6 +215,8 @@ pub(crate) fn compose(
     });
     let (mut base, mut differences, no_commit) = match from_commit {
         Ok((commit, differences)) => (Some(commit), differences, None),
+        // Next time it may be read in time, and the same files would have another root.
+        Err(NoCommit::OutOfTime) => return Err(Incomplete::OutOfTime),
         Err(why) => {
             let mut differences = Vec::new();
             for name in tree.names.get("").into_iter().flatten() {

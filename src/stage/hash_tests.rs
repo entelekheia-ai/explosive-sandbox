@@ -407,3 +407,29 @@ fn a_walk_stops_at_its_bounds_and_says_so() {
         );
     }
 }
+
+/// Class: a part of the project whose size keeps the host from seeing another part.
+#[test]
+fn a_large_repository_takes_nothing_from_the_projects_listing() {
+    let rig = Rig::new(&[
+        (".git/a", "1"),
+        (".git/b", "1"),
+        (".git/c", "1"),
+        ("a", "1"),
+        ("z", "1"),
+    ]);
+    let root = open_dir(&rig.project()).unwrap();
+    let mut seen = Vec::new();
+    let gaps = tree::walk_within(&root, (2, 100), &mut |_, _, rel, _| {
+        seen.push(rel.to_owned())
+    });
+    seen.sort();
+    assert_eq!((seen.len(), gaps.project), (4, None));
+    assert_eq!(
+        (&seen[2..], gaps.git),
+        (&["a".to_owned(), "z".to_owned()][..], Some(Gap::TooMany))
+    );
+    // And too large a project says so of itself, whatever its repository.
+    let gaps = tree::walk_within(&root, (1, 100), &mut |_, _, _, _| ());
+    assert_eq!(gaps.project, Some(Gap::TooMany));
+}

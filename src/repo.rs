@@ -20,7 +20,7 @@ use crate::stage::tree::{Id, object};
 pub(crate) use crate::state::NoCommit;
 
 /// How long the reading of a repository may hold a run back.
-pub(crate) const BUDGET: Duration = Duration::from_secs(2);
+pub(crate) const BUDGET: Duration = Duration::from_secs(5);
 /// The largest object read, and the largest any object it is a delta of may be.
 const MAX_OBJECT: usize = 32 << 20;
 /// The longest chain of deltas; git writes none over 4095.
@@ -93,9 +93,9 @@ impl Repo {
         if name == "HEAD" {
             return self.head();
         }
-        // A full object name is that object, whatever a branch is called.
+        // A full object name is that object, whatever a branch is called, and a tag goes before a branch, as for git.
         let full = id_of(&name.to_ascii_lowercase());
-        let known = ["", "refs/heads/", "refs/tags/", "refs/remotes/"]
+        let known = ["", "refs/tags/", "refs/heads/", "refs/remotes/"]
             .iter()
             .find_map(|under| self.reference(&format!("{under}{name}")).ok());
         let mut id = match full.or(known) {
@@ -207,6 +207,10 @@ impl Repo {
 
     /// The entries of the tree object `id`.
     pub fn tree(&self, id: Id) -> Got<Vec<TreeEntry>> {
+        // Git knows the empty tree without storing it.
+        if object("tree", b"") == Ok(id) {
+            return Ok(Vec::new());
+        }
         entries(&self.object(id, "tree")?).ok_or(NoCommit::Unreadable)
     }
 

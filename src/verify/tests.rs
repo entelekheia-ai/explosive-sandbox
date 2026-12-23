@@ -86,6 +86,7 @@ fn a_clean_checkout_verifies_however_the_run_and_the_commit_are_named() {
     for name in [&run, &full.id, local] {
         let report = check(&rig, name, "HEAD").unwrap();
         assert!(report.verified);
+        assert_eq!(report.verdict, "ok");
         assert_eq!((report.matched, &report.commit), (5, &head));
         assert_eq!(report.run_commit.as_ref(), Some(&head));
         assert_eq!(lists(&report), [const { Vec::<&str>::new() }; 4]);
@@ -313,7 +314,11 @@ fn an_object_name_is_the_object_whatever_a_branch_is_called() {
     let other = git(&rig.at("p"), &["rev-parse", "HEAD"]);
     std::fs::write(rig.at("p/.git/refs/heads").join(&other), format!("{ran}\n")).unwrap();
     let report = check(&rig, &run, &other).unwrap();
-    assert_eq!((report.commit, report.verified), (other, false));
+    assert_eq!((&report.commit, report.verified), (&other, false));
+    // A tag and a branch of one name: the tag, as for git.
+    git(&rig.at("p"), &["tag", "v1", &other]);
+    git(&rig.at("p"), &["branch", "v1", &ran]);
+    assert_eq!(check(&rig, &run, "v1").unwrap().commit, other);
 }
 
 #[test]
@@ -349,4 +354,12 @@ fn a_commit_with_an_endless_name_is_refused() {
     let tree = String::from_utf8(out.stdout).unwrap();
     let commit = git(&rig.at("p"), &["commit-tree", tree.trim(), "-m", "x"]);
     assert!(check(&rig, &run, &commit).is_err());
+}
+
+#[test]
+fn a_commit_that_tracks_nothing_is_compared_too() {
+    let rig = Rig::new(&[]);
+    let run = record(&rig, &[], false);
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert_eq!((report.matched, report.verified), (0, true));
 }

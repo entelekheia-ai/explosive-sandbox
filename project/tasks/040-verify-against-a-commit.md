@@ -50,3 +50,5 @@ Done means: the acceptance the plan states, each line with a test in `src/verify
   as an object, lines that say two things, long names, and submodules counted apart.
 - Ruling: a run whose project was at no commit is compared by its content with the folder it is given — the hashes are
   all there is — cost if wrong: such a run is refused in place of compared.
+- Reviewed: 260f825, second pass. Fixed: a branch taken where git takes the tag, a bound on the entries read, and the
+  verdict's kind in the report.

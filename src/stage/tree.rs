@@ -120,6 +120,11 @@ impl Gaps {
         self.blind = true;
     }
 
+    /// What was not read of the part `path` is in.
+    pub(super) fn of(&self, path: &str) -> Option<Gap> {
+        if in_git(path) { self.git } else { self.project }
+    }
+
     pub(super) fn any(&self) -> Option<Gap> {
         self.project.or(self.git)
     }
@@ -132,7 +137,8 @@ pub(super) fn walk(dir: &OwnedFd, visit: &mut dyn FnMut(&OwnedFd, &CStr, &str, E
     walk_within(dir, (MAX_ENTRIES, MAX_PATHS), visit)
 }
 
-/// [`walk`] with the number of entries and the bytes of paths after which it stops.
+/// [`walk`] with the number of entries and the bytes of paths after which it stops. The project's own repository
+/// comes last, with as much again of its own: however large it is, it takes nothing from the project's.
 pub(super) fn walk_within(
     dir: &OwnedFd,
     left: (usize, usize),
@@ -144,7 +150,17 @@ pub(super) fn walk_within(
         gaps: Gaps::default(),
         visit,
     };
-    walk.level(dir, "", 0);
+    let Ok(mut names) = list_names(dir) else {
+        walk.gaps.blind("", Gap::Unreadable);
+        return walk.gaps;
+    };
+    let git = names
+        .iter()
+        .position(|name| name.to_bytes() == GIT.as_bytes());
+    let git = git.map(|at| names.swap_remove(at));
+    walk.entries(dir, names, "", 0);
+    walk.left = Some(left);
+    walk.entries(dir, git.into_iter().collect(), "", 0);
     walk.gaps
 }
 
@@ -158,9 +174,13 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     fn level(&mut self, dir: &OwnedFd, prefix: &str, depth: usize) {
-        let Ok(names) = list_names(dir) else {
-            return self.gaps.blind(prefix, Gap::Unreadable);
-        };
+        match list_names(dir) {
+            Ok(names) => self.entries(dir, names, prefix, depth),
+            Err(_) => self.gaps.blind(prefix, Gap::Unreadable),
+        }
+    }
+
+    fn entries(&mut self, dir: &OwnedFd, names: Vec<CString>, prefix: &str, depth: usize) {
         for name in names {
             let Some((entries, bytes)) = self.left else {
                 return;

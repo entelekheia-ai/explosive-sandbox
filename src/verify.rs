@@ -11,7 +11,7 @@ use serde::Serialize;
 use crate::compose::decode;
 use crate::journal;
 use crate::policy::Refusal;
-use crate::repo::{Mode, NoCommit, Repo, hex};
+use crate::repo::{Mode, NoCommit, Repo, TreeEntry, hex};
 use crate::stage::tree::Id;
 use crate::state::{FORMAT_VERSION, StoredEntry};
 
@@ -21,6 +21,8 @@ const BUDGET: Duration = Duration::from_secs(60);
 const MAX_DEPTH: usize = 256;
 /// The longest path of a commit that is read, as the system's own bound is lower.
 const MAX_PATH: usize = 4096;
+/// The most entries of trees read in one comparison: the names of every folder on the way down are held in memory.
+const MAX_ENTRIES: usize = 2_000_000;
 /// The most paths one list has.
 const MAX_LISTED: usize = 1000;
 
@@ -33,6 +35,8 @@ pub(crate) struct Report {
     pub summary: String,
     /// The run's identifier.
     pub run: String,
+    /// How the run ended; after `interrupted` its command may not have started.
+    pub verdict: String,
     pub commit: String,
     /// The commit the project was at when it ran; absent when it was at none that could be read.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -127,6 +131,12 @@ pub(crate) fn verify(
         .map_err(|e| unread("the commit the run started from", e))?;
     let mut report = Report {
         run: entry.id.clone(),
+        verdict: entry
+            .data
+            .pointer("/verdict/verdict")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned(),
         commit: hex(&commit),
         run_commit: content.commit.as_ref().map(|(c, _)| hex(c)),
         ..Default::default()
@@ -135,6 +145,7 @@ pub(crate) fn verify(
         repo: &repo,
         content: &content,
         report: &mut report,
+        left: MAX_ENTRIES,
     };
     let done = match content.root {
         Some(root) if root != target => {
@@ -265,6 +276,8 @@ struct Compare<'a> {
     repo: &'a Repo,
     content: &'a Content,
     report: &'a mut Report,
+    /// The entries of trees that may still be read.
+    left: usize,
 }
 
 impl Compare<'_> {
@@ -280,7 +293,7 @@ impl Compare<'_> {
         within(prefix)?;
         let mut names: BTreeMap<Vec<u8>, [Option<(Mode, Id)>; 2]> = BTreeMap::new();
         for (side, tree) in [target, base].into_iter().enumerate() {
-            for entry in tree.map_or(Ok(Vec::new()), |tree| self.repo.tree(tree))? {
+            for entry in tree.map_or(Ok(Vec::new()), |tree| self.read(tree))? {
                 names.entry(entry.name).or_default()[side] = Some((entry.mode, entry.id));
             }
         }
@@ -339,6 +352,15 @@ impl Compare<'_> {
         Ok(())
     }
 
+    fn read(&mut self, tree: Id) -> Result<Vec<TreeEntry>, NoCommit> {
+        let entries = self.repo.tree(tree)?;
+        self.left = self
+            .left
+            .checked_sub(entries.len())
+            .ok_or(NoCommit::Unreadable)?;
+        Ok(entries)
+    }
+
     /// The paths recorded apart that start with `prefix`.
     fn under<'b>(&'b self, prefix: &'b [u8]) -> impl Iterator<Item = &'b Vec<u8>> {
         self.content
@@ -357,7 +379,7 @@ impl Compare<'_> {
     /// folder that cannot be compared.
     fn each(&mut self, tree: Id, prefix: &[u8], matched: bool) -> Result<(), NoCommit> {
         within(prefix)?;
-        for entry in self.repo.tree(tree)? {
+        for entry in self.read(tree)? {
             self.repo.in_time()?;
             within(&entry.name)?;
             let path = [prefix, &entry.name].concat();
