@@ -198,7 +198,7 @@ system. Both get the same three choices, in one place.
 
 | In the app's settings | An agent asks for it in Claude Code | Nobody can answer, or another harness |
 |---|---|---|
-| Ask (the default) | the module asks, before the run starts | `verify` stays offline and says so; a stopped system is `refused` |
+| Ask (the default) | the module asks: for `verify` before the run, for the container system after its refusal | `verify` stays offline and says so; a stopped system is `refused` |
 | Always allow | goes on | goes on |
 | Never | `verify` stays offline and says so; a stopped system is `refused`, with no question | the same |
 
@@ -231,7 +231,8 @@ today.
 `registry.npmjs.org`, with missing archives downloaded from there. Its answers are "Allow this time" and "Stay
 offline". It comes before the run, which then holds no slot while it waits, and a dismissed question means
 offline. The question about the container system stays where it is, after the refusal, and both use one function
-of the module.
+of the module. Before it asks, the module looks in `validate` for what needs a yes, so a refusal under "never"
+is not taken for one under "ask".
 
 The same holds for the policy: an agent with a shell on the host can edit it, as it can any file of the user.
 
@@ -300,11 +301,13 @@ process of the run. There is no file to plant and nothing to poll. The app uses 
   it grew, the count was at every reading above what the clone had grown. So every 100 ms the run asks for the
   count. While it stands still there is no walk. When it moved, the next walk waits twenty times what the last
   one took, or less: at once when the last measure plus what was written since would pass the limit, and never
-  more than ten seconds. The limit is thus watched as closely as today. The files the machine holds open are
-  asked as today. FSEvents was tried and does not serve: a file held open raises an event when it is created and
-  when it is closed, and none while it grows. When the kernel does not answer for a machine that is alive, the
-  run goes back to walking 100 ms after each walk, as today, until its end. This rule is built ahead of this
-  plan, as a fix of its own (ruling 22).
+  more than ten seconds. For ordinary writes the limit is thus watched as closely as today. Space reserved
+  without writing was not tried: if the count does not move for it, the rule needs a second trigger before it is
+  adopted, a walk at an interval at the least. The files the machine holds open are asked as today. FSEvents was
+  tried and does not serve: a file held open raises an event when it is created and when it is closed, and none
+  while it grows. When the kernel does not answer for a machine that is alive, the run goes back to walking 100
+  ms after each walk, as today, until its end. This rule is built ahead of this plan, as a fix of its own
+  (ruling 22).
 - **The journal is read from its end.** The status reads the whole file at every change, and with Plan-006 a
   line can have 190 KB.
 
@@ -465,8 +468,14 @@ starts from there.
 
 ## Tracks
 
-Track 1 comes first, and Track 2 needs it. Tracks 3 and 4 write in `src/backend/` and the queue, so they run one
-after the other, after Track 2. Tracks 5 and 6 are the app's and can run beside them. Track 7 is last.
+The order is 1, 2, 3, 4, 5, 6, 7, one at a time. Tracks 2, 3 and 4 write in `src/backend/` and the queue. Track
+5 shows what Track 4 adds to the status. Tracks 5 and 6 both write in the app's run view and settings. Only the
+second half of Track 6, finding out what the app's memory holds, can run beside Tracks 3 and 4, since it changes
+nothing.
+
+Until Track 7 the plugin at the repository's root, which is its manifest, `hooks/`, `commands/` and `bin/`, is
+not touched: the public marketplace serves it from the default branch. Track 2 makes the app's plugin in a
+folder of its own, from a copy of those files, and Track 7 puts the notice in the place of the old one.
 
 - [ ] **Track 1 — One executable.** The binary's library, the two modes, the release profile, the bundle's
       layout, the core's one search for `container`, a smaller icon catalogue. At the end, the command inside
@@ -474,17 +483,19 @@ after the other, after Track 2. Tracks 5 and 6 are the app's and can run beside 
       reader closed its pipe still cleans up; the app opens as before; the bundle is for Apple silicon only; and
       its size is recorded.
 - [ ] **Track 2 — A process per run, that ends well.** The signals, the end of the parent, `--entry`, `stop`,
-      the MCP server that starts a process per run, the tools in the hooks module and the one function that
-      asks. At the end, on each backend, an interrupted run ends as `interrupted` with its output and a line in
-      the journal, its virtual machine or processes gone; Escape in an interactive session and killing Claude
-      Code do the same, and touch no run of another session; of four runs, killing one process leaves three;
-      `stop` refuses a run of 0.2.0, a name that is not alive and a pid whose start is not the entry's; it ends
-      one that waits as `refused`; and it fails, killing nothing, when the process is suspended; with `secure`
-      on, no text of a run is in the queue or the journal; each choice of "Asking the person" does what its
-      table says, in a session, in `claude -p`, over MCP and on the command line; a model that sends the
-      approval as an argument gets none, in Claude Code and over MCP; and with a session and its pane open and
-      no run, no process of the product exists. It writes ADR-0003: no process at rest, and one for each run. A
-      security review on the strongest model reads it before it merges.
+      the MCP server that starts a process per run, the app's plugin with the tools in its hooks module, and
+      both sides of "Asking the person": in the core, `never` for the container system, `ask` for an absent
+      `verifyNetwork`, what `validate` says needs a yes and `--network-approved`; in the module, the one
+      function that asks. At the end, on each backend, an interrupted run ends as `interrupted` with its output
+      and a line in the journal, its virtual machine or processes gone; Escape in an interactive session and
+      killing Claude Code do the same, and touch no run of another session; of four runs, killing one process
+      leaves three; `stop` refuses a run of 0.2.0, a name that is not alive and a pid whose start is not the
+      entry's; it ends one that waits as `refused`; and it fails, killing nothing, when the process is
+      suspended; with `secure` on, no text of a run is in the queue or the journal; each choice of "Asking the
+      person" does what its table says, in a session, in `claude -p`, over MCP and on the command line; a model
+      that sends the approval as an argument gets none, in Claude Code and over MCP; and with a session and its
+      pane open and no run, no process of the product exists. It writes ADR-0003: no process at rest, and one
+      for each run. A security review on the strongest model reads it before it merges.
 - [ ] **Track 3 — What a run costs.** The trash, the single probe, the journal read from its end. The disk watch
       is fixed before this plan starts, by the rule under "The cost of a run". At the end, on a project of some
       17,000 files, a run answers in half the time of before, measured on the same machine; an idle run uses at
