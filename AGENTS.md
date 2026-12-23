@@ -10,6 +10,8 @@ shaped for Linux and Windows later.
 |---|---|
 | Why it exists, the approaches considered, the measured platform facts | [`docs/explanation/sandbox-verdict-design.md`](docs/explanation/sandbox-verdict-design.md), and the decisions since in [Plan-001](./project/plans/shipped/001-sandbox-verdict-milestone-1.md) |
 | The run spec and the verdict | the Rust types in `src/spec` — the published JSON Schema is generated from them, never hand-edited |
+| The journal of ended runs: what is written, where, rotation and reading back | `src/journal.rs`; the line's format is `JournalEntry` in `src/state.rs` |
+| The status document: the queue and the last runs as one view, and what of an entry it leaves out | `src/status.rs` |
 | Decisions | [`project/adr/`](project/adr/) |
 | Work in flight | [`project/plans/`](project/plans/) and [`project/tasks/`](project/tasks/) |
 
@@ -49,10 +51,15 @@ shaped for Linux and Windows later.
 
 - `cargo test` — unit tests; needs nothing installed.
 - `cargo test --features integration` adds the tests that build and sign real launchers (needs a C
-  compiler and `codesign`) or start containers (needs Apple `container` running with `alpine` pulled);
+  compiler and `codesign`) or start containers (needs Apple `container` running with `alpine` pulled, and
+  `debian:trixie-slim` for the one test of an image whose `sh` is dash, which skips itself without it);
   plain `cargo test` skips them. Native runs share one lock per user, so two native suites serialise.
+  `tests/container_service.rs` runs `container system stop`, which ends every container on the machine:
+  check `container list` and ask the user before running it, or name the other targets
+  (`--bin explosive-sandbox`, `--test <name>`) to leave it out. The tests that say "free space fell" sample
+  the whole disk, so they fail when anything else writes: run one alone before believing it.
 - `claude plugin test .` — the tests of the hooks module under `hooks/` (the mod that offers to start
-  the container system); `cargo test` does not run them.
+  the container system, and the `/sandbox-status` pane); `cargo test` does not run them.
 - `scripts/package-plugin.sh [out-dir]` builds the release tree (real binary under `bin/`), not the
   plugin tree the repository holds; `.github/workflows/release.yml` runs it on a `v*` tag.
 - `./scripts/check.sh` — the governance gate; needs the `vibe-ops` CLI on `PATH`.

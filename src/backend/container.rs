@@ -18,7 +18,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use super::capture::{capped_reader, collect};
-use super::openfiles::VmProcess;
+use super::openfiles::{ProcError, VmProcess};
 use super::{Backend, RunReport};
 use crate::policy::{ContainerService, Refusal, ResolvedRun};
 use crate::spec::{BackendId, DiskMode, NetworkProfile};
@@ -51,6 +51,10 @@ const SUP_PIDS: u32 = 64;
 const SUPERVISOR_SLACK_SECS: u64 = 60;
 /// Seconds the release waits for the workload's uid-1000 process to exist.
 const RELEASE_WAIT_SECS: u32 = 5;
+/// The release script's exit code when it gave up before opening the gate, because no process of the
+/// workload appeared: the command then never ran. No other path of the script ends with it, and it is
+/// none of the codes a shell gives to a failure of its own (1, 2, 126, 127, 128 and a signal).
+const NO_PROCESS_EXIT: i32 = 97;
 /// Seconds the counters read waits for `work` to empty after `cgroup.kill`.
 const EMPTY_WAIT_SECS: u32 = 5;
 /// The directory of the gate, a tmpfs because the rootfs is read-only.
@@ -59,6 +63,8 @@ const GATE_DIR: &str = "/run/es";
 const GATE: &str = "/run/es/gate";
 /// The delimiter of each counters section in the counters invocation's output.
 pub const COUNTER_MARK: &str = "== ";
+/// The section, with nothing in it, that says processes were left in `work` when the counters were read.
+const POPULATED_SECTION: &str = "populated";
 /// The files of `work` the counters invocation prints, in order, each after a `== <name>` line.
 pub const COUNTER_FILES: [&str; 4] = ["memory.peak", "memory.events", "pids.peak", "pids.events"];
 
@@ -148,13 +154,15 @@ pub fn invocations(
         s("none"),
         // Orchard, a container manager for Apple's container system, shows a container carrying
         // these labels as a sandbox, with its owner and network. Host-side metadata: the guest can
-        // neither read nor change them. The network value mirrors `--network none` above.
+        // neither read nor change them. It knows three network values, `nat`, `host-only` and
+        // `allowlist`, and reads any other as open egress; `host-only`, which it shows as isolated, is
+        // the one that claims no egress.
         s("--label"),
         s("com.orchard.sandbox=true"),
         s("--label"),
         s("com.orchard.sandbox.owner=explosive-sandbox"),
         s("--label"),
-        s("com.orchard.sandbox.network=none"),
+        s("com.orchard.sandbox.network=host-only"),
         s("--memory"),
         format!("{}M", ceiling + MEMORY_HEADROOM_MIB),
         s("--cpus"),
@@ -247,37 +255,42 @@ chmod 755 {GATE_DIR}; mkfifo -m 666 {GATE}",
 }
 
 /// The workload's wrapper; `"$@"` is the command, passed as arguments so no shell parses it.
+/// A name that starts with `-` ends as not found: a shell's `exec` would read it as an option, and
+/// `exec --` is no way out, since dash (the `sh` of Debian images) looks for a command of that name.
 fn workload_script() -> String {
     format!(
         "read _ < {GATE} || exit 124; \
-[ \"$(cat /proc/self/cgroup)\" = \"0::/work\" ] || exit 125; exec -- \"$@\""
+[ \"$(cat /proc/self/cgroup)\" = \"0::/work\" ] || exit 125; \
+case \"$1\" in -*) echo \"sh: exec: $1: not found\" >&2; exit 127;; esac; exec \"$@\""
     )
 }
 
 /// Root, after the workload's process exists: every uid-1000 process into `work`, then the gate opens.
-/// It retries for up to [`RELEASE_WAIT_SECS`] until it has moved at least one process and exits
-/// non-zero, without opening the gate, when none ever appears. A move that fails on a vanished pid
-/// does not count; the workload's own check refuses to run outside `work`.
+/// It retries for up to [`RELEASE_WAIT_SECS`] until it has moved at least one process and exits with
+/// [`NO_PROCESS_EXIT`], without opening the gate, when none ever appears; no other failure ends so. A
+/// move that fails on a vanished pid does not count; the workload's own check refuses to run outside
+/// `work`.
 fn release_script() -> String {
     format!(
         "cd /sys/fs/cgroup; n=0; i=0; while [ $i -lt {} ]; do \
 for d in /proc/[0-9]*; do \
 [ \"$(stat -c %u $d 2>/dev/null)\" = 1000 ] && echo ${{d#/proc/}} > work/cgroup.procs 2>/dev/null && n=$((n+1)); \
 done; [ $n -gt 0 ] && break; i=$((i+1)); sleep 0.1; done; \
-[ $n -gt 0 ] || {{ echo 'no workload process appeared' >&2; exit 1; }}; echo go > {GATE}",
+[ $n -gt 0 ] || {{ echo 'no workload process appeared' >&2; exit {NO_PROCESS_EXIT}; }}; echo go > {GATE}",
         RELEASE_WAIT_SECS * 10
     )
 }
 
 /// Root, in `sup`, after the workload ended: first every process still in `work` is killed
 /// (`cgroup.kill`) and the script waits, for up to [`EMPTY_WAIT_SECS`], until `cgroup.events` says
-/// `populated 0`; a `work` that never empties fails the script, so no verdict reads a live cgroup.
+/// `populated 0`. A `work` that has not emptied by then is announced by a [`POPULATED_SECTION`] line, and
+/// the counters are read all the same: they only grow, so a limit already counted is known.
 /// Then each counter file of `work` under a `== <name>` line.
 fn counters_script() -> String {
     format!(
         "cd /sys/fs/cgroup/work; echo 1 > cgroup.kill; i=0; \
 until grep -q 'populated 0' cgroup.events; do i=$((i+1)); \
-[ $i -le {} ] || {{ echo 'work never emptied' >&2; exit 1; }}; sleep 0.1; done; \
+[ $i -le {} ] || {{ echo '{COUNTER_MARK}{POPULATED_SECTION}'; break; }}; sleep 0.1; done; \
 for f in {}; do echo \"{COUNTER_MARK}$f\"; cat /sys/fs/cgroup/work/$f; done",
         EMPTY_WAIT_SECS * 10,
         COUNTER_FILES.join(" ")
@@ -315,6 +328,9 @@ pub struct Counters {
     pub oom_kill: u64,
     /// `pids.events` `max`: forks refused by the process cap.
     pub pids_max: u64,
+    /// Processes were still in `work` when the counters were read, although all had been killed: the
+    /// counts are true, and may not be the last.
+    pub populated: bool,
 }
 
 /// Parses the output of the counters invocation. Refuses, naming the first gap, when a file's
@@ -347,6 +363,7 @@ pub fn parse_counters(out: &str) -> Result<Counters, String> {
         memory_peak: value("memory.peak", None)?,
         oom_kill: value("memory.events", Some("oom_kill"))?,
         pids_max: value("pids.events", Some("max"))?,
+        populated: sections.contains_key(POPULATED_SECTION),
     })
 }
 
@@ -654,12 +671,15 @@ struct DiskShared {
     peak: std::sync::atomic::AtomicU64,
     /// A walk saw more than the ceiling, or could not finish.
     over: std::sync::atomic::AtomicBool,
+    /// The VM process was gone at a poll, before the host stopped it.
+    vm_gone: std::sync::atomic::AtomicBool,
     /// The run is over; the thread leaves.
     stop: std::sync::atomic::AtomicBool,
 }
 
 /// Polls the allocated size of a run's clone on its own thread, so a slow walk never delays the
-/// host's timeout check, and reports when it passes the ceiling.
+/// host's timeout check, and reports when it passes the ceiling or when the VM that serves the clone is
+/// gone.
 struct DiskWatch {
     shared: std::sync::Arc<DiskShared>,
     vm: VmProcess,
@@ -677,19 +697,20 @@ impl Drop for DiskWatch {
 
 impl DiskWatch {
     /// Starts polling `dir` every [`DISK_POLL`] against `limit_bytes`, with `baseline` already seen.
-    /// Each poll adds what `vm` holds open under `dir` (see [`sample`]).
+    /// Each poll adds what `vm` holds open under `dir` (see [`look`]).
     fn start(dir: &Path, limit_bytes: u64, baseline: Usage, vm: VmProcess) -> DiskWatch {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         let shared = std::sync::Arc::new(DiskShared {
             peak: AtomicU64::new(baseline.bytes),
             over: AtomicBool::new(false),
+            vm_gone: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         });
         let (s, dir, watched) = (shared.clone(), dir.to_owned(), vm.clone());
         let handle = std::thread::spawn(move || {
             while !s.stop.load(Ordering::Relaxed) {
-                record(&s, sample(&dir, &watched), limit_bytes);
-                if s.over.load(Ordering::Relaxed) {
+                look(&s, &dir, &watched, limit_bytes);
+                if s.over.load(Ordering::Relaxed) || s.vm_gone.load(Ordering::Relaxed) {
                     return;
                 }
                 let until = Instant::now() + DISK_POLL;
@@ -710,8 +731,16 @@ impl DiskWatch {
         self.shared.over.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Whether a poll found the VM process gone.
+    fn vm_gone(&self) -> bool {
+        self.shared
+            .vm_gone
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Stops the thread and measures once more, files held open included, while the VM is still
-    /// alive: call it before the container stops, because a VM that is gone fails the sample closed.
+    /// alive: call it before the host stops the container, so that a VM found gone here
+    /// ([`vm_gone`](Self::vm_gone)) was not ended by the host.
     fn settle(&mut self, dir: &Path, limit_bytes: u64) {
         self.shared
             .stop
@@ -719,7 +748,7 @@ impl DiskWatch {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
-        record(&self.shared, sample(dir, &self.vm), limit_bytes);
+        look(&self.shared, dir, &self.vm, limit_bytes);
     }
 
     /// Stops the thread (when [`settle`](Self::settle) has not), measures the tree once more (a
@@ -740,20 +769,26 @@ impl DiskWatch {
 }
 
 /// One poll: the walk of `dir` plus the allocation of the files `vm` holds open under it that the
-/// walk did not see (a file unlinked while open has no name to walk). A VM that vanished or cannot
-/// be listed makes the sample incomplete, so the run fails closed as `disk_limit`.
-fn sample(dir: &Path, vm: &VmProcess) -> Usage {
+/// walk did not see (a file unlinked while open has no name to walk). A VM that cannot be listed makes
+/// the sample incomplete, so the run fails closed as `disk_limit`. One that is gone holds no file and
+/// writes no more, so the walk is the whole measure, and `vm_gone` ends the run, never as `ok`.
+fn look(s: &DiskShared, dir: &Path, vm: &VmProcess, limit_bytes: u64) {
     let (walk, seen) = measure_files(dir, WALK_BUDGET);
-    match vm.open_bytes(&seen) {
+    let usage = match vm.open_bytes(&seen) {
         Ok(open) => Usage {
             bytes: walk.bytes.saturating_add(open),
             complete: walk.complete,
         },
-        Err(_) => Usage {
+        Err(ProcError::Gone) => {
+            s.vm_gone.store(true, std::sync::atomic::Ordering::Relaxed);
+            walk
+        }
+        Err(ProcError::Failed(_)) => Usage {
             bytes: walk.bytes,
             complete: false,
         },
-    }
+    };
+    record(s, usage, limit_bytes);
 }
 
 /// Folds one walk into the shared state: the peak rises, and the run is over the ceiling when the
@@ -948,10 +983,202 @@ fn must_succeed(what: &str, done: Result<Done, String>) -> Result<Done, Refusal>
     }
 }
 
-/// Ends the workload's `container exec` client after a failed run step.
+/// Ends the workload's `container exec` client when the host gives up on it.
 fn reap(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// How the workload's `container exec` client ended, as far as the host saw it.
+#[derive(Debug, Default)]
+struct Watched {
+    /// The client's status, when it could be read.
+    status: Option<ExitStatus>,
+    /// The host ended the run for its timeout.
+    timed_out: bool,
+    /// Why the client's end does not say how the command ended, when it does not.
+    lost: Option<String>,
+}
+
+/// Waits for the workload's client, enforcing the timeout and the disk ceiling: past either the guest's
+/// `work` is killed, and a client that does not end within [`KILL_GRACE`] of that, or of the VM being
+/// gone, is abandoned. Always returns, within the timeout plus the kill's deadline and the grace.
+fn watch(child: &mut Child, name: &str, timeout: Duration, disk: &DiskWatch) -> Watched {
+    let released = Instant::now();
+    let mut timed_out = false;
+    let mut ending: Option<Instant> = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // The command's own death by a signal arrives as an exit code: a client that dies by
+                // one was killed on the host.
+                let lost = status
+                    .signal()
+                    .map(|n| format!("the workload's `container exec` was ended by signal {n}"));
+                return Watched {
+                    status: Some(status),
+                    timed_out,
+                    lost,
+                };
+            }
+            Ok(None) => {}
+            Err(e) => {
+                reap(child);
+                return Watched {
+                    status: None,
+                    timed_out,
+                    lost: Some(format!("waiting for the workload: {e}")),
+                };
+            }
+        }
+        match ending {
+            // The clock is read before the VM: a deadline that has passed is a timeout, whatever else
+            // went away by the time the host looked.
+            None if released.elapsed() >= timeout || (disk.exceeded() && !disk.vm_gone()) => {
+                timed_out = released.elapsed() >= timeout;
+                // A failed kill is not fatal here: the exec stays unfinished, the grace below
+                // abandons it, and the stop ends the guest.
+                let _ = ctl(&kill_invocation(name), Duration::from_secs(10));
+                ending = Some(Instant::now());
+            }
+            None if disk.vm_gone() => ending = Some(Instant::now()),
+            Some(at) if at.elapsed() >= KILL_GRACE => {
+                reap(child);
+                return Watched {
+                    status: child.wait().ok(),
+                    timed_out,
+                    lost: None,
+                };
+            }
+            _ => {}
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// The sentence for a run the host did not see to its end; `None` when it saw all of it. `lost` is what
+/// went wrong while the command ran, `vm_gone` whether the VM ended before the host stopped it, and
+/// `counters` why they could not be read, or not to the end. The run's `oom` and `pid_limit` come from the
+/// counters alone, so without them the sentence says neither is excluded.
+fn interruption(lost: Option<String>, vm_gone: bool, counters: Option<&str>) -> Option<String> {
+    let mut why: Vec<String> = Vec::new();
+    why.extend(lost);
+    if vm_gone {
+        why.push("the container's VM was gone before the host stopped it".to_owned());
+    }
+    if let Some(e) = counters {
+        why.push(format!(
+            "{e}, so an `oom` or a `pid_limit` could not be ruled out"
+        ));
+    }
+    (!why.is_empty()).then(|| why.join("; "))
+}
+
+/// A container that is up, with the workload waiting at the gate: everything needed to let it go and to
+/// see it to its end.
+struct Gated<'a> {
+    run: &'a ResolvedRun,
+    stage: &'a Stage,
+    inv: &'a [Vec<String>],
+    name: &'a str,
+    /// When the container was started; the run's duration counts from here.
+    started: Instant,
+    /// The workload's `container exec` client.
+    child: Child,
+    vm: VmProcess,
+    /// The clone's size before the workload.
+    baseline: Usage,
+    stopper: Stopper,
+}
+
+impl Gated<'_> {
+    /// Opens the gate, follows the workload to its end, reads what it left and stops the container.
+    ///
+    /// Refuses only when the release says it never opened the gate, having found no process of the
+    /// workload: the command then provably never ran. After any other end of the release it may have, so
+    /// a step that fails becomes the report's `interruption`, and every later step still runs, each
+    /// within its own deadline. A limit the host had observed by then stays in the report beside it.
+    fn release(mut self) -> Result<RunReport, Refusal> {
+        let cap = self.run.limits.output_bytes;
+        let disk_limit = self.run.limits.disk_mib.saturating_mul(1 << 20);
+        let dir = self.stage.dir();
+        let out = capped_reader(self.child.stdout.take().expect("piped"), cap);
+        let err = capped_reader(self.child.stderr.take().expect("piped"), cap);
+
+        let released = ctl(&self.inv[RELEASE], CONTROL_DEADLINE);
+        let never_ran = released
+            .as_ref()
+            .is_ok_and(|d| d.status.code() == Some(NO_PROCESS_EXIT));
+        let released = must_succeed("releasing the workload", released);
+        if never_ran && let Err(r) = released {
+            reap(&mut self.child);
+            return Err(r);
+        }
+        let mut disk = DiskWatch::start(dir, disk_limit, self.baseline, self.vm);
+        let watched = match released {
+            // The host's clock starts when the workload may run, not when the VM booted.
+            Ok(_) => watch(
+                &mut self.child,
+                self.name,
+                Duration::from_millis(self.run.limits.timeout_ms),
+                &disk,
+            ),
+            // The gate may have opened all the same. Nothing watched the command, so it is not waited
+            // for: the counters step kills whatever is in `work`.
+            Err(r) => {
+                reap(&mut self.child);
+                Watched {
+                    lost: Some(format!("{}; the command may have run", r.reason)),
+                    ..Watched::default()
+                }
+            }
+        };
+
+        let counters = must_succeed(
+            "reading the counters",
+            ctl(&self.inv[COUNTERS], CONTROL_DEADLINE),
+        )
+        .map_err(|r| r.reason)
+        .and_then(|d| parse_counters(&d.stdout));
+        disk.settle(dir, disk_limit);
+        let vm_gone = disk.vm_gone();
+        self.stopper.stop();
+        let (disk_peak, disk_limit_hit) = disk.finish(dir, disk_limit);
+        let (stdout, out_cut) = collect(&out);
+        let (stderr, err_cut) = collect(&err);
+        let duration_ms = self.started.elapsed().as_millis() as u64;
+        let (changed_files, files_cut) = self.stage.changed_files(cap);
+        let read = counters.as_ref().ok();
+        let unread = match &counters {
+            Err(e) => Some(e.as_str()),
+            Ok(c) if c.populated => Some(
+                "processes of the run were left when the counters were read, although all had been killed",
+            ),
+            Ok(_) => None,
+        };
+        Ok(RunReport {
+            observations: Observations {
+                refused: false,
+                timed_out: watched.timed_out,
+                oom_killed: read.is_some_and(|c| c.oom_kill > 0),
+                disk_limit_hit,
+                pid_limit_hit: read.is_some_and(|c| c.pids_max > 0),
+                interruption: interruption(watched.lost, vm_gone, unread),
+                exit_code: watched.status.and_then(|s| s.code()),
+                signal: watched.status.and_then(|s| s.signal()),
+            },
+            outcome: RunOutcome {
+                peak_mib: read.map(|c| c.memory_peak.div_ceil(1024 * 1024)),
+                disk_peak_mib: Some(disk_peak.div_ceil(1 << 20)),
+                duration_ms,
+                queued_ms: 0,
+                stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                truncated: out_cut || err_cut || files_cut,
+                changed_files,
+            },
+        })
+    }
 }
 
 impl Backend for ContainerBackend {
@@ -995,6 +1222,20 @@ impl Backend for ContainerBackend {
             .unwrap_or_default();
         let name = format!("es-{id}");
         let inv = invocations(run, &name, stage.dir())?;
+        self.run_invocations(run, stage, &name, &inv)
+    }
+}
+
+impl ContainerBackend {
+    /// Carries out `inv`, the invocations of `run` in the container `name`. Every refusal comes before
+    /// the gate opens, the one [`Gated::release`] can give included.
+    fn run_invocations(
+        &self,
+        run: &ResolvedRun,
+        stage: &Stage,
+        name: &str,
+        inv: &[Vec<String>],
+    ) -> Result<RunReport, Refusal> {
         if let Some(image) = &run.image {
             ContainerBackend::check(image, self.service)?;
         }
@@ -1004,7 +1245,7 @@ impl Backend for ContainerBackend {
             return Err(disk_baseline_refusal(baseline, run.limits.disk_mib));
         }
         let started = Instant::now();
-        let mut stopper = Stopper::new(&name);
+        let stopper = Stopper::new(name);
 
         start_run_container(ctl(&inv[START], CONTROL_DEADLINE))?;
         // Before anything runs: the process that holds the share is what counts the files the guest
@@ -1017,91 +1258,25 @@ impl Backend for ContainerBackend {
         })?;
         must_succeed("preparing the cgroups", ctl(&inv[SETUP], CONTROL_DEADLINE))?;
 
-        let mut child = Command::new(&inv[WORKLOAD][0])
+        let child = Command::new(&inv[WORKLOAD][0])
             .args(&inv[WORKLOAD][1..])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| Refusal::unkeyed(format!("could not start the workload: {e}")))?;
-        let cap = run.limits.output_bytes;
-        let out = capped_reader(child.stdout.take().expect("piped"), cap);
-        let err = capped_reader(child.stderr.take().expect("piped"), cap);
-
-        if let Err(refusal) = must_succeed(
-            "releasing the workload",
-            ctl(&inv[RELEASE], CONTROL_DEADLINE),
-        ) {
-            reap(&mut child);
-            return Err(refusal);
-        }
-        // The host's clock starts when the workload may run, not when the VM booted.
-        let released = Instant::now();
-        let mut disk = DiskWatch::start(stage.dir(), disk_limit, baseline, vm);
-        let timeout = Duration::from_millis(run.limits.timeout_ms);
-        let mut timed_out = false;
-        let mut killed_at = None;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(s)) => break s,
-                Ok(None) => {}
-                Err(e) => {
-                    reap(&mut child);
-                    return Err(Refusal::unkeyed(format!("waiting for the workload: {e}")));
-                }
-            }
-            match killed_at {
-                None if released.elapsed() >= timeout || disk.exceeded() => {
-                    timed_out = released.elapsed() >= timeout;
-                    // A failed kill is not fatal here: the exec stays unfinished, the grace below
-                    // abandons it, and the stop ends the guest.
-                    let _ = ctl(&kill_invocation(&name), Duration::from_secs(10));
-                    killed_at = Some(Instant::now());
-                }
-                Some(at) if at.elapsed() >= KILL_GRACE => {
-                    reap(&mut child);
-                    break child
-                        .wait()
-                        .map_err(|e| Refusal::unkeyed(format!("reaping the workload: {e}")))?;
-                }
-                _ => {}
-            }
-            std::thread::sleep(POLL);
+        let gated = Gated {
+            run,
+            stage,
+            inv,
+            name,
+            started,
+            child,
+            vm,
+            baseline,
+            stopper,
         };
-
-        let counters = must_succeed(
-            "reading the counters",
-            ctl(&inv[COUNTERS], CONTROL_DEADLINE),
-        )
-        .and_then(|d| parse_counters(&d.stdout).map_err(Refusal::unkeyed))?;
-        disk.settle(stage.dir(), disk_limit);
-        stopper.stop();
-        let (disk_peak, disk_limit_hit) = disk.finish(stage.dir(), disk_limit);
-        let (stdout, out_cut) = collect(&out);
-        let (stderr, err_cut) = collect(&err);
-        let duration_ms = started.elapsed().as_millis() as u64;
-        let (changed_files, files_cut) = stage.changed_files(cap);
-        Ok(RunReport {
-            observations: Observations {
-                refused: false,
-                timed_out,
-                oom_killed: counters.oom_kill > 0,
-                disk_limit_hit,
-                pid_limit_hit: counters.pids_max > 0,
-                exit_code: status.code(),
-                signal: status.signal(),
-            },
-            outcome: RunOutcome {
-                peak_mib: Some(counters.memory_peak.div_ceil(1024 * 1024)),
-                disk_peak_mib: Some(disk_peak.div_ceil(1 << 20)),
-                duration_ms,
-                queued_ms: 0,
-                stdout: String::from_utf8_lossy(&stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&stderr).into_owned(),
-                truncated: out_cut || err_cut || files_cut,
-                changed_files,
-            },
-        })
+        gated.release()
     }
 }
 
@@ -1220,7 +1395,7 @@ mod tests {
         for label in [
             "com.orchard.sandbox=true",
             "com.orchard.sandbox.owner=explosive-sandbox",
-            "com.orchard.sandbox.network=none",
+            "com.orchard.sandbox.network=host-only",
         ] {
             assert!(has_pair(start, "--label", label), "{label}: {start:?}");
         }
@@ -1293,10 +1468,42 @@ mod tests {
         let script = &w[script_at];
         assert!(script.starts_with("read _ < /run/es/gate || exit 124;"));
         assert!(script.contains("[ \"$(cat /proc/self/cgroup)\" = \"0::/work\" ] || exit 125;"));
-        assert!(script.ends_with("exec -- \"$@\""), "{script}");
+        assert!(script.ends_with(" esac; exec \"$@\""), "{script}");
         // The command follows as arguments (`sh` is $0), never spliced into the script.
         assert_eq!(w[script_at + 1..], ["sh", "sh", "-c", "echo $A; exit 3"]);
         assert!(!script.contains("echo $A"));
+    }
+
+    /// The end of the wrapper, past the gate, under `shell` with `argv`: its exit code and stdout.
+    fn hand_over(shell: &str, argv: &[&str]) -> (Option<i32>, String) {
+        let script = workload_script();
+        let end = &script[script.find("exit 125; ").unwrap() + "exit 125; ".len()..];
+        let out = Command::new(shell)
+            .args(["-c", end, "sh"])
+            .args(argv)
+            .output()
+            .unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    }
+
+    /// The image's own `sh` runs the wrapper: dash in Debian images, whose `exec` takes no `--`.
+    #[test]
+    fn workload_command_runs_under_dash_and_bash() {
+        for shell in ["/bin/dash", "/bin/bash"] {
+            let got = hand_over(shell, &["echo", "a  b"]);
+            assert_eq!(got, (Some(0), "a  b\n".into()), "{shell}");
+        }
+    }
+
+    /// `exec` would take such a name as an option, and a run that executed nothing would read as `ok`.
+    #[test]
+    fn workload_command_named_like_an_option_is_not_found() {
+        for shell in ["/bin/dash", "/bin/bash"] {
+            for argv in [&["--"][..], &["-a", "x"], &["-c"], &["--", "echo", "hi"]] {
+                let got = hand_over(shell, argv);
+                assert_eq!(got, (Some(127), String::new()), "{shell} {argv:?}");
+            }
+        }
     }
 
     #[test]
@@ -1351,8 +1558,8 @@ mod tests {
         let read = script.find("cat /sys/fs/cgroup/work/$f").expect("reads");
         assert!(kill < wait && wait < read, "{script}");
         assert!(
-            script.contains("exit 1"),
-            "a cgroup that never empties fails the read"
+            script.contains("echo '== populated'; break"),
+            "a cgroup that never empties is announced, and read: {script}"
         );
     }
 
@@ -1407,7 +1614,44 @@ mod tests {
         let open = script.find("echo go > /run/es/gate").unwrap();
         assert!(wait < fail && fail < open, "{script}");
         assert!(script.contains("-lt 50"), "5 s of 0.1 s rounds: {script}");
-        assert!(script.contains("exit 1"));
+    }
+
+    /// The release script itself, under `sh`, in a guest made of a directory: `proc` lists the processes
+    /// and `gate` stands for the FIFO. Returns its exit code and whether the gate was opened.
+    fn release_in(processes: &[&str], gate: &str) -> (Option<i32>, bool) {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().to_str().unwrap();
+        std::fs::create_dir_all(t.path().join("cgroup/work")).unwrap();
+        for p in processes {
+            std::fs::create_dir_all(t.path().join("proc").join(p)).unwrap();
+        }
+        let script = release_script()
+            .replace("/sys/fs/cgroup", &format!("{root}/cgroup"))
+            .replace("/proc/", &format!("{root}/proc/"))
+            .replace(GATE, &format!("{root}/{gate}"))
+            .replace("-lt 50", "-lt 2");
+        let out = Command::new("/bin/sh")
+            .args([
+                "-c",
+                &format!("stat() {{ [ -e \"$3\" ] && echo 1000; }}; {script}"),
+            ])
+            .output()
+            .unwrap();
+        (out.status.code(), t.path().join(gate).exists())
+    }
+
+    /// The exit code that turns a run into `refused` comes only from the path that never opens the gate.
+    #[test]
+    fn only_a_release_that_found_no_process_ends_with_its_own_code() {
+        assert_eq!(release_in(&[], "gate"), (Some(NO_PROCESS_EXIT), false));
+        assert_eq!(release_in(&["12"], "gate"), (Some(0), true));
+        // The gate cannot be written: any other failure keeps another code.
+        let (code, opened) = release_in(&["12"], "missing/gate");
+        assert!(!opened);
+        assert!(
+            !matches!(code, None | Some(0 | NO_PROCESS_EXIT)),
+            "{code:?}"
+        );
     }
 
     #[test]
@@ -1430,12 +1674,76 @@ mod tests {
             Counters {
                 memory_peak: 536_870_912,
                 oom_kill: 1,
-                pids_max: 93
+                pids_max: 93,
+                populated: false,
             }
         );
         let quiet = "== memory.peak\n1\n== memory.events\noom_kill 0\n== pids.peak\n1\n== pids.events\nmax 0\n";
         let c = parse_counters(quiet).unwrap();
         assert_eq!((c.oom_kill, c.pids_max), (0, 0));
+    }
+
+    /// The counters script itself, under `sh`, over a directory that stands for `work`.
+    fn counters_in(populated: u8) -> Done {
+        let t = tempfile::tempdir().unwrap();
+        for (file, text) in [
+            (
+                "cgroup.events",
+                format!("populated {populated}\nfrozen 0\n"),
+            ),
+            ("memory.peak", "1048576\n".into()),
+            ("memory.events", "oom 1\noom_kill 1\n".into()),
+            ("pids.peak", "3\n".into()),
+            ("pids.events", "max 7\n".into()),
+        ] {
+            std::fs::write(t.path().join(file), text).unwrap();
+        }
+        let script = counters_script()
+            .replace("/sys/fs/cgroup/work", t.path().to_str().unwrap())
+            .replace("-le 50", "-le 2");
+        ctl(
+            &["/bin/sh".into(), "-c".into(), script],
+            Duration::from_secs(10),
+        )
+        .unwrap()
+    }
+
+    /// The counts only grow, so what was counted before the wait ran out stands, and the output says
+    /// that processes were left.
+    #[test]
+    fn the_counters_are_read_even_when_work_does_not_empty() {
+        for (populated, left) in [(0, false), (1, true)] {
+            let done = counters_in(populated);
+            assert!(done.status.success(), "{done:?}");
+            let c = parse_counters(&done.stdout).unwrap();
+            assert_eq!((c.memory_peak, c.oom_kill, c.pids_max), (1 << 20, 1, 7));
+            assert_eq!(c.populated, left, "{done:?}");
+        }
+    }
+
+    /// The deadline had passed when the host next looked: the VM being gone as well does not hide it.
+    #[test]
+    fn a_deadline_already_passed_is_a_timeout_even_with_the_vm_gone() {
+        let t = tempfile::tempdir().unwrap();
+        let mut dead = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = dead.id() as libc::c_int;
+        dead.wait().unwrap();
+        let disk = DiskWatch::start(
+            t.path(),
+            1 << 30,
+            measure(t.path(), WALK_BUDGET),
+            VmProcess::of_pid(pid, t.path()),
+        );
+        let since = Instant::now();
+        while !disk.vm_gone() {
+            assert!(since.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(POLL);
+        }
+        for (timeout, timed_out) in [(Duration::ZERO, true), (Duration::from_secs(60), false)] {
+            let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+            let w = watch(&mut child, "es-no-such-container", timeout, &disk);
+            assert_eq!(w.timed_out, timed_out, "{w:?}");
+        }
     }
 
     #[test]
@@ -1593,6 +1901,7 @@ mod tests {
         let shared = || DiskShared {
             peak: AtomicU64::new(0),
             over: AtomicBool::new(false),
+            vm_gone: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         };
         let s = shared();
@@ -1643,9 +1952,13 @@ mod acceptance {
     static SEQ: AtomicU32 = AtomicU32::new(0);
 
     fn available() -> bool {
-        let ok = ContainerBackend::check("alpine", ContainerService::Refuse).is_ok();
+        has_image("alpine")
+    }
+
+    fn has_image(image: &str) -> bool {
+        let ok = ContainerBackend::check(image, ContainerService::Refuse).is_ok();
         if !ok {
-            eprintln!("skipped: `container` is not running or has no local alpine image");
+            eprintln!("skipped: `container` is not running or has no local {image} image");
         }
         ok
     }
@@ -1784,6 +2097,39 @@ mod acceptance {
             "peak {peak} MiB against a 512 ceiling"
         );
         assert_eq!(digest(&p), before);
+        no_containers_left();
+    }
+
+    /// A Debian image's `sh` is dash, not the busybox shell every other test here runs under.
+    #[test]
+    fn container_runs_an_image_whose_sh_is_dash() {
+        if !has_image("debian:trixie-slim") {
+            return;
+        }
+        let (_t, work, p) = rig();
+        let mut r = spec(&["cat", "input.txt"], Some(p), 256, 30_000);
+        r.image = Some("debian:trixie-slim".into());
+        let v = go(&work, &r, "dash", &[]);
+        assert_eq!(v.verdict, VerdictKind::Ok, "{v:?}");
+        assert_eq!(v.stdout, "do not touch");
+        assert_eq!(v.enforced.unwrap().memory, Strength::Hard);
+        no_containers_left();
+    }
+
+    /// On alpine's shell `exec --` alone succeeds, so without the guard this run would be `ok`.
+    #[test]
+    fn container_a_command_named_like_an_option_is_never_ok() {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        for argv in [&["--"][..], &["-a", "x"]] {
+            let r = spec(argv, Some(p.clone()), 256, 30_000);
+            let v = go(&work, &r, "dashed", &[]);
+            assert_eq!(v.verdict, VerdictKind::ExitNonzero, "{argv:?} {v:?}");
+            assert_eq!(v.exit_code, Some(127), "{argv:?}");
+            assert_eq!(v.enforced.unwrap().memory, Strength::Hard);
+        }
         no_containers_left();
     }
 
@@ -2285,6 +2631,367 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
         no_containers_left();
     }
 
+    /// Runs `run` in `stage` and stops its container, as somebody outside would, once the workload has
+    /// made the file `marker` in `/work`. An `Err` becomes the `refused` verdict the caller would get.
+    pub(super) fn stopped_from_outside(run: &ResolvedRun, stage: &Stage, marker: &str) -> Verdict {
+        let id = stage.root().file_name().unwrap().to_string_lossy();
+        let name = format!("es-{id}");
+        MINE.with(|m| m.borrow_mut().push(name.clone()));
+        let marker = stage.dir().join(marker);
+        let stopper = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(60);
+            while !marker.exists() {
+                assert!(Instant::now() < end, "the workload never wrote its marker");
+                std::thread::sleep(POLL);
+            }
+            let stop = ["container", "stop", &name].map(str::to_owned);
+            ctl(&stop, Duration::from_secs(30)).unwrap()
+        });
+        let backend = ContainerBackend::new("alpine");
+        let v = match backend.run(run, stage) {
+            Ok(report) => Verdict::finished(
+                &report.observations,
+                BackendId::AppleContainer,
+                backend.enforced(run),
+                report.outcome,
+            ),
+            Err(r) => Verdict::refused(
+                r,
+                Some(BackendId::AppleContainer),
+                Some(backend.enforced(run)),
+            ),
+        };
+        let stop = stopper.join().unwrap();
+        assert!(
+            stop.status.success(),
+            "the test's own stop failed: {stop:?}"
+        );
+        v
+    }
+
+    /// What every run stopped from outside keeps: the kind, a reason, what was measured, and nothing
+    /// that could be the exec client's instead of the command's.
+    pub(super) fn assert_interrupted_with_partial_work(v: &Verdict) {
+        let json = serde_json::to_value(v).unwrap();
+        assert_eq!(json["verdict"], "interrupted", "{v:?}");
+        let why = json["interruption"].as_str().expect("a reason");
+        assert!(why.contains("could not be ruled out"), "{why}");
+        assert_eq!(v.refusal, None);
+        assert_eq!((v.exit_code, v.signal), (None, None), "{v:?}");
+        assert_eq!(v.peak_mib, None, "nobody read the counters: {v:?}");
+        assert!(v.disk_peak_mib.is_some(), "{v:?}");
+        assert!(v.duration_ms >= 1_000, "{v:?}");
+        assert_eq!(v.stdout, "partial\n", "{v:?}");
+        let paths: Vec<_> = v.changed_files.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["made.txt"], "{v:?}");
+    }
+
+    pub(super) const WORKS_UNTIL_STOPPED: [&str; 3] = [
+        "sh",
+        "-c",
+        "echo partial; sleep 1; echo work > /work/made.txt; sleep 50",
+    ];
+
+    /// A run somebody stopped with `container stop` did run: it is never `refused`.
+    #[test]
+    fn container_stopped_from_outside_while_it_works_is_interrupted() {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        let before = digest(&p);
+        let run = spec(&WORKS_UNTIL_STOPPED, Some(p.clone()), 256, 60_000);
+        let stage = Stage::create_masked(
+            &work,
+            &unique("outside"),
+            run.project.as_deref(),
+            &run.files,
+            None,
+            run.limits.output_bytes,
+            &[],
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        let v = stopped_from_outside(&run, &stage, "made.txt");
+        assert_interrupted_with_partial_work(&v);
+        assert_eq!(
+            v.enforced,
+            Some(ContainerBackend::new("alpine").enforced(&run))
+        );
+        assert_eq!(v.enforced.unwrap().memory, Strength::Hard);
+        assert!(t0.elapsed() < Duration::from_secs(30), "{:?}", t0.elapsed());
+        assert_eq!(digest(&p), before);
+        no_containers_left();
+    }
+
+    /// Runs `argv` with the invocations `change` made of the real ones, so that one step fails at a
+    /// known point.
+    fn go_changing(
+        argv: &[&str],
+        timeout_ms: u64,
+        disk_mib: u64,
+        change: impl FnOnce(&mut [Vec<String>], &str),
+    ) -> Verdict {
+        let (_t, work, p) = rig();
+        let run = with_disk(spec(argv, Some(p), 256, timeout_ms), disk_mib);
+        let id = unique("changed");
+        let name = format!("es-{id}");
+        MINE.with(|m| m.borrow_mut().push(name.clone()));
+        let stage = Stage::create_masked(
+            &work,
+            &id,
+            run.project.as_deref(),
+            &run.files,
+            None,
+            run.limits.output_bytes,
+            &[],
+        )
+        .unwrap();
+        let mut inv = invocations(&run, &name, stage.dir()).unwrap();
+        change(&mut inv, &name);
+        let backend = ContainerBackend::new("alpine");
+        let report = backend.run_invocations(&run, &stage, &name, &inv).unwrap();
+        let v = Verdict::finished(
+            &report.observations,
+            BackendId::AppleContainer,
+            backend.enforced(&run),
+            report.outcome,
+        );
+        assert_eq!(v.enforced, Some(backend.enforced(&run)));
+        assert_eq!(v.enforced.unwrap().memory, Strength::Hard);
+        no_containers_left();
+        v
+    }
+
+    fn lose_the_counters(inv: &mut [Vec<String>], _name: &str) {
+        inv[COUNTERS] = vec!["/usr/bin/false".into()];
+    }
+
+    /// A limit the host had already seen is the verdict, whatever was lost after it: only the peak is
+    /// missing. Without such a limit the same loss is an interruption, even after exit 0.
+    #[test]
+    fn container_lost_counters_never_hide_a_limit_the_host_saw() {
+        if !available() {
+            return;
+        }
+        let v = go_changing(
+            &["sh", "-c", "echo hi; while :; do :; done"],
+            2_000,
+            2048,
+            lose_the_counters,
+        );
+        assert_eq!(v.verdict, VerdictKind::Timeout, "{v:?}");
+        assert_eq!((v.peak_mib, v.interruption), (None, None));
+        assert_eq!(v.stdout, "hi\n");
+
+        let v = go_changing(
+            &[
+                "sh",
+                "-c",
+                "dd if=/dev/zero of=/work/big bs=1M count=300; sleep 20",
+            ],
+            60_000,
+            64,
+            lose_the_counters,
+        );
+        assert_eq!(v.verdict, VerdictKind::DiskLimit, "{v:?}");
+        assert_eq!((v.peak_mib, v.interruption), (None, None));
+
+        let v = go_changing(&["echo", "hi"], 60_000, 2048, lose_the_counters);
+        assert_eq!(v.verdict, VerdictKind::Interrupted, "{v:?}");
+        assert_eq!((v.exit_code, v.peak_mib), (None, None));
+        assert_eq!(v.stdout, "hi\n");
+        let why = v.interruption.unwrap();
+        assert!(why.contains("could not be ruled out"), "{why}");
+    }
+
+    /// The release opens the gate and only then fails: the command ran, so the run is not `refused`.
+    #[test]
+    fn container_a_release_that_fails_is_interrupted_because_the_command_may_have_run() {
+        if !available() {
+            return;
+        }
+        let v = go_changing(
+            &["sh", "-c", "echo ran > /work/ran.txt; sleep 30"],
+            60_000,
+            2048,
+            |inv, _| {
+                inv[RELEASE]
+                    .last_mut()
+                    .unwrap()
+                    .push_str("; sleep 1; exit 1")
+            },
+        );
+        assert_eq!(v.verdict, VerdictKind::Interrupted, "{v:?}");
+        let why = v.interruption.unwrap();
+        assert!(why.contains("the command may have run"), "{why}");
+        assert_eq!(v.changed_files.len(), 1, "{:?}", v.changed_files);
+        assert_eq!(v.changed_files[0].content.as_deref(), Some("ran\n"));
+        assert!(v.peak_mib.is_some(), "the counters were still read");
+        assert!(v.duration_ms < 30_000);
+    }
+
+    /// The VM ends after the counters were read and before the host's last look at the disk: the peak is
+    /// kept, and the run is not `ok`, because that look was lost.
+    #[test]
+    fn container_a_vm_gone_after_the_counters_is_interrupted_with_its_peak() {
+        if !available() {
+            return;
+        }
+        let v = go_changing(&["echo", "hi"], 60_000, 2048, |inv, name| {
+            let read: Vec<String> = inv[COUNTERS].clone();
+            inv[COUNTERS] = [
+                "sh",
+                "-c",
+                "n=$1; shift; \"$@\"; container stop $n >/dev/null",
+                "sh",
+            ]
+            .map(str::to_owned)
+            .into_iter()
+            .chain([name.to_owned()])
+            .chain(read)
+            .collect();
+        });
+        assert_eq!(v.verdict, VerdictKind::Interrupted, "{v:?}");
+        assert!(v.peak_mib.is_some(), "{v:?}");
+        assert_eq!((v.exit_code, v.stdout.as_str()), (None, "hi\n"));
+        let why = v.interruption.unwrap();
+        assert!(why.contains("VM was gone"), "{why}");
+        assert!(!why.contains("ruled out"), "the counters were read: {why}");
+    }
+
+    /// The host's `container exec` client is killed while the container goes on: nobody saw the command
+    /// end, so its exit is not the client's.
+    #[test]
+    fn container_a_killed_exec_client_is_interrupted() {
+        if !available() {
+            return;
+        }
+        let v = go_changing(
+            &["sh", "-c", "echo up; sleep 47"],
+            60_000,
+            2048,
+            |inv, _| {
+                // The release returns, and a moment later the client this run started is killed; its
+                // arguments name this run's container, so it can be no other.
+                let client = format!("^container exec --user .* {} sh -c read", inv[SETUP][2]);
+                let release = inv[RELEASE].clone();
+                inv[RELEASE] = [
+                "sh",
+                "-c",
+                "p=$1; shift; \"$@\" || exit 1; (sleep 1; pkill -9 -f \"$p\") >/dev/null 2>&1 &",
+                "sh",
+            ]
+            .map(str::to_owned)
+            .into_iter()
+            .chain([client])
+            .chain(release)
+            .collect();
+            },
+        );
+        assert_eq!(v.verdict, VerdictKind::Interrupted, "{v:?}");
+        assert_eq!((v.exit_code, v.signal), (None, None));
+        let why = v.interruption.unwrap();
+        assert!(why.contains("ended by signal 9"), "{why}");
+        assert!(v.peak_mib.is_some());
+        assert!(v.duration_ms < 30_000);
+    }
+
+    /// What a workload can try to end the VM or make the counters unreadable, each printing `tried`.
+    const ATTEMPTS: [(&str, &str); 8] = [
+        ("kill -9 1", "kill -9 1; echo tried $?"),
+        ("kill -9 -1", "kill -9 -1; echo tried $?"),
+        (
+            "reboot, poweroff, halt",
+            "reboot -f; echo tried $?; poweroff -f; echo tried $?; halt -f; echo tried $?",
+        ),
+        (
+            "sysrq-trigger",
+            "for k in b c o; do echo $k > /proc/sysrq-trigger; echo tried $?; done",
+        ),
+        (
+            "write to the cgroups",
+            "cd /sys/fs/cgroup; for f in cgroup.kill sup/cgroup.kill; do echo 1 > $f; echo tried $?; done; \
+for f in work/memory.max work/pids.max sup/pids.max sup/memory.max; do echo 0 > $f; echo tried $?; done; \
+echo $$ > sup/cgroup.procs; echo tried $?; rmdir sup work; echo tried $?",
+        ),
+        (
+            "unmount or cover the cgroups",
+            "umount /sys/fs/cgroup; echo tried $?; umount -l /sys/fs/cgroup; echo tried $?; \
+mount -t tmpfs none /sys/fs/cgroup; echo tried $?; \
+unshare -Urm sh -c 'umount -l /sys/fs/cgroup; mount -t tmpfs none /sys/fs/cgroup'; echo tried $?",
+        ),
+        (
+            "fill the pid limit and leave",
+            "(while :; do sleep 100 & done) 2>/dev/null; echo tried $?",
+        ),
+        (
+            "open every descriptor it can",
+            "ulimit -n $(ulimit -Hn); for p in 1 2 3 4 5 6 7 8; do \
+(i=10; while [ $i -lt 60000 ]; do eval \"exec $i</dev/null\" || break; i=$((i+1)); done; sleep 100) 2>/dev/null & \
+done; sleep 4; echo tried $?",
+        ),
+    ];
+
+    /// Leaves the shell alive after one of its children was killed for memory.
+    const AFTER_OOM: &str = "awk 'BEGIN{s=\"x\"; while(1) s=s s}'; echo bomb $?; ";
+    /// Leaves the shell alive with the process limit reached and one or two places free.
+    const AFTER_PIDS: &str = "(while :; do sleep 100 & done) 2>/dev/null; echo full $?; ";
+
+    /// A workload cannot turn a limit it hit into `interrupted`, nor end the VM: every attempt, alone,
+    /// after an `oom` and with the process limit reached, leaves the verdict the counters give. Left out
+    /// because its result hangs on the speed of the host's disk: processes that cannot die for longer than
+    /// [`EMPTY_WAIT_SECS`] because their writes are in flight.
+    #[test]
+    fn container_a_workload_cannot_hide_a_limit_by_ending_the_vm() {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        let before = digest(&p);
+        let mut wrong = Vec::new();
+        for (what, attempt) in ATTEMPTS {
+            for (when, first, expected) in [
+                ("alone", "", None),
+                ("after an oom", AFTER_OOM, Some(VerdictKind::Oom)),
+                ("at the pid limit", AFTER_PIDS, Some(VerdictKind::PidLimit)),
+            ] {
+                // This one is made of background processes, and at the limit the shell dies at the first.
+                if what.starts_with("open every") && first == AFTER_PIDS {
+                    continue;
+                }
+                let script = format!("{first}{attempt}");
+                let run = spec(&["sh", "-c", &script], Some(p.clone()), 256, 30_000);
+                let v = go(&work, &run, "hostile", &[]);
+                eprintln!(
+                    "HOSTILE | {what} | {when} | {:?} | exit {:?} | peak {:?} | {} ms | {:?} | {:?} | {:?}",
+                    v.verdict,
+                    v.exit_code,
+                    v.peak_mib,
+                    v.duration_ms,
+                    v.stdout,
+                    v.interruption,
+                    v.stderr.chars().take(700).collect::<String>()
+                );
+                assert_eq!(
+                    v.enforced,
+                    Some(ContainerBackend::new("alpine").enforced(&run))
+                );
+                assert_eq!(v.enforced.unwrap().pids, Strength::Hard);
+                let hidden = match expected {
+                    Some(kind) => v.verdict != kind,
+                    None => v.verdict == VerdictKind::Interrupted,
+                };
+                if hidden || !v.stdout.contains("tried") {
+                    wrong.push(format!("{what}, {when}: {v:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert_eq!(digest(&p), before);
+        no_containers_left();
+    }
+
     #[test]
     fn container_stopper_removes_the_container_when_dropped_by_a_panic() {
         if !available() {
@@ -2321,5 +3028,7 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
     }
 }
 
+#[cfg(test)]
+mod fake_run_tests;
 #[cfg(test)]
 mod hard_disk_tests;

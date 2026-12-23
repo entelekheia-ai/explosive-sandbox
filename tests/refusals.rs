@@ -69,17 +69,21 @@ fn the_mcp_path_cannot_loosen_a_limit() {
 }
 
 #[test]
-fn the_mcp_server_lists_both_tools_with_the_spec_schema() {
+fn the_mcp_server_lists_its_tools_with_their_schemas() {
     let rig = Rig::new();
     let mut client = McpClient::start(&rig.data);
     let list = client.request("tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
     let mut names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort();
-    assert_eq!(names, ["sandbox_run", "sandbox_validate"]);
+    assert_eq!(names, ["sandbox_run", "sandbox_status", "sandbox_validate"]);
     for tool in tools {
+        let argument = match tool["name"].as_str().unwrap() {
+            "sandbox_status" => "recent",
+            _ => "argv",
+        };
         assert!(
-            tool["inputSchema"]["properties"]["argv"].is_object(),
+            tool["inputSchema"]["properties"][argument].is_object(),
             "{tool}"
         );
     }

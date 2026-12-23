@@ -276,6 +276,9 @@ Every goal is met, checked against the plan's own text on 2026-12-09:
 5. **Orchard labels.** The VM shows in Orchard as a sandbox owned by `explosive-sandbox`. The network
    label is the constant `none`, since the backend runs only `offline`; Orchard still displays the VM as
    egress-open, which is its display and not a leak.
+   *Corrected 2026-12-22:* the value was the cause. Orchard accepts only `nat`, `host-only` and
+   `allowlist`, and falls back to `nat` for anything else, so `none` read as open egress. The label is
+   now `host-only`. The VM never had a network.
 
 Every success criterion ran: `cargo test` and `cargo test --features integration`, the stopped-system
 `refused`/`oom` pair above, both schemas listing the new keys, the hard-run check, and

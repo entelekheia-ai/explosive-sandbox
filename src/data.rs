@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The data directory: where the policy, the signed launchers, the run directories and the queue live.
+//! The data directory: where the policy, the signed launchers, the run directories, the queue and the
+//! journal live.
 //!
 //! Layout under the directory, all created mode 0700: `policy.json`, `launchers/`, `work/native/` (the
-//! launchers' read-write exception), `work/container/` and `queue/`. The queue is never under `work/`,
-//! which a native workload can write.
+//! launchers' read-write exception), `work/container/`, `queue/` and `journal/`. The queue and the
+//! journal are never under `work/`, which a native workload can write.
 
 use std::ffi::CString;
 use std::ffi::{OsStr, OsString};
+use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -74,6 +76,11 @@ pub fn queue_dir(data: &Path) -> PathBuf {
     data.join("queue")
 }
 
+/// The journal directory under `data`.
+pub fn journal_dir(data: &Path) -> PathBuf {
+    data.join("journal")
+}
+
 /// The root container runs work under, `<data>/work/container/`.
 pub fn container_root(data: &Path) -> PathBuf {
     data.join("work").join("container")
@@ -95,6 +102,7 @@ pub fn create_layout(data: &Path) -> std::io::Result<PathBuf> {
         crate::backend::native::native_root(&data),
         container_root(&data),
         queue_dir(&data),
+        journal_dir(&data),
     ] {
         dir(&sub)?;
     }
@@ -114,8 +122,23 @@ fn owner_and_mode(fd: &OwnedFd) -> std::io::Result<(u32, u32)> {
     Ok((st.st_uid, u32::from(st.st_mode)))
 }
 
+/// Why a file or directory of this `owner` and `mode` is not the private property of the user `me`;
+/// `None` when it is.
+fn not_private(owner: u32, mode: u32, me: u32) -> Option<String> {
+    if owner != me {
+        Some(format!("belongs to uid {owner}, not to you (uid {me})"))
+    } else if mode & 0o022 != 0 {
+        Some(format!(
+            "is writable by group or others (mode {:04o})",
+            mode & 0o7777
+        ))
+    } else {
+        None
+    }
+}
+
 /// Opens `name` under `dir` (or `dir` itself when `name` is `None`) without following a symlink as its
-/// last component; `None` when it does not exist.
+/// last component, and without waiting for the other end of a FIFO; `None` when it does not exist.
 fn open_nofollow(
     dir: Option<&OwnedFd>,
     path: &Path,
@@ -124,6 +147,7 @@ fn open_nofollow(
 ) -> std::io::Result<Option<OwnedFd>> {
     let flags = libc::O_RDONLY
         | libc::O_NOFOLLOW
+        | libc::O_NONBLOCK
         | libc::O_CLOEXEC
         | if directory { libc::O_DIRECTORY } else { 0 };
     // SAFETY: valid descriptor and C strings; a non-negative result is a fresh descriptor owned below.
@@ -171,22 +195,10 @@ pub fn check_private(data: &Path) -> Result<(), Refusal> {
     let judge = |path: &Path, fd: &OwnedFd| -> Result<(), Refusal> {
         let (uid, mode) =
             owner_and_mode(fd).map_err(|e| refuse(path, format!("cannot be read: {e}")))?;
-        if uid != me {
-            return Err(refuse(
-                path,
-                format!("belongs to uid {uid}, not to you (uid {me})"),
-            ));
+        match not_private(uid, mode, me) {
+            Some(why) => Err(refuse(path, why)),
+            None => Ok(()),
         }
-        if mode & 0o022 != 0 {
-            return Err(refuse(
-                path,
-                format!(
-                    "is writable by group or others (mode {:04o})",
-                    mode & 0o7777
-                ),
-            ));
-        }
-        Ok(())
     };
     let open = |dir: Option<&OwnedFd>, path: &Path, name: Option<&str>, directory: bool| {
         open_nofollow(dir, path, name, directory).map_err(|e| {
@@ -207,6 +219,41 @@ pub fn check_private(data: &Path) -> Result<(), Refusal> {
         }
     }
     Ok(())
+}
+
+/// The bytes of the file at `path`, a file from outside the data directory that is trusted only as
+/// far as the checks on it go; `None` when it, or a directory on the way to it, does not exist.
+///
+/// The file is opened once, without following a symlink as the last component (links before it are
+/// followed), and judged and read through that descriptor.
+///
+/// # Errors
+///
+/// Why the file is refused: it cannot be opened or read, is not a regular file, belongs to a user
+/// other than `uid`, is writable by group or others, or holds more than `max` bytes.
+pub(crate) fn read_private(path: &Path, uid: u32, max: u64) -> Result<Option<Vec<u8>>, String> {
+    let fd = match open_nofollow(None, path, None, false) {
+        Ok(Some(fd)) => fd,
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(format!("cannot be opened without following a link: {e}")),
+    };
+    let cannot = |e: std::io::Error| format!("cannot be read: {e}");
+    let (owner, mode) = owner_and_mode(&fd).map_err(cannot)?;
+    if mode & u32::from(libc::S_IFMT) != u32::from(libc::S_IFREG) {
+        return Err("is not a regular file".to_owned());
+    }
+    if let Some(why) = not_private(owner, mode, uid) {
+        return Err(why);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::from(fd)
+        .take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(cannot)?;
+    if bytes.len() as u64 > max {
+        return Err(format!("is larger than {max} bytes"));
+    }
+    Ok(Some(bytes))
 }
 
 #[cfg(test)]
@@ -244,7 +291,14 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let data = create_layout(&t.path().join("d")).unwrap();
         assert_eq!(data, std::fs::canonicalize(t.path()).unwrap().join("d"));
-        for sub in ["", "launchers", "work/native", "work/container", "queue"] {
+        for sub in [
+            "",
+            "launchers",
+            "work/native",
+            "work/container",
+            "queue",
+            "journal",
+        ] {
             let mode = std::fs::metadata(data.join(sub))
                 .unwrap()
                 .permissions()
@@ -305,5 +359,21 @@ mod tests {
         std::os::unix::fs::symlink(t.path().join("elsewhere.json"), policy_path(&data)).unwrap();
         let e = check_private(&data).unwrap_err();
         assert!(e.reason.contains("policy.json"), "{}", e.reason);
+    }
+
+    #[test]
+    fn a_file_of_another_user_is_not_read() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("f");
+        std::fs::write(&path, "text").unwrap();
+        chmod(&path, 0o600);
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        assert_eq!(read_private(&path, me, 4), Ok(Some(b"text".to_vec())));
+        let why = read_private(&path, me + 1, 4).unwrap_err();
+        assert!(why.contains(&format!("belongs to uid {me}")), "{why}");
+        let why = read_private(&path, me, 3).unwrap_err();
+        assert!(why.contains("larger than"), "{why}");
+        assert_eq!(read_private(&t.path().join("absent"), me, 4), Ok(None));
     }
 }

@@ -19,7 +19,7 @@ vibe-ops-template: plan@3
 | Status | In Progress |
 | Created | 2026-12-17 |
 | Author | Danilo Borges |
-| Depends on | [Plan-003](./003-the-run-state-format.md), [Plan-004](./004-the-status-command-and-the-pane.md) |
+| Depends on | [Plan-003](./shipped/003-the-run-state-format.md), [Plan-004](./004-the-status-command-and-the-pane.md) |
 
 ---
 
@@ -332,5 +332,5 @@ layout, and nothing from the app.
 
 ## Related
 
-- [Plan-003](./003-the-run-state-format.md) — the state the app reads.
+- [Plan-003](./shipped/003-the-run-state-format.md) — the state the app reads.
 - [Plan-004](./004-the-status-command-and-the-pane.md) — the status document the binding returns.

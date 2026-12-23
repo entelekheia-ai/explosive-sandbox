@@ -1,0 +1,50 @@
+{
+  "id": "ref:folder:handbook;origin=https://github.com/acme/handbook;state=none;by=ref:pkg:cargo/explosive-sandbox@0.1.2;when=2026-12-10T14:03:07.123456789Z",
+  "data": {
+    "formatVersion": 1,
+    "localName": "r4242-7-20261210T140307123456789Z",
+    "entry": "cli",
+    "endedAt": "2026-12-10T14:03:37.123456789Z",
+    "backend": "apple-container",
+    "argv": [
+      "cargo",
+      "test"
+    ],
+    "project": "/projects/handbook",
+    "limits": {
+      "memoryMiB": null,
+      "timeoutMs": null,
+      "outputBytes": null,
+      "pids": null,
+      "cpus": null,
+      "diskMiB": null,
+      "disk": null
+    },
+    "verdict": {
+      "verdict": "refused",
+      "exitCode": null,
+      "signal": null,
+      "peakMiB": null,
+      "diskPeakMiB": null,
+      "durationMs": 0,
+      "queuedMs": 0,
+      "stdout": "",
+      "stderr": "",
+      "truncated": false,
+      "changedFiles": [],
+      "refusal": {
+        "key": null,
+        "reason": "queue wait ended after 60.0 s without a free slot"
+      },
+      "backend": "apple-container",
+      "enforced": {
+        "memory": "hard",
+        "network": "blocked",
+        "filesystem": "clone",
+        "pids": "hard",
+        "disk": "soft",
+        "tree": "contained"
+      }
+    }
+  }
+}

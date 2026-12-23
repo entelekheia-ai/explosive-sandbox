@@ -6,6 +6,7 @@
 // Nothing here changes the policy: it runs what the person would type in a terminal, after they
 // said yes.
 import type { Register } from 'claude-code'
+import { registerPane } from './pane'
 
 /** The one tool whose refusal this mod answers. */
 export const RUN_TOOL = 'mcp__plugin_explosive-sandbox_explosive-sandbox__sandbox_run'
@@ -35,6 +36,8 @@ export const QUESTION =
 export const START_ARGV = ['container', 'system', 'start', '--enable-kernel-install']
 
 export const register: Register = on => {
+  registerPane(on)
+
   on('tool.call', { tool: RUN_TOOL }, async ($, e, next) => {
     const first = await next(e)
     if (!isStoppedSystem(first)) return first

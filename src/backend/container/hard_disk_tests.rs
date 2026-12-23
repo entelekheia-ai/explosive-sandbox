@@ -197,6 +197,53 @@ mod on_container {
         assert!(crate::stage::names_in(&work).unwrap().is_empty());
         assert!(!container_listed(&name), "{name} was left");
     }
+
+    /// A hard run stopped from outside keeps what it did, and its image is still detached.
+    #[test]
+    fn a_hard_run_stopped_from_outside_is_interrupted_and_leaves_no_image() {
+        use super::super::acceptance::{
+            WORKS_UNTIL_STOPPED, assert_interrupted_with_partial_work, stopped_from_outside,
+        };
+        let _serial = crate::stage::hard_disk_tests::serial();
+        require_container();
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let work = base.join("work");
+        let mut r = run(DiskMode::Hard);
+        r.limits.timeout_ms = 60_000;
+        r.argv = WORKS_UNTIL_STOPPED.map(str::to_owned).to_vec();
+        let id = format!("t{}-hard-stopped", std::process::id());
+        let started = Instant::now();
+        let got = std::panic::catch_unwind(|| {
+            let stage = Stage::create_masked_on_image(
+                &work,
+                &id,
+                None,
+                &r.files,
+                None,
+                r.limits.output_bytes,
+                &[],
+                r.limits.disk_mib,
+            )
+            .unwrap();
+            let v = stopped_from_outside(&r, &stage, "made.txt");
+            drop(stage);
+            v
+        });
+        let took = started.elapsed();
+        let leaked = mounted_under(&base);
+        detach_all_under(&base);
+        let v = match got {
+            Ok(v) => v,
+            Err(e) => std::panic::resume_unwind(e),
+        };
+        assert_interrupted_with_partial_work(&v);
+        assert_eq!(v.enforced.unwrap().disk, Strength::Hard, "{v:?}");
+        assert_eq!(leaked, 0, "the run left its image attached");
+        assert!(crate::stage::names_in(&work).unwrap().is_empty());
+        assert!(!container_listed(&id), "{id} was left");
+        assert!(took < Duration::from_secs(60), "{took:?}");
+    }
 }
 
 /// `enforced` takes `disk: hard` from the spec, so a hard run handed a stage that is not on a disk

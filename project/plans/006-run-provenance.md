@@ -19,7 +19,7 @@ vibe-ops-template: plan@3
 | Status | Backlog |
 | Created | 2026-12-17 |
 | Author | Danilo Borges |
-| Depends on | [Plan-003](./003-the-run-state-format.md) |
+| Depends on | [Plan-003](./shipped/003-the-run-state-format.md) |
 
 ---
 
@@ -198,6 +198,19 @@ Track 1 decides the numbers. Track 2 builds on them; Tracks 3 and 4 each consume
       whose `.git/config` sets `core.fsmonitor` and a hook to a command that writes a marker file is
       verified without that file appearing. A security review on the strongest model reads it before it
       merges.
+- [ ] **The runs with no project name.** Plan-003 names them, provisionally, `ref:folder:inline-files`,
+      `ref:folder:unnamed-project` and `ref:folder:unreadable-spec`, which can equal the name of a real
+      folder, and keeps the case in `data.unnamed`. Replaces that form with one that says what was read:
+      for inline files, their content through `over=sha256:` and its members. It lands with Track 3, which
+      writes the members. At the end, two runs of different inline files have different `over=` roots, and
+      no run without a project shares its identifier's locator with a real folder.
+- [ ] **The container says which project it runs.** `container run` gets two more labels, the project's name
+      and the memory ceiling, so Orchard can group the containers (coordinator ruling of 2026-12-22,
+      revertible by the maintainer). The name is the project's own claim, so it is untrusted: the label
+      takes the locator of the run's identifier, which the scheme's `folder` pattern has already checked,
+      and never a path on the host. At the end, a run's container carries both labels, a run with no project
+      name says so instead of naming a folder, and a project whose declared name holds `=`, a comma, a
+      space or a leading `-` changes no other argument of `container run`.
 - [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
       itself is kept. Stays unchecked until the plan is actually closed; a track list that is otherwise
       complete but has this box open is not finished.
@@ -273,4 +286,4 @@ Track 1 decides the numbers. Track 2 builds on them; Tracks 3 and 4 each consume
 
 ## Related
 
-- [Plan-003](./003-the-run-state-format.md) — the envelope this plan fills in.
+- [Plan-003](./shipped/003-the-run-state-format.md) — the envelope this plan fills in.

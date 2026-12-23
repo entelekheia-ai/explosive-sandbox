@@ -16,10 +16,10 @@ vibe-ops-template: plan@3
 
 | Field | Value |
 |---|---|
-| Status | Backlog |
+| Status | In Progress |
 | Created | 2026-12-17 |
 | Author | Danilo Borges |
-| Depends on | [Plan-003](./003-the-run-state-format.md) |
+| Depends on | [Plan-003](./shipped/003-the-run-state-format.md) |
 
 ---
 
@@ -77,13 +77,21 @@ The document is a view over Plan-003's state, computed when asked and never stor
                                "data": { "entry": "mcp", "backend": "apple-container", "ceilingMiB": 512, "…": "…" } } } ],
   "waiters": [],
   "recent": [ { "project": "my-project", "elapsedMs": 4100,
-                "envelope": { "id": "…", "data": { "verdict": { "verdict": "oom", "…": "…" }, "…": "…" } } } ] }
+                "envelope": { "id": "…", "data": { "verdict": { "verdict": "oom", "…": "…" }, "…": "…" } },
+                "omitted": { "stdoutBytes": 8192, "stderrBytes": 96, "changedFiles": 1, "changedFilesBytes": 640 } } ] }
 ```
 
 `status::read(data_dir, recent)` in a new `src/status.rs` builds it from `queue::snapshot` and
 `journal::recent`, both from Plan-003, and from the policy's `queue.memoryBudgetMiB` and
-`queue.maxConcurrent` (`src/policy.rs`, lines 72-81). Each entry is the record's envelope exactly as
-Plan-003 stores it, with `project` and `elapsedMs` beside it. Both are derived: `project` is the
+`queue.maxConcurrent` (`src/policy.rs`, lines 72-81). Each entry is the envelope Plan-003
+stores, with `project` and `elapsedMs` beside it, and two things taken out. The text a run produced is
+left out of `recent`: `stdout`, `stderr` and `changedFiles` are empty, as `--secure` leaves them, and
+`omitted` beside the envelope gives their sizes in the same shape. An entry the journal itself stored
+without text has no `omitted` beside the envelope, only the one in its `data`, so the two cases stay
+apart. What is left of the caller's text — the command, a refusal's reason — is cut
+to 1024 bytes a string and 32 items a list, and further until the entry's `data` fits 8 KiB, and text in a verdict member this version does not know is removed,
+since it could be output; `clipped` says that either happened. A slot that is held but cannot be read is an
+entry with no envelope, and counts as the whole budget in `heldMiB`. `project` and `elapsedMs` are derived: `project` is the
 envelope identifier's locator and `elapsedMs` is `takenAt` minus its `when=`, read through the `ref-id`
 crate. They exist because the mod cannot parse a `ref:` the
 way the binary does: a hooks module imports only files inside the plugin by relative path and the
@@ -100,13 +108,16 @@ here copies nothing that is stored. `recent` defaults to 20 entries.
 print theirs; the CLI has no `--json` flag because every command it has already prints JSON
 (`src/main.rs`, lines 262-307). A queue that cannot be read — a data directory that fails its privacy
 check, a queue directory with the wrong owner — prints a refusal object naming the reason, and exit code
-2, as the other commands do.
+2. `validate` exits 1; 2 is also what a usage error gives, with nothing on standard output, so a caller reads
+the output before the code.
 
 `sandbox_status` is a tool in `#[tool_router] impl Sandbox` (`src/mcp.rs`, lines 65-129) with one
 optional parameter, `recent`. A tool with no required input is declared without `Parameters<>` and gets
 an empty input schema from the crate's macro; a single optional field keeps one `Parameters<StatusArgs>`.
 The read runs in `spawn_blocking` like the other tools (lines 51-57), so it never waits on the
-`sandbox_run` calls in flight, and it is not counted against their cap of four (line 20).
+`sandbox_run` calls in flight, and it is not counted against their cap of four (line 20). One read runs at a
+time, and a call that gets no answer in five seconds is refused, because the queue's lock is waited for with
+no limit. `recent` is 20 by default and 100 at most, for the command and the tool.
 
 The same file's `sandbox_run` description names kinds `exit_zero` and `signal` (line 77), which the
 verdict does not have (`src/verdict.rs`, lines 13-29); the description is corrected to the actual
@@ -119,8 +130,8 @@ flowchart TD
     C["User runs the pane command"] --> O["$.ui.open: pane opens"]
     O --> T["$.clock.every: start polling"]
     T --> F{"Fetch the status"}
-    F -- "$.mcp.call sandbox_status" --> D["Keep the document in a module variable"]
-    F -- "the call fails" --> P["$.process.run: the binary's status command"]
+    F -- "$.process.run: the binary's status command" --> D["Keep the document in a module variable"]
+    F -- "the call fails" --> P["$.mcp.call sandbox_status"]
     P --> D
     D --> I["$.ui.invalidate ui.render"]
     I --> R["ui.render draws holders, waiters, recent"]
@@ -129,43 +140,44 @@ flowchart TD
 ```
 
 The hooks module `hooks/register.ts` already uses the API this needs: `$.process.run`, `$.ui.ask` and
-`$.ui.toast`, and a wrapper on `tool.call` for `sandbox_run` (lines 17-58). The pane adds:
+`$.ui.toast`, and a wrapper on `tool.call` for `sandbox_run` (lines 17-58).
 
-- **A command** registered with `$.command.register`, whose `command.run` handler calls
+The pane lives in `hooks/pane.tsx`, which `hooks/register.ts` registers. It is made of:
+
+- **A command**, `/sandbox-status`, registered with `$.command.register`, whose `command.run` handler calls
   `$.ui.open({ id: 'sandbox-status', title: 'Sandbox', … })`.
 - **A render hook**, `on('ui.render', { component: 'Pane' }, …)`, which checks the request's id and
   draws from the last document with the components `$.ui.resolve(e)` hands it — a header with the
   budget, one row per holder (project, elapsed time, backend, ceiling), one per waiter, and the recent
   runs with their verdict. Rows the pane cannot fit scroll with it.
-- **A poll** with `$.clock.every`, every two seconds while the pane is open. It asks the plugin's own
-  server through `$.mcp.call` — no process per tick, and no permission prompt. If that call fails, it
-  runs the binary's `status` command with `$.process.run`, which reads the same data directory since
-  Plan-003 made it one. A new document replaces the old and calls `$.ui.invalidate('ui.render')`.
+- **A poll** with `$.clock.every`, every two seconds while the pane is open. It runs the
+  `status` command of the plugin's own binary with `$.process.run`, at most ten seconds, and never two reads
+  at once. If the binary does not answer, it asks the plugin's server through `$.mcp.call`, and the binary
+  again thirty seconds later. Both read the same data directory since Plan-003 made it one. A new document replaces the old and calls `$.ui.invalidate('ui.render')`.
 
-Three facts the documentation leaves open are settled by probing in a live session before the pane is
-written, as the mod in Plan-002 was: the server name `$.mcp.call` accepts for this plugin's server (the
-documentation's form is `plugin:explosive-sandbox:explosive-sandbox`), whether closing the pane fires an
-event the module can stop its timer on, and what a module reload does to a running timer. A pane that
-cannot learn it was closed stops polling after the first tick that finds it closed, if the API can tell;
-otherwise the poll stays, and that is recorded as a finding.
+Probed in a live session of Claude Code 2.1.354: `$.mcp.call` takes `plugin:explosive-sandbox:explosive-sandbox`
+and asks no permission; closing the pane raises `ui.close`, where the module stops its timer; a module reload
+stops the timer and leaves the pane open, so `session.start`, which runs again, starts it when the pane is there.
 
 ## Tracks
 
 Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Track 2 adds.
 
-- [ ] **Track 1 — The status document.** Adds `src/status.rs` with `Status` and `status::read`, the
+- [x] **Track 1 — The status document.** ([dossier](../tasks/020-the-status-document.md)) Adds `src/status.rs` with `Status` and `status::read`, the
       `status` document to `explosive-sandbox schema`, and `tests/fixtures/run-state/status.json`. At
       the end, the fixture validates against the printed schema in the round-trip test, and `read` over
       a data directory holding one `queue-hold` slot and two journal lines returns one holder whose
       `project` and `elapsedMs` agree with its envelope's `id`, no waiter, and both lines newest first.
-- [ ] **Track 2 — The command and the tool.** Adds the `status` subcommand and the `sandbox_status`
-      tool, and corrects the `sandbox_run` description. At the end, `explosive-sandbox status` prints a
+- [x] **Track 2 — The command and the tool.** ([dossier](../tasks/021-the-status-command-and-tool.md))
+      Adds the `status` subcommand and the `sandbox_status` tool; Plan-003 corrected the `sandbox_run`
+      description. At the end, `explosive-sandbox status` prints a
       document that validates; `sandbox_status` answers while four `sandbox_run` calls are in flight,
       checked by an integration test beside `tests/mcp_bounds.rs`; and a data directory with a
       group-writable root gives a refusal and exit code 2.
-- [ ] **Track 3 — The pane.** Probes the three open facts in a live session and records them in the
+- [ ] **Track 3 — The pane.** ([dossier](../tasks/022-the-pane.md); built, and seen in a CLI session; the
+      desktop session is still to be seen) Probes the three open facts in a live session and records them in the
       track's dossier, then adds the command, the render hook and the poll to `hooks/register.ts`, with
-      tests in `hooks/register.test.ts` that stub `$.mcp.call` and `ui.render`. At the end, in a
+      tests in `hooks/pane.test.tsx` that stub both channels. At the end, in a
       desktop and a CLI session with the plugin enabled, the command opens the pane; a `sandbox_run` that
       waits behind a held slot appears under the waiters and then under the holders within two polls of
       each change, and as the newest recent run after it ends. `claude plugin test .` passes.
@@ -221,9 +233,73 @@ Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Trac
   situation, where the module's behaviour had to be observed before it could be specified.
   Date / Author: 2026-12-17 / Danilo Borges
 
+- Decision: the status document leaves out the text a run produced and gives its sizes; the journal keeps it.
+  Rationale: `outputBytes` is 1 MiB by default and 8 MiB at most, times 20 entries, read every two seconds;
+  and `sandbox_status` would put the untrusted output of one project's runs into the Claude session of
+  another. An option that asks for the text is a possible later addition.
+  Date / Author: 2026-12-22 / Danilo Borges
+
+- Decision: `journal::recent` returns each entry's `data` as raw JSON, and the status document passes it on, so
+  an unknown verdict never drops its line. Coordinator ruling, revertible by the maintainer.
+  Rationale: two versions of the binary can share one data directory.
+  Date / Author: 2026-12-22 / the coordinating session
+
+- Decision: this plan starts from Plan-003's branch and merges to main after it; Track 2 waits until Plan-003's
+  Tracks 4 and 5 are on that branch. Coordinator ruling, revertible by the maintainer.
+  Rationale: those tracks still change the files Track 2 edits.
+  Date / Author: 2026-12-22 / the coordinating session
+
+- Decision: the pane runs the plugin's binary first and asks the `sandbox_status` tool when the binary does not
+  answer. This replaces the order the first entry chose. Coordinator ruling 7, revertible by the maintainer.
+  Rationale: the tool was chosen to start no process and ask no permission. Measured in a live session of Claude
+  Code 2.1.354, each call also runs the person's `PreToolUse` and `PostToolUse` hooks: about 100 ms and at least
+  one process a tick where such hooks exist, and one of them replaced a 32 KB answer with text that was no
+  document. The binary run directly passes no hook and took about 56 ms in a debug build. It is the file the MCP
+  server is started from, with the same environment, so both read one data directory.
+  Date / Author: 2026-12-22 / the coordinating session
+
 ## Outcomes & Retrospective
 
-*Not started.*
+Written before the closure: the desktop session of Track 3 is still to be seen, and the plan stays open until it is.
+
+Against the goals:
+
+1. **`explosive-sandbox status` prints one document** — met. What a run printed and changed is left out and its
+   sizes are given, by the maintainer's decision, and an entry is cut to 8 KiB. The goal had not foreseen either:
+   whole journal entries read every two seconds would have carried megabytes, and one project's untrusted output
+   into the Claude session of another.
+2. **`sandbox_status` answers with the same document and never waits on a run** — met: an integration test gets the
+   answer with four runs in flight. It can wait for the queue's lock, so it is refused after five seconds.
+3. **The schema is printed and a fixture validates** — met. `data` is raw JSON in it, so an entry of a later
+   version still validates.
+4. **One command opens the pane, it refreshes, and closing it stops the refresh** — met in the terminal: seen in
+   Claude Code 2.1.354, and by the maintainer on 2026-12-22, with a run that waited, ran and ended, and one ended
+   from outside as `interrupted`. The desktop app is the part still to be seen.
+
+Against the success criteria:
+
+- `cargo test`, `claude plugin test .` and `./scripts/check.sh` pass. Of the integration suite every target passes
+  except `tests/container_service.rs`, which was not run here because it stops every container of the machine. It
+  has to be run on what is released.
+- One full integration run failed `a_project_on_another_volume_is_refused_not_copied`: `hdiutil` did not create the
+  test's disk image. The test then passed three times alone and in the next full run. The cause was not found.
+- `queue-hold` with `status` was run as the criterion says. The holder is named `unreadable-spec`, since that
+  command has no spec.
+
+What turned out different:
+
+- The pane reads the binary first and the MCP tool second, the reverse of the first decision, because a call from
+  a mod also runs the person's tool hooks and one of them replaced the answer.
+- A commit of Track 2 went in with `tests/refusals.rs` failing: it still expected two tools. The output was filtered
+  and the commit did not depend on the exit code. It was corrected before Track 3 ended.
+- Two adversarial reviews of the pane and two of the document and its channels found no blocker. The second pass
+  found that the pause counted reads and not time, which the tests of the first had not caught.
+
+Left open: the deferred minors of the dossiers, which are no test of the `ui.close` event, files a first download cut
+at ten seconds may leave, a later version's text beside the verdict, and no limit on the number of waiters. Whether
+the pane should open by itself stays under Open questions.
+
+Demotion check: nothing in `AGENTS.md` or the rules became unnecessary.
 
 ---
 
@@ -235,4 +311,4 @@ Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Trac
 ## Related
 
 - [Plan-002](./shipped/002-milestone-2.md) — the hooks module this pane joins.
-- [Plan-003](./003-the-run-state-format.md) — the queue entry, the journal and the run identifier.
+- [Plan-003](./shipped/003-the-run-state-format.md) — the queue entry, the journal and the run identifier.

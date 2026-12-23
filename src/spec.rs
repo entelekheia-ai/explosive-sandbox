@@ -80,7 +80,9 @@ pub struct Limits {
 }
 
 /// How a disk ceiling is enforced. Ordered: `Hard` is stricter than `Soft`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum DiskMode {
     /// The host polls the run's APFS clone and kills the run past `diskMiB`.
@@ -126,6 +128,10 @@ pub struct RunSpec {
     /// Requested limits.
     #[serde(default)]
     pub limits: Limits,
+    /// Keep no text of this run in the journal, only sizes: no command, output, or changed files. The
+    /// verdict returned is complete. `false` turns off nothing the user's settings turned on.
+    #[serde(default)]
+    pub secure: bool,
 }
 
 /// Deserializes a string map, failing on a repeated key: `BTreeMap` would keep the last value
@@ -273,6 +279,7 @@ mod tests {
 
     fn base() -> RunSpec {
         RunSpec {
+            secure: false,
             argv: vec!["true".into()],
             project: Some("/tmp/p".into()),
             files: BTreeMap::new(),
