@@ -274,7 +274,7 @@ because the shim runs the release of its own `VERSION`. The release notes say to
 Track 1 is the contract and lands first. Tracks 2 and 3 touch disjoint files and run in parallel once it
 has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
 
-- [x] **Track 1 — The contract.** ([dossier](../tasks/014-the-run-state-contract.md)) Adds the `ref-id` dependency, pinned to the commit named in Design, and `RunContext`, which builds the
+- [x] **Track 1 — The contract.** ([dossier](../tasks/014-the-run-state-contract.md)) Adds the `ref-id` dependency and `RunContext`, which builds the
       identifier through `ref_id::build` — project name, `by=`, `when=` — and derives `local_name`; it is minted
       in `src/main.rs` and `src/mcp.rs` and threaded into `src/run.rs` in place of `run_id()`, and the
       hidden `queue-hold` subcommand (`src/main.rs`, lines 76-94 and 326-347), which calls the queue
@@ -478,7 +478,8 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
 - Decision: the journal keeps the complete verdict by default and rotates at 1000 lines or 64 MiB,
   whichever comes first. A `--secure` flag records the sizes instead of the text.
   Rationale: `outputBytes` caps `stdout`, `stderr` and the changed files separately, 1 MiB each by default,
-  so 2000 lines could reach about 6 GB; the byte limit keeps two files near 128 MiB. A single longer line
+  so 2000 lines could reach about 6 GB; the byte limit keeps two files near 128 MiB, unless a single line
+  is longer than that (see Outcomes). A single longer line
   gets a file to itself: Track 3 measured 3 MiB of plain text at the default cap and 151 MB of NUL bytes,
   escaped, at the maximum one. The maintainer wants
   no redaction of sensitive data yet: a line holds everything or nothing. For that to be true the flag also
@@ -522,18 +523,64 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
 
 ## Outcomes & Retrospective
 
-*The retrospective is written when the plan closes.*
+Every goal is met. The format, its schema and its fixtures exist, and Plan-004 was built on them while this
+plan was still running, which is what the split was for. Checked against the plan's text on 2026-12-22:
+
+1. **One identifier.** `RunContext` is minted at both entrances and the same `ref:` identifier reaches the
+   queue and the journal. The crate comes from crates.io at 0.8; no identifier changed with that move.
+2. **The queue says who holds and who waits.** With one `queue-hold` on the only slot and a second waiting,
+   `slot-0` held the envelope and `queue/waiting/` one file, gone once it was admitted. `snapshot` reports a
+   slot held by version 0.1.2 as a holder without an entry.
+3. **The journal.** Every verdict of `run` and `sandbox_run` adds a line, early refusals included, in at most
+   two files. The size the plan expected was wrong for the extreme case: two runs in a row at the largest
+   `outputBytes`, all NUL, leave about 288 MiB, not 128. `secure` grew from a flag into a field of the spec,
+   an environment variable and a plugin setting, because a user of the plugin had no way to ask for it.
+4. **Schemas and fixtures.** Both documents print, and every fixture validates in a test.
+5. **One data directory.** A CLI run and a `sandbox_run` with no directory given wrote to one journal, under a
+   scratch home. The plan had said that `apple-container` runs were unaffected by the move. They are
+   affected: with no policy in the shared directory every run is refused, naming `setup`, until it runs again.
+6. **`interrupted`**, which was not in the first plan. It came from the maintainer stopping a VM by hand and
+   getting `refused`, and the journal was about to store that false record. The maintainer tried it again at
+   the end, stopping a run from a container manager, and got `interrupted` with the partial output.
+
+**The success criteria.** Unit tests, `clippy`, the schemas, the queue and `./scripts/check.sh` pass. Two were
+not met as written. The integration suite has one failure when its parts run at once: a test that samples the
+free space of the whole disk. It passes alone, with the same numbers as before Track 5. The update of an
+installed plugin cannot be run before a release exists, so it was rehearsed with the binary and a scratch
+home: refused naming `setup`, then the edited policy adopted byte for byte, then a verdict.
+
+**The security review of Track 5** took two attempts. The first, on another model, was stopped by that model's
+safeguards before it wrote a finding; a review of correctness was made meanwhile. The second, by
+`claude-opus-5-5`, read `808b338...939d15c` and found no blocker and nothing major: three minor findings and
+three notes. Two minor findings and one note were fixed in `62722f3`, which no review has read. The third is
+the known limit below.
+
+**Before the release:** run `tests/container_service.rs` again on the commit that is published. It last passed
+at `3b85097`, before the fixes in `62722f3` changed the container backend. It stops the container system. The
+release notes must tell plugin users to run `/explosive-sandbox:setup` again, and the plugin's files and the
+binary ship together.
 
 - Known limit, left as debt for a later plan: the container backend reads the guest's memory and process
   counters once, after the command ends. A workload that brought its VM down would lose them, and an `oom`
   or a `pid_limit` it had already hit would be reported as `interrupted`, never as `ok`. No attempt made it
   happen. Reading the counters while the command works, and keeping the last values seen, would close it.
 
+**What stays open**, none of it blocking:
+
+- A native run without launchers is refused naming `setup`, not the plugin's `/explosive-sandbox:setup`.
+- A repository whose name starts with a dot is not named after it, but after its manifest or as unnamed.
+- [Plan-006](./006-run-provenance.md) has to keep `state=none` in the journal's identifier, or the queue's
+  identifier no longer covers it.
+- `writers_that_create_the_journal_at_once_all_record` failed in 4 of 28 runs of code modified for a review,
+  with no message kept, and in none of about 150 of the real code.
+- An access control list inherited from the directory the user chose is not refused; `README.md` says so.
+- `snapshot` shows a dead run as waiting while another process has its pid, until the next admission.
+
 ---
 
 ## Open questions
 
-None. Track 3 still measures a real line at the truncation limits and reports the number.
+None.
 
 ## Related
 

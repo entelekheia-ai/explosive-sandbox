@@ -79,7 +79,7 @@ directory does not exist, and releases each lock it takes before it returns.
 - [x] P0 — the slot file
 - [x] P0 — the waiting files
 - [x] P0 — the snapshot
-- [ ] P0 — two-process tests in `tests/queue.rs`: a holder and a waiter seen on disk and by `snapshot`;
+- [x] P0 — two-process tests in `tests/queue.rs`: a holder and a waiter seen on disk and by `snapshot`;
       the waiter's file gone when admitted, timed out and cancelled; a killed holder is no holder; a killed
       waiter's file is swept by the next admission (partial: see the first ruling)
 

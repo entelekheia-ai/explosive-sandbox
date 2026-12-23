@@ -136,6 +136,7 @@ source-of-truth table in `AGENTS.md` gains the journal's row.
   answer one of them `ENOENT`. It lost 1 of 24 concurrent records in 2 of 10 test runs, always on
   `journal.lock`. `journal.rs` retries it; `writers_that_create_the_journal_at_once_all_record` shows it.
   The queue had the same defect, and `queue::open` now retries for both.
+  > Promoted to learning on 2026-12-22
 - Reviewed: `61c1a38..571d9d7`, the journal, under the security and product-claims lenses. One blocker, a
   lock waited for without bound, and four should-fix, all fixed or stated in `README.md`.
 - Ruling: a record waits 2 s for the lock and then is lost with a line on stderr; a refusal over the pending
