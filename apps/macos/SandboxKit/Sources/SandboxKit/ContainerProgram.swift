@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import Foundation
 
-/// Apple's `container` program, asked which containers run.
+/// Apple's `container` program, run with no shell and no input.
 public enum ContainerProgram {
   /// How long `container list` has.
   private static let deadline: TimeInterval = 5
@@ -29,12 +29,20 @@ public enum ContainerProgram {
     }
   }
 
-  /// What `program` prints on standard output, run with no shell and no input. Nothing when it cannot start,
-  /// does not exit with 0, prints more than `bytes`, or has not ended and closed its output after `seconds`; it
-  /// is then killed. Blocks until then.
+  /// What `program` prints on standard output when it exits with 0. Nothing otherwise, or when `ask` gives nothing.
   static func output(
     of program: String, _ arguments: [String], within seconds: TimeInterval, atMost bytes: Int = 1 << 20
   ) -> Data? {
+    ask(program, arguments, within: seconds, atMost: bytes).flatMap { $0.status == 0 ? $0.output : nil }
+  }
+
+  /// The exit code of `program`, absent when a signal ended it, and what it printed on standard output, or
+  /// `withErrors` on both. Nothing when it cannot start, prints more than `bytes`, of which `keepsEnd` keeps the
+  /// last instead, or has not ended and closed its output after `seconds`; it is then killed. Blocks until then.
+  static func ask(
+    _ program: String, _ arguments: [String], within seconds: TimeInterval, atMost bytes: Int = 1 << 20,
+    withErrors: Bool = false, keepsEnd: Bool = false
+  ) -> (status: Int32?, output: Data)? {
     let process = Process()
     let pipe = Pipe()
     let ended = DispatchSemaphore(value: 0)
@@ -42,22 +50,24 @@ public enum ContainerProgram {
     process.arguments = arguments
     process.standardInput = FileHandle.nullDevice
     process.standardOutput = pipe
-    process.standardError = FileHandle.nullDevice
+    process.standardError = withErrors ? pipe : FileHandle.nullDevice
     process.terminationHandler = { _ in ended.signal() }
     let end = DispatchTime.now() + seconds
     guard (try? process.run()) != nil else { return nil }
-    guard let output = drain(pipe.fileHandleForReading.fileDescriptor, until: end, atMost: bytes),
+    guard let output = drain(pipe.fileHandleForReading.fileDescriptor, until: end, atMost: bytes, keepsEnd: keepsEnd),
       ended.wait(timeout: end) == .success
     else {
       if process.isRunning { kill(process.processIdentifier, SIGKILL) }
       return nil
     }
-    return process.terminationReason == .exit && process.terminationStatus == 0 ? output : nil
+    return (process.terminationReason == .exit ? process.terminationStatus : nil, output)
   }
 
   /// Everything `descriptor` gives until it is closed at the other end; nothing when that is after `end`, or
-  /// more than `bytes`.
-  private static func drain(_ descriptor: Int32, until end: DispatchTime, atMost bytes: Int) -> Data? {
+  /// more than `bytes`, of which `keepsEnd` keeps the last instead.
+  private static func drain(
+    _ descriptor: Int32, until end: DispatchTime, atMost bytes: Int, keepsEnd: Bool
+  ) -> Data? {
     var output = Data()
     var chunk = [UInt8](repeating: 0, count: 64 * 1024)
     while true {
@@ -76,7 +86,10 @@ public enum ContainerProgram {
         return nil
       }
       output.append(contentsOf: chunk[..<count])
-      if output.count > bytes { return nil }
+      if output.count > bytes {
+        guard keepsEnd else { return nil }
+        output = Data(output.suffix(bytes))
+      }
     }
   }
 }

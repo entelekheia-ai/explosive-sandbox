@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: Apache-2.0
+import XCTest
+
+@testable import SandboxKit
+
+final class ContainerSystemProgramTests: XCTestCase {
+  private var root = ""
+
+  override func setUpWithError() throws {
+    root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+    try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+  }
+
+  override func tearDown() { try? FileManager.default.removeItem(atPath: root) }
+
+  /// A `container` that runs `script`.
+  private func program(_ script: String) -> String {
+    let path = "\(root)/\(UUID().uuidString)"
+    FileManager.default.createFile(
+      atPath: path, contents: Data("#!/bin/sh\n\(script)\n".utf8), attributes: [.posixPermissions: 0o755])
+    return path
+  }
+
+  func testOnlyWhatSaysThatItRunsRuns() {
+    for (script, state) in [
+      (#"[ "$*" = "system status" ] && printf 'FIELD   VALUE\nstatus    running\n'"#, ContainerSystem.State.running),
+      ("echo 'status  stopped'", .stopped),
+      ("echo 'status not running'", .stopped),
+      ("echo 'status running'; exit 1", .stopped),
+      ("echo 'not registered' >&2; exit 1", .stopped),
+      ("kill -9 $$", .unknown),
+      ("exec sleep 5", .unknown),
+    ] {
+      XCTAssertEqual(ContainerProgram.systemState(of: program(script), within: 1), state, script)
+    }
+    XCTAssertEqual(ContainerProgram.systemState(of: nil), .notInstalled)
+  }
+
+  func testAStartSaysWhetherAKernelMayBeDownloadedAndWhyItFailed() {
+    let start = { (script: String, kernel: Bool) in
+      ContainerProgram.startSystem(of: self.program(script), installsKernel: kernel, within: 1)
+    }
+    XCTAssertNil(start(#"[ "$*" = "system start --enable-kernel-install" ]"#, true))
+    XCTAssertNil(start(#"[ "$*" = "system start --disable-kernel-install" ]"#, false))
+    XCTAssertEqual(start("echo out; echo why >&2; exit 3", false), "out\nwhy")
+    XCTAssertNotNil(start("exit 3", false))
+    XCTAssertNotNil(start("exec sleep 5", false))
+    XCTAssertNotNil(ContainerProgram.startSystem(of: nil, installsKernel: false))
+    // The progress of a download can be long, and what failed comes last.
+    let long = start("head -c 3000000 /dev/zero | tr '\\0' .; echo why >&2; exit 1", true)
+    XCTAssertTrue(long?.hasSuffix("why") == true)
+    XCTAssertLessThanOrEqual(long?.count ?? .max, 2000)
+  }
+}
+
+@MainActor final class ContainerSystemTests: XCTestCase {
+  func testAStartWorkedOnlyWhenTheSystemRunsWithAKernel() async {
+    for (after, kernel, said, fails) in [
+      (ContainerSystem.State.running, true, String?.none, false),
+      // It said it failed, and runs: what counts is that it runs.
+      (.running, true, "late", false),
+      (.running, false, nil, true), (.stopped, true, nil, true), (.stopped, true, "why", true),
+      (.unknown, true, nil, true),
+    ] {
+      let started = Locked(false)
+      let system = ContainerSystem(
+        .init(
+          state: { started.now ? after : .stopped },
+          start: { _ in
+            started.with { $0 = true }
+            return said
+          }, hasKernel: { kernel }))
+      await system.ask()
+      XCTAssertEqual(system.state, .stopped)
+      XCTAssertNil(system.failure)
+      await system.start(installsKernel: false)
+      XCTAssertEqual(system.state, after)
+      XCTAssertEqual(system.failure != nil, fails, "\(after) \(kernel) \(said ?? "")")
+      if after != .running, let said { XCTAssertEqual(system.failure, said) }
+      XCTAssertFalse(system.isStarting)
+    }
+  }
+
+  func testASecondClickStartsNothing() async {
+    let starts = Locked(0)
+    let gate = DispatchSemaphore(value: 0)
+    let system = ContainerSystem(
+      .init(
+        state: { .running },
+        start: { _ in
+          starts.with { $0 += 1 }
+          gate.wait()
+          return nil
+        }, hasKernel: { true }))
+    let first = Task { await system.start(installsKernel: true) }
+    await within(2, for: "the start") { starts.now == 1 }
+    await system.start(installsKernel: true)
+    await system.ask()
+    XCTAssertNil(system.state, "nothing is asked during a start")
+    gate.signal()
+    await first.value
+    XCTAssertEqual(starts.now, 1)
+    XCTAssertEqual(system.state, .running)
+  }
+}

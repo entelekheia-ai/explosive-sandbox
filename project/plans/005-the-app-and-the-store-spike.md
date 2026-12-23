@@ -27,11 +27,11 @@ vibe-ops-template: plan@3
 
 The product is turning around. It began as a Claude Code plugin that downloads a binary; it becomes a
 macOS app that carries the binary and the plugin, shows the sandbox's queue and history, and does what
-today needs a terminal — setup, editing the policy, starting Apple's container system. As much of the
+today needs a terminal — here, editing the policy and starting Apple's container system. As much of the
 Rust as possible goes into a library bridged to Swift, so that the same bridge can serve Windows and
 Linux later. The app is a Developer ID download: it runs without App Sandbox and uses the `container`
 the developer already has. A spike settled that, and also found that the native launchers can be signed
-before they reach the user, which this plan adopts.
+before they reach the user. That, setup in the app and stopping a run moved to Plan-007.
 
 ## Goals
 
@@ -303,7 +303,7 @@ are the order of writing, not of work.
       notification without output in it, a shorter one gives none, and starting the app gives none for old
       runs. `explosive-sandbox://run/<name>` opens that run from the plugin's pane; a malformed name
       and one followed by a query or a path change nothing, and an unknown one says that the run was not found.
-- [ ] **Track 4 — The policy and the container system in the app.** Adds the policy editor and the start of the
+- [ ] **Track 4 — The policy and the container system in the app.** ([dossier](../tasks/029-the-policy-editor.md)) Adds the policy editor and the start of the
       container system. At the end, an edit of the policy that validates is saved and an invalid one is refused
       with the core's message, the file as it was; an edit made elsewhere meanwhile is not overwritten without
       asking; the editor keeps what it does not show, and needs no `queue.maxConcurrent` to be there; and with

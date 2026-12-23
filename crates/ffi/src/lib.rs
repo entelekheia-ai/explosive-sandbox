@@ -193,6 +193,16 @@ pub fn read_policy(path: String) -> Result<PolicyText, CoreError> {
     })
 }
 
+/// The policy that `text` holds, as JSON text with every key: one that `text` leaves out has the value that applies
+/// without it. Does not block, and touches no file.
+///
+/// Refuses, with key `policy`, what `write_policy` refuses in a text.
+#[uniffi::export]
+pub fn check_policy(text: String) -> Result<String, CoreError> {
+    let policy = document::check_policy(&text)?;
+    Ok(serde_json::to_string(&policy).expect("a policy is always JSON"))
+}
+
 /// Makes `text` the policy file at the absolute `path`, whole or not at all.
 ///
 /// Refuses text that is not a valid policy, a directory others can write, a link in place of the file, and
@@ -262,6 +272,22 @@ mod tests {
         ] {
             assert!(!is_run_name(bad.into()), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_checked_policy_has_the_keys_its_text_leaves_out() {
+        let mut policy: serde_json::Value = serde_json::from_str(&valid_policy()).unwrap();
+        policy.as_object_mut().unwrap().remove("diskMiB");
+        let checked = check_policy(policy.to_string()).unwrap();
+        let checked: serde_json::Value = serde_json::from_str(&checked).unwrap();
+        assert_eq!(checked["diskMiB"]["max"], 8192);
+
+        policy["memoryMiB"]["default"] = 4096.into();
+        let Err(CoreError::Refused { key, reason }) = check_policy(policy.to_string()) else {
+            panic!("a default over its max was accepted");
+        };
+        assert_eq!(key.as_deref(), Some("policy"));
+        assert!(reason.contains("memoryMiB"), "{reason}");
     }
 
     fn valid_policy() -> String {
