@@ -189,3 +189,17 @@ cut and the run's own, `truncated`. Lenient as `Entry` is: a wrong type makes a 
   task. Alone each passed. Once `hdiutil create` failed in `the_next_container_stage_detaches_a_dead_runs_image`,
   which passed alone too.
 - Measured: `cargo test --workspace` went from 329 tests to 358, the Swift package from 8 to 11.
+- Reviewed: 6d0e434..0f42989, security, on the strongest model: no BLOCKER, no MAJOR, one MINOR and three NOTE.
+  Forty seconds of 8 processes with 210 kills, 129 stops and 165 runs of 0.2.0 broke no rule of the queue.
+- Ruling: a run holds a lock on its waiting file while it waits, and a file with `timeoutMs` and no lock is
+  a dead run's, whatever its pid says (finding 1: with the pid in use again, after a restart for one, the command
+  stayed for good and the status showed a run that was not there) — a lock needs no process start time, which the
+  portable core cannot read — cost if wrong: one function.
+- Ruling: a changed file counts for 32 bytes of path at least (finding 3: files with no path had no bound) — cost
+  if wrong: one constant.
+- Observation: an admission by 0.2.0 empties only the slot it takes, so a killed run's command can outlive it
+  (finding 2); the head of `queue.rs` says so.
+- Deferred minor: the journal's readers take a line whole, whatever its length (finding 4): 1 GiB in one line took
+  1 GiB of memory. No workload can write there, and it was so before this task.
+- Measured, after the review's fixes: 360 tests in the workspace, 11 in Swift; the integration targets but
+  `container_service` passed, except the two that sample the whole disk, which passed twice each alone.

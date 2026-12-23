@@ -10,11 +10,15 @@
 //!
 //! An entry can hold the run's command, so it goes with the run: a [`Slot`] empties its file when it is
 //! dropped. What a process that ended without that left there (killed, interrupted at the terminal, or an MCP
-//! server whose client went away) stays until the next run takes a slot.
+//! server whose client went away) stays until the next run takes a slot. Version 0.2.0 empties only the slot it
+//! takes.
+//!
+//! A run that waits holds a lock on its waiting file, so the file of a process that is gone is known as such
+//! even when its pid belongs to another process by then.
 
 use std::ffi::CString;
 use std::fs::{File, TryLockError};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileExt};
 use std::path::{Path, PathBuf};
@@ -264,6 +268,8 @@ fn waiting_name(local_name: &str) -> String {
 struct Waiting {
     dir: OwnedFd,
     local_name: String,
+    /// Locked from before its content was written.
+    file: Locked,
 }
 
 impl Waiting {
@@ -280,14 +286,20 @@ impl Waiting {
         {
             return None;
         }
-        let waiting = Waiting {
-            dir: open_queue_dir(&path).ok()?,
-            local_name: local_name.clone(),
-        };
+        let dir = open_queue_dir(&path).ok()?;
         let line = entry.to_line().ok()?;
         let temporary = temporary_name(local_name);
-        let mut file = open(&waiting.dir, &temporary, true).ok()?;
-        file.write_all(line.as_bytes()).ok()?;
+        let file = open(&dir, &temporary, true).ok()?;
+        let locked = file.try_lock().is_ok();
+        let waiting = Waiting {
+            dir,
+            local_name: local_name.clone(),
+            file: Locked(file),
+        };
+        if !locked {
+            return None;
+        }
+        waiting.file.0.write_all_at(line.as_bytes(), 0).ok()?;
         let from = CString::new(temporary).ok()?;
         let to = CString::new(waiting_name(local_name)).ok()?;
         let fd = waiting.dir.as_raw_fd();
@@ -312,16 +324,42 @@ fn waiting_owner(file: &str) -> Option<&str> {
         .or_else(|| file.strip_suffix(".json.tmp"))
 }
 
+/// Whether `file` of the waiting directory `dir` was left by a process that is gone; `false` for a file whose
+/// name is not a local name's. A pid in use proves nothing when the content was written under the file's lock,
+/// which [`Waiting`] holds for as long as the run waits: such a file with no lock on it is a dead one's.
+fn abandoned(dir: &OwnedFd, file: &str) -> bool {
+    match waiting_owner(file).and_then(owner_alive) {
+        None => false,
+        Some(false) => true,
+        Some(true) => {
+            read_bounded(dir, file).is_some_and(|content| written_under_lock(&content))
+                && open(dir, file, false).is_ok_and(|f| {
+                    let free = f.try_lock_shared().is_ok();
+                    drop(Locked(f));
+                    free
+                })
+        }
+    }
+}
+
+/// Whether `content`, whole or cut short, is that of a version that locks its waiting file. An entry without
+/// `timeoutMs`, as 0.2.0 writes it, may have no lock; it has no command either. The field comes before the
+/// command, and inside a text its quotes would be escaped.
+fn written_under_lock(content: &[u8]) -> bool {
+    let field = b"\"timeoutMs\":";
+    content.windows(field.len()).any(|w| w == field)
+}
+
 /// Removes the waiting and temporary files of processes that are gone; a file whose name is not a
 /// local name's is never touched. Needs no mutex: a dead process writes nothing, no later run reuses
-/// its name, and [`snapshot`] passes over dead pids by itself.
+/// its name, and [`snapshot`] passes over such files by itself.
 fn sweep(queue: &Path) {
     let path = queue.join(WAITING_DIR);
     let (Ok(dir), Ok(names)) = (open_queue_dir(&path), crate::dirs::names_in(&path)) else {
         return;
     };
     for name in names {
-        if waiting_owner(&name).and_then(owner_alive) == Some(false) {
+        if abandoned(&dir, &name) {
             unlink(&dir, &name);
         }
     }
@@ -373,7 +411,7 @@ fn lock_mutex(dir: &OwnedFd) -> std::io::Result<Locked> {
 /// nothing is created for it.
 ///
 /// A held slot whose content does not parse is a holder with no entry. A waiting file that does not
-/// parse, is not named as a local name, or belongs to a dead process is not a waiter.
+/// parse, is not named as a local name, or was left by a process that is gone is not a waiter.
 ///
 /// Errors: `Io` when the queue directory or its waiting directory is a symlink, is not owned by the
 /// user or is open to group or others, when a slot file is a symlink, or on any other I/O failure.
@@ -406,6 +444,7 @@ pub fn snapshot(dir: &Path) -> Result<Snapshot, QueueError> {
     snapshot.waiters = names
         .iter()
         .filter(|n| n.strip_suffix(".json").and_then(owner_alive) == Some(true))
+        .filter(|n| !abandoned(&waiting, n))
         // A file removed since the listing is a run that stopped waiting.
         .filter_map(|n| read_entry(&waiting, n))
         .collect();
@@ -1058,6 +1097,59 @@ mod tests {
         let mut want = kept.to_vec();
         want.sort();
         assert_eq!(waiting_names(&path), want);
+    }
+
+    /// Class: the pid in a file's name is in use, and the run it names is or is not there. A file that was
+    /// written under a lock is judged by the lock, whole or cut short; one 0.2.0 wrote, by the pid alone.
+    #[test]
+    fn a_file_left_by_a_dead_run_goes_even_when_its_pid_is_in_use() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        let q = Queue::new(path.clone(), 100, 1);
+        drop(q.acquire(&entry(1), None).unwrap());
+        let write = |n: u32, end: &str, content: &str| {
+            let name = format!(
+                "r{}-{n}-20261210T140311123456789Z.json{end}",
+                std::process::id()
+            );
+            std::fs::write(path.join("waiting").join(&name), content).unwrap();
+            name
+        };
+        let mut new = entry(1);
+        new.data.timeout_ms = Some(1000);
+        new.data.argv = Some(vec!["SECRET".to_owned()]);
+        let line = new.to_line().unwrap();
+        let cut = &line[..line.find("SECRET").unwrap() + 6];
+        write(1, "", &line);
+        write(2, ".tmp", cut);
+        let waits = write(3, "", &line);
+        let old = write(4, "", &entry(1).to_line().unwrap());
+        let lock = std::fs::File::open(path.join("waiting").join(&waits)).unwrap();
+        lock.lock().unwrap();
+
+        assert_eq!(snapshot(&path).unwrap().waiters.len(), 2);
+        drop(q.acquire(&entry(1), None).unwrap());
+        assert_eq!(waiting_names(&path), [waits, old]);
+    }
+
+    /// The lock is there for as long as the run waits, for another process to see.
+    #[test]
+    fn a_run_that_waits_is_seen_and_not_swept() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        let q = Queue::new(path.clone(), 100, 1);
+        let _held = q.acquire(&entry(1), None).unwrap();
+        let mut waiter = entry(1);
+        waiter.data.timeout_ms = Some(1000);
+        let seen = std::cell::Cell::new(0);
+        let r = q.acquire_unless(&waiter, None, &|| {
+            sweep(&path);
+            seen.set(snapshot(&path).unwrap().waiters.len());
+            true
+        });
+        assert!(matches!(r, Err(QueueError::Cancelled)));
+        assert_eq!(seen.get(), 1);
+        assert!(waiting_names(&path).is_empty());
     }
 
     #[test]

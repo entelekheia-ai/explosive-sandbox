@@ -17,6 +17,9 @@ use crate::status::{self, StatusEntry, truncate};
 /// The most bytes of one text of a run, and of the paths of its changed files together.
 const MAX_TEXT_BYTES: usize = 1 << 20;
 
+/// What a changed file counts for at least among the paths, so that files with no path have a bound too.
+const MIN_PATH_BYTES: usize = 32;
+
 /// The most bytes the contents of a run's changed files have together.
 const MAX_CONTENTS_BYTES: usize = 4 << 20;
 
@@ -40,7 +43,7 @@ pub struct RunData {
     /// output is then not whole either.
     pub changed_files: Vec<FileText>,
     /// How many changed files are not in `changed_files`, because the contents would pass 4 MiB together or
-    /// the paths 1 MiB.
+    /// the paths 1 MiB, each counted as 32 bytes at least.
     pub changed_files_left_out: u64,
 }
 
@@ -125,7 +128,7 @@ fn ended_run(entry: StoredEntry) -> RunData {
     for file in files.into_iter().flatten() {
         let path = file.get("path").and_then(Value::as_str);
         let content = file.get("content").and_then(Value::as_str).map(shortened);
-        let with_path = paths + path.map_or(0, str::len);
+        let with_path = paths + path.map_or(0, str::len).max(MIN_PATH_BYTES);
         let with_content = contents + content.as_ref().map_or(0, |(text, _)| text.len());
         if with_path > MAX_TEXT_BYTES || with_content > MAX_CONTENTS_BYTES {
             left_out += 1;
@@ -266,11 +269,11 @@ mod tests {
         let mut entry = fixture("queue-waiter-cut-command.json");
         let live = format!("r{}-0-20261210T140311123456789Z", std::process::id());
         entry["data"]["localName"] = json!(live);
-        std::fs::write(
-            data.join(format!("queue/waiting/{live}.json")),
-            entry.to_string(),
-        )
-        .unwrap();
+        let file = data.join(format!("queue/waiting/{live}.json"));
+        std::fs::write(&file, entry.to_string()).unwrap();
+        // As the run that waits does.
+        let lock = std::fs::File::open(&file).unwrap();
+        lock.lock().unwrap();
         let waiting = read(&data, &live).unwrap().unwrap();
         assert_eq!(waiting.argv.unwrap().len(), 3);
         assert!(waiting.argv_cut, "the entry says that it is cut");
@@ -450,6 +453,9 @@ mod tests {
             run.changed_files.len() as u64 + run.changed_files_left_out,
             2000
         );
+        let run = ended(|d| d["verdict"]["changedFiles"] = json!(vec![json!({}); 40_000]));
+        assert_eq!(run.changed_files.len(), MAX_TEXT_BYTES / MIN_PATH_BYTES);
+        assert_eq!(run.changed_files_left_out, 40_000 - 32_768);
     }
 
     /// Nothing was printed and nothing was stored are not the same.

@@ -677,7 +677,10 @@ mod tests {
         let live = format!("r{}-0-20261210T140311123456789Z", std::process::id());
         entry["data"]["localName"] = json!(live);
         let waiting = data.join("queue/waiting").join(format!("{live}.json"));
-        std::fs::write(waiting, entry.to_string()).unwrap();
+        std::fs::write(&waiting, entry.to_string()).unwrap();
+        // As the run that waits does.
+        let lock = std::fs::File::open(&waiting).unwrap();
+        lock.lock().unwrap();
 
         let status = read_valid(&data);
         assert_eq!((status.holders.len(), status.waiters.len()), (1, 1));

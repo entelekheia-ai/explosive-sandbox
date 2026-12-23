@@ -214,7 +214,7 @@ it. A command is text its caller wrote and can hold a secret. So it is absent wh
 `--secure`, in any of the ways it can be asked; it is cut to 8 KiB, with `argvCut` saying so; the file is mode
 0600 in a directory of mode 0700, as the queue already requires; and it goes when the entry goes: a slot's file
 is emptied when the run lets go of it, and one a killed process left is emptied by the next run that takes a
-slot. The status document leaves both fields out of the holders and waiters, so the `status` command, the MCP
+slot, as its waiting file is removed. The status document leaves both fields out of the holders and waiters, so the `status` command, the MCP
 tool and the pane show what they showed. The app reads the command of one run, through `run`.
 
 **What a run printed.** The status leaves that text out on purpose, and the journal has it. The core gains
@@ -307,8 +307,8 @@ numbers are the order of writing, not of work. Track 6 gives Track 3 its data. T
       is refused, naming `setup`, under a custom data directory; a notarised release build runs a native
       command after `setup` without `codesign` having been called to sign; and `AGENTS.md` states the
       new invariant. A security review on the strongest model reads it before it merges.
-- [ ] **Track 6 — A run's data.** ([dossier](../tasks/027-a-runs-data.md)) Adds `timeoutMs`, `startedAt` and `argv` to the queue entry, the read of one run, and
-      the binding's `run`. At the end, both schemas and fixtures carry the fields; an entry without them, as
+- [x] **Track 6 — A run's data.** ([dossier](../tasks/027-a-runs-data.md)) Adds `timeoutMs`, `startedAt` and `argv` to the queue entry, the read of one run, and
+      the binding's `run`. At the end, the queue entry's schema and its fixtures carry the fields; an entry without them, as
       written before this track, is still read and still counts its own ceiling; a native run held behind
       the per-user lock has no `startedAt` until it starts; a snapshot taken in a loop while slots are
       rewritten never finds an unreadable one; and `run` returns an entry from either journal file, cut and
