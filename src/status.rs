@@ -19,6 +19,12 @@ use crate::state::{MAX_ID_BYTES, Omitted, StoredEntry};
 /// it, and a reader ignores what it does not know.
 pub const FORMAT_VERSION: u32 = 1;
 
+/// How many ended runs the document has when the caller does not say.
+pub const DEFAULT_RECENT: usize = 20;
+
+/// The most ended runs a caller can ask for.
+pub const MAX_RECENT: usize = 100;
+
 /// The most bytes of JSON the view shows of an entry's `data`, and of its `sets`.
 const MAX_DATA_BYTES: usize = 8 * 1024;
 
@@ -103,17 +109,15 @@ pub struct StatusEntry {
 /// The status of the data directory `data`, with at most `recent` runs that ended. Creates nothing in a
 /// directory that has no queue and no journal.
 ///
-/// Refuses when the data directory, the queue or the journal is one another user can change, when the
+/// Refuses when `recent` is over [`MAX_RECENT`], when the data directory, the queue or the journal is one another user can change, when the
 /// policy is missing or invalid, when a file cannot be read, or when another process holds the journal
 /// for over [`journal::LOCK_WAIT`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the `status` command and `sandbox_status` call it"
-    )
-)]
 pub fn read(data: &Path, recent: usize) -> Result<Status, Refusal> {
+    if recent > MAX_RECENT {
+        return Err(Refusal::unkeyed(format!(
+            "recent is {recent}; at most {MAX_RECENT} ended runs can be asked for"
+        )));
+    }
     data::check_private(&data::canonical(data))?;
     let policy = Policy::load(&data::policy_path(data))?.queue;
     // The queue first: a run recorded between the two reads is then shown twice, never missed.
@@ -152,6 +156,23 @@ pub fn read(data: &Path, recent: usize) -> Result<Status, Refusal> {
             })
             .collect(),
     })
+}
+
+/// The output of `status` and `sandbox_status` over this process's data directory, and whether it is a
+/// document: a [`Status`], or [`refused`].
+pub fn output(recent: Option<usize>) -> (Value, bool) {
+    match data::data_dir().and_then(|dir| read(&dir, recent.unwrap_or(DEFAULT_RECENT))) {
+        Ok(status) => (
+            serde_json::to_value(status).expect("a status is always JSON"),
+            true,
+        ),
+        Err(refusal) => (refused(&refusal), false),
+    }
+}
+
+/// What stands in place of the document when it cannot be read.
+pub fn refused(refusal: &Refusal) -> Value {
+    serde_json::json!({ "ok": false, "refusal": refusal })
 }
 
 /// `entry` with what its identifier says beside it, cut to a bounded size.
@@ -501,7 +522,7 @@ mod tests {
     fn an_entry_of_a_later_version_or_an_odd_shape_is_still_shown() {
         let (_t, data) = data();
         let mut later = fixture("journal-oom.json");
-        later["data"]["verdict"]["verdict"] = json!("interrupted");
+        later["data"]["verdict"]["verdict"] = json!("a-later-kind");
         later["data"]["verdict"]["interruption"] = json!("the VM went away");
         for null in ["exitCode", "signal", "peakMiB", "diskPeakMiB"] {
             later["data"]["verdict"][null] = Value::Null;
@@ -605,6 +626,7 @@ mod tests {
         let lines = [
             with(&|l| l["data"]["argv"] = json!(vec!["\u{1}".repeat(2000); 100])),
             with(&|l| l["data"]["verdict"]["refusal"]["reason"] = json!("r".repeat(20_000))),
+            with(&|l| l["data"]["verdict"]["interruption"] = json!("i".repeat(20_000))),
             with(&|l| l["data"]["later"] = json!({"deep": vec![vec!["x".repeat(2000); 40]; 40]})),
             with(&|l| {
                 for i in 0..2000 {
@@ -631,9 +653,13 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(shown(3).unwrap().data, Value::Null);
-        assert_eq!(shown(4).unwrap().sets, None);
-        assert_eq!(shown(5), None);
+        assert_eq!(
+            shown(2).unwrap().data["verdict"]["interruption"],
+            "i".repeat(1024)
+        );
+        assert_eq!(shown(4).unwrap().data, Value::Null);
+        assert_eq!(shown(5).unwrap().sets, None);
+        assert_eq!(shown(6), None);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! What a burst of `sandbox_run` calls cannot do to the MCP server: run after being cancelled, starve
-//! `sandbox_validate`, or keep the process alive after the client left. Each test holds the only queue
+//! `sandbox_validate` and `sandbox_status`, or keep the process alive after the client left. Each test holds the only queue
 //! slot with `queue-hold`, so the calls under test stand in the queue. They reach it only on a backend
 //! that probes, so they need signed launchers (built and signed here through `setup --launchers`).
 #![cfg(feature = "integration")]
@@ -77,7 +77,7 @@ fn a_cancelled_run_queued_behind_a_held_slot_never_takes_it() {
 }
 
 #[test]
-fn with_the_pending_cap_full_validate_answers_and_the_extra_run_is_refused() {
+fn with_the_pending_cap_full_validate_and_status_answer_and_the_extra_run_is_refused() {
     let (rig, spec) = rig_with_one_slot();
     let mut holder = hold_slot(&rig, 20_000);
     let mut client = McpClient::start(&rig.data);
@@ -103,6 +103,13 @@ fn with_the_pending_cap_full_validate_answers_and_the_extra_run_is_refused() {
         .reply_within(validate, Duration::from_secs(2))
         .expect("sandbox_validate was answered while runs were queued");
     assert_eq!(reply["result"]["structuredContent"]["ok"], true, "{reply}");
+    let status = client.send_call("sandbox_status", &json!({}));
+    let reply = client
+        .reply_within(status, Duration::from_secs(2))
+        .expect("sandbox_status was answered while runs were queued");
+    let document = &reply["result"]["structuredContent"];
+    assert_eq!(document["holders"].as_array().unwrap().len(), 1, "{reply}");
+    assert_eq!(document["waiters"].as_array().unwrap().len(), 4, "{reply}");
     assert!(client.close_and_wait(Duration::from_secs(8)).is_some());
     holder.kill().unwrap();
     holder.wait().unwrap();

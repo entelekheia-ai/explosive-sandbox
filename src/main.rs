@@ -85,7 +85,14 @@ enum Command {
         #[arg(long)]
         secure: bool,
     },
-    /// Serve the `sandbox_run` and `sandbox_validate` tools over MCP on standard input and output.
+    /// Print the queue and the last ended runs as JSON; the exit code is 2 when they cannot be read.
+    Status {
+        /// How many ended runs to show, 100 at most.
+        #[arg(long, default_value_t = status::DEFAULT_RECENT)]
+        recent: usize,
+    },
+    /// Serve the `sandbox_run`, `sandbox_validate` and `sandbox_status` tools over MCP on standard input
+    /// and output.
     Mcp {
         /// Keep no text of any run in the journal, only sizes; the verdicts sent are complete.
         #[arg(long)]
@@ -354,6 +361,14 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
+            }
+        }
+        Command::Status { recent } => {
+            let (out, ok) = status::output(Some(recent));
+            match (print_line(&out.to_string()), ok) {
+                (true, true) => ExitCode::SUCCESS,
+                (true, false) => ExitCode::from(2),
+                (false, _) => ExitCode::FAILURE,
             }
         }
         Command::Mcp { secure } => {

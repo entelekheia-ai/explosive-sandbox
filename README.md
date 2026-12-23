@@ -80,8 +80,8 @@ default policy, signs the native launchers for this machine and checks that Appl
 binary and refuses it unless its sha256 is pinned in the repository and macOS accepts its Developer ID
 signature and notarization; that first check needs a network.
 
-The Claude Code plugin, from the `entelekheia` marketplace — it serves the MCP tools `sandbox_run` and
-`sandbox_validate` and adds a `/explosive-sandbox:setup` command:
+The Claude Code plugin, from the `entelekheia` marketplace — it serves the MCP tools `sandbox_run`,
+`sandbox_validate` and `sandbox_status` and adds a `/explosive-sandbox:setup` command:
 
 ```text
 claude plugin marketplace add entelekheia-ai/skills
@@ -142,10 +142,11 @@ target/release/explosive-sandbox --data "$HOME/sandbox-data" setup --launchers t
 ```text
 explosive-sandbox [--data <dir>] <command>
 
-  schema <run-spec|verdict|policy|queue-entry|journal-entry>
+  schema <run-spec|verdict|policy|queue-entry|journal-entry|status>
                                      print a document's JSON Schema
   validate --spec <file|->           check a run spec against the policy without running it
   run --spec <file|-> [--secure]     run a spec and print the verdict as JSON
+  status [--recent <n>]              print the queue and the last ended runs as JSON
   setup [--launchers <dir>] [--pull] [--adopt-policy-from <dir>]
                                      prepare this machine
   mcp [--secure]                     serve the sandbox tools over MCP on stdin/stdout
@@ -154,6 +155,15 @@ explosive-sandbox [--data <dir>] <command>
 `explosive-sandbox schema run-spec` prints the shape of a spec. `run` exits 0 whatever the verdict says;
 read the verdict, not the exit code. A request can only tighten the policy: a looser one comes back as
 `refused`, naming the policy key.
+
+### Queue and last runs
+
+`explosive-sandbox status`, and the MCP tool `sandbox_status`, answer with one JSON document: the memory
+budget and slots, the runs that hold a slot, the runs that wait, and the last ended runs, newest first (20,
+or `--recent <n>` up to 100). It covers every run of your user, whichever project or session started it.
+What a run printed and changed is left out and its sizes are given; the [journal](#journal) has the text.
+`explosive-sandbox schema status` prints the document's shape. When the state cannot be read, the answer is
+`{"ok": false, "refusal": …}` and the command exits 2.
 
 ### Disk ceiling
 

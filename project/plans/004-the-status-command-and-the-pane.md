@@ -114,7 +114,9 @@ check, a queue directory with the wrong owner — prints a refusal object naming
 optional parameter, `recent`. A tool with no required input is declared without `Parameters<>` and gets
 an empty input schema from the crate's macro; a single optional field keeps one `Parameters<StatusArgs>`.
 The read runs in `spawn_blocking` like the other tools (lines 51-57), so it never waits on the
-`sandbox_run` calls in flight, and it is not counted against their cap of four (line 20).
+`sandbox_run` calls in flight, and it is not counted against their cap of four (line 20). One read runs at a
+time, and a call that gets no answer in five seconds is refused, because the queue's lock is waited for with
+no limit. `recent` is 20 by default and 100 at most, for the command and the tool.
 
 The same file's `sandbox_run` description names kinds `exit_zero` and `signal` (line 77), which the
 verdict does not have (`src/verdict.rs`, lines 13-29); the description is corrected to the actual
@@ -166,8 +168,9 @@ Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Trac
       the end, the fixture validates against the printed schema in the round-trip test, and `read` over
       a data directory holding one `queue-hold` slot and two journal lines returns one holder whose
       `project` and `elapsedMs` agree with its envelope's `id`, no waiter, and both lines newest first.
-- [ ] **Track 2 — The command and the tool.** Adds the `status` subcommand and the `sandbox_status`
-      tool, and corrects the `sandbox_run` description. At the end, `explosive-sandbox status` prints a
+- [x] **Track 2 — The command and the tool.** ([dossier](../tasks/021-the-status-command-and-tool.md))
+      Adds the `status` subcommand and the `sandbox_status` tool; Plan-003 corrected the `sandbox_run`
+      description. At the end, `explosive-sandbox status` prints a
       document that validates; `sandbox_status` answers while four `sandbox_run` calls are in flight,
       checked by an integration test beside `tests/mcp_bounds.rs`; and a data directory with a
       group-writable root gives a refusal and exit code 2.
