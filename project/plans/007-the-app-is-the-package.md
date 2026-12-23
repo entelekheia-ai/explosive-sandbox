@@ -405,9 +405,9 @@ WHAT RAN        commit 2d00fbf and 3 files that differ
   packages go to `registry.npmjs.org` and that missing archives are downloaded from there, with a choice to stay
   offline.
 - The answer is `verified`, `unconfirmed`, `differs`, or `none` with the reason there is none, and says whether
-  it was made offline. Its reasons come first, then the files that are the same, differ or are missing, and the
-  packages signed, different and without proof. What a verified run lets through is named in the first line, as
-  `verify` does.
+  it was made offline. Its reasons come first, each with its count and places, then how many packages npm
+  signed. What a verified run lets through is named in the first line, as `verify` does. The screen shows what
+  the kept answer holds; the whole report, file by file, is the command's.
 
 ### Packaging and updating
 
