@@ -194,8 +194,8 @@ fixture shows the entry. With `--secure` the interruption's text is omitted, as 
   private function.
 
 - Reviewed: `808b338..1f73a53`, for correctness and contract only: two should-fix and three notes, fixed. The
-  security review the plan asks for was started and did not finish, so it is still owed; no release of this
-  track goes out before it.
+  independent security review the plan asked for did not happen: the model's safeguards stopped it before it
+  wrote a finding. It is an item of the plan that must close before the release.
 - Observation: the real `container exec` (1.8.0) passes an exit code of 97 through, which the `refused` case of
   the release relies on; checked once by hand, on 2026-12-22.
 - Observation: two disk tests fail on a loaded machine and pass alone: the ones that sample the whole disk's
