@@ -100,7 +100,11 @@ impl Repo {
             .find_map(|under| self.reference(&format!("{under}{name}")).ok());
         let mut id = match full.or(known) {
             Some(id) => id,
-            None => self.abbreviated(name)?,
+            // The form of the repository says more than that there is no such name.
+            None => self.abbreviated(name).map_err(|why| match self.head() {
+                Err(form @ (NoCommit::Sha256Repository | NoCommit::ReftableRefs)) => form,
+                _ => why,
+            })?,
         };
         // An annotated tag is an object that names another; tags of tags are rare and short.
         for _ in 0..8 {
@@ -149,11 +153,28 @@ impl Repo {
         one.ok_or(NoCommit::NoSuchCommit)
     }
 
+    /// The object the reference that holds `text` names.
+    fn named_by(text: &str) -> Got<Id> {
+        let is_long = text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit());
+        id_of(text).ok_or(match is_long {
+            true => NoCommit::Sha256Repository,
+            false => NoCommit::NoSuchCommit,
+        })
+    }
+
+    /// Why the reference `name` is not there: one kept in another way has a file that says so, which git leaves for programs that do not know it.
+    fn not_there(&self) -> NoCommit {
+        match self.folder("reftable") {
+            Some(_) => NoCommit::ReftableRefs,
+            None => NoCommit::NoSuchCommit,
+        }
+    }
+
     /// The commit `text`, the content of a reference, leads to.
     fn follow(&self, text: &str) -> Got<Id> {
         match text.strip_prefix("ref: ") {
             Some(name) => self.reference(name.trim()),
-            None => id_of(text).ok_or(NoCommit::NoSuchCommit),
+            None => Repo::named_by(text),
         }
     }
 
@@ -168,22 +189,22 @@ impl Repo {
             .folder(folder)
             .and_then(|dir| read_text(&dir.join(leaf)));
         if let Some(text) = loose {
-            return id_of(text.trim_end()).ok_or(NoCommit::NoSuchCommit);
+            return Repo::named_by(text.trim_end());
         }
-        let file = open(&self.at.common.join("packed-refs")).ok_or(NoCommit::NoSuchCommit)?;
+        let file = open(&self.at.common.join("packed-refs")).ok_or_else(|| self.not_there())?;
         let mut lines = BufReader::new(file.take(MAX_REFS));
         let mut line = Vec::new();
         while lines.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
             let held = std::str::from_utf8(&line).ok().and_then(|line| {
                 let (id, held) = line.trim_end().split_once(' ')?;
-                (held == name).then(|| id_of(id))?
+                (held == name).then(|| Repo::named_by(id))
             });
             if let Some(id) = held {
-                return Ok(id);
+                return id;
             }
             line.clear();
         }
-        Err(NoCommit::NoSuchCommit)
+        Err(self.not_there())
     }
 
     /// The project's folder in the checkout; empty at its root.

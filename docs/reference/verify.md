@@ -43,6 +43,9 @@ shown no more. A run with no commit and a `secure` one have no answer, and why i
 endings or large-file storage, is one that differs. A folder in which nothing was tracked is recorded as one: the
 answer does not say which file in it is new.
 
+Two forms of a repository are not read, and the answer says which: one that names its objects by SHA-256, and one that
+keeps its references in reftables. In the second, `--commit` with the full name of a commit works.
+
 ## npm packages
 
 Packages installed by npm or pnpm are checked. npm's registry signs the name, the version and the hash of every
@@ -66,12 +69,18 @@ packages declare. A workspace is as good as its folder in the commit.
 
 Runs ask nothing. `verify` asks `registry.npmjs.org`, and no other, for the signatures and the archives that npm's
 cache does not have. An archive is read and thrown away: nothing is installed, kept or run. This tells npm the names
-and versions of those packages. It asks only about packages recorded as from there: npm's lockfile has the address of
-each, and pnpm writes in `node_modules/.modules.yaml` the registries of its last install. Any other could be private,
-and is told to no one. Two cases escape: a private package installed by pnpm before its registry was taken out of the
-settings, and a registry of yours, set outside the project, that gives npm public addresses for private packages. Use
-`--offline` for these. It uses no proxy. `--offline` asks nothing, and leaves without proof what npm's cache does not
-prove.
+and versions of those packages. It asks only about packages known to come from there:
+
+- by npm, when its lockfile has that address for the package;
+- by pnpm, when `node_modules/.modules.yaml` names the public registry for it, which versions to 11.22 write at each
+  install, or when pnpm's cache on this machine has the public registry's own word on the same archive.
+
+Any other could be private, and is told to no one. Two cases escape: a private package installed by pnpm to 11.22 before its
+registry was taken out of the settings, and a registry of yours, set outside the project, that gives npm public addresses
+for private packages. Use `--offline` for these. After pnpm's cache is emptied, what later versions installed is without
+proof until the next install that asks the registry.
+
+No proxy is used. `--offline` asks nothing, and leaves without proof what npm's cache does not prove.
 
 The policy has the last word on it, `verifyNetwork`: `allow`, the default; `never`, which keeps every comparison
 offline; and `ask`, for which one asked for over MCP is offline, and a command of yours is not. The answer says that
@@ -85,11 +94,15 @@ is checked one by one when it runs, and one that is not theirs is a file like an
 `verified` with nothing to vouch for them, and the first line names them, as in `verified, except 2 files not checked, .package-lock.json in "node_modules", react@19.0.0 + .DS_Store: …`:
 
 - a `.DS_Store` that starts as Finder writes it;
-- what npm and pnpm keep of what they installed, whatever it holds: `.package-lock.json`, `.modules.yaml` and
-  `.pnpm-workspace-state-v1.json` in a `node_modules`, and `.pnpm/lock.yaml`.
+- what npm and pnpm keep of what they installed, whatever it holds: `.package-lock.json`, `.modules.yaml`,
+  `.package-map.json`, `.pnpm-workspace-state.json` and `.pnpm-workspace-state-v1.json` in a `node_modules`, and
+  `.pnpm/lock.yaml`.
 
 Neither may be executable, and their hashes are in the run's list. A script that runs every hidden file it finds would
 run them too.
+
+The scripts are known as pnpm 10.0 to 12.30 writes them. One of a version that writes them otherwise is a file like any
+other, and leaves the run `unconfirmed`.
 
 ## Large projects
 

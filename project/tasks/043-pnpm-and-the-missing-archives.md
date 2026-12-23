@@ -59,4 +59,7 @@ Done means: the acceptance the plan states, with the tests in `src/pnpm/tests.rs
 - Observation: 4,207 files and links put at random in 70 projects gave no run that was `verified` and should not be.
 - Deferred minor: a link to another signed version than the lockfile has for that place is `verified`, with no doubt recorded; which link leads
   where is in the root.
+- Observation: from pnpm 11.23 `.modules.yaml` has no registries, and the text of its scripts changes with minor versions, 30 forms in all. Evidence: the
+  scripts of the last patch of every minor from 10.0 to 12.30, made by each; `scripts/pnpm-scripts.py` prints the hash of another.
+- Observation: a project with Vite is `verified` as 11 versions from 10.0.0 to 12.30.1 install it, 52 of 52 packages signed.
 - Reviewed: 7fd5c1d..761faf3, with the security lens, on the strongest model.

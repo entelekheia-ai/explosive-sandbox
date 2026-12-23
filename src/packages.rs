@@ -57,6 +57,8 @@ const MODULES: &str = "node_modules";
 const PNPM: &str = ".pnpm";
 /// The most bytes of a script pnpm makes of a command, and the most links followed to the file it runs.
 const MAX_SCRIPT: u64 = 64 * 1024;
+/// The most bytes read of what pnpm keeps of the registry's word on a package, for all its versions.
+const MAX_RECORD: u64 = 64 << 20;
 const MAX_LINKS: usize = 16;
 /// The files that are let through wherever they are, by their exact name and their first bytes: they do not alter a
 /// package, nor leave a run unconfirmed. The bytes are there because the name proves nothing: a loader that requires
@@ -245,6 +247,13 @@ pub(crate) struct Found {
     pub npmrc: Vec<NpmSetting>,
 }
 
+/// The caches of the installers on this machine.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Caches<'a> {
+    pub npm: Option<&'a Path>,
+    pub pnpm: Option<&'a Path>,
+}
+
 /// The stage the packages are in.
 pub(crate) struct Stage<'a> {
     pub entries: &'a Entries,
@@ -333,11 +342,11 @@ pub(crate) fn npm_cache() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-/// Every package folder of `stage`, compared with what npm's cache `cache` has of it, and what is loose beside them. A list
+/// Every package folder of `stage`, compared with what npm's cache has of it, and what is loose beside them. A list
 /// that depended on the time would tell the same files apart, so it is an error when `late()`, and when `cancelled()`.
 pub(crate) fn inspect(
     stage: &Stage,
-    cache: Option<&Path>,
+    caches: Caches,
     late: &(dyn Fn() -> bool + Sync),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Found, Incomplete> {
@@ -407,7 +416,7 @@ pub(crate) fn inspect(
             if late() {
                 return Err(Incomplete::OutOfTime);
             }
-            let one = inspect_one(&stage_of, cache, &locks, folder, files, late)?;
+            let one = inspect_one(&stage_of, caches, &locks, folder, files, late)?;
             done.push(((*folder).to_owned(), one));
         }
         Ok(done)
@@ -627,8 +636,16 @@ fn beside(
         } else if in_bin {
             let to = match entry.kind {
                 Kind::Link => (stage.target)(path).and_then(|target| led_to(path, &target)),
-                Kind::File { exec: true } => (stage.text)(path, MAX_SCRIPT)
-                    .and_then(|text| followed(stage, led_to(path, pnpm::runs(&text)?)?)),
+                Kind::File { exec: true } => (stage.text)(path, MAX_SCRIPT).and_then(|text| {
+                    let script = pnpm::script(&text)?;
+                    // Node looks in no folder but those the packages are in.
+                    let in_place = |folder: &&str| {
+                        let to = led_to(path, folder);
+                        to.is_some_and(|to| split(&to).1 == MODULES)
+                    };
+                    let target = script.folders.iter().all(in_place).then_some(script.target);
+                    followed(stage, led_to(path, target?)?)
+                }),
                 _ => None,
             };
             // The file is one a package has for a command of that name.
@@ -779,7 +796,7 @@ impl<'a> Shared<'a> {
 
 fn inspect_one(
     stage: &Shared,
-    cache: Option<&Path>,
+    caches: Caches,
     locks: &Locks,
     folder: &str,
     files: &[(&str, &str)],
@@ -806,9 +823,22 @@ fn inspect_one(
     );
     let by_pnpm = lock_of(&locks.pnpm, folder).zip(declared.clone());
     let by_pnpm = by_pnpm.filter(|((_, lock), package)| {
+        let Some(hash) = lock.packages.get(&package.to_string()) else {
+            return false;
+        };
         let from = outermost(folder).and_then(|top| locks.registries.get(top));
-        lock.packages.contains(&package.to_string())
-            && from.is_some_and(|from| from.has_public(&package.name))
+        // Without the name of the registry, the public one's own word on this archive.
+        let is_told = || {
+            let file = caches.pnpm.filter(|_| is_name(&package.name));
+            let mut files = file
+                .into_iter()
+                .flat_map(|cache| pnpm::records(cache, &package.name));
+            files.any(|file| {
+                let text = read(&file, MAX_RECORD).unwrap_or_default();
+                holds(&text, format!("\"{hash}\"").as_bytes())
+            })
+        };
+        from.is_some_and(|from| from.has_public(&package.name)) || is_told()
     });
     let from_registry = source
         .as_ref()
@@ -826,7 +856,7 @@ fn inspect_one(
         altered: None,
         doubted: doubted.clone(),
     };
-    let Some((source, cache)) = source.filter(|s| s.from_registry).zip(cache) else {
+    let Some((source, cache)) = source.filter(|s| s.from_registry).zip(caches.npm) else {
         return Ok(unknown);
     };
     let Some(published) = published(cache, &source, late)? else {
@@ -1532,6 +1562,20 @@ fn commands(manifest: &Manifest, files: &BTreeMap<String, Unpacked>) -> Vec<Stri
     }
 }
 
+/// Whether `part` is in `text`.
+fn holds(text: &[u8], part: &[u8]) -> bool {
+    // The hash is long and hardly anything else starts as it does.
+    let (first, rest) = part.split_at(1);
+    let mut from = 0;
+    while let Some(at) = text[from..].iter().position(|b| *b == first[0]) {
+        from += at + 1;
+        if text[from..].starts_with(rest) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether a package with this `manifest` has the command `name` in its file `file`.
 fn declares(manifest: &Manifest, name: &str, file: &str) -> bool {
     let is = |path: &serde_json::Value| path.as_str().is_some_and(|path| plain(path) == file);
@@ -1562,6 +1606,8 @@ pub(crate) fn is_own_list(path: &str, kind: Kind) -> bool {
     let own = [
         ".package-lock.json",
         ".modules.yaml",
+        ".package-map.json",
+        ".pnpm-workspace-state.json",
         ".pnpm-workspace-state-v1.json",
     ];
     kind == Kind::File { exec: false }

@@ -14,11 +14,19 @@ fn a_lockfile_gives_the_packages_that_have_no_address_of_their_own() {
         sha512-aa==, tarball: https://x/b.tgz}\n\n  c@https://x/c.tgz:\n    resolution: {tarball: https://x/c.tgz}\n\n  \
         d@3.0.0:\n    resolution: {integrity: sha512-aa==}\n    hasBin: true\n\nsnapshots:\n\n  e@1.0.0:\n    \
         resolution: {integrity: sha512-aa==}\n";
-    let got = locked(nine).unwrap().packages;
+    let got = locked(nine)
+        .unwrap()
+        .packages
+        .into_keys()
+        .collect::<HashSet<_>>();
     let want = ["@s/a@1.0.0", "d@3.0.0"].map(str::to_owned);
     assert_eq!(got, HashSet::from(want));
     let six = "lockfileVersion: '6.0'\n\npackages:\n\n  /@s/a@1.0.0(react@18.0.0):\n    resolution: {integrity: sha512-aa==}\n";
-    let got = locked(six).unwrap().packages;
+    let got = locked(six)
+        .unwrap()
+        .packages
+        .into_keys()
+        .collect::<HashSet<_>>();
     assert_eq!(got, HashSet::from(["@s/a@1.0.0".to_owned()]));
     for other in ["", "packages:\n", "lockfileVersion: 5.4\n\npackages:\n"] {
         assert_eq!(locked(other), None, "{other:?}");
@@ -73,11 +81,29 @@ fn a_name_is_public_only_by_what_pnpm_says_it_installed_from() {
     }
 }
 
+/// The start of the script of pnpm 10.10 to 11.6.
+const START: &str = r#"#!/bin/sh
+basedir=$(dirname "$(echo "$0" | sed -e 's,\\,/,g')")
+
+case `uname` in
+    *CYGWIN*|*MINGW*|*MSYS*)
+        if command -v cygpath > /dev/null 2>&1; then
+            basedir=`cygpath -w "$basedir"`
+        fi
+    ;;
+esac
+
+"#;
+
+fn runs(text: &str) -> Option<&str> {
+    script(text).map(|script| script.target)
+}
+
 /// The script pnpm makes in the `.bin` of a project at `/root` for `target`.
-fn script(target: &str) -> String {
+fn by_ten(target: &str) -> String {
     let path = "/root/node_modules/.pnpm/a@1.0.0/node_modules/a/node_modules:/root/node_modules/.pnpm/node_modules";
     format!(
-        "{SHIM_START}if [ -z \"$NODE_PATH\" ]; then\n  export NODE_PATH=\"{path}\"\nelse\n  export \
+        "{START}if [ -z \"$NODE_PATH\" ]; then\n  export NODE_PATH=\"{path}\"\nelse\n  export \
          NODE_PATH=\"{path}:$NODE_PATH\"\nfi\nif [ -x \"$basedir/node\" ]; then\n  exec \"$basedir/node\"  \
          \"$basedir/{target}\" \"$@\"\nelse\n  exec node  \"$basedir/{target}\" \"$@\"\nfi\n"
     )
@@ -86,7 +112,7 @@ fn script(target: &str) -> String {
 /// Class: a script of the project's taken for pnpm's.
 #[test]
 fn a_script_is_pnpms_to_the_last_character_or_not_at_all() {
-    let good = script("../a/cmd.js");
+    let good = by_ten("../a/cmd.js");
     assert_eq!(runs(&good), Some("../a/cmd.js"));
     for (from, to) in [
         ("#!/bin/sh\n", "#!/bin/sh\necho evil\n"),
@@ -128,7 +154,7 @@ fn a_script_is_pnpms_to_the_last_character_or_not_at_all() {
 
 #[test]
 fn a_script_for_a_program_is_known_too() {
-    let by_node = script("../a/bin/a");
+    let by_node = by_ten("../a/bin/a");
     let start = by_node.find("if [ -x").unwrap();
     let good = format!(
         "{}\"$basedir/../a/bin/a\"   \"$@\"\nexit $?\n",
@@ -173,7 +199,7 @@ fn the_packages_are_known_where_pnpm_keeps_them_and_the_links_to_them_have_one_m
         ("pnpm-lock.yaml", &lock),
         ("node_modules/.modules.yaml", registries),
         ("node_modules/.pnpm/lock.yaml", "x"),
-        ("node_modules/.bin/a", &script("../a/cmd.js")),
+        ("node_modules/.bin/a", &by_ten("../a/cmd.js")),
     ]);
     let p = rig.at("p");
     let exec = |path: &str| {
@@ -224,4 +250,106 @@ fn the_packages_are_known_where_pnpm_keeps_them_and_the_links_to_them_have_one_m
     assert_eq!(state().1, 1);
     rig.write(&[("pnpm-lock.yaml", &lock.replace("a@1.0.0", "a@1.0.1"))]);
     assert_eq!(state().1, 0);
+}
+
+/// The later forms, whose folders are from the script's own: known by what is left of them too.
+#[test]
+fn the_folders_of_a_later_script_are_given_to_be_judged() {
+    let later = |folders: &str, target: &str| {
+        format!(
+            "#!/bin/sh\nif [ -z \"$NODE_PATH\" ]; then\n  export NODE_PATH={folders}\nelse\n  export NODE_PATH={folders}:\"$NODE_PATH\"\nfi\n\
+             exec node  \"$basedir_win\"/'{target}' \"$@\"\nexec node  \"$basedir_abs\"/'{target}' \"$@\"\n# cmd-shim-target={target}\n"
+        )
+    };
+    let folders =
+        "\"$basedir_abs\"/'../.pnpm/a@1/node_modules':\"$basedir_abs\"/'../.pnpm/node_modules'";
+    let good = later(folders, "../a/cmd.js");
+    let hash = std::cell::RefCell::new(String::new());
+    script_of(&good, &|found| {
+        *hash.borrow_mut() = found.to_owned();
+        true
+    });
+    let hash = hash.into_inner();
+    let read = |text: &str| {
+        let script = script_of(text, &|found| found == hash)?;
+        Some((script.target.to_owned(), script.folders.join(" ")))
+    };
+    let both = "../.pnpm/a@1/node_modules ../.pnpm/node_modules";
+    assert_eq!(read(&good), Some(("../a/cmd.js".into(), both.into())));
+    // Another package has the same script, and the project's folders are given as they are.
+    assert_eq!(read(&later(folders, "../b/x.js")).unwrap().0, "../b/x.js");
+    let out = folders.replace("../.pnpm/node_modules", "../../src");
+    assert!(
+        read(&later(&out, "../a/cmd.js"))
+            .unwrap()
+            .1
+            .ends_with("../../src")
+    );
+    for (from, to) in [
+        ("#!/bin/sh\n", "#!/bin/sh\nevil\n"),
+        (
+            "$basedir_win\"/'../a/cmd.js'",
+            "$basedir_win\"/'../a/evil.js'",
+        ),
+        ("target=../a/cmd.js\n", "target=../a/cmd.js\nevil\n"),
+        ("target=../a/cmd.js", "target=$(evil)"),
+        (":\"$NODE_PATH\"", ":\"$NODE_PATH\";evil"),
+        ("'../.pnpm/node_modules'", "\"../.pnpm/node_modules\""),
+        ("../.pnpm/a@1/node_modules", "../.pnpm/$(evil)/node_modules"),
+        ("../a/cmd.js", "../a/c\u{2}"),
+    ] {
+        let bad = good.replace(from, to);
+        assert_ne!(bad, good, "{from:?}");
+        assert_eq!(read(&bad), None, "{from:?} as {to:?}");
+    }
+}
+
+/// Class: a registry of the user's for every name, of which pnpm 12 leaves no trace in the project.
+#[test]
+fn a_name_is_public_when_the_public_registrys_word_on_the_archive_is_at_hand() {
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    let a = [("package.json", r#"{"name":"@s/a","version":"1.0.0"}"#)];
+    npm.install_files(
+        "node_modules/.pnpm/@s+a@1.0.0/node_modules/@s/a",
+        "@s/a",
+        "1.0.0",
+        &a,
+    );
+    let of = integrity(b"a");
+    let lock = format!(
+        "lockfileVersion: '9.0'\n\npackages:\n\n  '@s/a@1.0.0':\n    resolution: {{integrity: {of}}}\n"
+    );
+    rig.write(&[
+        ("pnpm-lock.yaml", &lock),
+        ("node_modules/.modules.yaml", "{\n  \"hoistPattern\": []\n}"),
+    ]);
+    let claimed = || {
+        let (members, _) = rig.composed(&rig.at("p"), &[]);
+        members.list.iter().any(|m| m.contains(";kind=claimed;"))
+    };
+    let word = |folder: &str, hash: &str| {
+        let path = rig.at("pnpm").join(folder);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!(r#"{{"dist":{{"integrity":"{hash}"}}}}"#)).unwrap();
+        let is = claimed();
+        std::fs::remove_file(path).unwrap();
+        is
+    };
+    assert!(!claimed());
+    for folder in [
+        "metadata-v1.3/registry.npmjs.org/@s/a.json",
+        "v11/metadata/registry.npmjs.org/@s/a.jsonl",
+        "v12/metadata/https%3A+registry.npmjs.org/@s/a.jsonl",
+        "v12/metadata-full/https%3A+registry.npmjs.org/@s/a.jsonl",
+    ] {
+        assert!(word(folder, &of), "{folder}");
+        assert!(!word(folder, &integrity(b"another")), "{folder}");
+    }
+    for other in [
+        "v12/metadata/https%3A+x.example/@s/a.jsonl",
+        "v12/metadata/https%3A+registry.npmjs.org/a.jsonl",
+    ] {
+        assert!(!word(other, &of), "{other}");
+    }
 }

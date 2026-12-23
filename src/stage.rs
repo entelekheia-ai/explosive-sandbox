@@ -417,14 +417,14 @@ impl Stage {
     /// Reads and hashes what the stage holds, once, before its run: a second call gives what the first read. Nothing is
     /// kept for another run, since a program that has a file mapped can change it and leave no trace in what the system
     /// says of it. Gives up after [`tree::BUDGET`] or when cancelled.
-    pub(crate) fn hash(&self, npm: Option<&Path>, cancelled: &dyn Fn() -> bool) -> &Contents {
+    pub(crate) fn hash(&self, caches: packages::Caches, cancelled: &dyn Fn() -> bool) -> &Contents {
         self.read
-            .get_or_init(|| self.hash_now(npm, cancelled, tree::BUDGET))
+            .get_or_init(|| self.hash_now(caches, cancelled, tree::BUDGET))
     }
 
     fn hash_now(
         &self,
-        npm: Option<&Path>,
+        caches: packages::Caches,
         cancelled: &dyn Fn() -> bool,
         budget: Duration,
     ) -> Contents {
@@ -468,7 +468,7 @@ impl Stage {
                 text: &|path, most| self.text(path, most),
                 target: &|path| self.target(path),
             };
-            match packages::inspect(&stage, npm, &|| started.elapsed() >= budget, cancelled) {
+            match packages::inspect(&stage, caches, &|| started.elapsed() >= budget, cancelled) {
                 Ok(found) => packages = found,
                 Err(gap) => gaps.add("", gap),
             }

@@ -429,7 +429,7 @@ fn compare(
     let refuse = |why: &str| Refusal::unkeyed(why.to_owned());
     let content = content_of(entry).map_err(refuse)?;
     if rev.is_none() && content.commit.is_none() {
-        return Err(refuse(NO_COMMIT));
+        return Err(no_commit(entry));
     }
     let repo = Repo::of(project, BUDGET).map_err(|e| unread("the repository", e))?;
     if let Some((_, inside)) = &content.commit
@@ -446,7 +446,7 @@ fn compare(
             .resolve(rev)
             .map_err(|e| unread("the commit asked for", e))?,
         (None, Some((commit, _))) => *commit,
-        (None, None) => return Err(refuse(NO_COMMIT)),
+        (None, None) => return Err(no_commit(entry)),
     };
     let tree = |commit| repo.tree_of(commit);
     let target = tree(commit).map_err(|e| unread("the commit asked for", e))?;
@@ -738,7 +738,22 @@ fn packages_of(entry: &StoredEntry) -> Result<Option<PackagesFound>, Refusal> {
         .map_err(|_| Refusal::unkeyed(UNKNOWN_FORM.to_owned()))
 }
 
+/// The two forms of a repository that are not read.
+const SHA256: &str = "this version does not read repositories with SHA-256 object names";
+const REFTABLE: &str =
+    "this version does not read repositories that keep their references in reftables";
+
 /// Why a run that is to be compared with its own commit has no answer.
+fn no_commit(entry: &StoredEntry) -> Refusal {
+    let why = entry.data.pointer("/files/noCommit");
+    let why = why.and_then(|why| serde_json::from_value(why.clone()).ok());
+    Refusal::unkeyed(match why {
+        Some(NoCommit::Sha256Repository) => format!("the run's commit is not known: {SHA256}"),
+        Some(NoCommit::ReftableRefs) => format!("the run's commit is not known: {REFTABLE}"),
+        _ => NO_COMMIT.to_owned(),
+    })
+}
+
 const NO_COMMIT: &str = "the run started from no commit, so there is none to compare it with";
 
 /// Why an entry that says something this version does not know is not judged.
@@ -750,6 +765,8 @@ fn unread(what: &str, why: NoCommit) -> Refusal {
         NoCommit::NoSuchCommit => format!("{what} is not in the repository, or has no such folder"),
         NoCommit::Unreadable => format!("{what} cannot be read, or is not in the repository"),
         NoCommit::OutOfTime => format!("{what} could not be read within {BUDGET:?}"),
+        NoCommit::Sha256Repository => format!("{what} cannot be read: {SHA256}"),
+        NoCommit::ReftableRefs => format!("{what} cannot be read: {REFTABLE}"),
     })
 }
 

@@ -201,8 +201,8 @@ reason in `data`; a repository that is not read in five seconds means `over=unkn
   let through when it leads to the folder of a package that declares the link's name; these can be three for each package, so one
   member has the hash of all of them. In `.bin` it writes scripts: one is let through only when it is what pnpm writes, but for the
   folder the project was in, and runs a file the package declares under that name. `pnpm-lock.yaml` (versions 6 and 9) says which packages came
-  from the registry, not which registry: `node_modules/.modules.yaml` does, and only a name whose registry there is the public one is
-  `claimed`. A link under another name than the package's is let through when the lockfile has that name for it. pnpm keeps no archive, so the run has nothing to compare with and `verify` does all of it.
+  from the registry, not which registry: `node_modules/.modules.yaml` or pnpm's cache
+  does, and only a package that one of them has from the public registry is `claimed`. A link under another name than the package's is let through when the lockfile has that name for it. pnpm keeps no archive, so the run has nothing to compare with and `verify` does all of it.
 - **A workspace**, a link that the lockfile has as one to a folder of the project whose manifest has the link's name, is counted as `linked` with its
   target. `verify` takes it as confirmed when the list of files has that target and the commit has that folder.
 - **A `.npmrc`** of the project that sets a registry, a proxy or how certificates are checked is recorded by the setting's
@@ -520,6 +520,17 @@ composition.
   rotation, each with the run's whole identifier.
   Rationale: a journal line is only ever added, and `over=` ties an answer to the files it is about. Cost: an answer can be rotated out before
   its run, which is then shown as one nobody asked about.
+  Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: a pnpm package is known to be the public registry's by `.modules.yaml`, as before, or by that registry's record of the package in
+  pnpm's cache, when it has the hash the lockfile gives. No setting is read, and with neither no name is told.
+  Rationale: from 11.23 pnpm writes a registry for each scope and none for all other names, so a private one is not seen in the project. The
+  cache has a folder for each registry. Checked with a registry of its own under 10.34, 11.10, 11.29 and 12.30: nothing was asked about.
+  Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: pnpm's scripts are known by the hash of each with the project's words taken out, 30 forms for 96 versions.
+  Rationale: the text changes with minor versions, and a pattern wide enough for all would let others through.
+  Cost if wrong: a new form leaves projects of that version `unconfirmed` until it is added.
   Date / Author: 2026-12-23 / ruling of the run
 
 - Decision: `esbuild` is taken for signed when its one difference is that `bin/esbuild` is the same file of an installed and signed

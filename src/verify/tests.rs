@@ -983,3 +983,55 @@ fn the_policy_keeps_the_network_out_and_says_so() {
     assert_eq!(with(Some("never")), [Some(Offline::Policy); 2]);
     assert_eq!(with(Some("later")), [Some(Offline::Policy); 2]);
 }
+
+/// Class: a commit that is there and is called none, for the form of its repository.
+#[test]
+fn a_repository_in_a_form_that_is_not_read_is_told_from_one_with_no_commit() {
+    for (form, says) in [
+        ("--object-format=sha256", "SHA-256"),
+        ("--ref-format=reftable", "reftables"),
+    ] {
+        let rig = Rig::bare();
+        rig.write(&[("a", "1")]);
+        git(&rig.at("p"), &["init", "-q", form]);
+        git(&rig.at("p"), &["add", "-A"]);
+        git(&rig.at("p"), &["commit", "-qm", "x"]);
+        let of = || {
+            let (members, _) = rig.composed(&rig.at("p"), &[]);
+            let why = serde_json::to_string(&members.no_commit.unwrap()).unwrap();
+            let run = record(&rig, &[], false);
+            // The stage says it beside the list.
+            let path = rig.at("data/journal/runs.jsonl");
+            let text = std::fs::read_to_string(&path).unwrap();
+            let told = text.replace(r#""files":{"#, &format!(r#""files":{{"noCommit":{why},"#));
+            assert_ne!(told, text);
+            std::fs::write(&path, told).unwrap();
+            let none = Npm {
+                cache: None,
+                registry: Err(Offline::Requested),
+                keys: &[],
+                stop: &|| false,
+            };
+            let own = verify(&rig.at("data"), &run, &rig.at("p"), None, none).0;
+            let full = git(&rig.at("p"), &["rev-parse", "HEAD"]);
+            let by_name = check(&rig, &run, &full);
+            // The objects of the second are as in any other, and a whole name needs no reference.
+            assert_eq!(by_name.is_ok(), form.starts_with("--ref"), "{by_name:?}");
+            let mut all = vec![own.unwrap_err(), check(&rig, &run, "HEAD").unwrap_err()];
+            all.extend(by_name.err());
+            all.into_iter()
+                .map(|refusal| refusal.reason)
+                .collect::<Vec<_>>()
+        };
+        for reason in of() {
+            assert!(
+                reason.contains("does not read") && reason.contains(says),
+                "{form}: {reason}"
+            );
+        }
+        git(&rig.at("p"), &["pack-refs", "--all"]);
+        for reason in of() {
+            assert!(reason.contains(says), "{form}, packed: {reason}");
+        }
+    }
+}

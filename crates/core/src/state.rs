@@ -446,6 +446,10 @@ pub enum NoCommit {
     Unreadable,
     /// The time ran out.
     OutOfTime,
+    /// The repository names its objects by SHA-256, which this version does not read.
+    Sha256Repository,
+    /// The repository keeps its references in reftables, which this version does not read.
+    ReftableRefs,
 }
 
 /// Why files were not read whole.
