@@ -31,21 +31,21 @@ import XCTest
     let window = ToldWindow(
       contentRect: CGRect(x: 0, y: 0, width: 50, height: 50), styleMask: [], backing: .buffered, defer: false)
     put(in: window)
-    XCTAssertEqual(seen, [])
+    XCTAssertEqual(seen, [false])
     window.isSeen = true
     settle()
     window.isSeen = true
     settle()
-    XCTAssertEqual(seen, [true])
+    XCTAssertEqual(seen, [false, true])
     window.isSeen = false
     settle()
     window.isSeen = true
     settle()
-    XCTAssertEqual(seen, [true, false, true])
+    XCTAssertEqual(seen, [false, true, false, true])
     // The view goes and the window stays.
     window.contentView = nil
     settle()
-    XCTAssertEqual(seen, [true, false, true, false])
+    XCTAssertEqual(seen, [false, true, false, true, false])
   }
 
   /// A panel that comes and goes as the menu's does, its content kept.
@@ -59,15 +59,15 @@ import XCTest
       defer: false)
     panel.level = .statusBar
     put(in: panel)
-    XCTAssertEqual(seen, [])
+    XCTAssertEqual(seen, [false])
     for round in 1...2 {
       panel.orderFrontRegardless()
       settle(1)
-      XCTAssertEqual(seen.count, round * 2 - 1)
+      XCTAssertEqual(seen.count, round * 2)
       XCTAssertEqual(seen.last, true)
       panel.orderOut(nil)
       settle(1)
-      XCTAssertEqual(seen.count, round * 2)
+      XCTAssertEqual(seen.count, round * 2 + 1)
       XCTAssertEqual(seen.last, false)
     }
   }

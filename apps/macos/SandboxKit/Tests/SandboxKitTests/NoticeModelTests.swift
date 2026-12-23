@@ -9,8 +9,10 @@ import XCTest
     var posted: [Notice] = []
     var asked = 0
     var allows: Bool? = true
+    var whileAsking: (() -> Void)?
     func ask() async -> Bool {
       asked += 1
+      whileAsking?()
       return allows ?? false
     }
     func isAllowed() async -> Bool? { allows }
@@ -30,12 +32,16 @@ import XCTest
 
   private let poster = Poster()
   private let preferences = Preferences()
-  private var clock = Shown.moment("2026-12-10T14:00:00Z")!
 
-  private func model() -> NoticeModel { NoticeModel(poster: poster, preferences: preferences, now: { self.clock }) }
+  private func model() -> NoticeModel { NoticeModel(poster: poster, preferences: preferences) }
+
+  /// The journal so far, with one more run at its head.
+  private var journal: [Entry] = []
 
   private func ended(_ time: String, took seconds: UInt64, id: String = "a") -> Status {
-    emptyStatus(recent: [entry(id: id, endedAt: "2026-12-10T\(time)Z", verdict: "ok", durationMs: seconds * 1000)])
+    let run = entry(id: id, endedAt: "2026-12-10T\(time)Z", verdict: "ok", durationMs: seconds * 1000)
+    if journal.first != run { journal.insert(run, at: 0) }
+    return emptyStatus(recent: journal)
   }
 
   func testNoRunGivesOneUntilItIsTurnedOnAndThenOnlyLongOnesThatEndLaterOnce() async {
@@ -45,7 +51,6 @@ import XCTest
     model.saw(ended("14:01:00", took: 90))
     XCTAssertEqual(poster.asked, 0)
 
-    clock = Shown.moment("2026-12-10T14:02:00Z")!
     await model.setOn(true)
     XCTAssertEqual(poster.asked, 1)
     model.saw(ended("14:01:00", took: 90))
@@ -64,13 +69,12 @@ import XCTest
     let first = model()
     await first.setOn(true)
     first.setThreshold(10_000)
-    clock = Shown.moment("2026-12-10T15:00:00Z")!
     let second = model()
     XCTAssertTrue(second.isOn)
     XCTAssertEqual(second.thresholdMs, 10_000)
     second.saw(ended("14:59:59", took: 90))
     XCTAssertEqual(poster.posted, [])
-    second.saw(ended("15:00:01", took: 11))
+    second.saw(ended("15:00:01", took: 11, id: "b"))
     XCTAssertEqual(poster.posted.count, 1)
     XCTAssertEqual(poster.asked, 1)
   }
@@ -78,13 +82,31 @@ import XCTest
   func testALowerThresholdTellsNothingOfRunsThatEndedBefore() async {
     let model = model()
     await model.setOn(true)
+    model.saw(emptyStatus())
     model.saw(ended("14:01:00", took: 30))
-    clock = Shown.moment("2026-12-10T14:02:00Z")!
     model.setThreshold(10_000)
     model.saw(ended("14:01:00", took: 30))
     XCTAssertEqual(poster.posted, [])
     model.saw(ended("14:03:00", took: 30, id: "b"))
     XCTAssertEqual(poster.posted.count, 1)
+  }
+
+  /// macOS shows none before the person answered.
+  func testARunThatEndsWhileThePersonIsAskedIsToldAfterAYesOnly() async {
+    for allows in [true, false] {
+      poster.allows = allows
+      poster.posted = []
+      journal = []
+      preferences.set(false, forKey: "noticeOn")
+      let model = model()
+      model.saw(emptyStatus())
+      poster.whileAsking = {
+        model.saw(self.ended("14:01:00", took: 90))
+        XCTAssertEqual(self.poster.posted, [])
+      }
+      await model.setOn(true)
+      XCTAssertEqual(poster.posted.count, allows ? 1 : 0)
+    }
   }
 
   func testThatMacOSSaysNoIsSaidAndSeenToChange() async {

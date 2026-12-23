@@ -11,7 +11,7 @@ import Foundation
   func post(_ notice: Notice)
 }
 
-/// Whether the notice of a long run is on, its threshold, and the runs already told. The first two are kept in
+/// Whether the notice of a long run is on, its threshold, and the runs already seen. The first two are kept in
 /// the app's preferences; the last only in memory.
 @MainActor public final class NoticeModel: ObservableObject {
   /// The thresholds a person can choose, in milliseconds.
@@ -27,23 +27,17 @@ import Foundation
 
   private let poster: any NoticePoster
   private let preferences: UserDefaults
-  private let now: () -> Date
-  private let startedAt: Date
-  private var turnedOnAt: Date?
-  private var told: Set<String> = []
+  /// The runs of the last read; nothing before the first.
+  private var seen: Set<String>?
+  /// The notices due while the person is being asked, since macOS shows none before the answer.
+  private var held: [Notice]?
 
-  /// `now` is asked at once, for the moment the app started.
-  public init(
-    poster: any NoticePoster, preferences: UserDefaults = .standard, now: @escaping () -> Date = Date.init
-  ) {
+  public init(poster: any NoticePoster, preferences: UserDefaults = .standard) {
     self.poster = poster
     self.preferences = preferences
-    self.now = now
     let stored = preferences.integer(forKey: Self.thresholdKey)
     isOn = preferences.bool(forKey: Self.onKey)
     thresholdMs = stored > 0 ? UInt64(stored) : Notice.defaultThresholdMs
-    startedAt = now()
-    turnedOnAt = isOn ? startedAt : nil
   }
 
   /// Turns the notice on or off. Turning it on asks macOS for its permission.
@@ -51,13 +45,21 @@ import Foundation
     guard isOn != self.isOn else { return }
     self.isOn = isOn
     preferences.set(isOn, forKey: Self.onKey)
-    turnedOnAt = isOn ? now() : nil
     guard isOn else {
       isRefused = false
       return
     }
-    let isAllowed = await poster.ask()
+    let isAllowed = await ask()
     if self.isOn { isRefused = !isAllowed }
+  }
+
+  private func ask() async -> Bool {
+    held = held ?? []
+    let isAllowed = await poster.ask()
+    let due = held ?? []
+    held = nil
+    if isAllowed, isOn { due.forEach(poster.post) }
+    return isAllowed
   }
 
   /// Changes the threshold for the runs that end from now on: a lower one does not tell of those that ended before.
@@ -65,7 +67,6 @@ import Foundation
     guard milliseconds != thresholdMs, milliseconds > 0 else { return }
     thresholdMs = milliseconds
     preferences.set(Int(clamping: milliseconds), forKey: Self.thresholdKey)
-    if isOn { turnedOnAt = now() }
   }
 
   /// Asks macOS again whether notices are allowed, which a person changes outside the app. The person is asked only
@@ -73,16 +74,15 @@ import Foundation
   public func refreshPermission() async {
     var isAllowed = await poster.isAllowed()
     // On, and never asked: the preference outlived what macOS knew of the app.
-    if isOn, isAllowed == nil { isAllowed = await poster.ask() }
+    if isOn, isAllowed == nil { isAllowed = await ask() }
     isRefused = isOn && isAllowed == false
   }
 
-  /// Posts the notices due for the last runs of `status`.
+  /// Posts the notices due for the last runs of `status`. To be called on every read, also while the notice is off,
+  /// so that turning it on tells nothing of the runs that ended before.
   public func saw(_ status: Status) {
-    let moment = Notice.moment(appStartedAt: startedAt, turnedOnAt: turnedOnAt)
-    for notice in Notice.due(in: status.recent, since: moment, thresholdMs: thresholdMs, told: told) {
-      told.insert(notice.id)
-      poster.post(notice)
-    }
+    let due = isOn ? Notice.due(in: status.recent, seen: seen, thresholdMs: thresholdMs) : []
+    seen = Set(status.recent.compactMap(\.id))
+    if held != nil { held?.append(contentsOf: due) } else { due.forEach(poster.post) }
   }
 }

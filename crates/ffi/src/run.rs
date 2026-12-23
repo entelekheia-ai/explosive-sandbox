@@ -11,6 +11,8 @@ use crate::entry::Entry;
 pub struct Run {
     /// The run as the status gives it.
     pub entry: Entry,
+    /// Whether the run is in the queue, holding a slot or waiting, and not ended.
+    pub is_live: bool,
     /// The command, cut to 8 KiB. Absent when it was not stored, as for a run with `--secure`, or an older
     /// version wrote the entry. The `argv` of `entry` can be shorter: show this one.
     pub argv: Option<Vec<String>>,
@@ -52,6 +54,7 @@ impl From<RunData> for Run {
     fn from(run: RunData) -> Self {
         Run {
             entry: run.entry.into(),
+            is_live: run.is_live,
             argv: run.argv,
             argv_cut: run.argv_cut,
             stdout: run.stdout.map(RunText::from),

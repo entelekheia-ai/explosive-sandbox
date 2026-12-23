@@ -170,10 +170,12 @@ public enum Shown {
   /// When a run in the queue began to work, or got its slot; nothing for one that waits.
   static func began(_ entry: Entry) -> Date? { moment(entry.startedAt) ?? moment(entry.heldSince) }
 
-  /// `3 min ago` for a run that ended, `just now` within a second; empty when its end is not known.
+  /// `3 min ago` for a run that ended, `just now` within a second; empty when its end is not known, or is
+  /// to come because the clock was set back.
   public static func ago(_ entry: Entry, now: Date) -> String {
     guard let ended = moment(entry.endedAt) else { return "" }
     let passed = now.timeIntervalSince(ended)
+    if passed < -1 { return "" }
     return passed < 1 ? "just now" : duration(UInt64(passed * 1000)) + " ago"
   }
 

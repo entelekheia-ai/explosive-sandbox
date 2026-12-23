@@ -22,6 +22,12 @@ struct RunStateView: View {
           Text(verbatim: "Reading the run…").foregroundStyle(.secondary)
         }
       }
+    case .unanswered:
+      centred {
+        Message(
+          title: "The run cannot be read now.", detail: "The queue does not answer. Another process may hold its lock.",
+          isWarning: true)
+      }
     case .notFound(let wasLive):
       centred {
         Message(

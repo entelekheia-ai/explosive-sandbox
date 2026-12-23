@@ -95,9 +95,9 @@ public struct HistoryView: View {
           })
         ScrollViewReader { scroll in
           List(selection: chosen) {
-            section("Running", lists.running)
-            section("Waiting", lists.waiting)
-            section("Ended", lists.ended)
+            section("Running", lists.running, isLive: true)
+            section("Waiting", lists.waiting, isLive: true)
+            section("Ended", lists.ended, isLive: false)
           }
           .listStyle(.inset)
           .accessibilityLabel(Text(verbatim: "Runs"))
@@ -127,10 +127,10 @@ public struct HistoryView: View {
     }
   }
 
-  @ViewBuilder private func section(_ name: String, _ rows: [RunRow]) -> some View {
+  @ViewBuilder private func section(_ name: String, _ rows: [RunRow], isLive: Bool) -> some View {
     if !rows.isEmpty {
       Section {
-        ForEach(rows) { HistoryRow(entry: $0.entry, now: now) }
+        ForEach(rows) { HistoryRow(entry: $0.entry, isLive: isLive, now: now) }
       } header: {
         Text(verbatim: name)
       }
@@ -161,10 +161,11 @@ public struct HistoryView: View {
 /// A run in the list: its name, how it stands, and its command when the status has it.
 private struct HistoryRow: View {
   let entry: Entry
+  /// Whether it is in the queue. The entry alone does not say it when its data is missing.
+  let isLive: Bool
   let now: Date
 
   var body: some View {
-    let isLive = entry.verdict == nil && entry.endedAt == nil
     let isWaiting = isLive && entry.heldSince == nil && entry.id != nil
     HStack(alignment: .firstTextBaseline, spacing: 8) {
       if isLive {

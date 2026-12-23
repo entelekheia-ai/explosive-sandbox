@@ -30,7 +30,7 @@ public struct ShownRun: Equatable, Sendable {
   public let files: [File]
 
   /// Whether the run waits or holds a slot.
-  public var isLive: Bool { run.entry.endedAt == nil && run.entry.verdict == nil }
+  public var isLive: Bool { run.isLive }
 
   /// Takes time in proportion to the run's texts, which can be some megabytes.
   public init(_ run: Run) {
@@ -53,6 +53,9 @@ public enum RunState: Equatable, Sendable {
   /// The first read of it has not ended.
   case loading
   case found(ShownRun)
+  /// The read has not ended, as when another process holds the queue's lock: whether the run still lives is not
+  /// known. The next state comes when it does.
+  case unanswered
   /// Neither the queue nor the journal has it. `wasLive` says that one of them had it before.
   case notFound(wasLive: Bool)
   /// The core refused to read it. Both are text to show through `Shown.plain`.
@@ -67,6 +70,8 @@ public enum RunState: Equatable, Sendable {
     var grace: TimeInterval = 2
     /// How long to wait before asking for it again.
     var pause: TimeInterval = 0.25
+    /// How long a read may take before the state says that it does not answer, as in `QueueModel`.
+    var patience: TimeInterval = 4
   }
 
   typealias Read = @Sendable (_ localName: String) throws -> Run?
@@ -83,6 +88,7 @@ public enum RunState: Equatable, Sendable {
   private var isLive = false
   private var missingSince: Date?
   private var retry: Task<Void, Never>?
+  private var patience: Task<Void, Never>?
 
   init(read: @escaping Read, times: Times = Times()) {
     self.read = read
@@ -96,31 +102,63 @@ public enum RunState: Equatable, Sendable {
     self.init(read: { try ExplosiveSandboxCore.run(dataDir: path.get(), localName: $0) })
   }
 
-  deinit { retry?.cancel() }
+  deinit {
+    retry?.cancel()
+    patience?.cancel()
+  }
 
   /// Shows the run `localName`. `isLive` says that the queue was just seen to have it, so that it is not taken for
   /// one that does not exist when it ends at this moment. Choosing the run that is shown does nothing, but one that
-  /// was refused or not found is read again.
+  /// was refused, did not answer or was not found is read again.
   public func select(_ localName: String, isLive: Bool = false) {
     if localName == selection {
       switch state {
       case .found, .loading: return
-      case .none, .notFound, .refused: break
+      case .none, .notFound, .refused, .unanswered: break
       }
     }
     selection = localName
     state = .loading
     self.isLive = isLive
     missingSince = nil
+    // Its own time, though the read before it may be the one that does not answer.
+    waitForAnswer()
     refresh()
   }
 
-  /// Says that the queue or the journal changed. The run is read again when that can change what is shown of it.
-  public func stateChanged() {
+  /// Lets go of the run and its texts: none is chosen.
+  public func clear() {
+    selection = nil
+    state = .none
+    retry?.cancel()
+    patience?.cancel()
+  }
+
+  /// Says that the queue or the journal was read, which gave `queue`. The run is read again when that can change
+  /// what is shown of it, and a live one is not shown as live while the queue does not answer.
+  public func stateChanged(_ queue: QueueState) {
+    let isAnswered: Bool
+    if case .unanswered = queue { isAnswered = false } else { isAnswered = true }
     switch state {
-    case .found(let run) where run.isLive: refresh()
-    case .refused: refresh()
+    case .found(let run) where run.isLive:
+      if !isAnswered { state = .unanswered }
+      refresh()
+    case .refused, .unanswered: refresh()
+    case .notFound:
+      // It was looked for before it was recorded, or before it waited.
+      guard case .current(let status) = queue,
+        (status.holders + status.waiters + status.recent).contains(where: { $0.localName == selection })
+      else { return }
+      refresh()
     default: break
+    }
+  }
+
+  private func waitForAnswer() {
+    patience?.cancel()
+    patience = Task { [weak self, patience = times.patience] in
+      guard (try? await Task.sleep(nanoseconds: UInt64(patience * 1e9))) != nil, !Task.isCancelled else { return }
+      self?.state = .unanswered
     }
   }
 
@@ -132,6 +170,7 @@ public enum RunState: Equatable, Sendable {
     }
     isReading = true
     retry?.cancel()
+    waitForAnswer()
     queue.async { [weak self, read] in
       let answer = Result { try read(selection).map(ShownRun.init) }
       Task { @MainActor in self?.finished(answer, of: selection) }
@@ -140,7 +179,10 @@ public enum RunState: Equatable, Sendable {
 
   private func finished(_ answer: Result<ShownRun?, any Error>, of localName: String) {
     isReading = false
-    if localName == selection { show(answer) }
+    if localName == selection {
+      patience?.cancel()
+      show(answer)
+    }
     if isReadDue || localName != selection {
       isReadDue = false
       refresh()

@@ -72,15 +72,22 @@ import SwiftUI
   }
 
   func windowWillClose(_ notification: Notification) {
-    if notification.object as? NSWindow === history { queue.setOpen(.history, false) }
+    guard let window = notification.object as? NSWindow, window === history else { return }
+    queue.setOpen(.history, false)
+    // The window goes with the run it showed, whose text can be large. Its place is remembered under its name,
+    // which the next one takes.
+    history = nil
+    run.clear()
+    window.setFrameAutosaveName("")
+    DispatchQueue.main.async { window.contentViewController = nil }
   }
 
   private func changed(_ state: QueueState) {
-    if history?.isVisible == true { run.stateChanged() }
+    if history != nil { run.stateChanged(state) }
     if case .current(let status) = state { notices.saw(status) }
   }
 
-  /// A window kept for the life of the app once made, as large as what it holds when it has no `size`.
+  /// A window that outlives its closing for as long as it is referred to, as large as what it holds when it has no `size`.
   private func window(_ title: String, _ content: some View, size: CGSize?, name: String) -> NSWindow {
     let window = NSWindow(contentViewController: NSHostingController(rootView: content))
     window.title = title

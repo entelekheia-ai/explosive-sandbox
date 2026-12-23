@@ -168,10 +168,13 @@ export function appAddress(e: Entry): string | undefined {
   return name && `explosive-sandbox://run/${name}`
 }
 
-/** The run's name, only in the form this binary gives: it goes into an address. */
+/** A run's name as this binary gives it, and as its versions up to 0.1.2 did: `owner` in `crates/core/src/context.rs`. */
+const RUN_NAME = /^r[1-9]\d{0,9}-(\d{1,20}-\d{8}T\d{15}Z|[0-9A-Fa-f]{1,32}-\d{1,20})$/
+
+/** The run's name, only in a form a run has: it goes into an address. */
 function runName(e: Entry): string | undefined {
   const name = e?.envelope?.data?.localName
-  return typeof name === 'string' && /^r[0-9A-Za-z-]{1,80}$/.test(name) ? name : undefined
+  return typeof name === 'string' && RUN_NAME.test(name) ? name : undefined
 }
 
 /** The burst of the app's icon, on nothing. It holds no text of a run. */

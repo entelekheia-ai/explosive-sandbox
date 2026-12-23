@@ -97,7 +97,7 @@ enum Samples {
     return .found(
       ShownRun(
         Run(
-          entry: entry, argv: argv ?? entry.argv, argvCut: entry.clipped,
+          entry: entry, isLive: entry.endedAt == nil, argv: argv ?? entry.argv, argvCut: entry.clipped,
           stdout: isStored ? stdout.map { RunText(text: $0, whole: whole) } : nil,
           stderr: isStored ? stderr.map { RunText(text: $0, whole: whole) } : nil, changedFiles: files,
           changedFilesLeftOut: leftOut)))

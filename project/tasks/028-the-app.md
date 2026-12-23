@@ -84,8 +84,9 @@ owner, the core: the binding gains `is_run_name(name) -> bool` over `context::is
 
 ### A5. The notice — P0
 
-A pure function of the last runs read, the moment it counts from, the threshold and the runs already told. That
-moment is the later of the app's start and the notice being turned on. It is off, and 60 seconds, by default.
+A pure function of the last runs read, those of the read before, and the threshold. The new runs are the ones the
+journal has before the first that was already seen; the first read gives no notice, nor does a run that ended while
+the notice was off. It is off, and 60 seconds, by default.
 The text is the project's name, the verdict and the duration, each through `plain`. Posting it is Part B.
 
 ### A6. Orchard — P0
@@ -120,8 +121,8 @@ of the parts is theirs and stays. System controls, fonts and materials; light an
   output scrolls: it goes through `visible` into a text view with no link detection and no rich text.
 - **The link** comes in through the application, not a scene, so that a refused one opens no window.
 - **The notice** is posted by A5's rule; a click opens the run. Settings turn it on, which is when macOS is asked, and
-  set the threshold; when macOS says no, the setting says so. What was told is kept only in memory: A5's moment
-  already leaves old runs out.
+  set the threshold; when macOS says no, the setting says so. What was seen is kept only in memory: A5's first
+  read already leaves old runs out.
 - **Acknowledgements**, in the settings: UniFFI, MPL-2.0.
 - Colour never stands alone: a word is beside it. Bars and rows have accessibility labels, and the list works by keyboard.
 
@@ -179,8 +180,8 @@ the app is in `/Applications`, found as Orchard is found. The address is made on
   cancelled.
 - Observation: "a run that ends shows" is tested with a run the policy refuses, which needs no backend and is
   recorded as any other. One real `apple-container` run was also seen to end in the last runs.
-- Ruling: with nothing open a read asks for 10 runs — the notice needs the last runs, and the dossier says a number
-  only for the menu and the history — cost if wrong: one number.
+- Ruling: with nothing open a read asks for 100 runs, as with the menu open — with the 10 it asked for at first, a
+  long run was not told of when ten more ended right after it — cost if wrong: one number.
 - Ruling: a read that takes over 4 seconds makes the state "does not answer" — the journal's own wait is 2 seconds
   and then says why — until then, and for the 2 seconds between reads, the last state stands — cost if wrong: one
   number. Measured: 250 runs of a journal at its cap, two files of 64 MiB, are read in 130 to 154 ms.
@@ -197,8 +198,8 @@ the app is in `/Applications`, found as Orchard is found. The address is made on
 - Ruling: the time left is never more than the timeout, and a start that is no moment gives nothing — cost if
   wrong: one condition.
 - Ruling: a link is compared by its bytes, so a scheme in capitals is refused — cost if wrong: one comparison.
-- Ruling: a run gives a notice when it took strictly longer than the threshold and ended strictly after the moment;
-  the runs told are known by their identifier — cost if wrong: two comparisons.
+- Ruling: a run gives a notice when it took strictly longer than the threshold; the runs seen are known by their
+  identifier — cost if wrong: one comparison.
 - Ruling: a click in Orchard's action has a third answer, `unavailable`, when `container` fails or does not answer
   in 5 seconds — "gone" would claim what nobody knows — cost if wrong: one case.
 - Ruling: `localName` must have a run's form before its container goes into Orchard's address, as in the pane —
@@ -292,3 +293,16 @@ the app is in `/Applications`, found as Orchard is found. The address is made on
 - Ruling: a window with no run has neither list nor timeline, only a message, but beside a run a link chose; and the
   window's timeline is titled "History" as the menu's — both as in the drawing the maintainer chose — cost if wrong:
   one condition and one word.
+- Reviewed: `ffbf538..2d83648`, adversarial, with the security lens: no BLOCKER, 1 MAJOR, 5 MINOR, 4 NOTE, all ten
+  fixed. The fixes themselves were not reviewed again.
+- Ruling: a run whose read takes over 4 seconds, or a live one while the queue does not answer, is shown as one that
+  cannot be read now — with the queue's lock held, one that had ended was shown as running, its time growing — cost
+  if wrong: one state.
+- Ruling: which runs are new is told from the journal's order and not from the clock — a clock set back silenced the
+  notice until it caught up — cost if wrong: one function.
+- Ruling: a notice that is due while macOS asks the person waits for the answer — that macOS drops an earlier one was
+  not verified — cost if wrong: one list.
+- Ruling: the core's `RunData` says whether the run is live, because an entry whose data was left out for its size has
+  neither a verdict nor an end and was shown as waiting — cost if wrong: one field of the binding, not yet released.
+- Ruling: closing the history window lets go of the window and of the run it showed, which kept up to 284 MB; the next
+  one opens with no run chosen — cost if wrong: one function. That the memory comes back was not measured.

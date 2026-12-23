@@ -30,6 +30,9 @@ const MAX_CONTENTS_BYTES: usize = 4 << 20;
 pub struct RunData {
     /// The run as the status document shows it. Its `elapsed_ms` counts to the moment of this read.
     pub entry: StatusEntry,
+    /// Whether the run is in the queue, holding a slot or waiting. The entry alone does not say it: its data is
+    /// dropped when it is over the status document's limit.
+    pub is_live: bool,
     /// The command, cut as [`bounded_argv`] does; `None` when the entry has none, as with `--secure`.
     pub argv: Option<Vec<String>>,
     /// Whether `argv` is not the whole command.
@@ -98,6 +101,7 @@ fn live_run(entry: StoredEntry) -> RunData {
     let (argv, argv_cut) = command(&entry.data);
     RunData {
         entry: status::queued(Some(entry), &Timestamp::now()),
+        is_live: true,
         argv,
         argv_cut,
         stdout: None,
@@ -145,6 +149,7 @@ fn ended_run(entry: StoredEntry) -> RunData {
     let (stdout, stderr) = (printed("stdout"), printed("stderr"));
     RunData {
         entry: status::ended(entry, &Timestamp::now()),
+        is_live: false,
         argv,
         argv_cut,
         stdout,
@@ -277,6 +282,7 @@ mod tests {
         let waiting = read(&data, &live).unwrap().unwrap();
         assert_eq!(waiting.argv.unwrap().len(), 3);
         assert!(waiting.argv_cut, "the entry says that it is cut");
+        assert!(held.is_live && waiting.is_live);
     }
 
     /// The entry 0.2.0 writes has no command, no timeout and no start.

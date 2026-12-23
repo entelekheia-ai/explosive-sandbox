@@ -92,6 +92,7 @@ func history(
     try shoot("window-empty", history(.current(Samples.status(holders: [], waiters: [], recent: []))), size: least)
     try shoot("window-not-found", history(run: .notFound(wasLive: false)), size: least)
     try shoot("window-gone", history(run: .notFound(wasLive: true)), size: least)
+    try shoot("window-unanswered-run", history(run: .unanswered, selection: 10), size: least)
     try shoot("window-loading", history(run: .loading, selection: 10), size: least)
     for (name, state) in states { try shoot("window-\(name)", history(state), size: least) }
   }

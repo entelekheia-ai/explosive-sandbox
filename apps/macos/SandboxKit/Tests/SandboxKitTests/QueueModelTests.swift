@@ -65,14 +65,14 @@ import XCTest
       await pause(0.05)
       XCTAssertEqual(reads.asked.now, expected)
     }
-    await within(2, for: "the first read") { reads.asked.now == [10] }
-    await open(.menu, true, [10, 100])
-    await open(.menu, true, [10, 100])
-    await open(.history, true, [10, 100, 250])
-    await open(.menu, false, [10, 100, 250])
-    await open(.history, false, [10, 100, 250])
+    await within(2, for: "the first read") { reads.asked.now == [100] }
+    await open(.menu, true, [100, 100])
+    await open(.menu, true, [100, 100])
+    await open(.history, true, [100, 100, 250])
+    await open(.menu, false, [100, 100, 250])
+    await open(.history, false, [100, 100, 250])
     changed?()
-    await within(2, for: "a read of the change") { reads.asked.now == [10, 100, 250, 10] }
+    await within(2, for: "a read of the change") { reads.asked.now == [100, 100, 250, 100] }
   }
 
   func testACoveredWindowReadsOnlyChangesAndAllItsRuns() async {

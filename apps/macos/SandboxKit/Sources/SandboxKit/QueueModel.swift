@@ -96,7 +96,8 @@ public enum QueueState: Equatable, Sendable {
   }
 
   /// Says that `surface` is or is not open. One that opens causes a read at once. While the history is open a read
-  /// gives its 250 runs, while the menu alone is 100, so that its timeline has them, and otherwise 10.
+  /// gives its 250 runs, and otherwise 100, for the menu's timeline and so that many runs that end at once do not
+  /// hide a long one from its notice.
   public func setOpen(_ surface: Surface, _ isOpen: Bool) {
     guard open.contains(surface) != isOpen else { return }
     if isOpen { open.insert(surface) } else { open.remove(surface) }
@@ -141,7 +142,7 @@ public enum QueueState: Equatable, Sendable {
       guard (try? await Task.sleep(nanoseconds: UInt64(patience * 1e9))) != nil, !Task.isCancelled else { return }
       self?.state = .unanswered(since: since)
     }
-    let recent: UInt32 = open.contains(.history) ? 250 : open.contains(.menu) ? 100 : 10
+    let recent: UInt32 = open.contains(.history) ? 250 : 100
     queue.async { [weak self, read] in
       let answer = Result { try read(recent) }
       Task { @MainActor in self?.finished(answer) }

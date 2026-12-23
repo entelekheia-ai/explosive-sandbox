@@ -330,7 +330,7 @@ test('the time a run waited is told apart from the time it holds its slot', asyn
 test('only a container this binary could have named has an address', async () => {
   expect(orchardAddress(run('p', held))).toBe('orchard://container/es-r42-0-20261222T100000000000000Z')
   const odd = [{ ...held, backend: 'macos-native' }, slot, {}, null]
-  for (const name of ['x', 'r', 'r1/../../sandboxes', 'r1?x', 'r1 -a Finder', 'r1\n', `r${'1'.repeat(200)}`, 7]) odd.push({ ...held, localName: name } as any)
+  for (const name of ['x', 'r', 'readme', 'r1', 'r0-0-1', 'r1-0-20261222T10Z', 'r1/../../sandboxes', 'r1?x', 'r1 -a Finder', 'r1\n', `r${'1'.repeat(200)}`, 7]) odd.push({ ...held, localName: name } as any)
   for (const data of odd) expect(orchardAddress(run('p', data as any))).toBe(undefined)
 })
 
@@ -339,7 +339,7 @@ test('only a name of a run has an address in the app, whatever its backend', asy
   expect(appAddress(run('p', held))).toBe(link)
   expect(appAddress(run('p', { ...held, backend: 'macos-native' }))).toBe(link)
   const odd: any[] = [slot, {}, null]
-  for (const name of ['x', 'r', 'r1/../../sandboxes', 'r1?x', 'r1#x', 'r1%2f', 'r1 -a Finder', 'r1\n', `r${'1'.repeat(200)}`, 7]) odd.push({ ...held, localName: name })
+  for (const name of ['x', 'r', 'readme', 'r1', 'r0-0-1', 'r1-0-20261222T10Z', 'r1/../../sandboxes', 'r1?x', 'r1#x', 'r1%2f', 'r1 -a Finder', 'r1\n', `r${'1'.repeat(200)}`, 7]) odd.push({ ...held, localName: name })
   for (const data of odd) expect(appAddress(run('p', data))).toBe(undefined)
   expect(appAddress(null as any)).toBe(undefined)
 })

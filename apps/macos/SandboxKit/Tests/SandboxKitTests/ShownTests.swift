@@ -169,7 +169,8 @@ final class ShownTests: XCTestCase {
   func testAgo() {
     let now = Shown.moment("2026-12-10T14:05:00Z")!
     XCTAssertEqual(Shown.ago(entry(endedAt: "2026-12-10T14:01:59Z"), now: now), "3 min ago")
-    XCTAssertEqual(Shown.ago(entry(endedAt: "2026-12-10T15:00:00Z"), now: now), "just now")
+    XCTAssertEqual(Shown.ago(entry(endedAt: "2026-12-10T14:05:00.5Z"), now: now), "just now")
+    XCTAssertEqual(Shown.ago(entry(endedAt: "2026-12-10T15:00:00Z"), now: now), "", "the clock was set back")
     XCTAssertEqual(Shown.ago(entry(endedAt: "odd"), now: now), "")
   }
 

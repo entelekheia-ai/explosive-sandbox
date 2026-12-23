@@ -8,7 +8,7 @@ private let other = "r1-0-20261210T140310123456789Z"
 
 func oneRun(_ entry: Entry, stdout: String? = nil, argv: [String]? = nil) -> Run {
   Run(
-    entry: entry, argv: argv, argvCut: false, stdout: stdout.map { RunText(text: $0, whole: true) }, stderr: nil,
+    entry: entry, isLive: entry.heldSince != nil, argv: argv, argvCut: false, stdout: stdout.map { RunText(text: $0, whole: true) }, stderr: nil,
     changedFiles: [], changedFilesLeftOut: 0)
 }
 
@@ -17,6 +17,8 @@ func oneRun(_ entry: Entry, stdout: String? = nil, argv: [String]? = nil) -> Run
   private let asked = Locked<[String]>([])
   private let live = oneRun(entry(heldSince: "2026-12-10T14:03:12Z"))
   private let ended = oneRun(entry(endedAt: "2026-12-10T14:03:12Z", verdict: "ok"), stdout: "a\u{1b}[0m")
+
+  private let answered = QueueState.current(emptyStatus())
 
   private func model(grace: TimeInterval = 0.3) -> RunModel {
     RunModel(
@@ -39,7 +41,7 @@ func oneRun(_ entry: Entry, stdout: String? = nil, argv: [String]? = nil) -> Run
     guard case .found(let shown) = model.state else { return XCTFail("not found") }
     XCTAssertEqual(shown.stdout?.text, "a␛[0m")
     XCTAssertFalse(shown.isLive)
-    model.stateChanged()
+    model.stateChanged(answered)
     model.select(runName)
     await pause(0.1)
     XCTAssertEqual(asked.now, [runName])
@@ -51,7 +53,7 @@ func oneRun(_ entry: Entry, stdout: String? = nil, argv: [String]? = nil) -> Run
     model.select(runName)
     await within(2, for: "the live run") { model.state == .found(ShownRun(live)) }
     answer.with { $0 = .success(ended) }
-    model.stateChanged()
+    model.stateChanged(answered)
     await within(2, for: "the end") { model.state == .found(ShownRun(ended)) }
   }
 
@@ -62,7 +64,7 @@ func oneRun(_ entry: Entry, stdout: String? = nil, argv: [String]? = nil) -> Run
     model.select(runName)
     await within(2, for: "the live run") { model.state == .found(ShownRun(live)) }
     answer.with { $0 = .success(nil) }
-    model.stateChanged()
+    model.stateChanged(answered)
     await pause(0.15)
     XCTAssertEqual(model.state, .found(ShownRun(live)))
     XCTAssertGreaterThan(asked.now.count, 3)
@@ -77,7 +79,7 @@ func oneRun(_ entry: Entry, stdout: String? = nil, argv: [String]? = nil) -> Run
     XCTAssertEqual(model.state, .loading)
     await within(2, for: "the end of patience") { model.state == .notFound(wasLive: true) }
     let before = asked.now.count
-    model.stateChanged()
+    model.stateChanged(answered)
     await pause(0.15)
     XCTAssertEqual(asked.now.count, before)
   }
@@ -91,13 +93,60 @@ func oneRun(_ entry: Entry, stdout: String? = nil, argv: [String]? = nil) -> Run
     await within(1, for: "the run") { model.state == .found(ShownRun(ended)) }
   }
 
+  func testARunNotFoundIsReadAgainOnceTheListsHaveIt() async {
+    let model = model()
+    model.select(runName)
+    await within(1, for: "not found") { model.state == .notFound(wasLive: false) }
+    answer.with { $0 = .success(ended) }
+    model.stateChanged(.current(emptyStatus(recent: [entry(localName: other)])))
+    await pause(0.1)
+    XCTAssertEqual(asked.now.count, 1)
+    model.stateChanged(.current(emptyStatus(recent: [entry(localName: runName)])))
+    await within(1, for: "the run") { model.state == .found(ShownRun(ended)) }
+  }
+
+  /// Class: the queue's lock is held by another process, over a live run that is shown and over one just chosen.
+  func testNoRunIsShownAsLiveOrBeingReadWhileNothingAnswers() async {
+    let gate = DispatchSemaphore(value: 0)
+    let isStuck = Locked(false)
+    let (live, ended) = (live, ended)
+    let model = RunModel(
+      read: { name in
+        if isStuck.now { gate.wait() }
+        return name == other || isStuck.now ? ended : live
+      }, times: .init(patience: 0.2))
+    model.select(runName)
+    await within(2, for: "the live run") { model.state == .found(ShownRun(live)) }
+    isStuck.with { $0 = true }
+    model.stateChanged(.unanswered(since: Date()))
+    XCTAssertEqual(model.state, .unanswered)
+    model.select(other)
+    XCTAssertEqual(model.state, .loading)
+    await within(1, for: "the end of patience") { model.state == .unanswered }
+    gate.signal()
+    gate.signal()
+    await within(1, for: "the run") { model.state == .found(ShownRun(ended)) }
+    await pause(0.3)
+    XCTAssertEqual(model.state, .found(ShownRun(ended)))
+  }
+
+  func testARunLetGoOfDoesNotComeBack() async {
+    answer.with { $0 = .success(ended) }
+    let model = model()
+    model.select(runName)
+    model.clear()
+    await pause(0.1)
+    XCTAssertEqual(model.state, .none)
+    XCTAssertNil(model.selection)
+  }
+
   func testARefusalIsSaidAndGoesWithTheNextChange() async {
     answer.with { $0 = .failure(CoreError.Refused(key: "setup", reason: "why")) }
     let model = model()
     model.select(runName)
     await within(2, for: "the refusal") { model.state == .refused(key: "setup", reason: "why") }
     answer.with { $0 = .success(ended) }
-    model.stateChanged()
+    model.stateChanged(answered)
     await within(2, for: "the run") { model.state == .found(ShownRun(ended)) }
   }
 

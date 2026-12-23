@@ -10,8 +10,8 @@ import SwiftUI
 public struct WindowSight: NSViewRepresentable {
   private let onChange: @MainActor (_ isSeen: Bool, _ screen: NSScreen?) -> Void
 
-  /// `onChange` is called on each change, the first time when the window is first seen, and never while a view is
-  /// being updated. `screen` is the one the window is on.
+  /// `onChange` is called once the view is in a window and then on each change, and never while a view is being
+  /// updated. `screen` is the one the window is on.
   public init(onChange: @escaping @MainActor (_ isSeen: Bool, _ screen: NSScreen?) -> Void) {
     self.onChange = onChange
   }
@@ -23,7 +23,8 @@ public struct WindowSight: NSViewRepresentable {
 
 final class SightView: NSView {
   var onChange: (@MainActor (Bool, NSScreen?) -> Void)?
-  private var isSeen = false
+  /// What was last said; nothing before the first time.
+  private var isSeen: Bool?
 
   override func viewDidMoveToWindow() {
     NotificationCenter.default.removeObserver(self)
