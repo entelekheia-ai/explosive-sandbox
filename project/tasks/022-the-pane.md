@@ -80,8 +80,8 @@ Then, in the session:
 
 - [x] P0 — the three open facts
 - [x] P0 — the command, the drawing and the poll
-- [ ] P0 — the live acceptance: seen in a CLI session with the run sent by the `run` command; left for the
-      maintainer, the desktop app and a run sent by Claude
+- [ ] P0 — the live acceptance: seen in a CLI session at aa7ede2, with the run sent by Claude through `sandbox_run`;
+      left for the maintainer, the desktop app
 
 ## Surprises & Discoveries
 
