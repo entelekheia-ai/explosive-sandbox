@@ -174,13 +174,17 @@ Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Trac
       document that validates; `sandbox_status` answers while four `sandbox_run` calls are in flight,
       checked by an integration test beside `tests/mcp_bounds.rs`; and a data directory with a
       group-writable root gives a refusal and exit code 2.
-- [ ] **Track 3 — The pane.** ([dossier](../tasks/022-the-pane.md); built, and seen in a CLI session; the
-      desktop session is still to be seen) Probes the three open facts in a live session and records them in the
+- [x] **Track 3 — The pane.** ([dossier](../tasks/022-the-pane.md)) Probes the three open facts in a live session and records them in the
       track's dossier, then adds the command, the render hook and the poll to `hooks/register.ts`, with
       tests in `hooks/pane.test.tsx` that stub both channels. At the end, in a
       desktop and a CLI session with the plugin enabled, the command opens the pane; a `sandbox_run` that
       waits behind a held slot appears under the waiters and then under the holders within two polls of
       each change, and as the newest recent run after it ends. `claude plugin test .` passes.
+- [ ] **Track 4 — The pane as an app draws it.** ([dossier](../tasks/023-the-pane-as-an-app-draws-it.md)) Outside
+      the terminal the pane shows what runs now first and large, with the burst of the icon, then the slots, the
+      waiters and one line for each run that ended; a run in a container opens in Orchard where Orchard is
+      installed. The document, the binary and the terminal's drawing do not change. At the end the maintainer has
+      approved it in the desktop app, and `claude plugin test .` covers both drawings.
 - [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
       itself is kept. Stays unchecked until the plan is actually closed; a track list that is otherwise
       complete but has this box open is not finished.
@@ -258,9 +262,22 @@ Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Trac
   server is started from, with the same environment, so both read one data directory.
   Date / Author: 2026-12-22 / the coordinating session
 
+- Decision: outside the terminal the pane has a drawing of its own, with the current run in evidence, the slots
+  below its box, and a button that opens the run in Orchard. The app of Plan-005 takes a place beside that button
+  when it exists.
+  Rationale: the maintainer saw the first pane in the desktop app, found it the same as the terminal's, and chose
+  this layout among three. The coordinating session set the limits, revertible by the maintainer: the same data, no
+  text of a run in anything that is parsed, no control that acts on a run.
+  Date / Author: 2026-12-22 / Danilo Borges
+
+- Decision: the waiters are ordered by how long they have waited and have no position.
+  Rationale: the queue has no order. Each waiting run tries again after a pause, and the first to try when a slot
+  opens gets it, so a position would be a promise the queue does not keep.
+  Date / Author: 2026-12-22 / the running session, revertible by the maintainer
+
 ## Outcomes & Retrospective
 
-Written before the closure: the desktop session of Track 3 is still to be seen, and the plan stays open until it is.
+Written before the closure: Track 4 still waits for the maintainer's approval, and the plan stays open until then.
 
 Against the goals:
 
@@ -274,7 +291,7 @@ Against the goals:
    version still validates.
 4. **One command opens the pane, it refreshes, and closing it stops the refresh** — met in the terminal: seen in
    Claude Code 2.1.354, and by the maintainer on 2026-12-22, with a run that waited, ran and ended, and one ended
-   from outside as `interrupted`. The desktop app is the part still to be seen.
+   from outside as `interrupted`, and the same day in the desktop app.
 
 Against the success criteria:
 

@@ -4,7 +4,7 @@
 // `/sandbox-status` opens it. While it is open it runs the plugin's own binary for the status document every
 // two seconds, and asks the plugin's MCP server when the binary does not answer; it only shows. The binary
 // comes first because a call to the server also runs the person's tool hooks, which can replace the answer.
-import type { EngineInterface, On } from 'claude-code'
+import type { Elements, EngineInterface, On } from 'claude-code'
 
 export const PANE = 'sandbox-status'
 export const COMMAND = 'sandbox-status'
@@ -36,6 +36,7 @@ export type Status = {
   holders: Entry[]
   waiters: Entry[]
   recent: Entry[]
+  takenAt?: unknown
 }
 
 /** What one read gave: a document, why the sandbox refused one, or nothing that could be understood. */
@@ -118,6 +119,224 @@ export function ended(e: Entry): { kind: string; color?: string; detail: string 
   }
 }
 
+/** The verdicts that say the run failed or was stopped at a limit. */
+const FAILED = ['exit_nonzero', 'oom', 'timeout', 'disk_limit', 'pid_limit']
+
+/** The colour of a verdict's mark in an app; one this version does not know is neutral. */
+export function mark(kind: string): 'success' | 'warning' | 'error' | 'inactive' {
+  if (kind === 'ok') return 'success'
+  if (kind === 'refused' || kind === 'interrupted') return 'warning'
+  return FAILED.includes(kind) ? 'error' : 'inactive'
+}
+
+/** How much of `whole` `part` takes, in whole percent; a part that is not nothing is at least two, to be seen. */
+export function share(part: number, whole: number): number {
+  if (!(part > 0)) return 0
+  if (!(whole > 0)) return 100
+  return Math.min(100, Math.max(2, Math.round((part / whole) * 100)))
+}
+
+/** The moments between two times of the document, or undefined when one is missing or odd. */
+function between(from: unknown, to: unknown): number | undefined {
+  if (typeof from !== 'string' || typeof to !== 'string') return undefined
+  // Nine digits of a second are more than every engine reads.
+  const [a, b] = [from, to].map(t => Date.parse(t.replace(/(\.\d{3})\d+/, '$1')))
+  return b! >= a! ? b! - a! : undefined
+}
+
+/** How long a run has held its slot and how long it waited for it; all of it counts as held when not told apart. */
+export function times(e: Entry, takenAt: unknown): { held: string; waited: string } {
+  const held = between(e?.envelope?.data?.heldSince, takenAt)
+  if (held === undefined || typeof e?.elapsedMs !== 'number') return { held: duration(e?.elapsedMs), waited: '' }
+  const before = e.elapsedMs - held
+  return { held: duration(held), waited: before >= 1000 ? `waited ${duration(before)}` : '' }
+}
+
+/**
+ * The address that shows a run's container in Orchard, an app that manages Apple's containers. Only for a run
+ * that has one, and only from a name of the form this binary gives: the entry is a file other processes write.
+ */
+export function orchardAddress(e: Entry): string | undefined {
+  const data = e?.envelope?.data
+  if (data?.backend !== 'apple-container' || typeof data.localName !== 'string') return undefined
+  return /^r[0-9A-Za-z-]{1,80}$/.test(data.localName) ? `orchard://container/es-${data.localName}` : undefined
+}
+
+/** The burst of the app's icon, on nothing. It holds no text of a run. */
+const BURST = 'M75 14Q60 47 87 45Q62 57 81 81Q47 59 33 84Q44 60 12 65Q40 48 15 31Q46 44 39 19Q47 43 75 14Z'
+
+function burst(isRunning: boolean): string {
+  const [light, dark] = isRunning ? ['#ffd45e', '#f04a00'] : ['#b9b7b1', '#8f8d87']
+  return (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 100 100">' +
+    '<style>.on{transform-origin:50% 50%;animation:glow 2.4s ease-in-out infinite}' +
+    '@keyframes glow{50%{transform:scale(.88);opacity:.75}}' +
+    '@media (prefers-reduced-motion:reduce){.on{animation:none}}</style>' +
+    `<defs><radialGradient id="g"><stop offset="0" stop-color="${light}"/><stop offset="1" stop-color="${dark}"/></radialGradient></defs>` +
+    `<path ${isRunning ? 'class="on" ' : ''}d="${BURST}" fill="url(#g)" stroke="${dark}" stroke-width="3" stroke-linejoin="round"/></svg>`
+  )
+}
+const RUNNING = burst(true)
+const IDLE = burst(false)
+
+/** The most slots drawn one by one; more are drawn as one level. */
+const MAX_SEGMENTS = 12
+
+const waitedMs = (e: Entry) => (typeof e?.elapsedMs === 'number' ? e.elapsedMs : -1)
+
+/**
+ * The pane where text is proportional and boxes are drawn as an app's: the desktop app, VS Code and mobile.
+ * What runs now comes first and large. The terminal has a drawing of its own, in the render hook.
+ */
+function drawApp(
+  { Box, Text, Button, Svg }: Pick<Elements['desktop'], 'Box' | 'Text' | 'Button' | 'Svg'>,
+  status: Status,
+  open: ((address: string) => void) | undefined,
+) {
+  const { budget, holders, waiters, recent } = status
+  const atMost = holders.some(held => !held?.envelope) ? 'up to ' : ''
+  // The name gives way when the row is narrow; what stands beside it does not.
+  const line = (left: any, right: any) => (
+    <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+      <Box flexDirection="row" alignItems="center" gap={0.8} flexGrow={1} flexShrink={1} minWidth={0}>
+        {left}
+      </Box>
+      <Box flexShrink={0}>{right}</Box>
+    </Box>
+  )
+  const small = (text: string) =>
+    text !== '' && (
+      <Text dimColor size="footnote" tabular wrap="truncate-end">
+        {text}
+      </Text>
+    )
+  const name = (e: Entry) => (e?.envelope ? nameOf(e) : '(a run that cannot be read)')
+  const what = (e: Entry) => join(plain(e?.envelope?.data?.backend), mib(e?.envelope?.data?.ceilingMiB)) || 'no details'
+  const alone = holders.length === 1
+  const card = (held: Entry, at: number) => {
+    const { held: running, waited } = times(held, status.takenAt)
+    const address = open && orchardAddress(held)
+    return (
+      <Box flexDirection="column" gap={0.6} borderStyle="round" borderColor="promptBorder" paddingX={1.2} paddingY={0.7}>
+        <Box flexDirection="row" alignItems="center" gap={1}>
+          {alone && <Svg source={RUNNING} alt="Running" width={40} height={40} />}
+          <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
+            <Text weight="semibold" size={alone ? 'heading' : 'body'} wrap="truncate-end">
+              {name(held)}
+            </Text>
+            {small(what(held))}
+          </Box>
+        </Box>
+        {line(
+          <Text size={alone ? 'title' : 'body'} weight="medium" tabular>
+            {running || 'running'}
+          </Text>,
+          small(waited),
+        )}
+        {address && (
+          <Box flexDirection="row">
+            <Button key={`orchard-${at}`} label="Open in Orchard" onPress={() => open(address)} />
+          </Box>
+        )}
+      </Box>
+    )
+  }
+  const segments =
+    budget.maxConcurrent >= 1 && budget.maxConcurrent <= MAX_SEGMENTS ? Math.floor(budget.maxConcurrent) : 0
+  // The queue has no order: whoever tries first when a slot opens gets it. So the longest wait comes first,
+  // and no row is given a position.
+  const longest = [...waiters].sort((a, b) => waitedMs(b) - waitedMs(a))
+  return (
+    <Box flexDirection="column" gap={1.4}>
+      <Box flexDirection="column" gap={0.7}>
+        {holders.length === 0 ? (
+          <Box flexDirection="row" alignItems="center" gap={1} borderStyle="round" borderColor="promptBorder" paddingX={1.2} paddingY={0.7}>
+            <Svg source={IDLE} alt="Idle" width={40} height={40} />
+            <Text dimColor>Nothing is running.</Text>
+          </Box>
+        ) : (
+          holders.map(card)
+        )}
+        {segments > 0 ? (
+          <Box flexDirection="row" gap={0.4}>
+            {Array.from({ length: segments }, (_, i) => (
+              <Box flexGrow={1} height={0.3} backgroundColor={i < holders.length ? 'suggestion' : 'promptBorder'} />
+            ))}
+          </Box>
+        ) : (
+          <Box width="100%" height={0.3} backgroundColor="promptBorder">
+            <Box width={`${share(holders.length, budget.maxConcurrent)}%`} height={0.3} backgroundColor="suggestion" />
+          </Box>
+        )}
+        {line(
+          small(`${holders.length} of ${budget.maxConcurrent} slots`),
+          small(`${atMost}${budget.heldMiB} of ${budget.memoryBudgetMiB} MiB`),
+        )}
+      </Box>
+      {waiters.length > 0 && (
+        <Box flexDirection="column" gap={0.4}>
+          <Text weight="semibold">{`${waiters.length} waiting`}</Text>
+          {longest.map(waiter => line(<Text wrap="truncate-end">{name(waiter)}</Text>, small(duration(waiter?.elapsedMs))))}
+        </Box>
+      )}
+      <Box flexDirection="column" gap={0.5}>
+        <Text weight="semibold">Last runs</Text>
+        {recent.length === 0 && small('No run has ended yet.')}
+        {recent.map(run => {
+          const data = run?.envelope?.data
+          const verdict = data?.verdict
+          const kind = plain(verdict?.verdict) || 'unknown'
+          const since = duration(between(data?.endedAt, status.takenAt))
+          const ago = since && `${since} ago`
+          // A run that ended well needs no more than its line; what went wrong has a second one, which also
+          // leaves the name its room in a narrow pane.
+          const why =
+            kind === 'ok'
+              ? ''
+              : kind === 'refused'
+                ? plain(verdict?.refusal?.key)
+                : join(verdict?.durationMs === undefined ? '' : `ran ${duration(verdict.durationMs)}`, mib(verdict?.peakMiB))
+          return (
+            <Box flexDirection="column">
+              {line(
+                [
+                  <Text color={mark(kind)} size="footnote">
+                    ●
+                  </Text>,
+                  <Text wrap="truncate-end">{name(run)}</Text>,
+                ],
+                small(why ? kind : join(kind, ago)),
+              )}
+              {why && <Box paddingLeft={1.8}>{small(join(why, ago))}</Box>}
+            </Box>
+          )
+        })}
+      </Box>
+    </Box>
+  )
+}
+
+/** Where a person installs Orchard. */
+const ORCHARD = '/Applications/Orchard.app'
+
+async function hasOrchard($: EngineInterface): Promise<boolean> {
+  try {
+    return await $.fs.exists(ORCHARD)
+  } catch {
+    return false
+  }
+}
+
+/** Shows a run's container in Orchard. `open` is the system's; the address has passed [`orchardAddress`]. */
+async function openInOrchard($: EngineInterface, address: string): Promise<void> {
+  try {
+    if ((await $.process.run(['/usr/bin/open', '-a', ORCHARD, address], { timeoutMs: BINARY_MS })).exitCode === 0) return
+  } catch {
+    // Said below.
+  }
+  $.ui.toast('Orchard could not be opened.')
+}
+
 /**
  * Runs the binary the MCP server is started from, not one of the PATH; it inherits the same environment, so
  * it reads the same data directory. A refusal is an answer, whatever the exit code.
@@ -154,6 +373,7 @@ let asked = false
 let timer: { cancel: () => void } | undefined
 let busy = false
 let calling = false
+let isOrchardHere = false
 let restUntil = 0
 
 function stop(): void {
@@ -185,6 +405,8 @@ async function tick($: EngineInterface): Promise<void> {
     // Closed meanwhile: nothing more is asked, and what was read is not kept.
     if (timer !== mine) return
     got ??= await askServer($)
+    if (timer !== mine) return
+    if (!asked) isOrchardHere = await hasOrchard($)
     if (timer !== mine) return
     answer = got
     asked = true
@@ -248,6 +470,10 @@ export function registerPane(on: On): void {
           <Text>{answer.problem}</Text>
         </Box>
       )
+    }
+    if (e.surface !== 'terminal') {
+      const open = isOrchardHere ? (address: string) => void openInOrchard($, address) : undefined
+      return drawApp($.ui.resolve(e), answer.status, open)
     }
     const { budget, holders, waiters, recent } = answer.status
     // A slot whose entry cannot be read counts as the whole budget, so the sum is then a maximum.
