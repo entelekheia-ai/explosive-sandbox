@@ -233,7 +233,7 @@ final class PolicyLooseningTests: XCTestCase {
   /// The key of a newer version is not known here, and is never taken out.
   func testAFileThisVersionCannotReadIsNeverWritten() async throws {
     let first = try String(contentsOf: file, encoding: .utf8)
-    let newer = first.replacingOccurrences(of: "\"nativePaths\"", with: "\"verifyNetwork\": \"ask\", \"nativePaths\"")
+    let newer = first.replacingOccurrences(of: "\"nativePaths\"", with: "\"aNewerKey\": \"ask\", \"nativePaths\"")
     XCTAssertNotEqual(newer, first)
     // While it is edited, before and after the question about another change.
     for between in [nil, first + "\n"] {
@@ -249,7 +249,7 @@ final class PolicyLooseningTests: XCTestCase {
       try write(newer)
       if between == nil { await model.save() } else { await confirm(model) }
       XCTAssertNil(model.question)
-      XCTAssertTrue(model.refusal?.contains("verifyNetwork") == true, model.refusal ?? "")
+      XCTAssertTrue(model.refusal?.contains("aNewerKey") == true, model.refusal ?? "")
       XCTAssertTrue(model.isEdited)
       XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), newer)
     }
@@ -257,7 +257,22 @@ final class PolicyLooseningTests: XCTestCase {
     let model = PolicyModel(dataDir: data.path)
     await model.refresh()
     guard case .invalid(let reason) = model.state else { return XCTFail("\(model.state)") }
-    XCTAssertTrue(reason.contains("verifyNetwork"), reason)
+    XCTAssertTrue(reason.contains("aNewerKey"), reason)
+  }
+
+  func testAKeyTheEditorDoesNotShowIsKept() async throws {
+    let first = try String(contentsOf: file, encoding: .utf8)
+    let asked = first.replacingOccurrences(of: "\"nativePaths\"", with: "\"verifyNetwork\": \"never\", \"nativePaths\"")
+    XCTAssertNotEqual(asked, first)
+    try write(asked)
+    let model = try await opened()
+    model.edit { $0.type("1024", for: .most(.memory)) }
+    await within(2, for: "the check") { model.canSave }
+    await model.save()
+    XCTAssertNil(model.refusal)
+    let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any]
+    XCTAssertEqual(saved?["verifyNetwork"] as? String, "never")
+    XCTAssertEqual((saved?["memoryMiB"] as? [String: Any])?["max"] as? Int, 1024)
   }
 
   func testNothingElseHappensDuringASaveOrAQuestion() async throws {
