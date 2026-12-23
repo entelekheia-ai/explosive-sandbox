@@ -77,7 +77,7 @@ differs from it, and put the list's digest in the identifier as `over=sha256:`, 
   the scheme has a form for it.
 - The root does not cover the project's `.git`, although the run can read it: a `git status` changes the index, and the
   same code would have two roots. Its hash is recorded apart.
-- A build from source needs Rust 1.95, which `gix` 0.91 asks for.
+- A repository that borrows objects from another through `alternates` gets no commit member.
 
 ## Related
 

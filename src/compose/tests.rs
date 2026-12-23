@@ -1,0 +1,514 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The members of stages made from real repositories, hostile ones included.
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::stage::{Reading, Stage};
+
+struct Rig {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Rig {
+    /// A repository `p` with one commit of `files`.
+    fn new(files: &[(&str, &str)]) -> Rig {
+        let rig = Rig::bare();
+        git(&rig.at("p"), &["init", "-q", "-b", "main"]);
+        rig.write(files);
+        rig.commit();
+        rig
+    }
+
+    /// A folder `p` that is no repository.
+    fn bare() -> Rig {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        std::fs::create_dir(root.join("p")).unwrap();
+        Rig { _temp: temp, root }
+    }
+
+    fn at(&self, path: &str) -> PathBuf {
+        self.root.join(path)
+    }
+
+    fn write(&self, files: &[(&str, &str)]) {
+        for (path, content) in files {
+            let path = self.at("p").join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+    }
+
+    fn commit(&self) {
+        git(&self.at("p"), &["add", "-A", "-f"]);
+        git(&self.at("p"), &["commit", "-q", "--allow-empty", "-m", "x"]);
+    }
+
+    fn head(&self) -> String {
+        format!(
+            "ref:folder:x;state=git:{}",
+            git(&self.at("p"), &["rev-parse", "HEAD"])
+        )
+    }
+
+    fn members(&self) -> Members {
+        self.members_of(&self.at("p"), &[])
+    }
+
+    fn members_of(&self, project: &Path, masks: &[&str]) -> Members {
+        let masks: Vec<_> = masks.iter().map(|m| (*m).to_owned()).collect();
+        let none = BTreeMap::new();
+        let work = self.at("w");
+        let stage = Stage::create_masked(&work, "r", Some(project), &none, None, &masks).unwrap();
+        stage.hash(&Reading {
+            project: Some(project),
+            cache: &self.at("cache"),
+            secure: false,
+            cancelled: &|| false,
+        });
+        let members = stage.members(("folder", "x"), Some(project)).unwrap();
+        assert_eq!(members.root, ref_id::digest(&members.list).unwrap());
+        members
+    }
+
+    /// The members after the commit, which must be the first.
+    fn differences(&self) -> Vec<String> {
+        let mut members = self.members();
+        assert_eq!(members.no_commit, None);
+        assert_eq!(members.list.remove(0), self.head());
+        members.list
+    }
+}
+
+/// Runs git with none of the machine's configuration, and gives what it printed.
+fn git(at: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(at)
+        .args(["-c", "user.name=x", "-c", "user.email=x@example.com"])
+        .args(["-c", "protocol.file.allow=always"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+fn cnt(content: &str) -> String {
+    let id = crate::stage::tree::object("blob", content.as_bytes()).unwrap();
+    format!("ref:folder:x;state=swh:1:cnt:{}", hex(&id))
+}
+
+#[test]
+fn a_clean_checkout_is_its_commit_and_each_difference_a_member() {
+    let rig = Rig::new(&[
+        ("src/a.rs", "a"),
+        ("src/b.rs", "b"),
+        ("src/deep/c.rs", "c"),
+        ("run", "r"),
+        ("gone/x", "1"),
+        (".env", "s"),
+        ("été;kind=link", "n"),
+    ]);
+    symlink("src", rig.at("p/link")).unwrap();
+    rig.commit();
+    assert_eq!(rig.differences(), Vec::<String>::new());
+
+    rig.write(&[
+        ("src/a.rs", "A"),
+        ("src/new.rs", "n"),
+        ("notes/one", "1"),
+        ("notes/two", "2"),
+    ]);
+    std::fs::remove_dir_all(rig.at("p/gone")).unwrap();
+    std::fs::set_permissions(rig.at("p/run"), PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::remove_file(rig.at("p/link")).unwrap();
+    symlink("run", rig.at("p/link")).unwrap();
+    let mut members = rig.members_of(&rig.at("p"), &[".env"]);
+    assert_eq!(members.list.remove(0), rig.head());
+    let notes = members
+        .list
+        .iter()
+        .find(|m| m.contains("notes"))
+        .unwrap()
+        .clone();
+    assert!(
+        notes.starts_with("ref:folder:x;state=swh:1:dir:") && notes.ends_with("#notes;kind=dir")
+    );
+    let mut want = vec![
+        format!("{}#src/a.rs", cnt("A")),
+        format!("{}#src/new.rs", cnt("n")),
+        format!("{}#run;kind=exec", cnt("r")),
+        format!("{}#link;kind=link", cnt("run")),
+        "ref:folder:x;state=none#.env;kind=absent".to_owned(),
+        "ref:folder:x;state=none#gone;kind=absent".to_owned(),
+        notes.clone(),
+    ];
+    want.sort();
+    assert_eq!(members.list, want);
+
+    // A folder committed later as it was has the hash its member had.
+    rig.commit();
+    let tree = git(&rig.at("p"), &["rev-parse", "HEAD:notes"]);
+    assert!(
+        notes.contains(&format!("swh:1:dir:{tree}#")),
+        "{notes} {tree}"
+    );
+}
+
+/// Objects as git keeps them once it has packed them: as deltas of each other, in packs, with the branch in
+/// `packed-refs`.
+#[test]
+fn a_packed_repository_reads_as_a_loose_one() {
+    let rig = Rig::bare();
+    git(&rig.at("p"), &["init", "-q", "-b", "main"]);
+    let names: Vec<String> = (0..400).map(|n| format!("d/file-{n}")).collect();
+    let files: Vec<_> = names.iter().map(|n| (n.as_str(), "x")).collect();
+    rig.write(&files);
+    rig.commit();
+    for n in 0..5 {
+        rig.write(&[(&names[n], "y")]);
+        rig.commit();
+    }
+    let loose = rig.members();
+    git(&rig.at("p"), &["gc", "-q", "--aggressive", "--prune=now"]);
+    let head = git(&rig.at("p"), &["rev-parse", "HEAD:d"]);
+    let kinds = git(
+        &rig.at("p"),
+        &[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname) %(deltabase)",
+        ],
+    );
+    let deltas = kinds
+        .lines()
+        .filter(|l| !l.ends_with(&"0".repeat(40)))
+        .count();
+    assert!(deltas > 0 && kinds.contains(&head));
+    assert!(!rig.at("p/.git/refs/heads/main").exists());
+    let commits: Vec<_> = (0..6)
+        .map(|back| git(&rig.at("p"), &["rev-parse", &format!("HEAD~{back}")]))
+        .collect();
+    // Each commit is asked for, so the trees that are deltas are read.
+    for (back, commit) in commits.iter().enumerate() {
+        git(&rig.at("p"), &["update-ref", "--no-deref", "HEAD", commit]);
+        git(&rig.at("p"), &["pack-refs", "--all"]);
+        let members = rig.members();
+        assert_eq!(members.no_commit, None, "{back}");
+        assert_eq!(members.list.len(), 1 + back.min(5), "{back}");
+    }
+    assert_eq!(loose.list.len(), 1);
+}
+
+#[test]
+fn an_installed_package_is_named_by_what_it_says_and_fixed_by_its_hash() {
+    let rig = Rig::new(&[("a", "1")]);
+    let package =
+        |name: &str, version: &str| format!(r#"{{"name":"{name}","version":"{version}"}}"#);
+    let (plain, scoped, inner) = (
+        package("left", "1.0.0"),
+        package("@scope/right", "2.0.0-rc.1"),
+        package("inner", "3.0.0"),
+    );
+    rig.write(&[
+        ("node_modules/left/package.json", &plain),
+        ("node_modules/left/node_modules/inner/package.json", &inner),
+        ("node_modules/@scope/right/package.json", &scoped),
+        ("node_modules/nameless/index.js", ""),
+        ("node_modules/odd/package.json", &package("a b;c", "1")),
+        (
+            "node_modules/.pnpm/left@1.0.0/node_modules/left/package.json",
+            &plain,
+        ),
+        ("node_modules/.lock", "l"),
+        ("vendor/thing/package.json", &plain),
+    ]);
+    let mut got: Vec<_> = rig
+        .differences()
+        .iter()
+        .map(|m| {
+            let at = m.find(";state=swh:1:").unwrap() + ";state=swh:1:dir:".len();
+            format!("{}|{}", &m[..at - 17], &m[at + 40..])
+        })
+        .collect();
+    // Members sort by their hash, which comes before their path.
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "ref:folder:x|#node_modules/.lock",
+            "ref:folder:x|#node_modules/.pnpm/left@1.0.0;kind=dir",
+            "ref:folder:x|#node_modules/nameless;kind=dir",
+            "ref:folder:x|#node_modules/odd;kind=dir",
+            "ref:folder:x|#vendor;kind=dir",
+            "ref:pkg:npm/%40scope/right@2.0.0-rc.1|;corpus=node_modules/@scope/right/package.json",
+            "ref:pkg:npm/left@1.0.0|;corpus=node_modules/left/package.json",
+        ]
+        .map(str::to_owned)
+        .into_iter()
+        .collect::<Vec<_>>()
+    );
+    // What is installed in a package is part of its hash.
+    let before = rig.members().root;
+    rig.write(&[("node_modules/left/node_modules/inner/new", "x")]);
+    assert_ne!(rig.members().root, before);
+}
+
+/// Class: a repository that makes the host run, read or believe something by its configuration.
+#[test]
+fn nothing_a_repository_configures_is_run_or_obeyed() {
+    let rig = Rig::new(&[("a", "1")]);
+    let plain = rig.members();
+    let marker = rig.at("marker");
+    let command = format!("touch {}", marker.display());
+    let dot_git = rig.at("p/.git");
+    for key in [
+        "core.fsmonitor",
+        "core.sshCommand",
+        "filter.x.clean",
+        "filter.x.smudge",
+        "diff.external",
+    ] {
+        git(&rig.at("p"), &["config", key, &command]);
+    }
+    git(&rig.at("p"), &["config", "core.worktree", "/"]);
+    for hook in [
+        "post-index-change",
+        "post-checkout",
+        "reference-transaction",
+    ] {
+        let path = dot_git.join("hooks").join(hook);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("#!/bin/sh\n{command}\n")).unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    std::fs::create_dir_all(dot_git.join("info")).unwrap();
+    std::fs::write(dot_git.join("info/attributes"), "* filter=x\n").unwrap();
+    std::fs::write(dot_git.join("objects/info/alternates"), "/nowhere\n").unwrap();
+    assert_eq!(rig.members(), plain);
+    assert!(!marker.exists());
+}
+
+/// Class: a repository that serves something else under the name of a commit.
+#[test]
+fn an_object_that_is_not_what_its_name_says_gives_no_commit() {
+    let rig = Rig::new(&[("a", "1")]);
+    let known = git(&rig.at("p"), &["rev-parse", "HEAD"]);
+    rig.write(&[("a", "2")]);
+    rig.commit();
+    let object = |id: &str| rig.at("p/.git/objects").join(&id[..2]).join(&id[2..]);
+    let other = git(&rig.at("p"), &["rev-parse", "HEAD"]);
+    // The commit `known`, whose object now holds the commit of the changed file.
+    let bytes = std::fs::read(object(&other)).unwrap();
+    std::fs::remove_file(object(&known)).unwrap();
+    std::fs::write(object(&known), bytes).unwrap();
+    std::fs::write(rig.at("p/.git/HEAD"), format!("{known}\n")).unwrap();
+    let members = rig.members();
+    assert_eq!(members.no_commit, Some(NoCommit::Unreadable));
+    assert_eq!(members.list, [format!("{}#a", cnt("2"))]);
+}
+
+/// Class: a repository that makes the host wait.
+#[test]
+fn pipes_and_loops_in_a_repository_end_with_no_commit() {
+    let fifo = |path: &Path| {
+        let _ = std::fs::remove_file(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let status = Command::new("mkfifo").arg(path).status().unwrap();
+        assert!(status.success());
+    };
+    let started = Instant::now();
+    // The clone has no pipe in it, so each is put after the stage is made, where the original is read.
+    let read = |spoil: &dyn Fn(&Path)| {
+        let rig = Rig::new(&[("a", "1")]);
+        spoil(&rig.at("p/.git"));
+        let repo = Repo::of(&rig.at("p")).unwrap();
+        repo.head().and_then(|head| repo.tree_of(head))
+    };
+    let head_object = |git_dir: &Path| {
+        let id = git(git_dir.parent().unwrap(), &["rev-parse", "HEAD"]);
+        git_dir.join("objects").join(&id[..2]).join(&id[2..])
+    };
+    assert!(read(&|_| ()).is_ok());
+    assert_eq!(
+        read(&|g| fifo(&g.join("HEAD"))),
+        Err(NoCommit::NoSuchCommit)
+    );
+    assert_eq!(read(&|g| fifo(&head_object(g))), Err(NoCommit::Unreadable));
+    let packed = |g: &Path| {
+        fifo(&g.join("objects/pack/pack-1.idx"));
+        std::fs::remove_file(head_object(g)).unwrap();
+    };
+    assert_eq!(read(&packed), Err(NoCommit::Unreadable));
+    assert_eq!(
+        read(&|g| {
+            git(g.parent().unwrap(), &["gc", "-q"]);
+            for file in std::fs::read_dir(g.join("objects/pack")).unwrap().flatten() {
+                if file.path().extension().is_some_and(|e| e == "pack") {
+                    fifo(&file.path());
+                }
+            }
+        }),
+        Err(NoCommit::Unreadable)
+    );
+    // A reference that names itself, and one that leaves its folder.
+    for head in [
+        "ref: refs/heads/main",
+        "ref: refs/../../secret",
+        "ref: HEAD",
+        "",
+        "zz",
+    ] {
+        let spoil = |g: &Path| {
+            std::fs::write(g.join("HEAD"), head).unwrap();
+            std::fs::write(g.join("refs/heads/main"), "ref: refs/heads/main\n").unwrap();
+        };
+        assert_eq!(read(&spoil), Err(NoCommit::NoSuchCommit), "{head}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn worktrees_submodules_subfolders_and_nested_repositories() {
+    let rig = Rig::new(&[("a", "1"), ("sub/b", "2")]);
+    // A linked worktree on a branch of its own.
+    git(
+        &rig.at("p"),
+        &["worktree", "add", "-q", "-b", "side", "../side"],
+    );
+    std::fs::write(rig.at("side/a"), "3").unwrap();
+    git(&rig.at("side"), &["commit", "-q", "-am", "side"]);
+    let side = rig.members_of(&rig.at("side"), &[]);
+    let at_side = git(&rig.at("side"), &["rev-parse", "HEAD"]);
+    assert_eq!(side.list, [format!("ref:folder:x;state=git:{at_side}")]);
+    // A project that is a folder of its repository.
+    let below = rig.members_of(&rig.at("p/sub"), &[]);
+    assert_eq!(below.list, [rig.head()]);
+    std::fs::create_dir(rig.at("p/other")).unwrap();
+    let untracked = rig.members_of(&rig.at("p/other"), &[]);
+    assert_eq!(
+        (untracked.list.len(), untracked.no_commit),
+        (0, Some(NoCommit::NoSuchCommit))
+    );
+    std::fs::remove_dir(rig.at("p/other")).unwrap();
+    // A submodule is a folder of its own, checked out or not, and so is a repository nobody declared.
+    let inner = Rig::new(&[("i", "1")]);
+    git(
+        &rig.at("p"),
+        &[
+            "submodule",
+            "--quiet",
+            "add",
+            inner.at("p").to_str().unwrap(),
+            "mod",
+        ],
+    );
+    rig.commit();
+    let nested = rig.at("p/nested");
+    git(
+        &rig.at("p"),
+        &["clone", "-q", inner.at("p").to_str().unwrap(), "nested"],
+    );
+    let ends: Vec<_> = rig
+        .differences()
+        .iter()
+        .map(|m| m.rsplit_once('#').unwrap().1.to_owned())
+        .collect();
+    assert_eq!(ends.len(), 2);
+    assert!(
+        ends.contains(&"mod;kind=dir".to_owned()) && ends.contains(&"nested;kind=dir".to_owned())
+    );
+    std::fs::remove_dir_all(nested).unwrap();
+}
+
+#[test]
+fn without_a_repository_the_root_folders_entries_are_the_members() {
+    let rig = Rig::bare();
+    rig.write(&[("a", "1"), ("d/b", "2"), ("d/e/c", "3")]);
+    let members = rig.members();
+    assert_eq!(members.no_commit, Some(NoCommit::NoRepository));
+    assert_eq!(members.list.len(), 2);
+    assert!(members.list[0].contains("#a") || members.list[1].contains("#a"));
+    git(&rig.at("p"), &["init", "-q"]);
+    assert_eq!(rig.members().no_commit, Some(NoCommit::NoSuchCommit));
+    assert_eq!(
+        rig.members().root,
+        members.root,
+        "`.git` is not in the root"
+    );
+}
+
+/// Class: a list as long as the project makes it.
+#[test]
+fn the_members_have_a_bound_and_folders_stand_for_the_rest() {
+    let rig = Rig::new(&[("d/e/one", "1"), ("d/f/one", "1"), ("top", "1")]);
+    let many = |folder: &str| {
+        for n in 0..4000 {
+            std::fs::write(rig.at("p").join(folder).join(format!("{n:04}")), "x").unwrap();
+        }
+    };
+    many("d/e");
+    let bytes = |members: &Members| members.list.iter().map(|m| m.len() + 3).sum::<usize>();
+    let coarse = rig.members();
+    assert!(coarse.coarse && coarse.no_commit.is_none());
+    assert_eq!(coarse.list.len(), 2, "{:?}", coarse.list);
+    assert!(coarse.list[1].ends_with("#d/e;kind=dir"));
+    many("");
+    let root = rig.members();
+    assert!(root.coarse && bytes(&root) <= MAX_BYTES);
+    assert_eq!(root.list.len(), 1);
+    assert!(root.list[0].starts_with("ref:folder:x;state=swh:1:dir:"));
+    assert_ne!(root.root, coarse.root);
+}
+
+/// Class: a file's name that reads as another member.
+#[test]
+fn every_path_gives_a_member_of_its_own_that_reads_back() {
+    let parts: [&[u8]; 16] = [
+        b"a",
+        b";",
+        b"%",
+        b"\n",
+        b"\r",
+        b"#",
+        b"=",
+        b"3B",
+        b"kind=link",
+        b" ",
+        b"\xff",
+        b"\xc3",
+        "é".as_bytes(),
+        "\u{2028}".as_bytes(),
+        "\u{85}".as_bytes(),
+        b"/",
+    ];
+    let id = [7; 20];
+    let mut seen = HashMap::new();
+    for a in parts {
+        for b in parts {
+            for c in parts {
+                let path = [a, b, c].concat();
+                let what = What::File { id, exec: false };
+                let member = member(("folder", "x"), &(path.clone(), what), &|_| None).unwrap();
+                let fragment = ref_id::parse(&member).unwrap().fragment.unwrap();
+                assert!(fragment.refinements.is_empty(), "{member}");
+                assert_eq!(fragment.path, encode(&path));
+                if let Some(other) = seen.insert(member, path.clone()) {
+                    assert_eq!(other, path);
+                }
+            }
+        }
+    }
+}

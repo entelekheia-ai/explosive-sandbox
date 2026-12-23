@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The commits and trees of a project's repository, read as data.
+//!
+//! The repository is as hostile as the project. No `git` runs, no configuration is read, no index and no alternate
+//! store. Every object is hashed again and must be the one asked for, so what a name gives is what it names or an
+//! error; every read has a bound in bytes, and the whole a deadline. Only packs are mapped in memory, after a look
+//! that they are regular files.
+
+use std::cell::OnceCell;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use gix_pack::data::entry::Header;
+
+use crate::project_name::{Checkout, checkout, read_text};
+use crate::stage::tree::{Id, object};
+
+/// How long one reading of a repository may take.
+const BUDGET: Duration = Duration::from_secs(2);
+/// The largest object read, and the largest any object it is a delta of may be.
+const MAX_OBJECT: usize = 32 << 20;
+/// The longest chain of deltas; git writes none over 4095.
+const MAX_CHAIN: usize = 4096;
+/// The most packs looked at.
+const MAX_PACKS: usize = 1024;
+/// The most bytes read of `packed-refs`.
+const MAX_REFS: u64 = 64 << 20;
+
+/// Why a repository gives no commit, or no object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoCommit {
+    /// The project is in no repository.
+    NoRepository,
+    /// The name asked for, `HEAD` for one, leads to no commit.
+    NoSuchCommit,
+    /// An object is missing, broken, over a bound, or in a format this does not read.
+    Unreadable,
+    /// The time ran out.
+    OutOfTime,
+}
+
+type Got<T> = Result<T, NoCommit>;
+
+/// An entry of a tree object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TreeEntry {
+    pub mode: Mode,
+    pub name: Vec<u8>,
+    pub id: Id,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    File {
+        exec: bool,
+    },
+    Link,
+    Dir,
+    /// A submodule: `id` is a commit of another repository.
+    Submodule,
+}
+
+type Pack = (gix_pack::index::File<gix_pack::MMap>, PathBuf);
+
+pub(crate) struct Repo {
+    at: Checkout,
+    packs: OnceCell<Vec<Pack>>,
+    deadline: Instant,
+}
+
+impl Repo {
+    /// The repository that holds `project`.
+    pub fn of(project: &Path) -> Got<Repo> {
+        Ok(Repo {
+            at: checkout(project).ok_or(NoCommit::NoRepository)?,
+            packs: OnceCell::new(),
+            deadline: Instant::now() + BUDGET,
+        })
+    }
+
+    /// The commit the checkout is at.
+    pub fn head(&self) -> Got<Id> {
+        let head = read_text(&self.at.own.join("HEAD")).ok_or(NoCommit::NoSuchCommit)?;
+        self.follow(head.trim_end())
+    }
+
+    /// The commit `text`, the content of a reference, leads to.
+    fn follow(&self, text: &str) -> Got<Id> {
+        match text.strip_prefix("ref: ") {
+            Some(name) => self.reference(name.trim()),
+            None => id_of(text).ok_or(NoCommit::NoSuchCommit),
+        }
+    }
+
+    /// The object the reference `name` holds; one that holds another reference's name is not followed further.
+    fn reference(&self, name: &str) -> Got<Id> {
+        let plain = |part: &str| !matches!(part, "" | "." | "..");
+        if !name.starts_with("refs/") || !name.split('/').all(plain) {
+            return Err(NoCommit::NoSuchCommit);
+        }
+        if let Some(text) = read_text(&self.at.common.join(name)) {
+            return id_of(text.trim_end()).ok_or(NoCommit::NoSuchCommit);
+        }
+        let file = open(&self.at.common.join("packed-refs")).ok_or(NoCommit::NoSuchCommit)?;
+        let mut lines = BufReader::new(file.take(MAX_REFS));
+        let mut line = Vec::new();
+        while lines.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
+            let held = std::str::from_utf8(&line).ok().and_then(|line| {
+                let (id, held) = line.trim_end().split_once(' ')?;
+                (held == name).then(|| id_of(id))?
+            });
+            if let Some(id) = held {
+                return Ok(id);
+            }
+            line.clear();
+        }
+        Err(NoCommit::NoSuchCommit)
+    }
+
+    /// The tree of `commit` at the project's folder in the checkout.
+    pub fn tree_of(&self, commit: Id) -> Got<Id> {
+        let content = self.object(commit, "commit")?;
+        let first = content
+            .split(|b| *b == b'\n')
+            .next()
+            .and_then(|line| std::str::from_utf8(line).ok());
+        let mut tree = first
+            .and_then(|line| id_of(line.strip_prefix("tree ")?))
+            .ok_or(NoCommit::Unreadable)?;
+        for step in self.at.inside.split('/').filter(|step| !step.is_empty()) {
+            let below = self
+                .tree(tree)?
+                .into_iter()
+                .find(|entry| entry.mode == Mode::Dir && entry.name == step.as_bytes());
+            tree = below.ok_or(NoCommit::NoSuchCommit)?.id;
+        }
+        Ok(tree)
+    }
+
+    /// The entries of the tree object `id`.
+    pub fn tree(&self, id: Id) -> Got<Vec<TreeEntry>> {
+        entries(&self.object(id, "tree")?).ok_or(NoCommit::Unreadable)
+    }
+
+    /// The content of the object `id` of type `kind`, which it is by its hash.
+    fn object(&self, id: Id, kind: &str) -> Got<Vec<u8>> {
+        let content = match self.loose(id, kind) {
+            Some(content) => content,
+            None => self.packed(id, kind)?,
+        };
+        if object(kind, &content) != Ok(id) {
+            return Err(NoCommit::Unreadable);
+        }
+        Ok(content)
+    }
+
+    fn loose(&self, id: Id, kind: &str) -> Option<Vec<u8>> {
+        let hex = hex(&id);
+        let path = self.at.common.join("objects").join(&hex[..2]);
+        let mut packed = Vec::new();
+        open(&path.join(&hex[2..]))?
+            .take(MAX_OBJECT as u64)
+            .read_to_end(&mut packed)
+            .ok()?;
+        let mut inflate = gix_zlib::Inflate::default();
+        let mut head = [0u8; 32];
+        let (_, _, n) = inflate.prefix(&packed, &mut head).ok()?;
+        let end = head[..n].iter().position(|b| *b == 0)?;
+        let size = std::str::from_utf8(&head[..end])
+            .ok()?
+            .strip_prefix(kind)?
+            .strip_prefix(' ')?;
+        let size: usize = size.parse().ok().filter(|size| *size <= MAX_OBJECT)?;
+        let mut out = vec![0; end + 1 + size];
+        inflate.reset();
+        let (_, _, n) = inflate.once(&packed, &mut out).ok()?;
+        (n == out.len()).then(|| out.split_off(end + 1))
+    }
+
+    fn packed(&self, id: Id, kind: &str) -> Got<Vec<u8>> {
+        for (index, path) in self.packs()? {
+            self.in_time()?;
+            let Some(at) = index.lookup(gix_hash::ObjectId::from(id)) else {
+                continue;
+            };
+            if let Some(content) = self.unpack(index, path, at, kind)? {
+                return Ok(content);
+            }
+        }
+        Err(NoCommit::Unreadable)
+    }
+
+    /// The content of the entry `at` of the pack of `index`, if it is of type `kind` and within the bounds.
+    fn unpack(
+        &self,
+        index: &gix_pack::index::File<gix_pack::MMap>,
+        path: &Path,
+        at: u32,
+        kind: &str,
+    ) -> Got<Option<Vec<u8>>> {
+        let sha1 = gix_hash::Kind::Sha1;
+        let Some(pack) = regular(path).and_then(|()| gix_pack::data::File::at(path, sha1).ok())
+        else {
+            return Ok(None);
+        };
+        // From the object down to the whole one its deltas start from.
+        let mut chain = Vec::new();
+        let mut offset = index.pack_offset_at_index(at);
+        loop {
+            self.in_time()?;
+            let entry = pack.entry(offset).ok();
+            let Some(entry) = entry
+                .filter(|e| e.decompressed_size <= MAX_OBJECT as u64 && chain.len() < MAX_CHAIN)
+            else {
+                return Ok(None);
+            };
+            let header = entry.header;
+            let base = match header {
+                Header::OfsDelta { base_distance } => entry.checked_base_pack_offset(base_distance),
+                Header::RefDelta { base_id } => {
+                    index.lookup(base_id).map(|i| index.pack_offset_at_index(i))
+                }
+                _ => None,
+            };
+            chain.push(entry);
+            match (header, base) {
+                (Header::OfsDelta { .. } | Header::RefDelta { .. }, Some(base)) => offset = base,
+                (Header::Commit, _) if kind == "commit" => break,
+                (Header::Tree, _) if kind == "tree" => break,
+                _ => return Ok(None),
+            }
+        }
+        let mut inflate = gix_zlib::Inflate::default();
+        let mut content: Option<Vec<u8>> = None;
+        for entry in chain.iter().rev() {
+            self.in_time()?;
+            let mut own = vec![0; entry.decompressed_size as usize];
+            if pack
+                .decompress_entry(entry, &mut inflate, &mut own)
+                .is_err()
+            {
+                return Ok(None);
+            }
+            content = match content {
+                None => Some(own),
+                Some(base) => match apply(&base, &own) {
+                    Some(next) => Some(next),
+                    None => return Ok(None),
+                },
+            };
+        }
+        Ok(content)
+    }
+
+    /// The packs' indexes, and the path of the pack of each.
+    fn packs(&self) -> Got<&Vec<Pack>> {
+        if let Some(packs) = self.packs.get() {
+            return Ok(packs);
+        }
+        let mut packs = Vec::new();
+        let dir = std::fs::read_dir(self.at.common.join("objects/pack"));
+        for file in dir.into_iter().flatten().flatten() {
+            self.in_time()?;
+            let path = file.path();
+            if path.extension().is_none_or(|e| e != "idx") || regular(&path).is_none() {
+                continue;
+            }
+            if packs.len() == MAX_PACKS {
+                return Err(NoCommit::Unreadable);
+            }
+            if let Ok(index) = gix_pack::index::File::at(&path, gix_hash::Kind::Sha1) {
+                packs.push((index, path.with_extension("pack")));
+            }
+        }
+        Ok(self.packs.get_or_init(|| packs))
+    }
+
+    fn in_time(&self) -> Got<()> {
+        if Instant::now() >= self.deadline {
+            return Err(NoCommit::OutOfTime);
+        }
+        Ok(())
+    }
+}
+
+/// Opens the regular file at `path`, following no link as its last component and never blocking.
+fn open(path: &Path) -> Option<File> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
+/// Whether a regular file is at `path`: opening a pipe by its path would block.
+fn regular(path: &Path) -> Option<()> {
+    path.symlink_metadata().ok()?.is_file().then_some(())
+}
+
+pub(crate) fn hex(id: &Id) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The object name `text` is in full, in lowercase.
+fn id_of(text: &str) -> Option<Id> {
+    let mut id = [0; 20];
+    let digit = |b: u8| {
+        char::from(b)
+            .to_digit(16)
+            .filter(|_| !b.is_ascii_uppercase())
+    };
+    let bytes = text.as_bytes();
+    if bytes.len() != 40 {
+        return None;
+    }
+    for (out, pair) in id.iter_mut().zip(bytes.chunks_exact(2)) {
+        *out = (digit(pair[0])? << 4 | digit(pair[1])?) as u8;
+    }
+    Some(id)
+}
+
+/// The entries of the content of a tree object; `None` when it is not one.
+fn entries(mut content: &[u8]) -> Option<Vec<TreeEntry>> {
+    let mut out = Vec::new();
+    while !content.is_empty() {
+        let space = content.iter().position(|b| *b == b' ')?;
+        let mode = match &content[..space] {
+            b"40000" => Mode::Dir,
+            b"120000" => Mode::Link,
+            b"160000" => Mode::Submodule,
+            b"100755" => Mode::File { exec: true },
+            // Git once wrote 100664, and reads it as 100644.
+            b"100644" | b"100664" => Mode::File { exec: false },
+            _ => return None,
+        };
+        content = &content[space + 1..];
+        let end = content.iter().position(|b| *b == 0)?;
+        let name = content[..end].to_vec();
+        if matches!(&name[..], b"" | b"." | b"..") || name.contains(&b'/') {
+            return None;
+        }
+        let (id, rest) = content[end + 1..].split_first_chunk::<20>()?;
+        out.push(TreeEntry {
+            mode,
+            name,
+            id: *id,
+        });
+        content = rest;
+    }
+    Some(out)
+}
+
+/// What the git delta `delta` makes of `base`; `None` when it is broken or over [`MAX_OBJECT`].
+fn apply(base: &[u8], delta: &[u8]) -> Option<Vec<u8>> {
+    let mut at = delta.iter().copied();
+    let mut size = || {
+        let (mut value, mut shift) = (0usize, 0);
+        loop {
+            let byte = at.next()?;
+            value |= usize::from(byte & 0x7f).checked_shl(shift)?;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+            shift += 7;
+            if shift > 28 {
+                return None;
+            }
+        }
+    };
+    if size()? != base.len() {
+        return None;
+    }
+    let size = size().filter(|size| *size <= MAX_OBJECT)?;
+    let mut out = Vec::with_capacity(size);
+    while let Some(op) = at.next() {
+        if op & 0x80 != 0 {
+            let mut number = |bits: u8| {
+                let mut value = 0usize;
+                for i in 0..8 {
+                    if bits >> i & 1 != 0 {
+                        value |= usize::from(at.next()?) << (8 * i);
+                    }
+                }
+                Some(value)
+            };
+            let from = number(op & 0x0f)?;
+            let len = match number(op >> 4 & 0x07)? {
+                0 => 0x10000,
+                len => len,
+            };
+            out.extend_from_slice(base.get(from..from.checked_add(len)?)?);
+        } else if op != 0 {
+            for _ in 0..op {
+                out.push(at.next()?);
+            }
+        } else {
+            return None;
+        }
+        if out.len() > size {
+            return None;
+        }
+    }
+    (out.len() == size).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Class: content of the repository's making that takes more memory, or other memory, than it should.
+    #[test]
+    fn a_broken_delta_or_tree_is_no_content() {
+        let base = b"0123456789";
+        // Copy four bytes from 2, then insert "ab".
+        let good = [10, 6, 0x91, 2, 4, 2, b'a', b'b'];
+        assert_eq!(apply(base, &good).unwrap(), b"2345ab");
+        let huge = [10, 0xff, 0xff, 0xff, 0x7f, 0x80];
+        for bad in [
+            &good[..7],                       // An insert past the end.
+            &[9, 6, 0x91, 2, 4, 2, 1, 1][..], // Another base's size.
+            &[10, 6, 0x91, 8, 4],             // A copy past the base's end.
+            &[10, 3, 0x91, 2, 4],             // More than it says.
+            &[10, 5, 0x91, 2, 4],             // Less than it says.
+            &[10, 1, 0],                      // The reserved instruction.
+            &huge,
+            &[0x80; 12],
+            &[],
+        ] {
+            assert_eq!(apply(base, bad), None, "{bad:?}");
+        }
+        let entry = |mode: &str, name: &str| [mode, " ", name, "\0", &"i".repeat(20)].concat();
+        assert_eq!(entries(entry("40000", "d").as_bytes()).unwrap().len(), 1);
+        for bad in ["..", ".", "", "a/b"] {
+            assert_eq!(entries(entry("100644", bad).as_bytes()), None, "{bad:?}");
+        }
+        assert_eq!(entries(entry("100600", "a").as_bytes()), None);
+        assert_eq!(entries(&entry("100644", "a").as_bytes()[..20]), None);
+    }
+}

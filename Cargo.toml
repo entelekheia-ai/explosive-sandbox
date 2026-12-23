@@ -19,6 +19,7 @@ publish = false
 glob = "0.3"
 jsonschema = { version = "0.64", default-features = false }
 libc = "0.2.191"
+ref-id = "0.8"
 schemars = "1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -37,9 +38,14 @@ publish.workspace = true
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
 explosive-sandbox-core = { path = "crates/core" }
+# Reads git's packs. No later: 0.78 asks for Rust 1.95.
+gix-hash = { version = "0.28", default-features = false, features = ["sha1"] }
+gix-pack = { version = "0.77", default-features = false, features = ["sha1"] }
+gix-zlib = "0.4"
 glob.workspace = true
 libc.workspace = true
 libproc = "0.15"
+ref-id.workspace = true
 rmcp = { version = "3.12", features = ["server", "macros", "transport-io"] }
 schemars.workspace = true
 serde.workspace = true

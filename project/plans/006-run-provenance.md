@@ -164,11 +164,11 @@ and no blob of the repository is read. The scheme's `content-hash` is not used f
 members. SHA-1 is computed with collision detection, and a file that trips it leaves the run with no root.
 
 **The commit is a claim until it is checked.** The project's `.git` is hostile. The walk hashes the stage; the
-commit `HEAD` names is then read in the original's repository, in this process, and its trees are compared with the
+commit `HEAD` names is then read in the original's repository, in this process (`src/repo.rs`), and its trees are compared with the
 stage's hashes entry by entry. The index is never read and no configuration is obeyed. Each commit and tree object read
 is hashed again and must be the one asked for, so a repository cannot pass its own tree off as a known commit. What
 cannot be read within the bounds — an object, a format, a repository of SHA-256 — means a list with no commit, and the
-reason in `data`.
+reason in `data`. Alternate stores are not followed.
 
 - **No commit**: a member per entry of the root folder, packages apart as above.
 - **Submodule**: its folder is a `kind=dir` member whatever its commit, which names another repository's content.
@@ -209,13 +209,12 @@ did not move is not read again. Deletions are new: the verdict's
 ### Verifying a run against a commit
 
 `explosive-sandbox verify --run <id or local name> --repo <dir> --commit <rev>` reads the commit's tree
-in-process with the `gix` crate (0.91), with its default features off, and never through a `git`
+in-process with the reader the composition uses, and never through a `git`
 process. The run's own commit, read in the same repository, and the members that replace parts of it give the run's
 content at each path the commit tracks. The report lists the files that match, differ, are missing and ran without
 being tracked, the folders the run recorded as one that differ from the commit's, and a summary line. When the
 repository lacks the run's commit, only the members can be compared, and it says so. It never checks out, never
-updates submodules and never runs a filter, the three paths in that crate known to spawn commands or to
-have carried advisories; Track 4 verifies that the read path spawns nothing before it relies on it.
+updates submodules and never runs a filter.
 
 ## Tracks
 
@@ -232,7 +231,7 @@ composition.
       the same path, size and mtime have two hashes, a file changed around the clone is read again, a symlink is hashed
       as its target's text and never followed, and an over-budget walk says so. A security review on the strongest
       model reads it before it merges.
-- [ ] **Composition — The commit and what differs.** Adds `gix`, reads `HEAD`'s commit in the original's repository and
+- [x] **Composition — The commit and what differs.** ([dossier](../tasks/038-the-commit-and-what-differs.md)) Reads `HEAD`'s commit in the original's repository and
       composes the members and the root. At the end, a clean checkout has one member for all it tracks; an edited, a
       deleted, a masked and an untracked file have one each; two repositories that differ only in configuration,
       `alternates` or hooks compose alike with nothing run; a repository that serves another tree under a commit's name
@@ -357,9 +356,12 @@ composition.
   Rationale: it is one coupled change to a file this session had read whole for the design.
   Date / Author: 2026-12-23 / ruling of the run
 
-- Decision: the workspace's minimum Rust rises from 1.89 to 1.95 with `gix`, in the track that adds it.
-  Rationale: `gix` 0.91 declares it, and only a build from source notices. Coordinator ruling 12, revertible.
-  Date / Author: 2026-12-23 / ruling of the coordination
+- Decision: the repository is read with `gix-pack` 0.77 and code of our own, not with the whole `gix`, and the minimum Rust
+  stays 1.89. This replaces ruling 12 and details the decision of 2026-12-17 to read a commit in-process through `gix`.
+  Rationale: `gix` opens a repository by its configuration and its alternate stores, which a hostile one writes; this
+  reads `HEAD`, a reference, loose objects and packs, and nothing else. Each delta's size is known before it is unpacked. It
+  brings 36 packages in place of some 150, and 0.77 asks for Rust 1.88.
+  Date / Author: 2026-12-23 / ruling of the run
 
 - Decision: the cache is keyed by path, device, inode, size, mtime **and ctime of the original file**, read after the
   clone, and an entry is stored only when that ctime is older than the start of the clone. This replaces "path, size and mtime".

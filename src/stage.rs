@@ -22,9 +22,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::compose;
 use crate::dirs::{list_names, own};
 pub(crate) use crate::dirs::{names_in, open_dir};
 use crate::policy::Refusal;
+use crate::repo::{NoCommit, Repo};
 use crate::verdict::ChangedFile;
 
 mod cache;
@@ -444,6 +446,28 @@ impl Stage {
             ids,
             took: started.elapsed(),
         }
+    }
+
+    /// The members that fix what the run starts from, for a run whose identifier has the type and locator
+    /// `subject`. `None` when [`Stage::hash`] was not called or did not read `project/` whole.
+    pub(crate) fn members(
+        &self,
+        subject: (&str, &str),
+        project: Option<&Path>,
+    ) -> Option<compose::Members> {
+        let contents = self.read.get().filter(|c| c.gap.is_none())?;
+        let repo = project.map_or(Err(NoCommit::NoRepository), Repo::of);
+        let text = |path: &str| self.text(path);
+        compose::compose(subject, &self.before, contents, repo, &text)
+    }
+
+    /// The text of the file at `path` in `project/`, following no link; `None` when it is not one of at most 1 MiB.
+    fn text(&self, path: &str) -> Option<String> {
+        let parts = components(path).ok()?;
+        let (name, dirs) = parts.split_last()?;
+        let dir = descend(&self.project_fd().ok()?, dirs, false).ok()?;
+        let (bytes, cut) = read_at(&dir, name, 1 << 20)?;
+        String::from_utf8(bytes).ok().filter(|_| !cut)
     }
 
     /// What the run changed, once [`Stage::changed_files`] was called.

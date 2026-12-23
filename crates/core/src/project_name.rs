@@ -29,14 +29,44 @@ pub struct Repository {
     pub subpath: Option<String>,
 }
 
+/// The git directories of a project, and where it is in their checkout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checkout {
+    /// The checkout's own directory, with its `HEAD`.
+    pub own: PathBuf,
+    /// The directory with the objects and the branches; another than `own` only in a linked worktree.
+    pub common: PathBuf,
+    /// The project's path in the checkout; empty at its root.
+    pub inside: String,
+}
+
+/// The checkout that holds `project`, found upwards from it as git does; `None` when there is none. A `.git`
+/// file is followed only where the repository it names confirms it.
+pub fn checkout(project: &Path) -> Option<Checkout> {
+    let project = std::fs::canonicalize(project).ok()?;
+    let (root, dot_git) = dot_git_above(&project)?;
+    let GitDirs { own, common } = git_dirs(&dot_git)?;
+    let inside = project.strip_prefix(root).ok()?.to_str()?.to_owned();
+    Some(Checkout {
+        own,
+        common,
+        inside,
+    })
+}
+
+/// The nearest folder from `project` up that has a `.git`, and it.
+fn dot_git_above(project: &Path) -> Option<(&Path, PathBuf)> {
+    project
+        .ancestors()
+        .map(|dir| (dir, dir.join(".git")))
+        .find(|(_, git)| git.symlink_metadata().is_ok())
+}
+
 /// The repository that holds `project`, found upwards from it as git does; `None` when there is none, or
 /// its `origin` is missing or not a network address.
 pub fn repository(project: &Path) -> Option<Repository> {
     let project = std::fs::canonicalize(project).ok()?;
-    let (root, dot_git) = project
-        .ancestors()
-        .map(|dir| (dir, dir.join(".git")))
-        .find(|(_, git)| git.symlink_metadata().is_ok())?;
+    let (root, dot_git) = dot_git_above(&project)?;
     let config = read_text(&git_dirs(&dot_git)?.common.join("config"))?;
     let origin = normalise_origin(&origin_url(&config)?)?;
     let name = origin.rsplit('/').next()?.to_owned();
@@ -117,7 +147,9 @@ fn git_dirs(dot_git: &Path) -> Option<GitDirs> {
     })
 }
 
-fn read_text(path: &Path) -> Option<String> {
+/// The text of the regular file at `path`, opened without following a link as its last component or blocking on a
+/// pipe; `None` for another kind of file, one over 1 MiB, and one that is not UTF-8.
+pub fn read_text(path: &Path) -> Option<String> {
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

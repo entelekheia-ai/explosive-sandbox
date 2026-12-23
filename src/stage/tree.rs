@@ -64,7 +64,7 @@ pub(crate) enum Kind {
 /// What the file system says of an entry. Any write moves the `ctime`, which no process can set back; an
 /// `mtime` can be set, and a write through `mmap` can leave it as it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Stat {
+pub(crate) struct Stat {
     pub dev: libc::dev_t,
     pub ino: u64,
     pub size: u64,
@@ -86,13 +86,13 @@ impl Stat {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Entry {
+pub(crate) struct Entry {
     pub kind: Kind,
     pub stat: Stat,
 }
 
 /// The entries of a tree by their path in it.
-pub(super) type Entries = BTreeMap<String, Entry>;
+pub(crate) type Entries = BTreeMap<String, Entry>;
 
 /// What was not read, of the project and of its repository apart.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
