@@ -156,9 +156,9 @@ and Swift 6.4.2 are what this machine has; the deployment target is no lower tha
 `MenuBarExtra` begins.
 
 - **The menu-bar extra**, in its window style, shows the budget, the holders with their elapsed time, the
-  waiters, and the last runs with their verdict, from `status`. It refreshes when the `queue/` or
-  `journal/` directory changes, watched with a dispatch source, and every two seconds while open as a
-  floor, since a held slot's elapsed time changes without any file changing.
+  waiters, and the last runs with their verdict, from `status`. It refreshes when a file under `queue/` or
+  `journal/` changes, watched with FSEvents because both are written in place, which a dispatch source on the
+  directory does not see, and every two seconds while open as a floor, since a held slot's elapsed time changes without any file changing.
 - **Open in Orchard**, on a holder in the menu-bar extra, opens `orchard://container/<name>`. Orchard, a
   graphical client for `container`, declares that link and reads the name from its path. Tested on
   2026-12-22 with Orchard 2.8.0 and a live VM, it selected the right container among twelve. The name is the VM's, `es-` followed by the run's local name (`src/backend/container.rs`), and the core builds it, so the app holds no copy of the rule. The action shows only when all
@@ -182,7 +182,7 @@ and Swift 6.4.2 are what this machine has; the deployment target is no lower tha
   view. macOS asks the user for permission when the notice is turned on, and without it the menu bar still shows the run.
 - **The app's link** is `explosive-sandbox://run/<localName>`. Any program and any web page can open it, so
   it is untrusted: the app accepts only a name of the form a run is given (`RunContext::mint`,
-  `crates/core/src/context.rs`: `r`, the pid, a counter and a compact time), ignores any query or further path, and
+  `crates/core/src/context.rs`: `r`, the pid, a counter and a compact time), refuses a link with a query or a further path, and
   only shows that run's view. A name that neither the queue nor the journal has shows "not found". No link
   stops, starts or changes anything. The plugin's pane offers it beside "Open in Orchard"
   (`hooks/pane.tsx`), where the app is installed, for a run of either backend, alive or ended.
@@ -281,7 +281,7 @@ numbers are the order of writing, not of work. Track 6 gives Track 3 its data. T
       journal that holds a verdict this build does not know and an `interrupted` run with null peaks: all
       of its lines arrive, the unknown verdict by its name and the peaks as absent. An
       architecture review on the strongest model reads it before it merges.
-- [ ] **Track 3 — The app.** Adds the app under `apps/macos/` with the menu-bar extra and the history
+- [ ] **Track 3 — The app.** ([dossier](../tasks/028-the-app.md)) Adds the app under `apps/macos/` with the menu-bar extra and the history
       window over the binding. At the end, `xcodebuild` builds it; with `explosive-sandbox queue-hold`
       holding a slot, the menu-bar extra shows the holder within two seconds and its elapsed time grows;
       a finished run appears in the recent list and in the history window. With Orchard installed and two
