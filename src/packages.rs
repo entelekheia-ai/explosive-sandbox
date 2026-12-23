@@ -639,7 +639,7 @@ fn beside(
                 Kind::File { exec: true } => (stage.text)(path, MAX_SCRIPT).and_then(|text| {
                     let script = pnpm::script(&text)?;
                     // Node looks in no folder but those the packages are in.
-                    let in_place = |folder: &&str| {
+                    let in_place = |folder: &String| {
                         let to = led_to(path, folder);
                         to.is_some_and(|to| split(&to).1 == MODULES)
                     };

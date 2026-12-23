@@ -173,6 +173,8 @@ impl Repo {
     /// The commit `text`, the content of a reference, leads to.
     fn follow(&self, text: &str) -> Got<Id> {
         match text.strip_prefix("ref: ") {
+            // What git writes for programs that do not know reftables, whatever is there.
+            Some("refs/heads/.invalid") => Err(NoCommit::ReftableRefs),
             Some(name) => self.reference(name.trim()),
             None => Repo::named_by(text),
         }

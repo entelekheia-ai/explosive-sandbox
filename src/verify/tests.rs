@@ -1029,6 +1029,15 @@ fn a_repository_in_a_form_that_is_not_read_is_told_from_one_with_no_commit() {
                 "{form}: {reason}"
             );
         }
+        if form.starts_with("--ref") {
+            // A reference planted where git says there is none.
+            let head = git(&rig.at("p"), &["rev-parse", "HEAD"]);
+            let _ = std::fs::remove_file(rig.at("p/.git/refs/heads"));
+            std::fs::create_dir_all(rig.at("p/.git/refs/heads")).unwrap();
+            std::fs::write(rig.at("p/.git/refs/heads/.invalid"), format!("{head}\n")).unwrap();
+            assert!(of()[0].contains(says));
+            std::fs::remove_dir_all(rig.at("p/.git/refs/heads")).unwrap();
+        }
         git(&rig.at("p"), &["pack-refs", "--all"]);
         for reason in of() {
             assert!(reason.contains(says), "{form}, packed: {reason}");

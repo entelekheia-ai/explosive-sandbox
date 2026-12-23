@@ -353,3 +353,122 @@ fn a_name_is_public_when_the_public_registrys_word_on_the_archive_is_at_hand() {
         assert!(!word(other, &of), "{other}");
     }
 }
+
+/// What a shell reads of `text` as more than words: without its comments and what is between its quotes. Between double quotes a `$` or a
+/// backquote is still read.
+fn skeleton(text: &str) -> String {
+    let mut out = String::new();
+    let mut all = text.chars().peekable();
+    let mut start = true;
+    while let Some(c) = all.next() {
+        match c {
+            '#' if start => while all.next_if(|c| *c != '\n').is_some() {},
+            '\'' => {
+                while all.next().is_some_and(|c| c != '\'') {}
+                out.push('q');
+            }
+            '"' => {
+                out.push('Q');
+                while let Some(c) = all.next().filter(|c| *c != '"') {
+                    if matches!(c, '$' | '`' | '\\') {
+                        out.push(c);
+                        while let Some(c) = all.next_if(|c| c.is_alphanumeric() || *c == '_') {
+                            out.push(c);
+                        }
+                    }
+                }
+            }
+            c => out.push(c),
+        }
+        start = c == '\n';
+    }
+    out
+}
+
+/// Class: a command put in a script that still counts as pnpm's. Whatever is put wherever, a script that is let through is to a shell what
+/// it was, but for words between quotes and comments.
+#[test]
+fn nothing_put_anywhere_in_a_script_is_read_by_a_shell() {
+    let own = |path: &str| format!("\"$basedir_abs\"/'{path}'");
+    let (one, two) = (
+        "/r/node_modules/.pnpm/a@1/node_modules",
+        "/r/node_modules/.pnpm/node_modules",
+    );
+    let forms = [
+        (
+            format!("\"{one}:{two}\""),
+            format!("\"{one}:{two}:$NODE_PATH\""),
+        ),
+        (
+            format!("'{one}:{two}'"),
+            format!("'{one}:{two}':\"$NODE_PATH\""),
+        ),
+        (
+            own("../a/node_modules"),
+            format!("{}:\"$NODE_PATH\"", own("../a/node_modules")),
+        ),
+    ];
+    for (first, second) in forms {
+        let good = format!(
+            "#!/bin/sh\nif [ -z \"$NODE_PATH\" ]; then\n  export NODE_PATH={first}\nelse\n  export NODE_PATH={second}\nfi\n\
+             exec node  \"$basedir_abs\"/'../a/cmd.js' \"$@\"\n# cmd-shim-target=../a/cmd.js\n"
+        );
+        let hash = std::cell::RefCell::new(String::new());
+        let keep = |found: &str| {
+            *hash.borrow_mut() = found.to_owned();
+            true
+        };
+        assert!(script_of(&good, &keep).is_some(), "{good}");
+        let hash = hash.into_inner();
+        let is_read = |text: &str| script_of(text, &|found| found == hash).is_some();
+        let want = skeleton(&good);
+        let judge = |text: &str| assert!(!is_read(text) || skeleton(text) == want, "{text}");
+        let puts = [
+            ";evil;",
+            "$(evil)",
+            "`evil`",
+            "\nevil\n",
+            "'",
+            "\"",
+            "\\",
+            " evil ",
+            "&evil&",
+            "|evil",
+            ">x",
+            ":",
+            "/",
+            "#",
+            "$basedir_abs/",
+            "';evil;'",
+            "\";evil;\"",
+        ];
+        for at in 0..=good.len() {
+            for put in puts {
+                judge(&format!("{}{put}{}", &good[..at], &good[at..]));
+            }
+        }
+        // The same in both lines, as one who knows the form would do.
+        for folder in [
+            ";evil;",
+            "/x;evil;/node_modules/.pnpm/node_modules",
+            "$basedir_abs;evil;/node_modules",
+            "$basedir_abs/;evil;/node_modules",
+            "$(evil)/node_modules/.pnpm/node_modules",
+        ] {
+            for quote in ["", "'", "\""] {
+                let word = format!("{quote}{folder}{quote}");
+                judge(
+                    &good
+                        .replace(&second, &format!("{word}:\"$NODE_PATH\""))
+                        .replace(&first, &word),
+                );
+                let more = format!("{first}:{word}");
+                judge(
+                    &good
+                        .replace(&second, &format!("{more}:\"$NODE_PATH\""))
+                        .replace(&first, &more),
+                );
+            }
+        }
+    }
+}

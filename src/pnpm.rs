@@ -152,7 +152,7 @@ pub(crate) struct Script<'a> {
     /// The file it runs, from the folder the script is in.
     pub target: &'a str,
     /// The folders where Node looks for more, from that folder too; none when it names them whole.
-    pub folders: Vec<&'a str>,
+    pub folders: Vec<String>,
 }
 
 /// Reads the script `text`; `None` for one that is not as a known version of pnpm writes it.
@@ -182,11 +182,10 @@ fn script_of<'a>(text: &'a str, is_known: &dyn Fn(&str) -> bool) -> Option<Scrip
     let rest = rest.strip_prefix(second.as_str())?.strip_prefix('\n')?;
     let mut folders = Vec::new();
     let mut root = None;
-    for folder in first.split(':') {
-        let folder = folder.trim_matches(['"', '\'']);
-        if let Some(folder) = folder.strip_prefix("$basedir_abs") {
-            let folder = folder.trim_start_matches(['"', '/', '\'']);
-            folders.push(folder);
+    for folder in bare.split(':') {
+        // From the script's own folder.
+        if let Some(folder) = folder.strip_prefix(OWN) {
+            folders.push(folder.to_owned());
             if !is_plain(folder) {
                 return None;
             }
@@ -196,7 +195,7 @@ fn script_of<'a>(text: &'a str, is_known: &dyn Fn(&str) -> bool) -> Option<Scrip
         let (above, _) = folder.split_once("/node_modules/.pnpm/")?;
         let is_up = folder.split('/').any(|step| step == "..");
         let is_one = folder.starts_with('/') && folder.ends_with("/node_modules") && !is_up;
-        if !is_one || !is_plain(folder) || *root.get_or_insert(above) != above {
+        if !is_one || !is_plain(folder) || root.get_or_insert(above.to_owned()) != above {
             return None;
         }
     }
@@ -226,21 +225,29 @@ fn script_of<'a>(text: &'a str, is_known: &dyn Fn(&str) -> bool) -> Option<Scrip
     (is_plain(target) && is_known(&hash)).then_some(Script { target, folders })
 }
 
-/// The form in which `first` quotes the folders `bare`, and how the same form adds those that were set before.
+/// How a script names its own folder in front of another.
+const OWN: &str = "$basedir_abs/";
+
+/// The form in which `first` quotes the folders `bare`, and how the same form adds those that were set before. In each every folder is
+/// between quotes, whatever it is: outside of them a shell reads commands.
 fn quoted(bare: &str, first: &str) -> Option<(char, String)> {
-    let each = bare
+    let each: Option<Vec<_>> = bare
         .split(':')
-        .map(|folder| match folder.strip_prefix("$basedir_abs/") {
-            Some(rest) => format!("\"$basedir_abs\"/'{rest}'"),
-            None => folder.to_owned(),
-        });
-    let each = each.collect::<Vec<_>>().join(":");
+        .map(|folder| Some(format!("\"$basedir_abs\"/'{}'", folder.strip_prefix(OWN)?)))
+        .collect();
     let forms = [
-        ('a', format!("\"{bare}\""), format!("\"{bare}:$NODE_PATH\"")),
-        ('b', format!("'{bare}'"), format!("'{bare}':\"$NODE_PATH\"")),
-        ('c', each.clone(), format!("{each}:\"$NODE_PATH\"")),
+        Some(('a', format!("\"{bare}\""), format!("\"{bare}:$NODE_PATH\""))),
+        Some(('b', format!("'{bare}'"), format!("'{bare}':\"$NODE_PATH\""))),
+        // Each by itself: only for those from the script's own folder.
+        each.map(|each| {
+            let each = each.join(":");
+            ('c', each.clone(), format!("{each}:\"$NODE_PATH\""))
+        }),
     ];
-    let mut forms = forms.into_iter().filter(|(_, one, _)| one == first);
+    let mut forms = forms
+        .into_iter()
+        .flatten()
+        .filter(|(_, one, _)| one == first);
     forms.next().map(|(form, _, second)| (form, second))
 }
 

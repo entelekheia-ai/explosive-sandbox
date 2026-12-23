@@ -98,7 +98,8 @@ is checked one by one when it runs, and one that is not theirs is a file like an
   `.package-map.json`, `.pnpm-workspace-state.json` and `.pnpm-workspace-state-v1.json` in a `node_modules`, and
   `.pnpm/lock.yaml`.
 
-Neither may be executable, and their hashes are in the run's list. A script that runs every hidden file it finds would
+Neither may be executable, and their hashes are in the run's list. `.package-map.json` can send a package's name to another
+folder, and Node reads it only when pnpm's settings turn that on. A script that runs every hidden file it finds would
 run them too.
 
 The scripts are known as pnpm 10.0 to 12.30 writes them. One of a version that writes them otherwise is a file like any
