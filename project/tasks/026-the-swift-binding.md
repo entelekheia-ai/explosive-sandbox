@@ -104,7 +104,7 @@ test` under Commands.
   warnings`, `cargo fmt --all --check`, `cargo check -p explosive-sandbox-core --target
   aarch64-unknown-linux-gnu`.
 - `scripts/build-xcframework.sh`, then `swift test --package-path crates/ffi/swift`; `lipo -archs` names both.
-- `git diff 433be27 -- tests/` is empty. `./scripts/check.sh` prints 0 failed.
+- `git diff 67aba01 -- tests/` is empty. `./scripts/check.sh` prints 0 failed.
 
 ## Limits
 
