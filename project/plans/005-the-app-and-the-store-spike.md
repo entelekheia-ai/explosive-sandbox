@@ -174,9 +174,10 @@ and Swift 6.4.2 are what this machine has; the deployment target is no lower tha
   changed, and for a live run its remaining time.
 - **The notice of a long run** comes from the menu-bar process, which outlives the window. It watches the
   journal and posts a macOS notification for a run that ended after the app started and lasted longer than
-  a threshold, whatever its verdict. The text is the project's name, the verdict and the duration, never
+  a threshold, whatever its verdict. The threshold is 60 seconds, changed in the app's settings, and the
+  notice is off until the user turns it on. The text is the project's name, the verdict and the duration, never
   output, the command or a reason, since it can appear on a locked screen. Clicking it opens the run's
-  view. macOS asks the user for permission the first time, and without it the menu bar still shows the run.
+  view. macOS asks the user for permission when the notice is turned on, and without it the menu bar still shows the run.
 - **The app's link** is `explosive-sandbox://run/<localName>`. Any program and any web page can open it, so
   it is untrusted: the app accepts only a name of the form a run is given (`RunContext::mint`,
   `src/context.rs`: `r`, the pid, a counter and a compact time), ignores any query or further path, and
@@ -275,7 +276,8 @@ Tracks 6 and 7 do, so it runs after 6 and before 7.
       VM is gone, and on a machine without Orchard. A verdict the app does not know appears by its name
       with a neutral mark, never as a success, and absent peaks read as not measured. A run's view shows its
       output as plain text, with an escape sequence and a link in it left inert, and its time left agrees
-      with the moment it is timed out. With the window closed, a run over the threshold gives one
+      with the moment it is timed out. Until the notice is turned on
+      no run gives one; then, with the window closed, a run over the threshold gives one
       notification without output in it, a shorter one gives none, and starting the app gives none for old
       runs. `explosive-sandbox://run/<name>` opens that run from the plugin's pane; a malformed name, an
       unknown one, and one followed by a query or a path change nothing.
@@ -438,6 +440,17 @@ Tracks 6 and 7 do, so it runs after 6 and before 7.
   build, and for a native run by its wait for another one.
   Date / Author: 2026-12-22 / the session writing this plan, revertible by the maintainer
 
+- Decision: with the notice on, every run over 60 seconds gives one, whatever its verdict; the threshold is
+  in the app's settings, and the notice is off until the user turns it on.
+  Rationale: the maintainer's ruling, over a notice only for runs that did not end `ok`, and over a choice
+  between the two in the settings.
+  Date / Author: 2026-12-22 / Danilo Borges, relayed by the coordinating session
+
+- Decision: the app and the command line stop a run; the plugin's pane and the MCP tools do not.
+  Rationale: the maintainer's ruling. Through a tool, the agent of one session could stop another session's
+  run.
+  Date / Author: 2026-12-22 / Danilo Borges, relayed by the coordinating session
+
 ## Outcomes & Retrospective
 
 *Not started.*
@@ -450,12 +463,6 @@ Tracks 6 and 7 do, so it runs after 6 and before 7.
   release in the plan that follows the channel ruling. Claude Code adds a marketplace from a local
   directory (`claude plugin marketplace add <path>`) and installs from it, which is the likely route.
 - The app's deployment target, macOS 13 or later.
-- Which runs give a notice. Options: every run over a threshold; only those that did not end `ok`; both,
-  chosen in the app's settings. Recommended: every run over 60 seconds, with the threshold in the settings
-  and the notice off until the user turns it on. Needed before Track 3.
-- Who may stop a run. Options: the app and the command line; also the plugin's pane; also an MCP tool.
-  Recommended: the app and the command line only, because through a tool the agent of one session could stop
-  another session's run. Needed before Track 7.
 
 ## Related
 
