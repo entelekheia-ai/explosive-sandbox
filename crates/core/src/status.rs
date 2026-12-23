@@ -43,7 +43,7 @@ const REFUSAL_TEXT: [&str; 2] = ["key", "reason"];
 const ENFORCED_TEXT: [&str; 6] = ["memory", "network", "filesystem", "pids", "disk", "tree"];
 
 /// The members of `files` and of `changed` that are text and are shown.
-const FILES_TEXT: [&str; 4] = ["git", "root", "noCommit", "incomplete"];
+const FILES_TEXT: [&str; 5] = ["tree", "git", "root", "noCommit", "incomplete"];
 
 /// The queue and the last runs at one moment. The two are read one after the other: a run that is ending
 /// can be in `holders` and `recent` at once, or for an instant in neither, as its slot is freed before its
@@ -198,9 +198,21 @@ pub(crate) fn ended(mut entry: StoredEntry, taken_at: &Timestamp) -> StatusEntry
     if let Some(changed) = entry.data.get_mut("changed").and_then(Value::as_object_mut) {
         changed.remove("files");
     }
+    if let Some(packages) = entry
+        .data
+        .get_mut("packages")
+        .and_then(Value::as_object_mut)
+    {
+        packages.remove("alteredList");
+        packages.remove("doubtedList");
+    }
     // What a later version adds to these may be a name too.
     let mut unknown = false;
-    for (name, shown) in [("files", &FILES_TEXT[..]), ("changed", &FILES_TEXT[..])] {
+    for (name, shown) in [
+        ("files", &FILES_TEXT[..]),
+        ("changed", &FILES_TEXT[..]),
+        ("packages", &[][..]),
+    ] {
         if let Some(map) = entry.data.get_mut(name).and_then(Value::as_object_mut) {
             unknown |= drop_unknown_text(map, shown);
         }
@@ -832,6 +844,10 @@ mod tests {
         line["data"]["changed"] = json!({"created": 1, "modified": 0, "deleted": 0, "files": [
             {"path": "MARK", "kind": "created", "size": 1},
         ]});
+        line["data"]["packages"] = json!({"intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1,
+            "alteredList": [{"path": "MARK", "published": "MARK", "integrity": "", "count": 0, "differences": []}],
+            "doubtedList": [{"path": "MARK", "why": ["no-name"]}],
+        });
         let mut later = line.clone();
         later["data"]["files"]["largest"] = json!("MARK");
         later["data"]["changed"]["renamed"] = json!([{"from": "MARK"}]);
@@ -844,6 +860,10 @@ mod tests {
         let shown = &status.recent[0];
         assert!(!shown.clipped);
         let data = &shown.envelope.as_ref().unwrap().data;
+        assert_eq!(
+            data["packages"],
+            json!({"intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1})
+        );
         assert_eq!(
             (&data["files"]["count"], &data["changed"]["created"]),
             (&json!(7), &json!(1))

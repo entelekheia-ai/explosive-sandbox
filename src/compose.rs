@@ -2,12 +2,13 @@
 //! The list that fixes what a run started from: the commit the project is at, and what the stage holds otherwise.
 //! The plan's "The members and the root" (`project/plans/006-run-provenance.md`) has the forms.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ref_id::{BuildParts, FragmentParts, Pair, QualifierValue};
 
+use crate::packages::{Installed, Package, Standing};
 use crate::repo::{Mode, NoCommit, Repo, hex};
-use crate::stage::tree::{Entries, Id, Kind, in_git, split};
+use crate::stage::tree::{Entries, Id, Kind, in_git, split, trees};
 use crate::stage::{Contents, json_len, swhid};
 use crate::state::Incomplete;
 
@@ -18,8 +19,6 @@ const MAX_BYTES: usize = 256 << 10;
 /// path of one: those the stage lacks are held in memory.
 const MAX_TRACKED: (usize, usize) = (1_000_000, 64 << 20);
 const MAX_PATH: usize = 4096;
-/// The most bytes of a package's name, and of its version.
-const MAX_CLAIM: usize = 256;
 
 /// The members of a run's `over=`, and the digest of them that is its value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,9 +34,14 @@ pub(crate) struct Members {
 /// What is at a path that the base does not have so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum What {
-    File { id: Id, exec: bool },
+    File {
+        id: Id,
+        exec: bool,
+    },
     Link(Id),
     Dir(Id),
+    /// A package, by the hash of its own files: what is installed in it is not in it.
+    Package(Id),
     Absent,
 }
 
@@ -55,12 +59,13 @@ type Difference = (Vec<u8>, What);
 struct Tree<'a> {
     entries: &'a Entries,
     ids: &'a HashMap<String, Id>,
+    packages: &'a BTreeMap<String, Installed>,
     /// The names in each folder.
     names: HashMap<&'a str, Vec<&'a str>>,
 }
 
 impl<'a> Tree<'a> {
-    fn new(entries: &'a Entries, ids: &'a HashMap<String, Id>) -> Tree<'a> {
+    fn new(entries: &'a Entries, contents: &'a Contents) -> Tree<'a> {
         let mut names: HashMap<&str, Vec<&str>> = HashMap::new();
         for path in entries.keys().filter(|path| !in_git(path)) {
             let (folder, name) = split(path);
@@ -68,7 +73,8 @@ impl<'a> Tree<'a> {
         }
         Tree {
             entries,
-            ids,
+            ids: &contents.ids,
+            packages: &contents.packages,
             names,
         }
     }
@@ -76,11 +82,40 @@ impl<'a> Tree<'a> {
     /// `None` for a path that is not in the stage, and for one with no hash: a stage read whole has them all.
     fn what(&self, path: &str) -> Option<What> {
         let id = *self.ids.get(path)?;
+        if self.packages.contains_key(path) {
+            return self.own(path).map(What::Package);
+        }
         Some(match self.entries.get(path)?.kind {
             Kind::File { exec } => What::File { id, exec },
             Kind::Link => What::Link(id),
             Kind::Dir => What::Dir(id),
         })
+    }
+
+    /// The hash of the folder at `path` without the `node_modules` in it, so that a package has one hash wherever it
+    /// is and whatever is installed in it.
+    fn own(&self, path: &str) -> Option<Id> {
+        let below = format!("{path}/");
+        let mut inside = self.entries.range(below.clone()..);
+        let nested = inside
+            .by_ref()
+            .take_while(|(path, _)| path.starts_with(&below))
+            .any(|(path, _)| split(path).1 == "node_modules");
+        if !nested {
+            return self.ids.get(path).copied();
+        }
+        let own: Entries = self
+            .entries
+            .range(below.clone()..)
+            .take_while(|(path, _)| path.starts_with(&below))
+            .filter(|(path, _)| !path[below.len()..].split('/').any(|s| s == "node_modules"))
+            .map(|(path, entry)| (path[below.len()..].to_owned(), *entry))
+            .collect();
+        let ids = own.keys().filter_map(|rest| {
+            let id = self.ids.get(&format!("{below}{rest}"))?;
+            Some((rest.clone(), *id))
+        });
+        trees(&own, &ids.collect()).get("").copied()
     }
 
     /// Adds `path`, which the base does not have, and what is there. A folder that holds packages gives one
@@ -89,10 +124,12 @@ impl<'a> Tree<'a> {
         let Some(what) = self.what(&path) else {
             return;
         };
+        if matches!(what, What::Package(_)) {
+            self.below(&path, out);
+        }
         if matches!(what, What::Dir(_)) && holds_packages(&path) {
-            let names = self.names.get(path.as_str()).into_iter().flatten();
             let before = out.len();
-            for name in names {
+            for name in self.names.get(path.as_str()).into_iter().flatten() {
                 self.add(format!("{path}/{name}"), out);
             }
             if out.len() > before {
@@ -100,6 +137,18 @@ impl<'a> Tree<'a> {
             }
         }
         out.push((path.into_bytes(), what));
+    }
+
+    /// Adds what is installed in the package at `path`, which its own hash does not cover.
+    fn below(&self, path: &str, out: &mut Vec<Difference>) {
+        for name in self.names.get(path).into_iter().flatten() {
+            let path = format!("{path}/{name}");
+            if *name == "node_modules" {
+                self.add(path, out);
+            } else if matches!(self.what(&path), Some(What::Dir(_))) {
+                self.below(&path, out);
+            }
+        }
     }
 
     /// Adds what the folder at `path`, empty at the root, has otherwise than the tree object `tree`.
@@ -133,7 +182,8 @@ impl<'a> Tree<'a> {
                 (Mode::Link, What::Link(id)) | (Mode::Dir, What::Dir(id)) => id == entry.id,
                 _ => false,
             };
-            if !same && entry.mode == Mode::Dir && matches!(what, What::Dir(_)) {
+            let folder = matches!(what, What::Dir(_)) && !same;
+            if folder && entry.mode == Mode::Dir {
                 self.compare(repo, entry.id, &here, left, out)?;
             } else if !same {
                 self.add(here, out);
@@ -161,9 +211,54 @@ impl<'a> Tree<'a> {
         });
         for folder in folders {
             // A difference is below a folder of the stage, whose names are text.
-            let what = std::str::from_utf8(&folder).ok().and_then(|f| self.what(f));
-            differences.push((folder, what.unwrap_or(What::Absent)));
+            let path = std::str::from_utf8(&folder).ok();
+            let id = path.and_then(|path| self.ids.get(path));
+            differences.push((folder, id.map_or(What::Absent, |id| What::Dir(*id))));
         }
+        // Where a package now has a member that covers what is installed in it too, that one stands.
+        let is_package = |what: &What| matches!(what, What::Package(_));
+        differences.sort_by(|a, b| (&a.0, is_package(&a.1)).cmp(&(&b.0, is_package(&b.1))));
+        differences.dedup_by(|a, b| a.0 == b.0);
+    }
+
+    /// The member of a difference; `None` when the scheme refuses it.
+    fn member(&self, subject: (&str, &str), (path, what): &Difference) -> Option<String> {
+        let (state, kind) = match what {
+            What::File { id, exec } => (
+                swhid(Kind::File { exec: *exec }, id),
+                exec.then_some("exec"),
+            ),
+            What::Link(id) => (swhid(Kind::Link, id), Some("link")),
+            What::Dir(id) => (swhid(Kind::Dir, id), Some("dir")),
+            What::Package(id) => {
+                let state = swhid(Kind::Dir, id);
+                let path = std::str::from_utf8(path).ok()?;
+                return self.package(subject, path, &state);
+            }
+            What::Absent => ("none".to_owned(), Some("absent")),
+        };
+        build(subject, &state, Some(&encode(path)), kind, None)
+    }
+
+    /// The member of the package at `path`. Only an intact one is named as the registry's; any other is a folder of the
+    /// project, with what is known of it and the name its manifest declares.
+    fn package(&self, subject: (&str, &str), path: &str, state: &str) -> Option<String> {
+        let installed = self.packages.get(path)?;
+        if installed.standing == Standing::Intact
+            && let Some(package) = &installed.package
+            && let Some(member) = package_member(path, state, package)
+        {
+            return Some(member);
+        }
+        let kind = match installed.standing {
+            Standing::Intact => "intact",
+            Standing::Altered => "altered",
+            Standing::Unconfirmed => "unconfirmed",
+        };
+        let claims = installed.package.as_ref();
+        let claims = claims.map(|package| encode(package.to_string().as_bytes()));
+        let path = encode(path.as_bytes());
+        build(subject, state, Some(&path), Some(kind), claims.as_deref())
     }
 }
 
@@ -183,7 +278,7 @@ fn holds_packages(path: &str) -> bool {
 }
 
 /// Composes the members of a stage read whole. `subject` is the type and the locator of the run's identifier,
-/// `repo` the project's repository, and `manifest` gives the text of a file of the stage.
+/// and `repo` the project's repository.
 ///
 /// Gives up once `late()` is true, asked between steps: a list that depended on the time would give the same files
 /// two roots. The scheme refuses no member, whatever a path or a name is; one it did would count as unread.
@@ -192,10 +287,9 @@ pub(crate) fn compose(
     entries: &Entries,
     contents: &Contents,
     repo: Result<Repo, NoCommit>,
-    manifest: &dyn Fn(&str) -> Option<String>,
     late: &dyn Fn() -> bool,
 ) -> Result<Members, Incomplete> {
-    let tree = Tree::new(entries, &contents.ids);
+    let tree = Tree::new(entries, contents);
     let from_commit = repo.and_then(|repo| {
         let commit = repo.head()?;
         let mut differences = Vec::new();
@@ -235,7 +329,9 @@ pub(crate) fn compose(
             }
             let member = match written.get(&difference.0) {
                 Some(member) => member.clone(),
-                None => member(subject, difference, manifest).ok_or(Incomplete::Unreadable)?,
+                None => tree
+                    .member(subject, difference)
+                    .ok_or(Incomplete::Unreadable)?,
             };
             written
                 .entry(difference.0.clone())
@@ -247,7 +343,7 @@ pub(crate) fn compose(
             // Which folder of the commit it is, or two folders of one repository would read alike.
             let inside = inside.as_deref().map(|path| encode(path.as_bytes()));
             let kind = inside.is_some().then_some("base");
-            let base = build(subject, state, inside.as_deref(), kind);
+            let base = build(subject, state, inside.as_deref(), kind, None);
             list.insert(0, base.ok_or(Incomplete::Unreadable)?);
         }
         Ok(list)
@@ -295,43 +391,23 @@ pub(crate) fn compose(
     })
 }
 
-fn member(
-    subject: (&str, &str),
-    (path, what): &Difference,
-    manifest: &dyn Fn(&str) -> Option<String>,
-) -> Option<String> {
-    let (state, kind) = match what {
-        What::File { id, exec } => (
-            swhid(Kind::File { exec: *exec }, id),
-            exec.then_some("exec"),
-        ),
-        What::Link(id) => (swhid(Kind::Link, id), Some("link")),
-        What::Dir(id) => (swhid(Kind::Dir, id), Some("dir")),
-        What::Absent => ("none".to_owned(), Some("absent")),
-    };
-    if matches!(what, What::Dir(_))
-        && let Ok(path) = std::str::from_utf8(path)
-        && let Some(package) = package(path, &state, manifest)
-    {
-        return Some(package);
-    }
-    build(subject, &state, Some(&encode(path)), kind)
-}
-
 fn build(
     (r#type, locator): (&str, &str),
     state: &str,
     path: Option<&str>,
     kind: Option<&str>,
+    claims: Option<&str>,
 ) -> Option<String> {
     let fragment = path.map(|path| FragmentParts::Full {
         path: path.to_owned(),
-        refinements: kind
-            .map(|kind| Pair {
-                key: "kind".into(),
-                value: kind.into(),
-            })
+        refinements: [("kind", kind), ("claims", claims)]
             .into_iter()
+            .filter_map(|(key, value)| {
+                Some(Pair {
+                    key: key.into(),
+                    value: value?.into(),
+                })
+            })
             .collect(),
     });
     ref_id::build(&BuildParts {
@@ -343,23 +419,10 @@ fn build(
     .ok()
 }
 
-/// The member of the folder at `path` as the package it says it is; `None` when it is in no `node_modules`, or says
-/// nothing the scheme takes.
-fn package(path: &str, state: &str, manifest: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    let above = split(path).0;
-    let scope = split(above);
-    let modules = if scope.1.starts_with('@') {
-        scope.0
-    } else {
-        above
-    };
-    if split(modules).1 != "node_modules" {
-        return None;
-    }
+/// The member of the folder at `path` as the registry's `package`; `None` when the scheme does not take it.
+fn package_member(path: &str, state: &str, package: &Package) -> Option<String> {
+    let Package { name, version } = package;
     let file = format!("{path}/package.json");
-    let json: serde_json::Value = serde_json::from_str(&manifest(&file)?).ok()?;
-    let text = |key: &str| json.get(key)?.as_str().filter(|t| t.len() <= MAX_CLAIM);
-    let (name, version) = (text("name")?, text("version")?);
     let name = match name.strip_prefix('@') {
         Some(rest) => format!("%40{rest}"),
         None => name.to_owned(),

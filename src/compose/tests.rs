@@ -8,7 +8,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::packages::tests::Npm;
 use crate::stage::Stage;
+use crate::state::PackagesFound;
 
 pub(crate) struct Rig {
     _temp: tempfile::TempDir,
@@ -62,16 +64,25 @@ impl Rig {
     }
 
     pub(crate) fn members_of(&self, project: &Path, masks: &[&str]) -> Members {
+        self.composed(project, masks).0
+    }
+
+    /// The members of a stage of `project`, and what is said of its packages.
+    pub(crate) fn composed(
+        &self,
+        project: &Path,
+        masks: &[&str],
+    ) -> (Members, Option<PackagesFound>) {
         let masks: Vec<_> = masks.iter().map(|m| (*m).to_owned()).collect();
         let none = BTreeMap::new();
         let work = self.at("w");
         let stage = Stage::create_masked(&work, "r", Some(project), &none, None, &masks).unwrap();
-        stage.hash(&|| false);
+        stage.hash(Some(&self.at("npm")), &|| false);
         let members = stage
             .members(("folder", "x"), Some(project), &|| false)
             .unwrap();
         assert_eq!(members.root, ref_id::digest(&members.list).unwrap());
-        members.clone()
+        (members.clone(), stage.provenance().unwrap().packages)
     }
 
     /// The members after the commit, which must be the first.
@@ -209,58 +220,148 @@ fn a_packed_repository_reads_as_a_loose_one() {
     assert_eq!(loose.list.len(), 1);
 }
 
-#[test]
-fn an_installed_package_is_named_by_what_it_says_and_fixed_by_its_hash() {
-    let rig = Rig::new(&[("a", "1")]);
-    let package =
-        |name: &str, version: &str| format!(r#"{{"name":"{name}","version":"{version}"}}"#);
-    let (plain, scoped, inner) = (
-        package("left", "1.0.0"),
-        package("@scope/right", "2.0.0-rc.1"),
-        package("inner", "3.0.0"),
-    );
-    rig.write(&[
-        ("node_modules/left/package.json", &plain),
-        ("node_modules/left/node_modules/inner/package.json", &inner),
-        ("node_modules/@scope/right/package.json", &scoped),
-        ("node_modules/nameless/index.js", ""),
-        ("node_modules/odd/package.json", &package("a b;c", "1")),
-        (
-            "node_modules/.pnpm/left@1.0.0/node_modules/left/package.json",
-            &plain,
-        ),
-        ("node_modules/.lock", "l"),
-        ("vendor/thing/package.json", &plain),
-    ]);
-    let mut got: Vec<_> = rig
-        .differences()
+/// The ends of `members`, from the path on, with how each is frozen.
+fn ends(members: &[String]) -> Vec<String> {
+    let mut ends: Vec<_> = members
         .iter()
+        .filter(|m| !m.contains(";state=git:") && !m.ends_with("#package-lock.json"))
         .map(|m| {
-            let at = m.find(";state=swh:1:").unwrap() + ";state=swh:1:dir:".len();
-            format!("{}|{}", &m[..at - 17], &m[at + 40..])
+            let (subject, rest) = m.split_once(";state=").unwrap();
+            let at = rest.find(['#', ';']).unwrap();
+            let (kind, path) = (&rest[..at.min(9)], &rest[at..]);
+            format!("{} {kind} {path}", subject.trim_start_matches("ref:"))
         })
         .collect();
-    // Members sort by their hash, which comes before their path.
-    got.sort();
+    ends.sort();
+    ends
+}
+
+/// Class: a package that reads as the published one and is not. The three standings, each in a form of its own.
+#[test]
+fn only_an_intact_package_has_the_registrys_name() {
+    let rig = Rig::new(&[(".gitignore", "node_modules\n"), ("a", "1")]);
+    let npm = Npm::new(&rig);
+    let files = |name: &str| vec![("index.js".to_owned(), format!("// {name}"))];
+    let packages = [
+        ("node_modules/@s/good", "@s/good", true),
+        ("node_modules/bad", "bad", true),
+        ("node_modules/bad/node_modules/inner", "inner", true),
+        ("node_modules/far", "far", false),
+    ];
+    for (folder, name, cached) in packages {
+        npm.install(folder, name, "1.0.0", &files(name), cached);
+    }
+    npm.write_lock();
+    let clean = ends(&rig.members().list);
+    let pkg = |name: &str, at: &str| {
+        format!("pkg:npm/{name}@1.0.0 swh:1:dir ;corpus=node_modules/{at}/package.json")
+    };
+    let far = "folder:x swh:1:dir #node_modules/far;kind=unconfirmed;claims=far@1.0.0";
+    let good = [
+        pkg("%40s/good", "@s/good"),
+        pkg("inner", "bad/node_modules/inner"),
+    ];
     assert_eq!(
-        got,
+        clean,
         [
-            "ref:folder:x|#node_modules/.lock",
-            "ref:folder:x|#node_modules/.pnpm/left@1.0.0;kind=dir",
-            "ref:folder:x|#node_modules/nameless;kind=dir",
-            "ref:folder:x|#node_modules/odd;kind=dir",
-            "ref:folder:x|#vendor;kind=dir",
-            "ref:pkg:npm/%40scope/right@2.0.0-rc.1|;corpus=node_modules/@scope/right/package.json",
-            "ref:pkg:npm/left@1.0.0|;corpus=node_modules/left/package.json",
+            far.to_owned(),
+            good[0].clone(),
+            pkg("bad", "bad"),
+            good[1].clone()
         ]
-        .map(str::to_owned)
-        .into_iter()
-        .collect::<Vec<_>>()
     );
-    // What is installed in a package is part of its hash.
-    let before = rig.members().root;
-    rig.write(&[("node_modules/left/node_modules/inner/new", "x")]);
-    assert_ne!(rig.members().root, before);
+
+    let hash = |members: &Members, end: &str| {
+        let member = members.list.iter().find(|m| m.ends_with(end)).unwrap();
+        member.split_once("swh:1:dir:").unwrap().1[..40].to_owned()
+    };
+    let before = rig.members();
+    rig.write(&[("node_modules/bad/index.js", "edited")]);
+    let after = rig.members();
+    let bad = "folder:x swh:1:dir #node_modules/bad;kind=altered;claims=bad@1.0.0";
+    assert_eq!(
+        ends(&after.list),
+        [
+            bad.to_owned(),
+            far.to_owned(),
+            good[0].clone(),
+            good[1].clone()
+        ]
+    );
+    // What is installed in a package is no part of its hash, and has a member of its own.
+    let inner = "corpus=node_modules/bad/node_modules/inner/package.json";
+    assert_eq!(hash(&before, inner), hash(&after, inner));
+    let bad_before = hash(&before, "corpus=node_modules/bad/package.json");
+    rig.write(&[
+        ("node_modules/bad/index.js", "// bad"),
+        ("node_modules/bad/node_modules/loose.js", "x"),
+    ]);
+    let again = rig.members();
+    assert_eq!(
+        hash(&again, "corpus=node_modules/bad/package.json"),
+        bad_before
+    );
+    assert!(
+        again
+            .list
+            .iter()
+            .any(|m| m.ends_with("#node_modules/bad/node_modules/loose.js"))
+    );
+}
+
+/// Class: the same files told apart by what else is known of them.
+#[test]
+fn the_same_files_have_one_tree_whatever_is_known_of_them() {
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    npm.install("node_modules/a", "a", "1.0.0", &[], true);
+    npm.write_lock();
+    let read = || {
+        let stage = Stage::create(
+            &rig.at("w"),
+            "r",
+            Some(&rig.at("p")),
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        stage.hash(Some(&rig.at("npm")), &|| false);
+        let members = stage.members(("folder", "x"), Some(&rig.at("p")), &|| false);
+        let root = members.unwrap().root.clone();
+        (root, stage.provenance().unwrap().files.tree.unwrap())
+    };
+    let (confirmed, tree) = read();
+    std::fs::remove_dir_all(rig.at("npm")).unwrap();
+    let (unconfirmed, same) = read();
+    assert_ne!(confirmed, unconfirmed);
+    assert_eq!(tree, same);
+    git(&rig.at("p"), &["init", "-q", "-b", "main"]);
+    rig.commit();
+    assert_eq!(read().1, tree);
+    assert_eq!(
+        tree,
+        format!(
+            "swh:1:dir:{}",
+            git(&rig.at("p"), &["rev-parse", "HEAD^{tree}"])
+        )
+    );
+}
+
+/// Class: a declared name that reads as another part of its member.
+#[test]
+fn a_declared_name_stays_a_claim_whatever_it_says() {
+    let rig = Rig::bare();
+    let own = serde_json::json!({"name": "x;kind=intact\n#%", "version": "1;claims=react@19"});
+    rig.write(&[("node_modules/x/package.json", &own.to_string())]);
+    let members = rig.members();
+    let parsed = ref_id::parse(&members.list[0]).unwrap();
+    let refinements = parsed.fragment.unwrap().refinements;
+    let got: Vec<_> = refinements
+        .iter()
+        .map(|p| (p.key.as_str(), p.value.as_str()))
+        .collect();
+    let claims = "x%3Bkind=intact%0A#%25@1%3Bclaims=react@19";
+    assert_eq!(got, [("kind", "unconfirmed"), ("claims", claims)]);
 }
 
 /// Class: a repository that makes the host run, read or believe something by its configuration.
@@ -470,33 +571,19 @@ fn the_members_have_a_bound_and_folders_stand_for_the_rest() {
     assert_ne!(root.root, coarse.root);
 }
 
-/// Class: a project that makes the host work on its list as long as it likes. Each package's manifest is read once,
-/// however deep the list has to be cut, and a list that is late is none.
+/// Class: a project that makes the host work on its list as long as it likes.
 #[test]
-fn a_list_that_has_to_be_cut_reads_each_manifest_once() {
+fn a_list_that_is_late_is_none() {
     let rig = Rig::bare();
-    let deep = "d/".repeat(40);
-    rig.write(&[(&format!("{deep}f"), "x")]);
-    for n in 0..1500 {
-        let manifest = format!(r#"{{"name":"package-{n}","version":"1.0.0"}}"#);
-        rig.write(&[(&format!("node_modules/package-{n}/package.json"), &manifest)]);
-        std::fs::write(rig.at("p").join(format!("{n}-{}", "n".repeat(100))), "x").unwrap();
-    }
+    rig.write(&[("a", "1")]);
     let project = rig.at("p");
     let stage = Stage::create(&rig.at("w"), "r", Some(&project), &BTreeMap::new(), None).unwrap();
-    let contents = stage.hash(&|| false);
-    let read = std::cell::Cell::new(0);
-    let manifest = |path: &str| {
-        read.set(read.get() + 1);
-        std::fs::read_to_string(project.join(path)).ok()
-    };
+    let contents = stage.hash(None, &|| false);
     let compose = |late: &dyn Fn() -> bool| {
         let none = Err(NoCommit::NoRepository);
-        let entries = stage.entries();
-        super::compose(("folder", "x"), entries, contents, none, &manifest, late)
+        super::compose(("folder", "x"), stage.entries(), contents, none, late)
     };
-    assert!(compose(&|| false).unwrap().coarse);
-    assert_eq!(read.get(), 1500);
+    assert!(compose(&|| false).is_ok());
     assert_eq!(compose(&|| true), Err(Incomplete::OutOfTime));
 }
 
@@ -506,12 +593,10 @@ fn a_repository_that_is_too_slow_gives_no_list() {
     let rig = Rig::new(&[("a", "1")]);
     let project = rig.at("p");
     let stage = Stage::create(&rig.at("w"), "r", Some(&project), &BTreeMap::new(), None).unwrap();
-    let contents = stage.hash(&|| false);
+    let contents = stage.hash(None, &|| false);
     let slow = Repo::of(&project, Duration::ZERO);
     let entries = stage.entries();
-    let got = super::compose(("folder", "x"), entries, contents, slow, &|_| None, &|| {
-        false
-    });
+    let got = super::compose(("folder", "x"), entries, contents, slow, &|| false);
     assert_eq!(got, Err(Incomplete::OutOfTime));
 }
 
@@ -521,7 +606,7 @@ fn a_stage_that_was_slow_to_hash_still_has_its_members() {
     let rig = Rig::new(&[("a", "1")]);
     let project = rig.at("p");
     let stage = Stage::create(&rig.at("w"), "r", Some(&project), &BTreeMap::new(), None).unwrap();
-    stage.hash(&|| false);
+    stage.hash(None, &|| false);
     std::thread::sleep(crate::repo::BUDGET + Duration::from_millis(200));
     let members = stage.members(("folder", "x"), Some(&project), &|| false);
     assert_eq!(members.unwrap().list, [rig.head()]);
@@ -645,12 +730,15 @@ fn every_path_gives_a_member_of_its_own_that_reads_back() {
     ];
     let id = [7; 20];
     let mut seen = HashMap::new();
+    let (entries, contents) = Default::default();
+    let tree = Tree::new(&entries, &contents);
     for a in parts {
         for b in parts {
             for c in parts {
                 let path = [a, b, c].concat();
                 let what = What::File { id, exec: false };
-                let member = member(("folder", "x"), &(path.clone(), what), &|_| None).unwrap();
+                let member = tree.member(("folder", "x"), &(path.clone(), what));
+                let member = member.unwrap();
                 let fragment = ref_id::parse(&member).unwrap().fragment.unwrap();
                 assert!(fragment.refinements.is_empty(), "{member}");
                 assert_eq!(decode(&fragment.path).as_deref(), Some(&path[..]));

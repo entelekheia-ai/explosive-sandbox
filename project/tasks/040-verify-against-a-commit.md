@@ -42,7 +42,7 @@ Done means: the acceptance the plan states, each line with a test in `src/verify
 
 - Ruling: a repository that lacks the commit the run started from is refused — the plan had it compare the members alone,
   which would leave every unchanged file untold — cost if wrong: such a run needs a fetch first.
-- Ruling: the exit code is 0, 1 or 2 for verified, not verified and refused — a script reads it — cost if wrong: `run`
+- Ruling: the exit code is 0, 1, 2 or 3 for verified, differs, refused and unconfirmed — a script reads it — cost if wrong: `run`
   exits 0 whatever happened, so the two differ.
 - Ruling: `--commit` takes names and object names, no expression such as `HEAD~1` — cost if wrong: one `git rev-parse`.
 - Ruling: a list shows its first 1,000 paths and counts them all — cost if wrong: a longer answer.

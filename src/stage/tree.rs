@@ -437,7 +437,7 @@ fn hash_batch(
 
 /// The hash of every folder of `entries` as a git tree, by path, the root's under the empty one. A folder with a
 /// file that has no hash in `ids` has none. The project's own repository is not in the root's.
-pub(super) fn trees(entries: &Entries, ids: &HashMap<String, Id>) -> HashMap<String, Id> {
+pub(crate) fn trees(entries: &Entries, ids: &HashMap<String, Id>) -> HashMap<String, Id> {
     let mut children: HashMap<&str, Vec<(&str, Kind)>> = HashMap::from([("", Vec::new())]);
     for (path, entry) in entries {
         if path != GIT {

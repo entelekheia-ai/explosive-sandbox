@@ -10,6 +10,7 @@ use crate::backend::native::NativeBackend;
 use crate::context::{RunContext, owner_alive};
 use crate::data;
 use crate::drive::{Ended, drive};
+use crate::packages::npm_cache;
 use crate::policy::{ContainerService, Policy, Refusal, ResolvedRun};
 use crate::spec::{BackendId, DiskMode};
 use crate::stage::image;
@@ -160,7 +161,7 @@ fn hash_stage(
     context: &RunContext,
     cancelled: &dyn Fn() -> bool,
 ) {
-    stage.hash(cancelled);
+    stage.hash(npm_cache().as_deref(), cancelled);
     stage.members(context.subject(), run.project.as_deref(), cancelled);
 }
 

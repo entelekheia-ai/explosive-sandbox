@@ -264,6 +264,10 @@ pub struct JournalData {
     /// The project's files as the run started from them; absent when the run ended before it had a working copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<FilesRead>,
+    /// How the installed npm packages compare with the published ones; absent when there is none, or the files were not
+    /// read whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packages: Option<PackagesFound>,
     /// What the run did to the files; absent when no command ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<FilesChanged>,
@@ -287,6 +291,11 @@ pub struct FilesRead {
     pub bytes: u64,
     /// How long it took to hash them, in milliseconds.
     pub hash_ms: u64,
+    /// The SWHID of the project's folder, its own `.git` aside. The same files give the same one, whatever is known of
+    /// them; `over` changes too when the project gets a commit, or npm's cache a package. Absent when they were not read
+    /// whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
     /// The hash of the project's own `.git`, a folder's or a file's SWHID; absent when there is none or it was not
     /// read whole, and, when the entry has `omitted`, when it is a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -333,6 +342,111 @@ pub enum Incomplete {
     Unreadable,
     /// The bytes of a file are made to collide with others under SHA-1.
     Collision,
+}
+
+/// The installed npm packages of a project. A package is every folder that a `node_modules` holds, what is installed in
+/// it apart. The reference is the archive npm keeps in the user's own cache, as its index says it came from the public
+/// registry: the project's word is not taken for it. Names, versions and paths are text of the project.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PackagesFound {
+    /// Every file is that of the published package, with none missing and none more.
+    pub intact: u64,
+    /// Something differs: it is not the published package, whatever its name.
+    pub altered: u64,
+    /// There was no published package at hand to compare with. Nothing is known against it, nor for it.
+    pub unconfirmed: u64,
+    /// Those of any kind of which something does not agree about who they are.
+    pub doubted: u64,
+    /// The altered ones, at most some 64 KiB with the next list; absent when the entry has `omitted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub altered_list: Option<Vec<PackageAltered>>,
+    /// The doubted ones; absent when the entry has `omitted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doubted_list: Option<Vec<PackageDoubted>>,
+    /// Whether packages are counted and not in the lists; absent when none is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+}
+
+/// An installed package that is not as it was published.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageAltered {
+    /// Its folder. The hash of what is there is in the member of that path.
+    pub path: String,
+    /// The name and version its manifest declares, which prove nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claims: Option<String>,
+    /// The name and version it was compared with.
+    pub published: String,
+    /// The hash of the published archive.
+    pub integrity: String,
+    /// How many paths differ.
+    pub count: u64,
+    /// The first fifty of them, by path.
+    pub differences: Vec<PackageDifference>,
+}
+
+/// A path at which a package differs from the published one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageDifference {
+    /// The path in the package.
+    pub path: String,
+    pub kind: PathDifference,
+    /// The SWHID of what was there when the run started; absent when nothing was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// The SWHID of the published file; absent when there is none. The same as `state` when only the kind or the
+    /// executable bit differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<String>,
+}
+
+/// How a path in a package differs from the published one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum PathDifference {
+    /// It was not published.
+    Added,
+    /// It was published and is not there.
+    Missing,
+    /// As `missing`, and the policy's masks removed it.
+    Masked,
+    /// Its content, its kind or its executable bit is another.
+    Modified,
+}
+
+/// A package of which something does not agree about who it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageDoubted {
+    /// Its folder.
+    pub path: String,
+    /// The name and version its manifest declares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claims: Option<String>,
+    /// The name and version the lockfile has for the folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockfile: Option<String>,
+    pub why: Vec<PackageDoubt>,
+}
+
+/// What does not agree about who a package is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum PackageDoubt {
+    /// The project has a lockfile, and the folder is not in it.
+    NotInLockfile,
+    /// The lockfile has it from elsewhere than that name and version at the public registry, or as a link.
+    OtherSource,
+    /// The manifest declares another name than the folder's or the lockfile's. An alias npm was asked for does too.
+    OtherName,
+    /// The manifest declares another version than the lockfile's.
+    OtherVersion,
+    /// It has no manifest that declares a name and a version.
+    NoName,
 }
 
 /// The files and symlinks a run changed, by content, kind or executable bit. Beside the verdict's `changedFiles`,
@@ -387,6 +501,7 @@ pub struct Provenance {
     /// The members that fix the project's files; `None` when `files.incomplete` says why there are none.
     pub members: Option<Vec<String>>,
     pub files: FilesRead,
+    pub packages: Option<PackagesFound>,
     pub changed: Option<FilesChanged>,
 }
 
@@ -426,6 +541,7 @@ impl JournalEntry {
                 limits: spec.map(|s| s.limits.clone()),
                 stage_ms: None,
                 files: None,
+                packages: None,
                 changed: None,
                 verdict,
                 omitted: None,
@@ -492,6 +608,7 @@ impl JournalEntry {
             stage_ms,
             members,
             mut files,
+            mut packages,
             mut changed,
         } = provenance;
         let root = members.as_deref().and_then(|m| ref_id::digest(m).ok());
@@ -502,6 +619,11 @@ impl JournalEntry {
             if let Some(changed) = &mut changed {
                 changed.files = None;
             }
+            if let Some(packages) = &mut packages {
+                packages.altered_list = None;
+                packages.doubted_list = None;
+                packages.cut = false;
+            }
         } else if let (Some(root), Some(members)) = (root, members) {
             self.id.push_str(&format!(";over={root}"));
             self.sets = Some(BTreeMap::from([("over".to_owned(), members)]));
@@ -510,6 +632,7 @@ impl JournalEntry {
         }
         self.data.stage_ms = Some(stage_ms);
         self.data.files = Some(files);
+        self.data.packages = packages;
         self.data.changed = changed;
         self
     }
@@ -621,6 +744,7 @@ mod tests {
                 ..Default::default()
             },
             members,
+            packages: None,
             changed: Some(FilesChanged {
                 created: 1,
                 files: Some(vec![FileChange {

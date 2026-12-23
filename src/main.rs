@@ -4,6 +4,7 @@
 mod backend;
 mod compose;
 mod mcp;
+mod packages;
 mod repo;
 mod run;
 mod setup;
@@ -89,7 +90,8 @@ enum Command {
         recent: usize,
     },
     /// Compare the files a recorded run started from with a git commit, running no git, and print a report as JSON. The
-    /// exit code is 0 when every file the commit tracks ran with its content, 1 when not, 2 when it cannot be told.
+    /// exit code is 0 when it is verified, 1 when something differs, 2 when there is no answer, and 3 when nothing differs
+    /// but an installed package or a submodule could not be compared.
     Verify {
         /// The run: its local name, as `status` shows it, or its identifier.
         #[arg(long)]
@@ -303,7 +305,11 @@ fn main() -> ExitCode {
             let (out, code) = match report {
                 Ok(report) => (
                     serde_json::to_value(&report).expect("a report is always JSON"),
-                    u8::from(!report.verified),
+                    match report.result {
+                        verify::Outcome::Verified => 0,
+                        verify::Outcome::Differs => 1,
+                        verify::Outcome::Unconfirmed => 3,
+                    },
                 ),
                 Err(refusal) => (status::refused(&refusal), 2),
             };

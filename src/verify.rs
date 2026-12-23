@@ -13,7 +13,7 @@ use crate::journal;
 use crate::policy::Refusal;
 use crate::repo::{Mode, NoCommit, Repo, TreeEntry, hex};
 use crate::stage::tree::Id;
-use crate::state::{FORMAT_VERSION, StoredEntry};
+use crate::state::{FORMAT_VERSION, PackagesFound, StoredEntry};
 
 /// How long the reading of the repository may take.
 const BUDGET: Duration = Duration::from_secs(60);
@@ -26,12 +26,25 @@ const MAX_ENTRIES: usize = 2_000_000;
 /// The most paths one list has.
 const MAX_LISTED: usize = 1000;
 
+/// The answer in a word.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Outcome {
+    /// Something is not as the commit or the published package has it.
+    #[default]
+    Differs,
+    /// Nothing differs, and there was nothing to compare a part with: an installed package or a submodule.
+    Unconfirmed,
+    /// Every file the commit tracks ran with its content, and every installed package is as published. There may be
+    /// files that are neither, in `untracked`.
+    Verified,
+}
+
 /// What a comparison found. The paths come from the project: show them as data.
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Report {
-    /// Whether every file the commit tracks ran with the commit's content.
-    pub verified: bool,
+    pub result: Outcome,
     pub summary: String,
     /// The run's identifier.
     pub run: String,
@@ -52,6 +65,10 @@ pub(crate) struct Report {
     pub folders: Paths,
     /// The commit's submodules: each names a commit of another repository, which is not read, so none is verified.
     pub submodules: Paths,
+    /// How the installed npm packages compared with the published ones when it ran, with their names; absent when there
+    /// was none. The names are what the packages declare.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packages: Option<serde_json::Value>,
     /// There when it ran, and not tracked by the commit. A folder stands for all in it.
     pub untracked: Paths,
 }
@@ -77,6 +94,8 @@ impl Paths {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Had {
     At(Mode, Id),
+    /// A package, by the hash of its own files.
+    Package(Id),
     Absent,
 }
 
@@ -87,6 +106,10 @@ struct Content {
     commit: Option<(Id, Vec<u8>)>,
     /// The hash of all of it, when that is the only member.
     root: Option<Id>,
+    /// The members that say of a package that it was altered.
+    altered: u64,
+    /// And of one that nothing confirms.
+    unconfirmed: u64,
     /// What replaces the commit's, or is all there is, by path.
     at: BTreeMap<Vec<u8>, Had>,
 }
@@ -156,17 +179,31 @@ pub(crate) fn verify(
         None => compare.folder(Some(target), base, b""),
     };
     done.map_err(|e| unread("a folder of the repository", e))?;
-    let bad = report.differing.count
-        + report.missing.count
-        + report.folders.count
-        + report.submodules.count;
-    report.verified = bad == 0;
+    let packages = packages_of(&entry);
+    // A folder can stand for packages in the list, and the counts are not under the identifier.
+    let altered = packages.as_ref().map_or(0, |p| p.altered);
+    let altered = altered.max(content.altered);
+    let unconfirmed = packages.as_ref().map_or(0, |p| p.unconfirmed);
+    let unconfirmed = unconfirmed.max(content.unconfirmed) + report.submodules.count;
+    let packages = packages.map_or(String::new(), |p| {
+        format!(
+            " of the installed packages {} are as published, {} are altered and {} could not be confirmed;",
+            p.intact, p.altered, p.unconfirmed
+        )
+    });
+    report.packages = entry.data.get("packages").cloned();
+    let bad = altered + report.differing.count + report.missing.count + report.folders.count;
+    report.result = match (bad, unconfirmed) {
+        (0, 0) => Outcome::Verified,
+        (0, _) => Outcome::Unconfirmed,
+        _ => Outcome::Differs,
+    };
     let from = match report.run_commit {
         Some(_) => "",
         None => "the run started from no commit, and was compared by its hashes alone: ",
     };
     report.summary = format!(
-        "{from}{} tracked files ran with the commit's content, {} differ, {} are missing, {} folders differ, {} submodules cannot be compared, {} paths are not tracked; the project's .git is not covered",
+        "{from}{} tracked files ran with the commit's content, {} differ, {} are missing, {} folders differ, {} submodules cannot be compared, {} paths are not tracked,{packages} the project's .git is not covered",
         report.matched,
         report.differing.count,
         report.missing.count,
@@ -175,6 +212,11 @@ pub(crate) fn verify(
         report.untracked.count,
     );
     Ok(report)
+}
+
+/// The counts of packages in `entry`; `None` when it has none.
+fn packages_of(entry: &StoredEntry) -> Option<PackagesFound> {
+    serde_json::from_value(entry.data.get("packages")?.clone()).ok()
 }
 
 fn unread(what: &str, why: NoCommit) -> Refusal {
@@ -218,7 +260,8 @@ fn content_of(entry: &StoredEntry) -> Result<Content, &'static str> {
     // A folder that is one member says all there is in it, and the root of all says everything.
     let above = |path: &[u8]| {
         let mut ends = (0..path.len()).filter(|i| path[*i] == b'/');
-        ends.any(|end| content.at.contains_key(&path[..end]))
+        // A package's hash says nothing of those installed in it.
+        ends.any(|end| !matches!(content.at.get(&path[..end]), None | Some(Had::Package(_))))
     };
     if content.root.is_some() && members.len() > 1 || content.at.keys().any(|p| above(p)) {
         return Err(broken);
@@ -237,7 +280,8 @@ fn read_member(member: &str, first: bool, content: &mut Content) -> Option<()> {
     let id = |form: &str| crate::repo::id_of(state.strip_prefix(form)?);
     let (path, had) = if let Some(file) = qualifier("corpus") {
         let path = file.strip_suffix("/package.json")?.as_bytes().to_vec();
-        (path, Had::At(Mode::Dir, id("swh:1:dir:")?))
+        let had = Had::Package(id("swh:1:dir:")?);
+        (path, had)
     } else if let Some(fragment) = &parsed.fragment {
         let kind = fragment.refinements.iter().find(|r| r.key == "kind");
         let had = match kind.map(|k| k.value.as_str()) {
@@ -245,6 +289,11 @@ fn read_member(member: &str, first: bool, content: &mut Content) -> Option<()> {
             Some("exec") => Had::At(Mode::File { exec: true }, id("swh:1:cnt:")?),
             Some("link") => Had::At(Mode::Link, id("swh:1:cnt:")?),
             Some("dir") => Had::At(Mode::Dir, id("swh:1:dir:")?),
+            Some(standing @ ("intact" | "altered" | "unconfirmed")) => {
+                content.altered += u64::from(standing == "altered");
+                content.unconfirmed += u64::from(standing == "unconfirmed");
+                Had::Package(id("swh:1:dir:")?)
+            }
             Some("absent") => Had::Absent,
             Some("base") if first => {
                 content.commit = Some((id("git:")?, decode(&fragment.path)?));
@@ -314,7 +363,8 @@ impl Compare<'_> {
             let inside = [&path[..], b"/"].concat();
             // A folder that is not one member has its parts compared, unless both commits have it and nothing in it
             // is recorded apart.
-            let apart = !recorded && self.under(&inside).next().is_some();
+            let is_package = matches!(had, Had::Package(_));
+            let apart = (!recorded || is_package) && self.under(&inside).next().is_some();
             let tree = |entry: Option<(Mode, Id)>| {
                 entry
                     .filter(|(mode, _)| *mode == Mode::Dir)
@@ -323,6 +373,20 @@ impl Compare<'_> {
             let is = match had {
                 Had::At(mode, id) => Some((mode, id)),
                 Had::Absent => None,
+                Had::Package(id) => {
+                    match want {
+                        // It is the commit's when nothing is installed in it, on either side.
+                        Some((Mode::Dir, tracked)) if tracked == id && !apart => {
+                            self.all_match(id)?;
+                        }
+                        Some(_) => self.report.folders.add(&path),
+                        None => self.report.untracked.add(&path),
+                    }
+                    if apart {
+                        self.folder(None, None, &inside)?;
+                    }
+                    continue;
+                }
             };
             if apart {
                 if want.is_some() && tree(want).is_none() {

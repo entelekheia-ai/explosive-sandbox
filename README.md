@@ -180,14 +180,28 @@ explosive-sandbox verify --run <localName> --repo <project> --commit HEAD
 
 `--run` takes the `localName` that `status` shows, or the run's identifier; `--commit` takes `HEAD`, a branch, a tag or
 an object name. The answer is JSON: how many tracked files ran with the commit's content, and which differ, were
-missing, or ran without being tracked. It exits 0 when every tracked file matches, 1 when one does not, and 2 when it
-cannot tell. `--repo` is
+missing, or ran without being tracked. Its `result`, and the exit code, is one of:
+
+| `result` | Exit | |
+|---|---|---|
+| `verified` | 0 | every tracked file ran with the commit's content, and every installed npm package is as published |
+| `differs` | 1 | a tracked file or a package is not |
+| — | 2 | there is no answer: the run or the commit is not there, or no list of files was kept |
+| `unconfirmed` | 3 | nothing differs, and there was nothing to compare a package or a submodule with |
+
+ `--repo` is
 the folder that ran, in a checkout with both the commit asked for and the one the project was at. A submodule is another repository and is
-never compared, so a project with one does not verify.
+never compared, so a project with one is `unconfirmed` at best.
 
 It runs no `git`, checks nothing out and obeys no configuration, so a file that git converts on checkout, by line
-endings or large-file storage, is one that differs. A folder in which nothing was tracked, and an installed package, is
-recorded as one: the answer says that it differs, not which file does. The project's own `.git` is not covered,
+endings or large-file storage, is one that differs. A folder in which nothing was tracked is
+recorded as one: the answer says that it differs, not which file does.
+
+Each installed npm package is compared, file by file, with the archive that npm's cache on this machine has from the public
+registry; nothing is downloaded. The answer tells apart the packages that are as published, the **altered** ones, with what they
+claim to be and what differs, and the **unconfirmed** ones, for which there was no archive to compare with. A run with an
+altered package `differs`. An unconfirmed package may be anything, and packages of pnpm, yarn and bun are always
+unconfirmed. Names and versions are what the packages declare. The project's own `.git` is not covered,
 although the run could read it, and nothing signs the record.
 
 ### Disk ceiling
@@ -245,7 +259,8 @@ redacted: a password on a command line or a token a program prints is stored as 
 A line holds the run's identifier and start and end times, the entrance (`cli` or `mcp`), the command
 (`argv`), the project's path, the limits the spec asked for, and the whole verdict: `stdout`, `stderr`,
 the paths and contents of changed files, and the reason of a refusal. It says which files the run started
-from too: the commit the project is at and what differs from it, each with its hash, and the names and hashes of the files the run
+from too: the commit the project is at and what differs from it, each with its hash, which installed npm packages are
+as they were published, and the names and hashes of the files the run
 created, changed or deleted. Nothing signs it, and it does not cover the project's own `.git`, whose hash is apart.
 `explosive-sandbox schema journal-entry` prints its shape.
 

@@ -177,6 +177,7 @@ fn a_run_is_verified_against_its_commit_and_nothing_the_repository_names_runs() 
     };
     let (code, report) = check(&rig);
     assert_eq!((code, &report["matched"]), (Some(0), &json!(3)), "{report}");
+    assert_eq!(report["result"], "verified");
     assert_eq!(
         report["untracked"],
         json!({"count": 1, "paths": ["target"]})
@@ -193,7 +194,7 @@ fn a_run_is_verified_against_its_commit_and_nothing_the_repository_names_runs() 
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     std::fs::write(project.join("b"), "edited").unwrap();
     let (code, report) = check(&rig);
-    assert_eq!(code, Some(1));
+    assert_eq!((code, &report["result"]), (Some(1), &json!("differs")));
     assert_eq!(report["differing"], json!({"count": 1, "paths": ["b"]}));
     assert!(!marker.exists());
     let mut none = rig.cmd();

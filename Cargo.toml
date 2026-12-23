@@ -36,8 +36,10 @@ description = "Run untrusted code in a disposable, memory-capped sandbox and get
 publish.workspace = true
 
 [dependencies]
+base64 = "0.22"
 clap = { version = "4.6", features = ["derive"] }
 explosive-sandbox-core = { path = "crates/core" }
+flate2 = "1"
 # Reads git's packs. No later: 0.78 asks for Rust 1.95.
 gix-hash = { version = "0.28", default-features = false, features = ["sha1"] }
 gix-pack = { version = "0.77", default-features = false, features = ["sha1"] }
@@ -51,6 +53,8 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha1-checked = "0.10"
+sha2 = "0.11.3"
+tar = { version = "0.4", default-features = false }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "io-std", "sync"] }
 
 [dev-dependencies]

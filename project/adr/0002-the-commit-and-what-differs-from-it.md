@@ -41,8 +41,16 @@ Measured on an Apple M4 Pro with 12 cores, one run each, on clones of three proj
 | The list in the journal's line | 0.6 KB | 56 KB | 191 KB |
 | The same with a member per file | 2.6 MB | 11 MB | 27 MB |
 
-The last row is the file count times the 177 bytes measured per member. The journal keeps two files of 64 MiB.
-With lines of 191 KB, 250 runs are there just after a rotation, and are read in 33 ms.
+That table is of the prototype. The code as it is, with the packages compared and no cache, measured the same day with the
+machine in use; what a run adds outside its command, in seconds:
+
+| | A Rust repository with its build output | A project with its dependencies | A larger one |
+|---|---|---|---|
+| Files, size | 40,669, 6.9 GB | 61,599, 1.0 GB | 152,025, 2.9 GB |
+| Packages published, altered, unconfirmed | none | 1,050, 0, 1,516 | 911, 0, 2,077 |
+| Added by a run | 4.5 | 3.8 | 8.3 |
+| of which reading and comparing | 3.6 | 2.3 | 4.8 |
+| Added in version 0.2.0 | 12, when it had 29,600 files | 12 | 28 |
 
 ## Decision
 
@@ -53,8 +61,9 @@ differs from it, and put the list's digest in the identifier as `over=sha256:`, 
   detection. The commit's trees are read in this process, each object is hashed again, and both are compared.
 - A file that differs or is not tracked, a tracked path that is absent, a folder with nothing tracked in it, and an
   installed package have a member each. Files and folders are frozen by their SWHID.
-- A hash is reused while the original file's path, device, inode, size, mtime and ctime are the same, and stored only
-  when that ctime is over a second older than the clone.
+- An installed npm package has the registry's name only when its files are all those of the published archive and no other.
+  One that differs, and one with nothing to compare with, is a folder of the project that says so and what it claims to be.
+- Every file is read at every run; no hash is kept between runs.
 - A stage that was not read whole has `over=unknown`, never a digest over a part.
 
 ## Options considered
@@ -66,11 +75,17 @@ differs from it, and put the list's digest in the identifier as `over=sha256:`, 
 - **Option C — that list in a file of its own, the root in the line** — keeps the detail; rejected because it needs a
   second store with a limit of its own, and an old run loses its list.
 - **Option D (chosen) — the commit and what differs** — the commit already fixes the files that match it.
-- **A cache by path, size and mtime** — rejected on evidence: installers give files a fixed date, so two versions of a
-  one-line file had all three equal, and a write through `mmap` changed a file and left its mtime.
+- **A cache of the hashes** — built and taken out on evidence. By path, size and `mtime`, two versions of a one-line file
+  were equal, since installers fix the date. With the inode and the `ctime` too, a write through a live mapping moved none
+  of them, and three runs of three contents were recorded with one hash.
+- **A package by the version the project declares, not read** — less to read; rejected because a package that passes itself off
+  as another is what a review of the record looks for.
 
 ## Consequences
 
+- What a package was compared with is npm's cache on this machine: without the archive it is "unconfirmed", so the root can
+  change while the files do not. `data.files.tree` changes only with them.
+- `verify` answers `differs` for an altered package and `unconfirmed` for one with nothing to compare with, never `verified`.
 - In a folder or a package that is one member, a later comparison says that it changed and not which file did.
 - To list what a run read by file, the repository must still have the commit.
 - The strength is that of git's SHA-1 with collision detection. A repository of SHA-256 gets no commit member until

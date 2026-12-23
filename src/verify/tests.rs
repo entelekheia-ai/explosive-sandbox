@@ -6,7 +6,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use super::*;
 use crate::compose::tests::{Rig, git};
 use crate::context::RunContext;
-use crate::state::{Entry, FilesRead, JournalEntry, Provenance};
+use crate::state::{Entry, FilesRead, JournalEntry, PackagesFound, Provenance};
 use crate::verdict::{Verdict, VerdictKind};
 
 const FILES: &[(&str, &str)] = &[
@@ -19,12 +19,21 @@ const FILES: &[(&str, &str)] = &[
 
 /// Records a run over `p` as it is now, and gives its identifier.
 fn record(rig: &Rig, masks: &[&str], secure: bool) -> String {
-    let members = rig.members_of(&rig.at("p"), masks).list;
-    record_members(rig, members, secure)
+    let (members, packages) = rig.composed(&rig.at("p"), masks);
+    record_with(rig, members.list, packages, secure)
 }
 
 /// Records a run with `members`, whatever they say.
 fn record_members(rig: &Rig, members: Vec<String>, secure: bool) -> String {
+    record_with(rig, members, None, secure)
+}
+
+fn record_with(
+    rig: &Rig,
+    members: Vec<String>,
+    packages: Option<PackagesFound>,
+    secure: bool,
+) -> String {
     let run = RunContext::mint(Entry::Cli, None, secure);
     let ended = Verdict {
         verdict: VerdictKind::Ok,
@@ -40,6 +49,7 @@ fn record_members(rig: &Rig, members: Vec<String>, secure: bool) -> String {
         stage_ms: 0,
         members: Some(members),
         files: FilesRead::default(),
+        packages,
         changed: None,
     });
     let dir = rig.at("data/journal");
@@ -85,7 +95,7 @@ fn a_clean_checkout_verifies_however_the_run_and_the_commit_are_named() {
     let local = full.data["localName"].as_str().unwrap();
     for name in [&run, &full.id, local] {
         let report = check(&rig, name, "HEAD").unwrap();
-        assert!(report.verified);
+        assert!(report.result == Outcome::Verified);
         assert_eq!(report.verdict, "ok");
         assert_eq!((report.matched, &report.commit), (5, &head));
         assert_eq!(report.run_commit.as_ref(), Some(&head));
@@ -101,11 +111,17 @@ fn a_clean_checkout_verifies_however_the_run_and_the_commit_are_named() {
         &head[..8],
         &head[..8].to_uppercase(),
     ] {
-        assert!(check(&rig, &run, commit).unwrap().verified, "{commit}");
+        assert!(
+            check(&rig, &run, commit).unwrap().result == Outcome::Verified,
+            "{commit}"
+        );
     }
     git(&rig.at("p"), &["gc", "-q", "--prune=now"]);
     for commit in ["main", "v1", &head[..8]] {
-        assert!(check(&rig, &run, commit).unwrap().verified, "{commit}");
+        assert!(
+            check(&rig, &run, commit).unwrap().result == Outcome::Verified,
+            "{commit}"
+        );
     }
     for commit in ["", "none", "v2", "0000000", "HEAD~1", "../HEAD", &head[..6]] {
         assert!(check(&rig, &run, commit).is_err(), "{commit}");
@@ -129,7 +145,7 @@ fn what_a_run_had_otherwise_is_listed_by_what_it_is() {
     std::fs::set_permissions(rig.at("p/a"), PermissionsExt::from_mode(0o755)).unwrap();
     let run = record(&rig, &[".env"], false);
     let report = check(&rig, &run, "HEAD").unwrap();
-    assert!(!report.verified);
+    assert!(report.result != Outcome::Verified);
     assert_eq!(report.matched, 1);
     assert_eq!(
         lists(&report),
@@ -151,7 +167,7 @@ fn a_run_is_compared_with_a_later_and_an_earlier_commit() {
     // Committed as the run had it: the folder it saw untracked is the commit's.
     rig.commit();
     let report = check(&rig, &run, "HEAD").unwrap();
-    assert!(report.verified, "{report:?}");
+    assert!(report.result == Outcome::Verified, "{report:?}");
     assert_eq!(report.matched, 7);
     // Changed since: the folder was recorded as one, so no file of it can be named.
     rig.write(&[("notes/y", "3"), ("src/b", "9")]);
@@ -180,7 +196,7 @@ fn a_run_outside_any_repository_is_compared_by_its_folders() {
     git(&rig.at("p"), &["init", "-q", "-b", "main"]);
     rig.commit();
     let report = check(&rig, &run, "main").unwrap();
-    assert!(report.verified, "{report:?}");
+    assert!(report.result == Outcome::Verified, "{report:?}");
     assert!(report.summary.contains("started from no commit"));
     assert_eq!((report.matched, report.run_commit), (5, None));
     rig.write(&[("src/b", "x")]);
@@ -258,7 +274,10 @@ fn a_run_of_one_folder_is_not_verified_as_another() {
         for at in folders {
             let got = verify(&rig.at("data"), &run, &rig.at("p").join(at), "HEAD");
             match got {
-                Ok(report) => assert!(at == of && report.verified, "{of:?} at {at:?}"),
+                Ok(report) => assert!(
+                    at == of && report.result == Outcome::Verified,
+                    "{of:?} at {at:?}"
+                ),
                 Err(e) => assert!(at != of && e.reason.contains("the folder"), "{e:?}"),
             }
         }
@@ -274,7 +293,7 @@ fn a_line_that_can_be_read_two_ways_is_refused() {
     let dir = |rev: &str, end: &str| format!("ref:folder:x;state=swh:1:dir:{}{end}", hash(rev));
     let absent = |path: &str| format!("ref:folder:x;state=none#{path};kind=absent");
     let good = record_members(&rig, vec![head.clone()], false);
-    assert!(check(&rig, &good, "HEAD").unwrap().verified);
+    assert!(check(&rig, &good, "HEAD").unwrap().result == Outcome::Verified);
     for members in [
         vec![dir("HEAD^{tree}", ""), absent("a")],
         vec![head.clone(), dir("HEAD:d", "#d;kind=dir"), absent("d/x")],
@@ -314,7 +333,7 @@ fn an_object_name_is_the_object_whatever_a_branch_is_called() {
     let other = git(&rig.at("p"), &["rev-parse", "HEAD"]);
     std::fs::write(rig.at("p/.git/refs/heads").join(&other), format!("{ran}\n")).unwrap();
     let report = check(&rig, &run, &other).unwrap();
-    assert_eq!((&report.commit, report.verified), (&other, false));
+    assert_eq!((&report.commit, report.result), (&other, Outcome::Differs));
     // A tag and a branch of one name: the tag, as for git.
     git(&rig.at("p"), &["tag", "v1", &other]);
     git(&rig.at("p"), &["branch", "v1", &ran]);
@@ -333,7 +352,7 @@ fn a_submodule_is_said_not_to_be_compared() {
     rig.commit();
     let run = record(&rig, &[], false);
     let report = check(&rig, &run, "HEAD").unwrap();
-    assert_eq!((report.matched, report.verified), (2, false));
+    assert_eq!((report.matched, report.result), (2, Outcome::Unconfirmed));
     assert_eq!(report.submodules.paths, ["mod"]);
 }
 
@@ -361,5 +380,52 @@ fn a_commit_that_tracks_nothing_is_compared_too() {
     let rig = Rig::new(&[]);
     let run = record(&rig, &[], false);
     let report = check(&rig, &run, "HEAD").unwrap();
-    assert_eq!((report.matched, report.verified), (0, true));
+    assert_eq!((report.matched, report.result), (0, Outcome::Verified));
+}
+
+/// Class: a package that is not what it says, in a report that calls the run verified.
+#[test]
+fn an_altered_package_never_verifies_and_one_not_confirmed_is_told() {
+    use crate::compose::tests::Rig;
+    use crate::packages::tests::Npm;
+    let rig = Rig::new(&[("src/x", "1")]);
+    let npm = Npm::new(&rig);
+    let files = [("index.js".to_owned(), "x".to_owned())];
+    npm.install("node_modules/a", "a", "1.0.0", &files, true);
+    npm.install("node_modules/b", "b", "1.0.0", &files, false);
+    npm.write_lock();
+    git(&rig.at("p"), &["add", "package-lock.json"]);
+    git(&rig.at("p"), &["commit", "-qm", "lock"]);
+    let run = record(&rig, &[], false);
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert_eq!(report.result, Outcome::Unconfirmed, "{report:?}");
+    let says = "1 are as published, 0 are altered and 1 could not be confirmed";
+    assert!(report.summary.contains(says), "{}", report.summary);
+    // With only the confirmed one there, there is nothing left to doubt.
+    std::fs::rename(rig.at("p/node_modules/b"), rig.at("b")).unwrap();
+    let run = record(&rig, &[], false);
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert_eq!(report.result, Outcome::Verified, "{report:?}");
+    std::fs::rename(rig.at("b"), rig.at("p/node_modules/b")).unwrap();
+    rig.write(&[("node_modules/a/index.js", "evil")]);
+    let run = record(&rig, &[], false);
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert_eq!(report.result, Outcome::Differs);
+    let packages = report.packages.unwrap();
+    assert_eq!(packages["alteredList"][0]["claims"], "a@1.0.0");
+    assert_eq!(
+        packages["alteredList"][0]["differences"][0]["path"],
+        "index.js"
+    );
+    // Without its counts, which the identifier does not cover, the member says it.
+    let path = rig.at("data/journal/runs.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let hidden = text.replace(r#""altered":1"#, r#""altered":0"#);
+    assert_ne!(hidden, text);
+    std::fs::write(&path, hidden).unwrap();
+    assert!(check(&rig, &run, "HEAD").unwrap().result == Outcome::Differs);
+    // Committed as they were, the tracked files match, and the altered package is one still.
+    rig.commit();
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert_eq!((report.folders.count, report.result), (0, Outcome::Differs));
 }

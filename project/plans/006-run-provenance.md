@@ -29,7 +29,7 @@ Plan-003 makes every run a record in the `ref:` scheme's envelope: an identifier
 read, the binary that read it and the moment, and our data beside it. What it cannot say yet is which
 content ran — its identifier declares `state=none`. Security work keeps exactly this kind of record: a
 check is worth as much as the statement of what it was run on. This plan hashes the files each run
-actually ran on, with a cache so that an unchanged file is never read twice, puts into the run's identifier the
+actually ran on, puts into the run's identifier the
 root of a short list — the commit the project is at, and what differs from it — with the list in the envelope, and
 adds a command that checks a recorded run against a git commit without running `git`. A journal line
 becomes a weak certificate of the run: this project, with these files, read by this binary at this
@@ -45,7 +45,7 @@ what differs; the cost of computing it and what it proves are.
 | The file names | which files existed | reading one directory listing | the same names with different contents give the same value: it does not prove what ran |
 | A diff against a commit | what changed from a base | small | a diff means something only beside its base, and reading the base means reading the project's git data on the host — running `git` there executes whatever a hostile `.git/config` asks for, through `core.fsmonitor` or hooks |
 | Every byte, every run | exactly what ran | every byte of the project, every run | the project is cloned whole, build output included; this is the hot path |
-| **A tree of per-file hashes, cached** | **exactly what ran** | **only the files that changed since the last run of that project** | a cache to keep |
+| **A tree of per-file hashes, compared with what is known** | **exactly what ran** | **the files of the project, on eight threads** | — |
 
 The fourth keeps the third's guarantee at close to the second's cost, and the diff falls out of it:
 comparing a run's hashes with a commit's names the files that differ, and only those need listing.
@@ -72,27 +72,29 @@ adopted; the comparison shows nothing is missing.
 1. Every run that reaches a stage and was read whole has, in its journal envelope, `over=sha256:<root>` in the
    identifier and in `sets.over` the members that fix every byte the run started from: the commit, and what
    differs from it. `validate_envelope` admits the envelope. A `secure` run keeps the root and the counts only.
-2. A second run of an unchanged project re-reads no file's content; only files whose path, size or mtime
-   changed are hashed again.
+2. What a run adds outside its command is under what it added in version 0.2.0, on each project measured. Replaces
+   "a second run re-reads no file", which the maintainer gave up with the cache.
 3. The journal counts every file the run created, modified or deleted, and lists them with their hash after
    the run, up to a bound it says it reached.
 4. `explosive-sandbox verify` reports, for a recorded run and a commit, whether every file the commit
    tracks ran with the commit's content, and lists the files that differ, are missing, or ran without
    being tracked, and the folders of which it can only say that they differ — without spawning `git` and without running anything the repository configures.
-5. The hashing's cost is measured and reported per run, and an ADR records the choice of a cached tree
-   of per-file hashes with those numbers.
+5. The hashing's cost is measured and reported per run, and an ADR records the choice of
+   what is hashed with those numbers.
 
 ## Scope
 
 ### In scope
 
-- The per-file hash walk over the finished stage, its persistent cache, and its bound.
+- The per-file hash walk over the finished stage, and its bound.
 - The `over=` root and `sets.over` members in the journal envelope; the changed-files record.
 - The `verify` command, reading a commit through a git library in-process.
 - The measurement, and the ADR.
 
 ### Out of scope
 
+- Comparing two runs, what passed with what failed. The record holds what it takes: the tree, a member for each path and the
+  differences of each altered package. A plan of its own.
 - Signing the envelope. Until then the certificate is the binary's own statement, and says so.
 - The queue entry's identifier keeps Plan-003's form, without `over=`: the queue entry is written before
   the stage exists. The journal's identifier is the same identifier with `over=` added, and the short
@@ -116,32 +118,26 @@ the hash of its target's text, and the depth limit the snapshot reports — and 
 The lines cited are those of 2026-12-17.
 
 The hashing has a budget of its own, a million entries and thirty seconds on eight threads, on both backends, and stops
-when the run is cancelled: the first pass over the two large projects measured took 2.4 and 6.8 seconds.
+when the run is cancelled.
 
 ```mermaid
 flowchart TD
     S["Stage final: clone, masks removed, inline files written"] --> W["Walk with the stage's no-follow helpers"]
-    W --> C{"Cache has the original file's identity and times?"}
-    C -- "yes" --> H["Reuse the cached hash"]
-    C -- "no, or changed around the clone" --> R["Read and hash the file"]
-    H --> B{"Everything read, within the budget?"}
-    R --> B
-    B -- yes --> G["Compare with the trees of HEAD's commit"]
+    W --> R["Read and hash every file"]
+    R --> B{"Everything read, within the budget?"}
+    B -- yes --> K["Compare each package with its published archive"]
+    K --> G["Compare with the trees of HEAD's commit"]
     B -- no --> U["over=unknown; reason in data"]
     G --> M["Members: the commit, and what differs"]
     M --> E["Journal envelope: over=root, sets.over = members"]
     U --> E
 ```
 
-### The cache
+### No hash is kept between runs
 
-The cache lives at `<data>/provenance/<project key>.cache`, mode 0600 in a 0700 directory, outside
-`work/` for the reason the queue is. It is named by a hash of the project's canonical path. Each record
-holds a relative path, the device, inode, size, mtime and ctime **of the original file**, and a hash. The original is
-read, metadata only, after the clone: a clone's ctime is always new. A record is used when all of them match, and
-stored when that ctime is over a second older than the start of the clone, so a file that changed around it is read
-again. Files the spec writes inline are always hashed. A budget that runs out keeps what was hashed, so the next run goes
-further. A `secure` run writes no cache.
+Every file that is hashed is read at every run. A cache by path, inode, size, `mtime` and `ctime` was built and taken out: a
+program that has a file mapped in memory can change it and move none of them, so nothing the system says of a file tells
+that a kept hash is stale.
 
 ### The members and the root
 
@@ -156,7 +152,9 @@ each later one replaces what the base has at its path, a folder replacing all th
 | the same, executable, or a symlink | the same with `;kind=exec` or `;kind=link`; a link's content is its target's text |
 | a tracked path that is not in the stage, by a mask or a deletion | `ref:folder:x;state=none#.env;kind=absent` |
 | a folder in which nothing is tracked, `target` for one | `ref:folder:x;state=swh:1:dir:<hash>#target;kind=dir` |
-| an installed package, in a folder of `node_modules` | `ref:pkg:npm/react@19.0.0;state=swh:1:dir:<hash>;corpus=node_modules/react/package.json` |
+| an installed package that is the published one, file by file | `ref:pkg:npm/react@19.0.0;state=swh:1:dir:<hash>;corpus=node_modules/react/package.json` |
+| one that is not | `ref:folder:x;state=swh:1:dir:<hash>#node_modules/react;kind=altered;claims=react@19.0.0` |
+| one with nothing published at hand to compare with | the same with `;kind=unconfirmed` |
 
 `swh:1:cnt` and `swh:1:dir` are SWHIDs (ISO/IEC 18670), the scheme's own form for frozen content and a frozen
 folder. They are computed as git computes a blob and a tree: SHA-1 over the bytes and over the sorted entries,
@@ -180,9 +178,19 @@ reason in `data`; a repository that is not read in five seconds means `over=unkn
   `secure` run too unless it is a worktree's file, and `verify` says that the root does not cover it.
 - **A filtered file**, by line endings or large-file storage, differs from its blob: a member with the hash of what ran.
 - **A folder committed later without a change** has the hash its member has, and `verify` recognises it.
-- **A package** is named by the `name` and `version` of its `package.json`, which it claims; the hash fixes the content
-  and `corpus` says where it was. Without a name and version the scheme takes, it is a `kind=dir` member. What is
-  installed inside a package is part of its hash. A scope folder and `.pnpm` are opened as `node_modules` is.
+- **A package** is every folder a `node_modules` holds, and its hash is over its own files: what is installed inside it is a
+  member of its own, so a package has one hash wherever it is. A scope folder and `.pnpm` are opened as `node_modules` is.
+- **What was published** is the archive npm keeps in the user's own cache, found by the SHA-512 the nearest
+  `package-lock.json` has for the folder, and believed only when npm's own index says that the public registry gave that
+  archive for that name and version. The lockfile and the manifest are text of the project, and alone prove nothing.
+  Nothing is downloaded. The archive is unpacked in memory, within bounds, as `npm install` would, and each file is
+  compared: one more, one less, another content, or another executable bit, and it is not the package.
+- **An altered package** is a folder of the project with what it claims to be. `data.packages` has the first fifty
+  differences of each, with both hashes, within 64 KiB in all; the counts are never cut.
+- **Doubts** about who a package is are recorded whatever its files are: it is not in the lockfile, the lockfile has it from
+  elsewhere than the registry, or its manifest declares another name or version.
+- **`data.files.tree`** is the hash of the project's folder. The root changes when npm's cache gets or loses an archive, or
+  the project a commit, because the list says what is known; the tree changes only with the files.
 
 The path in the fragment departs on purpose from the scheme's guidance that the locator goes down to the directory: its
 `folder` pattern refuses `@babel`, `[locale]`, spaces and accents, 41% and 15% of the files of two projects measured. In
@@ -204,7 +212,7 @@ After the run, the second snapshot `changed_files` already takes (`src/stage.rs`
 with the first, and the journal's `data.changed` counts the created, modified and deleted files and lists them,
 up to 64 KiB, with their kind and, for the first two, their hash and size. Hashing them takes two seconds at most, since the workload
 chooses the files. A file whose inode, size, mtime and ctime
-did not move is not read again. Deletions are new: the verdict's
+did not move is not read again: they are the copy's, and no process that could have it mapped is left. Deletions are new: the verdict's
 `changedFiles` lists only created and modified files (test at `src/stage.rs`, line 1721).
 
 ### Verifying a run against a commit
@@ -226,18 +234,22 @@ composition.
       clones of three projects, first and again, and the composition of the list, and records them. At the end, the
       budget and the rule for a file that changes around the clone are fixed from the numbers, and
       [ADR-0002](../adr/0002-the-commit-and-what-differs-from-it.md) states them.
-- [x] **Track 2 — The hashes and their cache.** ([dossier](../tasks/037-the-hashes-and-their-cache.md)) Extends the stage's walk with a hash of every file and folder, adds the
-      cache and the budget. At the end, a warm run of an unchanged project reads no file's content, before or after
-      the command (counted by a test hook), touching one file re-hashes only that file, two versions of a file with
-      the same path, size and mtime have two hashes, a file changed around the clone is read again, a symlink is hashed
-      as its target's text and never followed, and an over-budget walk says so. A security review on the strongest
-      model reads it before it merges.
+- [x] **Track 2 — The hashes of a stage.** ([dossier](../tasks/037-the-hashes-and-their-cache.md)) Extends the stage's walk with a hash of every file and
+      folder, within a budget. At the end, a file changed with the size and the date it had, through a mapping that is still
+      there, has another hash; a run that changes nothing has nothing read after it; a symlink is hashed as its target's
+      text and never followed; and an over-budget walk says so. A security review on the strongest model reads it before
+      it merges.
 - [x] **Composition — The commit and what differs.** ([dossier](../tasks/038-the-commit-and-what-differs.md)) Reads `HEAD`'s commit in the original's repository and
       composes the members and the root. At the end, a clean checkout has one member for all it tracks; an edited, a
       deleted, a masked and an untracked file have one each; two repositories that differ only in configuration,
       `alternates` or hooks compose alike with nothing run; a repository that serves another tree under a commit's name
       gets no commit member; a submodule, a git worktree and a nested repository give what the design says; and no list
       passes its bound. A security review on the strongest model reads it before it merges.
+- [x] **Packages — The published, the altered and the unconfirmed.** ([dossier](../tasks/041-the-installed-packages.md)) At
+      the end, only a package with every file of the published one, and no other, has the registry's name; one that differs
+      says what it claims and what differs; one with nothing to compare with says so; a project cannot confirm its own
+      package by what it writes; and `verify` tells the three apart in its answer. A security review on the
+      strongest model reads it before it merges.
 - [x] **Track 3 — The certificate.** ([dossier](../tasks/039-the-certificate.md)) Adds `over=` and `sets.over` to the journal envelope, the change
       record with deletions, and `hashMs` and `stageMs` to `data`. At the end, every journal line of a
       staged run passes `validate_envelope`, its root recomputes from its members, a deleted file appears
@@ -269,8 +281,7 @@ composition.
 
 - `cargo test` passes, and `cargo test --features integration` passes on a machine with the container
   system running and `alpine` pulled.
-- Two consecutive runs of an unchanged project: the second's `data.hashMs` is under the first's by the
-  ratio Track 1 recorded, and both lines carry the same `over=` root.
+- Two consecutive runs of an unchanged project carry the same `over=` root.
 - Every journal line of a staged run passes `validate_envelope`, checked over a journal of mixed runs by
   a test that reads `journal::recent`.
 - `explosive-sandbox verify` on the marker-file repository leaves no marker file, and reports one
@@ -377,6 +388,46 @@ composition.
 
 - Decision: a list that cannot be composed in five seconds is `over=unknown`, never a shorter list.
   Rationale: a list that depended on the time would give the same files two roots.
+  Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: the cache of hashes is taken out. Replaces the decision of 2026-12-17 to cache, and the three rulings below on
+  its key, its file and its one second.
+  Rationale: a security review showed three runs of three contents recorded with the hash of the first, for a file
+  another program had mapped. Without it a run still adds less than in 0.2.0.
+  Date / Author: 2026-12-23 / Danilo Borges
+
+- Decision: an installed package has the package's identifier only when it is whole as it was published; when anything
+  changed it is not the known package, and keeps the name it declares with the detail of the differences.
+  Rationale: the maintainer's words: "if the whole package is intact, use the package's hash; if it changed it is not
+  the known package, so hash it", and, on the detail, "it is good for knowing whether something identified itself
+  maliciously as what it is not, and the review of the certificate can catch that". A package with no reference is
+  "not confirmed", apart from "changed".
+  Date / Author: 2026-12-23 / Danilo Borges
+
+- Decision: the reference is npm's own cache with its index, and the lockfile only says where to look.
+  Rationale: the index is written by npm on this machine and names the address each archive came from, where the project
+  could cite an archive of its own. In four projects every archive at hand had its entry, and the executable bits
+  followed one rule: the archive's, or a command the manifest names.
+  Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: `verify` answers `verified`, `unconfirmed` or `differs`, with an exit code each. Replaces a yes or no.
+  Rationale: a package with nothing to compare with is neither what was published nor a sign of tampering, and most
+  projects have some; a submodule is the same case.
+  Date / Author: 2026-12-23 / ruling of the run, asked by the coordination
+
+- Decision: no hash of an unpacked archive is kept between runs.
+  Rationale: unpacking and hashing them all took a few tenths of a second in the projects measured, and a store would be
+  one more thing to trust.
+  Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: packages of pnpm, yarn and bun are "not confirmed".
+  Rationale: each keeps what it installs in a form of its own: pnpm by file with an index, yarn as archives by its own
+  naming, bun unpacked. Of 23 projects at hand 17 use npm and 6 pnpm.
+  Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: `data.files.tree` beside the root.
+  Rationale: the standing of a package depends on this machine's cache, so the same files can have two roots; the
+  maintainer took `.git` out of the root for that reason.
   Date / Author: 2026-12-23 / ruling of the run
 
 - Decision: the cache is keyed by path, device, inode, size, mtime **and ctime of the original file**, read after the
