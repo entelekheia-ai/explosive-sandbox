@@ -9,12 +9,14 @@
 /* Begin PBXBuildFile section */
 		E50000000000000000000001 /* SandboxKit in Frameworks */ = {isa = PBXBuildFile; productRef = E50000000000000000000002 /* SandboxKit */; };
 		E50000000000000000000016 /* SandboxUI in Frameworks */ = {isa = PBXBuildFile; productRef = E50000000000000000000017 /* SandboxUI */; };
+		E50000000000000000000018 /* ExplosiveSandbox.icon in Resources */ = {isa = PBXBuildFile; fileRef = E50000000000000000000019 /* ExplosiveSandbox.icon */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		E50000000000000000000003 /* Explosive Sandbox.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Explosive Sandbox.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		E50000000000000000000004 /* App.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = App.xcconfig; sourceTree = "<group>"; };
 		E50000000000000000000005 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		E50000000000000000000019 /* ExplosiveSandbox.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; name = ExplosiveSandbox.icon; path = ../../assets/icon/ExplosiveSandbox.icon; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -44,6 +46,7 @@
 				E50000000000000000000006 /* App */,
 				E50000000000000000000004 /* App.xcconfig */,
 				E50000000000000000000005 /* Info.plist */,
+				E50000000000000000000019 /* ExplosiveSandbox.icon */,
 				E50000000000000000000009 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -118,6 +121,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E50000000000000000000018 /* ExplosiveSandbox.icon in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -138,6 +142,7 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = E50000000000000000000004 /* App.xcconfig */;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = ExplosiveSandbox;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -152,6 +157,7 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = E50000000000000000000004 /* App.xcconfig */;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = ExplosiveSandbox;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
