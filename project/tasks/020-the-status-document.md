@@ -61,7 +61,7 @@ Gate: `cargo test`, `cargo clippy --all-targets --features integration -- -D war
 - Ruling: a verdict member this version does not know is removed when it holds text, and numbers and flags are
   shown — it could be a later version's name for output, which the maintainer decided to leave out — cost if
   wrong: a later version's harmless sentence is not shown by this one. A new text member of the verdict has to
-  be added to `SHOWN_TEXT`; `interruption`, which Plan-003 is adding, is there already.
+  be added to the lists of shown text in `src/status.rs`; `interruption`, which Plan-003 is adding, is there already.
 - Ruling: `omitted` beside the envelope means left out by the view, and `data.omitted` means never stored; both
   have the `--secure` shape — one shape for text that is missing, two places to tell why — cost if wrong: a
   reader that looks at one place only misses the sizes of the other case.
