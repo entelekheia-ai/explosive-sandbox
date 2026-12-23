@@ -53,6 +53,9 @@ shaped for Linux and Windows later.
   compiler and `codesign`) or start containers (needs Apple `container` running with `alpine` pulled, and
   `debian:trixie-slim` for the one test of an image whose `sh` is dash, which skips itself without it);
   plain `cargo test` skips them. Native runs share one lock per user, so two native suites serialise.
+  `tests/container_service.rs` runs `container system stop`, which ends every container on the machine:
+  check `container list` and ask the user before running it, or name the other targets
+  (`--bin explosive-sandbox`, `--test <name>`) to leave it out.
 - `claude plugin test .` — the tests of the hooks module under `hooks/` (the mod that offers to start
   the container system); `cargo test` does not run them.
 - `scripts/package-plugin.sh [out-dir]` builds the release tree (real binary under `bin/`), not the
