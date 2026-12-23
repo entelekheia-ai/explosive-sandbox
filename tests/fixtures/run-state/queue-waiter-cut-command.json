@@ -1,0 +1,15 @@
+{
+  "id": "ref:folder:inline-files;state=none;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T14:03:13.123456789Z",
+  "data": {
+    "formatVersion": 1,
+    "localName": "r4245-0-20261210T140313123456789Z",
+    "pid": 4245,
+    "entry": "mcp",
+    "unnamed": "inline-files",
+    "backend": "apple-container",
+    "ceilingMiB": 512,
+    "timeoutMs": 60000,
+    "argv": ["sh", "-c", "the start of a long scr"],
+    "argvCut": true
+  }
+}

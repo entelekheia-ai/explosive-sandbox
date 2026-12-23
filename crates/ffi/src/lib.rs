@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The core as the macOS app calls it, through UniFFI.
 //!
-//! Every function blocks: on the disk, and [`status`] on the locks of the queue and the journal too. The
+//! Every function blocks: on the disk, and [`status`] and [`run`] on the locks of the queue and the journal
+//! too. The
 //! doc comments are copied into the Swift source.
 
 mod entry;
+mod run;
 
 use std::path::Path;
 
-use explosive_sandbox_core::{data, document, policy, status as core_status};
+use explosive_sandbox_core::{data, document, policy, run_data, status as core_status};
 
 pub use entry::{Enforcement, Entry, Omitted};
+pub use run::{ChangedFile, Run, RunText};
 
 uniffi::setup_scaffolding!();
 
@@ -120,7 +123,7 @@ pub fn data_dir() -> Result<String, CoreError> {
 
 /// The status of the data directory `data_dir`, with at most `recent` runs that ended.
 ///
-/// Refuses when `data_dir` is not absolute, when `recent` is over 100, when another user can change the data directory, the queue or the
+/// Refuses when `data_dir` is not absolute, when `recent` is over 250, when another user can change the data directory, the queue or the
 /// journal, when the policy is missing or invalid, or when the queue or the journal cannot be read.
 #[uniffi::export]
 pub fn status(data_dir: String, recent: u32) -> Result<Status, CoreError> {
@@ -140,6 +143,19 @@ pub fn status(data_dir: String, recent: u32) -> Result<Status, CoreError> {
         waiters: entries(status.waiters),
         recent: entries(status.recent),
     })
+}
+
+/// The run of the data directory `data_dir` named `local_name`, with its command and what it printed: a run that
+/// holds a slot or waits, else one that ended and is still in the journal, else nothing.
+///
+/// A run that ends is for a moment in neither, after it let go of its slot and before it is recorded: ask again
+/// before showing a run that was live as gone.
+///
+/// Refuses when `data_dir` is not absolute, when `local_name` is not the name of a run, when another user can
+/// change the data directory, the queue or the journal, or when the queue or the journal cannot be read.
+#[uniffi::export]
+pub fn run(data_dir: String, local_name: String) -> Result<Option<Run>, CoreError> {
+    Ok(run_data::read(absolute(&data_dir)?, &local_name)?.map(Run::from))
 }
 
 /// What a run of `spec`, the JSON text of a run spec, resolves to under the policy at `policy_path`, as
@@ -192,6 +208,10 @@ mod tests {
             let p = || path.to_owned();
             for (what, refused) in [
                 ("status", status(p(), 1).err()),
+                (
+                    "run",
+                    run(p(), "r1-0-20261210T140311123456789Z".into()).err(),
+                ),
                 ("validate", validate(spec.into(), p()).err()),
                 ("read_policy", read_policy(p()).err()),
                 ("write_policy", write_policy(p(), valid_policy()).err()),

@@ -42,9 +42,9 @@ where
         policy.queue.memory_budget_mib,
         policy.queue.max_concurrent,
     );
-    let entry = QueueEntry::waiting(context, backend.id(), run.limits.memory_mib);
+    let entry = QueueEntry::of_run(context, run);
     let deadline = Instant::now() + wait;
-    let (_slot, queue_ms) = match queue.acquire_unless(&entry, Some(deadline), cancelled) {
+    let (slot, queue_ms) = match queue.acquire_unless(&entry, Some(deadline), cancelled) {
         Ok(got) => got,
         Err(QueueError::TimedOut) => {
             return refused(Refusal::unkeyed(format!(
@@ -64,7 +64,7 @@ where
     if cancelled() {
         return refused(Refusal::unkeyed("cancelled before the run"));
     }
-    match backend.run(run, &stage) {
+    match backend.run(run, &stage, &|| slot.started()) {
         Ok(mut report) => {
             report.outcome.queued_ms = queue_ms.saturating_add(lock_ms);
             Verdict::finished(&report.observations, backend.id(), enforced, report.outcome)
@@ -87,7 +87,7 @@ mod tests {
     };
 
     fn context() -> RunContext {
-        RunContext::mint(crate::state::Entry::Cli, None)
+        RunContext::mint(crate::state::Entry::Cli, None, false)
     }
 
     /// A backend whose probe fails; its `run` must never be reached.
@@ -112,7 +112,7 @@ mod tests {
                 tree: TreeEnforcement::Contained,
             }
         }
-        fn run(&self, _: &ResolvedRun, _: &()) -> Result<RunReport, Refusal> {
+        fn run(&self, _: &ResolvedRun, _: &(), _: &dyn Fn()) -> Result<RunReport, Refusal> {
             panic!("a backend whose probe failed was run");
         }
     }
@@ -174,7 +174,7 @@ mod tests {
         fn enforced(&self, r: &ResolvedRun) -> Enforced {
             Unprobed.enforced(r)
         }
-        fn run(&self, _: &ResolvedRun, _: &()) -> Result<RunReport, Refusal> {
+        fn run(&self, _: &ResolvedRun, _: &(), _: &dyn Fn()) -> Result<RunReport, Refusal> {
             panic!("a run that never got a slot was run");
         }
     }
@@ -218,6 +218,161 @@ mod tests {
         assert_eq!(got.into_inner(), context.local_name);
     }
 
+    /// A backend whose command starts as soon as it is run, and that looks at the queue around it.
+    struct Starting<'a> {
+        data: &'a Path,
+        seen: std::cell::RefCell<Vec<serde_json::Value>>,
+    }
+
+    impl Starting<'_> {
+        fn look(&self) {
+            let queue = crate::queue::snapshot(&data::queue_dir(self.data)).unwrap();
+            let held = queue.holders.into_iter().map(|h| h.expect("readable").data);
+            self.seen.borrow_mut().extend(held);
+        }
+    }
+
+    impl Backend for Starting<'_> {
+        type Stage = ();
+
+        fn id(&self) -> BackendId {
+            BackendId::AppleContainer
+        }
+        fn probe(&self) -> Result<(), Refusal> {
+            Ok(())
+        }
+        fn enforced(&self, r: &ResolvedRun) -> Enforced {
+            Unprobed.enforced(r)
+        }
+        fn run(&self, _: &ResolvedRun, _: &(), started: &dyn Fn()) -> Result<RunReport, Refusal> {
+            self.look();
+            started();
+            self.look();
+            Ok(RunReport {
+                observations: crate::verdict::Observations {
+                    exit_code: Some(0),
+                    ..Default::default()
+                },
+                outcome: Default::default(),
+            })
+        }
+    }
+
+    /// The stage of a native run waits for the per-user lock, with the slot held: the command has not started.
+    #[test]
+    fn a_run_has_its_start_in_the_queue_only_once_its_command_started() {
+        let t = tempfile::tempdir().unwrap();
+        let backend = Starting {
+            data: t.path(),
+            seen: Default::default(),
+        };
+        let v = drive(
+            &backend,
+            &Policy::default(),
+            &resolved(),
+            &context(),
+            t.path(),
+            Duration::from_secs(1),
+            &|| false,
+            |_| {
+                backend.look();
+                Ok((Box::new(()), 0))
+            },
+        );
+        assert_eq!(v.verdict, VerdictKind::Ok);
+        assert_eq!(v.enforced.unwrap().memory, Strength::Hard);
+        let seen = backend.seen.into_inner();
+        let [staged, prepared, started] = &seen[..] else {
+            panic!("{seen:?}")
+        };
+        for entry in [staged, prepared] {
+            assert!(entry["heldSince"].is_string() && entry.get("startedAt").is_none());
+            assert_eq!(
+                (&entry["timeoutMs"], &entry["argv"][0]),
+                (&1000.into(), &"true".into())
+            );
+        }
+        let moment = |of: &str| started[of].as_str().unwrap().to_owned();
+        assert!(moment("startedAt") > moment("heldSince"));
+        let mut rest = started.clone();
+        rest.as_object_mut().unwrap().remove("startedAt");
+        assert_eq!(&rest, staged, "nothing else of the entry changed");
+        let slot = std::fs::read(data::queue_dir(t.path()).join("slot-0")).unwrap();
+        assert!(slot.is_empty(), "the command stayed after the run");
+    }
+
+    /// Class: another process holds the queue's mutex from the moment the run has its slot. The run is as it
+    /// would have been, and the two waits are bounded.
+    #[test]
+    fn a_mutex_held_by_another_process_never_fails_a_run_and_delays_it_a_little() {
+        struct Blocked(std::fs::File);
+        impl Backend for Blocked {
+            type Stage = ();
+            fn id(&self) -> BackendId {
+                BackendId::AppleContainer
+            }
+            fn probe(&self) -> Result<(), Refusal> {
+                Ok(())
+            }
+            fn enforced(&self, r: &ResolvedRun) -> Enforced {
+                Unprobed.enforced(r)
+            }
+            fn run(
+                &self,
+                _: &ResolvedRun,
+                _: &(),
+                started: &dyn Fn(),
+            ) -> Result<RunReport, Refusal> {
+                self.0.lock().unwrap();
+                let at = Instant::now();
+                started();
+                let took = at.elapsed();
+                assert!(took >= Duration::from_millis(250), "{took:?}");
+                assert!(took < Duration::from_millis(900), "{took:?}");
+                Ok(RunReport {
+                    observations: crate::verdict::Observations {
+                        exit_code: Some(0),
+                        ..Default::default()
+                    },
+                    outcome: Default::default(),
+                })
+            }
+        }
+        let t = tempfile::tempdir().unwrap();
+        drop(hold_only_slot(t.path()));
+        let queue = data::queue_dir(t.path());
+        let mutex = || std::fs::File::open(queue.join("queue.lock")).unwrap();
+        let backend = Blocked(mutex());
+        let at = Instant::now();
+        let v = drive(
+            &backend,
+            &Policy::default(),
+            &resolved(),
+            &context(),
+            t.path(),
+            Duration::from_secs(1),
+            &|| false,
+            |_| Ok((Box::new(()), 0)),
+        );
+        let took = at.elapsed();
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert_eq!((v.verdict, v.exit_code), (VerdictKind::Ok, Some(0)));
+        assert_eq!(v.enforced.unwrap().memory, Strength::Hard);
+        let slot = std::fs::read_to_string(queue.join("slot-0")).unwrap();
+        assert!(!slot.contains("startedAt"), "written without the mutex");
+        // Not emptied without the mutex either: a reader could take it for a holder of everything.
+        assert!(slot.contains("argv"));
+        assert!(
+            std::fs::File::open(queue.join("slot-0"))
+                .unwrap()
+                .try_lock()
+                .is_ok()
+        );
+        drop(backend);
+        drop(hold_only_slot(t.path()));
+        assert_eq!(std::fs::read(queue.join("slot-0")).unwrap(), b"");
+    }
+
     fn one_slot_policy() -> Policy {
         let mut policy = Policy::default();
         policy.queue.max_concurrent = 1;
@@ -249,7 +404,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let held = hold_only_slot(t.path());
         let flag = std::sync::atomic::AtomicBool::new(false);
-        let v = std::thread::scope(|scope| {
+        let (v, slot) = std::thread::scope(|scope| {
             let waiter = scope.spawn(|| {
                 drive(
                     &Probed,
@@ -265,13 +420,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(300));
             flag.store(true, Ordering::Relaxed);
             let v = waiter.join().unwrap();
+            // Before the holder lets go of it, which empties the file.
+            let slot = std::fs::read_to_string(data::queue_dir(t.path()).join("slot-0")).unwrap();
             drop(held);
-            v
+            (v, slot)
         });
         assert_eq!(v.verdict, VerdictKind::Refused);
         assert!(v.refusal.unwrap().reason.contains("cancelled"));
         let queue = data::queue_dir(t.path());
-        let slot = std::fs::read_to_string(queue.join("slot-0")).unwrap();
         let slot: crate::state::StoredEntry = serde_json::from_str(&slot).unwrap();
         assert_eq!(
             slot.data["ceilingMiB"], 1,

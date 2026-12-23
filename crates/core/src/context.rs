@@ -22,13 +22,17 @@ pub struct RunContext {
     pub entry: Entry,
     /// Why the identifier names no project; `None` when it does.
     pub unnamed: Option<Unnamed>,
+    /// Whether no text of the run is kept: its queue entry has no command, and its journal line has sizes in
+    /// place of text.
+    pub secure: bool,
 }
 
 impl RunContext {
-    /// Names a run of `spec`; `None` is a spec that could not be read. Reads the project's git and
+    /// Names a run of `spec`; `None` is a spec that could not be read. `secure` is whether the entrance asks
+    /// that no text of the run be kept; the run is secure when it does or `spec` does. Reads the project's git and
     /// manifest files, so it may block on the disk. Never fails: a project the scheme cannot name gets
     /// the form [`Unnamed`] describes.
-    pub fn mint(entry: Entry, spec: Option<&RunSpec>) -> RunContext {
+    pub fn mint(entry: Entry, spec: Option<&RunSpec>, secure: bool) -> RunContext {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let (parts, unnamed) = match spec {
             None => unnamed_parts(Unnamed::UnreadableSpec),
@@ -51,6 +55,7 @@ impl RunContext {
             ),
             entry,
             unnamed,
+            secure: secure || spec.is_some_and(|s| s.secure),
         }
     }
 }
@@ -217,6 +222,25 @@ pub fn container_name(local_name: &str) -> String {
 /// `r<pid>-<nanos hex>-<counter>` is what versions up to 0.1.2 left behind. `None` for any other name:
 /// such a directory is never touched.
 pub fn owner_alive(name: &str) -> Option<bool> {
+    let pid = owner(name)?;
+    // SAFETY: signal 0 checks existence and permission only.
+    let alive = unsafe { libc::kill(pid, 0) } == 0
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    Some(alive)
+}
+
+/// Whether `name` has the form of a run's [`local_name`](RunContext::local_name), or the one versions up to
+/// 0.1.2 gave. Such a name has no path separator.
+pub fn is_local_name(name: &str) -> bool {
+    owner(name).is_some()
+}
+
+/// The pid in a run's name; `None` when `name` has neither form.
+fn owner(name: &str) -> Option<libc::pid_t> {
+    // The number parsers below take a sign.
+    if name.contains('+') {
+        return None;
+    }
     let mut parts = name.strip_prefix('r')?.split('-');
     let pid: libc::pid_t = parts.next()?.parse().ok()?;
     let (second, third) = (parts.next()?, parts.next()?);
@@ -233,10 +257,7 @@ pub fn owner_alive(name: &str) -> Option<bool> {
     if !(current || old) || parts.next().is_some() || pid <= 0 {
         return None;
     }
-    // SAFETY: signal 0 checks existence and permission only.
-    let alive = unsafe { libc::kill(pid, 0) } == 0
-        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-    Some(alive)
+    Some(pid)
 }
 
 #[cfg(test)]
@@ -257,7 +278,7 @@ mod tests {
     }
 
     fn mint(project: &Path) -> RunContext {
-        RunContext::mint(Entry::Cli, Some(&spec(Some(project))))
+        RunContext::mint(Entry::Cli, Some(&spec(Some(project))), false)
     }
 
     fn head(c: &RunContext) -> &str {
@@ -307,10 +328,10 @@ mod tests {
 
     #[test]
     fn a_run_with_no_project_says_which_case_it_is() {
-        let inline = RunContext::mint(Entry::Mcp, Some(&spec(None)));
+        let inline = RunContext::mint(Entry::Mcp, Some(&spec(None)), false);
         assert_eq!(head(&inline), "ref:folder:inline-files");
         assert_eq!(inline.unnamed, Some(Unnamed::InlineFiles));
-        let unread = RunContext::mint(Entry::Cli, None);
+        let unread = RunContext::mint(Entry::Cli, None, false);
         assert_eq!(head(&unread), "ref:folder:unreadable-spec");
         assert_eq!(unread.unnamed, Some(Unnamed::UnreadableSpec));
         for refused in ["relative/path", "/tmp/../tmp"] {
@@ -407,7 +428,7 @@ mod tests {
     #[test]
     fn only_a_run_id_has_an_owner() {
         assert_eq!(
-            owner_alive(&RunContext::mint(Entry::Cli, None).local_name),
+            owner_alive(&RunContext::mint(Entry::Cli, None, false).local_name),
             Some(true)
         );
         // A pid this user may not signal (launchd, root's) is alive all the same: EPERM is not ESRCH.
@@ -424,8 +445,12 @@ mod tests {
             "r12-1-20261210T140311123456789",
             "r12-1-20261210X140311123456789Z",
             "q12-1-0",
+            "r+12-1-0",
+            "r12-+1-0",
+            "r12-1-+0",
         ] {
             assert_eq!(owner_alive(name), None, "{name}");
+            assert!(!is_local_name(name), "{name}");
         }
     }
 }

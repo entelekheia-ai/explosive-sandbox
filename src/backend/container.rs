@@ -1003,9 +1003,18 @@ struct Watched {
 
 /// Waits for the workload's client, enforcing the timeout and the disk ceiling: past either the guest's
 /// `work` is killed, and a client that does not end within [`KILL_GRACE`] of that, or of the VM being
-/// gone, is abandoned. Always returns, within the timeout plus the kill's deadline and the grace.
-fn watch(child: &mut Child, name: &str, timeout: Duration, disk: &DiskWatch) -> Watched {
+/// gone, is abandoned. `started` is called once, first. Always returns, within the timeout plus the kill's
+/// deadline and the grace.
+fn watch(
+    child: &mut Child,
+    name: &str,
+    timeout: Duration,
+    disk: &DiskWatch,
+    started: &dyn Fn(),
+) -> Watched {
+    // Read before the call, whose time counts against the timeout and does not extend it.
     let released = Instant::now();
+    started();
     let mut timed_out = false;
     let mut ending: Option<Instant> = None;
     loop {
@@ -1099,7 +1108,8 @@ impl Gated<'_> {
     /// workload: the command then provably never ran. After any other end of the release it may have, so
     /// a step that fails becomes the report's `interruption`, and every later step still runs, each
     /// within its own deadline. A limit the host had observed by then stays in the report beside it.
-    fn release(mut self) -> Result<RunReport, Refusal> {
+    /// `started` is called once a release succeeded, and not when the command only may have started.
+    fn release(mut self, started: &dyn Fn()) -> Result<RunReport, Refusal> {
         let cap = self.run.limits.output_bytes;
         let disk_limit = self.run.limits.disk_mib.saturating_mul(1 << 20);
         let dir = self.stage.dir();
@@ -1123,6 +1133,7 @@ impl Gated<'_> {
                 self.name,
                 Duration::from_millis(self.run.limits.timeout_ms),
                 &disk,
+                started,
             ),
             // The gate may have opened all the same. Nothing watched the command, so it is not waited
             // for: the counters step kills whatever is in `work`.
@@ -1210,7 +1221,12 @@ impl Backend for ContainerBackend {
         }
     }
 
-    fn run(&self, run: &ResolvedRun, stage: &Stage) -> Result<RunReport, Refusal> {
+    fn run(
+        &self,
+        run: &ResolvedRun,
+        stage: &Stage,
+        started: &dyn Fn(),
+    ) -> Result<RunReport, Refusal> {
         // `enforced` claims `disk: hard` from the spec; only an image-backed stage makes it true.
         if run.limits.disk == DiskMode::Hard && !stage.on_image() {
             return Err(Refusal::unkeyed(
@@ -1225,7 +1241,7 @@ impl Backend for ContainerBackend {
             .unwrap_or_default();
         let name = container_name(&id);
         let inv = invocations(run, &name, stage.dir())?;
-        self.run_invocations(run, stage, &name, &inv)
+        self.run_invocations(run, stage, &name, &inv, started)
     }
 }
 
@@ -1238,6 +1254,7 @@ impl ContainerBackend {
         stage: &Stage,
         name: &str,
         inv: &[Vec<String>],
+        on_start: &dyn Fn(),
     ) -> Result<RunReport, Refusal> {
         if let Some(image) = &run.image {
             ContainerBackend::check(image, self.service)?;
@@ -1279,7 +1296,7 @@ impl ContainerBackend {
             baseline,
             stopper,
         };
-        gated.release()
+        gated.release(on_start)
     }
 }
 
@@ -1744,7 +1761,7 @@ mod tests {
         }
         for (timeout, timed_out) in [(Duration::ZERO, true), (Duration::from_secs(60), false)] {
             let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-            let w = watch(&mut child, "es-no-such-container", timeout, &disk);
+            let w = watch(&mut child, "es-no-such-container", timeout, &disk, &|| ());
             assert_eq!(w.timed_out, timed_out, "{w:?}");
         }
     }
@@ -2017,7 +2034,7 @@ mod acceptance {
         )
         .unwrap();
         let backend = ContainerBackend::new("alpine");
-        let report = backend.run(run, &stage).unwrap();
+        let report = backend.run(run, &stage, &|| ()).unwrap();
         Verdict::finished(
             &report.observations,
             BackendId::AppleContainer,
@@ -2628,7 +2645,7 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
         )
         .unwrap();
         let r = ContainerBackend::new("alpine")
-            .run(&run, &stage)
+            .run(&run, &stage, &|| ())
             .unwrap_err();
         assert_eq!(r.key.as_deref(), Some("diskMiB"), "{r:?}");
         no_containers_left();
@@ -2651,7 +2668,7 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
             ctl(&stop, Duration::from_secs(30)).unwrap()
         });
         let backend = ContainerBackend::new("alpine");
-        let v = match backend.run(run, stage) {
+        let v = match backend.run(run, stage, &|| ()) {
             Ok(report) => Verdict::finished(
                 &report.observations,
                 BackendId::AppleContainer,
@@ -2753,7 +2770,9 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
         let mut inv = invocations(&run, &name, stage.dir()).unwrap();
         change(&mut inv, &name);
         let backend = ContainerBackend::new("alpine");
-        let report = backend.run_invocations(&run, &stage, &name, &inv).unwrap();
+        let report = backend
+            .run_invocations(&run, &stage, &name, &inv, &|| ())
+            .unwrap();
         let v = Verdict::finished(
             &report.observations,
             BackendId::AppleContainer,

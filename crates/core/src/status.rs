@@ -2,7 +2,7 @@
 //! The status document: who holds a queue slot, who waits and the last runs that ended, as a view over
 //! the queue and the journal computed when asked and never stored.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use crate::context::Timestamp;
 use crate::data;
 use crate::journal;
 use crate::policy::{Policy, Refusal};
-use crate::queue;
+use crate::queue::{self, QueueError};
 use crate::state::{MAX_ID_BYTES, Omitted, StoredEntry};
 
 /// The version of the document. It rises when a field is removed or changes meaning; a new field keeps
@@ -22,8 +22,11 @@ pub const FORMAT_VERSION: u32 = 1;
 /// How many ended runs the document has when the caller does not say.
 pub const DEFAULT_RECENT: usize = 20;
 
-/// The most ended runs a caller can ask for.
+/// The most ended runs a caller of the `status` command or of `sandbox_status` can ask for.
 pub const MAX_RECENT: usize = 100;
+
+/// The most ended runs [`read`] gives.
+pub const MAX_READ: usize = 250;
 
 /// The most bytes of JSON the view shows of an entry's `data`, and of its `sets`.
 const MAX_DATA_BYTES: usize = 8 * 1024;
@@ -113,22 +116,19 @@ pub struct StatusEntry {
 /// The status of the data directory `data`, with at most `recent` runs that ended. Creates nothing in a
 /// directory that has no queue and no journal.
 ///
-/// Refuses when `recent` is over [`MAX_RECENT`], when the data directory, the queue or the journal is one another user can change, when the
+/// The command of a run that holds a slot or waits is left out, and `clipped` does not say so:
+/// [`run_data::read`](crate::run_data::read) gives it for one run.
+///
+/// Refuses when `recent` is over [`MAX_READ`], when the data directory, the queue or the journal is one another user can change, when the
 /// policy is missing or invalid, when a file cannot be read, or when another process holds the journal
 /// for over [`journal::LOCK_WAIT`].
 pub fn read(data: &Path, recent: usize) -> Result<Status, Refusal> {
-    if recent > MAX_RECENT {
-        return Err(Refusal::unkeyed(format!(
-            "recent is {recent}; at most {MAX_RECENT} ended runs can be asked for"
-        )));
-    }
+    check_recent(recent, MAX_READ)?;
     data::check_private(&data::canonical(data))?;
     let policy = Policy::load(&data::policy_path(data))?.queue;
     // The queue first: a run recorded between the two reads is then shown twice, never missed.
-    let queue = queue::snapshot(&data::queue_dir(data))
-        .map_err(|e| Refusal::unkeyed(format!("cannot read the queue: {e}")))?;
-    let ended = journal::recent(data, recent)
-        .map_err(|e| Refusal::unkeyed(format!("cannot read the journal: {e}")))?;
+    let queue = queue::snapshot(&data::queue_dir(data)).map_err(no_queue)?;
+    let last = journal::recent(data, recent).map_err(no_journal)?;
     let taken_at = Timestamp::now();
     let ceiling = |entry: &Option<StoredEntry>| entry.as_ref()?.data.get("ceilingMiB")?.as_u64();
     let held_mib = queue
@@ -136,7 +136,6 @@ pub fn read(data: &Path, recent: usize) -> Result<Status, Refusal> {
         .iter()
         .map(|h| ceiling(h).unwrap_or(policy.memory_budget_mib))
         .fold(0, u64::saturating_add);
-    let view = |entry| view(entry, &taken_at);
     Ok(Status {
         format_version: FORMAT_VERSION,
         taken_at: taken_at.rfc3339(),
@@ -145,27 +144,69 @@ pub fn read(data: &Path, recent: usize) -> Result<Status, Refusal> {
             max_concurrent: policy.max_concurrent,
             held_mib,
         },
-        holders: queue.holders.into_iter().map(view).collect(),
-        waiters: queue.waiters.into_iter().map(|e| view(Some(e))).collect(),
-        recent: ended
+        holders: queue
+            .holders
             .into_iter()
-            .map(|mut entry| {
-                let (omitted, removed) = take_text(&mut entry.data);
-                let shown = view(Some(entry));
-                StatusEntry {
-                    omitted,
-                    clipped: shown.clipped || removed,
-                    ..shown
-                }
-            })
+            .map(|e| queued(e, &taken_at))
             .collect(),
+        waiters: queue
+            .waiters
+            .into_iter()
+            .map(|e| queued(Some(e), &taken_at))
+            .collect(),
+        recent: last.into_iter().map(|e| ended(e, &taken_at)).collect(),
     })
 }
 
+/// Refuses to give `recent` ended runs when that is more than `most`.
+fn check_recent(recent: usize, most: usize) -> Result<(), Refusal> {
+    if recent > most {
+        return Err(Refusal::unkeyed(format!(
+            "recent is {recent}; at most {most} ended runs can be asked for"
+        )));
+    }
+    Ok(())
+}
+
+/// The refusal for a queue that cannot be read.
+pub(crate) fn no_queue(e: QueueError) -> Refusal {
+    Refusal::unkeyed(format!("cannot read the queue: {e}"))
+}
+
+/// The refusal for a journal that cannot be read.
+pub(crate) fn no_journal(e: std::io::Error) -> Refusal {
+    Refusal::unkeyed(format!("cannot read the journal: {e}"))
+}
+
+/// The view of a run that holds a slot or waits, without its command; `None` is a slot that cannot be read.
+pub(crate) fn queued(mut entry: Option<StoredEntry>, taken_at: &Timestamp) -> StatusEntry {
+    if let Some(data) = entry.as_mut().and_then(|e| e.data.as_object_mut()) {
+        data.remove("argv");
+        data.remove("argvCut");
+    }
+    view(entry, taken_at)
+}
+
+/// The view of a run that ended, with the sizes of what it printed in place of the text.
+pub(crate) fn ended(mut entry: StoredEntry, taken_at: &Timestamp) -> StatusEntry {
+    let (omitted, removed) = take_text(&mut entry.data);
+    let shown = view(Some(entry), taken_at);
+    StatusEntry {
+        omitted,
+        clipped: shown.clipped || removed,
+        ..shown
+    }
+}
+
 /// The output of `status` and `sandbox_status` over this process's data directory, and whether it is a
-/// document: a [`Status`], or [`refused`].
+/// document: a [`Status`], or [`refused`], which also answers a `recent` over [`MAX_RECENT`].
 pub fn output(recent: Option<usize>) -> (Value, bool) {
-    match data::data_dir().and_then(|dir| read(&dir, recent.unwrap_or(DEFAULT_RECENT))) {
+    let recent = recent.unwrap_or(DEFAULT_RECENT);
+    let read_checked = |dir: PathBuf| {
+        check_recent(recent, MAX_RECENT)?;
+        read(&dir, recent)
+    };
+    match data::data_dir().and_then(read_checked) {
         Ok(status) => (
             serde_json::to_value(status).expect("a status is always JSON"),
             true,
@@ -324,11 +365,7 @@ fn clip(data: &mut Value) -> bool {
 fn cut(value: &mut Value, bytes: usize, items: usize) -> bool {
     match value {
         Value::String(text) if text.len() > bytes => {
-            let mut end = bytes;
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            text.truncate(end);
+            text.truncate(truncate(text, bytes).len());
             true
         }
         Value::Array(list) => {
@@ -343,10 +380,18 @@ fn cut(value: &mut Value, bytes: usize, items: usize) -> bool {
     }
 }
 
+/// The start of `text` that is at most `bytes` long and ends at a character.
+pub(crate) fn truncate(text: &str, bytes: usize) -> &str {
+    let mut end = bytes.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
 
     use serde_json::json;
 
@@ -383,7 +428,7 @@ mod tests {
     }
 
     fn hold(data: &Path, ceiling_mib: u64) -> (Slot, QueueEntry) {
-        let run = RunContext::mint(Entry::Cli, None);
+        let run = RunContext::mint(Entry::Cli, None, false);
         let entry = QueueEntry::waiting(&run, BackendId::AppleContainer, ceiling_mib);
         let queue = Queue::new(data::queue_dir(data), 4096, 1);
         (queue.acquire(&entry, None).unwrap().0, entry)
@@ -589,7 +634,7 @@ mod tests {
     fn a_waiting_run_is_shown() {
         let (_t, data) = data();
         let _slot = hold(&data, 512);
-        let run = RunContext::mint(Entry::Mcp, None);
+        let run = RunContext::mint(Entry::Mcp, None, false);
         let entry = QueueEntry::waiting(&run, BackendId::AppleContainer, 256);
         let stop = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|s| {
@@ -617,6 +662,58 @@ mod tests {
             assert!(waiter.elapsed_ms.is_some());
             assert_eq!(status.budget.held_mib, 512);
         });
+    }
+
+    /// The document serves readers that did not ask for the command of a live run; one of a later version,
+    /// longer than any here, does not make the rest of the entry shorter either.
+    #[test]
+    fn the_command_of_a_live_run_is_left_out_and_clips_nothing() {
+        let (_t, data) = data();
+        let _slot = hold(&data, 512);
+        let mut entry = fixture("queue-holder-started.json");
+        entry["data"]["argv"] = json!(vec!["SECRET"; 3000]);
+        entry["data"]["argvCut"] = json!(true);
+        std::fs::write(data.join("queue/slot-0"), entry.to_string()).unwrap();
+        let live = format!("r{}-0-20261210T140311123456789Z", std::process::id());
+        entry["data"]["localName"] = json!(live);
+        let waiting = data.join("queue/waiting").join(format!("{live}.json"));
+        std::fs::write(waiting, entry.to_string()).unwrap();
+
+        let status = read_valid(&data);
+        assert_eq!((status.holders.len(), status.waiters.len()), (1, 1));
+        assert_eq!(status.budget.held_mib, 512);
+        for shown in status.holders.iter().chain(&status.waiters) {
+            assert!(!shown.clipped);
+            let data = &shown.envelope.as_ref().unwrap().data;
+            assert!(data.get("argv").is_none() && data.get("argvCut").is_none());
+            assert_eq!(data["timeoutMs"], 60000);
+            assert_eq!(data["startedAt"], "2026-12-10T14:03:13.123456789Z");
+        }
+        assert!(!serde_json::to_string(&status).unwrap().contains("SECRET"));
+    }
+
+    #[test]
+    fn an_entry_0_2_0_wrote_is_shown_whole() {
+        let (_t, data) = data();
+        let _slot = hold(&data, 1);
+        let entry = fixture("queue-holder.json");
+        std::fs::write(data.join("queue/slot-0"), entry.to_string()).unwrap();
+        let status = read_valid(&data);
+        assert_eq!(status.budget.held_mib, 512);
+        let shown = serde_json::to_value(&status.holders[0].envelope).unwrap();
+        assert_eq!(shown, entry);
+    }
+
+    #[test]
+    fn a_read_gives_250_ended_runs_at_most() {
+        let (_t, data) = data();
+        write_journal(&data, &vec![fixture("journal-ok.json"); 260]);
+        assert_eq!(read(&data, 250).unwrap().recent.len(), 250);
+        let refused = read(&data, 251).unwrap_err();
+        assert_eq!(
+            refused.reason,
+            "recent is 251; at most 250 ended runs can be asked for"
+        );
     }
 
     /// Class: output under a name this version does not know.

@@ -7,12 +7,16 @@
 //!
 //! A held slot's file holds its run's [`QueueEntry`]; a run that waits has the same entry in
 //! `waiting/<localName>.json`. Both describe a run; only a slot's lock says it is held.
+//!
+//! An entry can hold the run's command, so it goes with the run: a [`Slot`] empties its file when it is
+//! dropped. What a process that ended without that left there (killed, interrupted at the terminal, or an MCP
+//! server whose client went away) stays until the next run takes a slot.
 
 use std::ffi::CString;
 use std::fs::{File, TryLockError};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, FileExt};
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -26,6 +30,11 @@ const MAX_SLEEP: Duration = Duration::from_millis(250);
 /// The most read of a slot or a waiting file; a longer one is no entry.
 const MAX_ENTRY_BYTES: u64 = 64 * 1024;
 const WAITING_DIR: &str = "waiting";
+const MUTEX: &str = "queue.lock";
+/// How long a run whose command just started waits for the mutex: nothing watches the command meanwhile.
+const START_WAIT: Duration = Duration::from_millis(250);
+/// How long a run that ended waits for the mutex, before it gives its verdict.
+const END_WAIT: Duration = Duration::from_secs(1);
 
 /// The queue: a directory of lock files shared by every process of this user.
 pub struct Queue {
@@ -34,9 +43,93 @@ pub struct Queue {
     max_concurrent: u32,
 }
 
-/// A held slot; its lock file records the entry of the run that holds it. Dropping it releases the lock.
+/// A locked file. Dropping it releases the lock itself and not only this descriptor, of which a child
+/// process being started can hold a copy for a moment.
+struct Locked(File);
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// A held slot; its lock file records the entry of the run that holds it.
+///
+/// Dropping it empties the file and releases the lock. When another process holds the queue's mutex for over
+/// a second, or the file cannot be emptied, the lock is released all the same and the entry stays in the file
+/// until the next run takes a slot, as it does when the process ends without dropping the slot.
 pub struct Slot {
-    _file: File,
+    file: Locked,
+    dir: OwnedFd,
+    entry: QueueEntry,
+    /// What the file held when the slot was taken: `entry` as a line.
+    line: String,
+}
+
+impl Slot {
+    /// Writes to the slot's file that the command of its run started at this moment. Never fails: when the
+    /// queue's mutex is not free within 250 ms, or the file cannot be written, the entry stays as it was.
+    pub fn started(&self) {
+        let mut entry = self.entry.clone();
+        entry.data.started_at = Some(Timestamp::now().rfc3339());
+        let Ok(line) = entry.to_line() else { return };
+        if let Some(_mutex) = mutex_within(&self.dir, START_WAIT) {
+            let _ = rewrite(&self.file.0, self.line.as_bytes(), line.as_bytes());
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mutex = mutex_within(&self.dir, END_WAIT);
+        // Without the mutex a reader could see the slot held and empty, and count it as the whole budget.
+        if mutex.is_some() {
+            let _ = self.file.0.set_len(0);
+        }
+        // For the same reason the slot is released here, before the mutex: a field is dropped after it.
+        let _ = self.file.0.unlock();
+    }
+}
+
+/// The queue's mutex, or `None` when it cannot be had within `wait`.
+fn mutex_within(dir: &OwnedFd, wait: Duration) -> Option<Locked> {
+    let file = open(dir, MUTEX, true).ok()?;
+    lock_within(&file, false, wait)
+        .ok()?
+        .then_some(Locked(file))
+}
+
+/// Takes the lock on `file`, shared or not, trying for `wait`; `false` when others held it for as long.
+pub(crate) fn lock_within(file: &File, shared: bool, wait: Duration) -> std::io::Result<bool> {
+    let end = Instant::now() + wait;
+    loop {
+        let tried = if shared {
+            file.try_lock_shared()
+        } else {
+            file.try_lock()
+        };
+        match tried {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::Error(e)) => return Err(e),
+            Err(TryLockError::WouldBlock) if Instant::now() < end => {
+                sleep(Duration::from_millis(5))
+            }
+            Err(TryLockError::WouldBlock) => return Ok(false),
+        }
+    }
+}
+
+/// Makes `new` the content of `file`, which is `old`. What is past the end of `old` is written first, because
+/// that is what a full disk refuses; on an error the file is made `old` again.
+fn rewrite(file: &File, old: &[u8], new: &[u8]) -> std::io::Result<()> {
+    let (head, tail) = new.split_at(old.len().min(new.len()));
+    file.write_all_at(tail, head.len() as u64)
+        .and_then(|()| file.write_all_at(head, 0))
+        .and_then(|()| file.set_len(new.len() as u64))
+        .inspect_err(|_| {
+            let _ = file.write_all_at(old, 0);
+            let _ = file.set_len(old.len() as u64);
+        })
 }
 
 /// Why `Queue::acquire` failed.
@@ -234,6 +327,29 @@ fn sweep(queue: &Path) {
     }
 }
 
+/// The slot files present in the queue directory, in slot order, whatever the policy says now.
+fn slot_files(dir: &OwnedFd) -> std::io::Result<Vec<String>> {
+    let mut slots: Vec<(u32, String)> = crate::dirs::list_names(dir)?
+        .into_iter()
+        .filter_map(|n| n.into_string().ok())
+        .filter_map(|n| Some((n.strip_prefix("slot-")?.parse().ok()?, n)))
+        .collect();
+    slots.sort();
+    Ok(slots.into_iter().map(|(_, name)| name).collect())
+}
+
+/// Empties every slot nobody holds, best effort: what is there was left by a process that ended without
+/// dropping its [`Slot`]. Called with the mutex held, so nobody sees the locks it takes.
+fn empty_free_slots(dir: &OwnedFd) {
+    for name in slot_files(dir).unwrap_or_default() {
+        if let Ok(file) = open(dir, &name, true)
+            && file.try_lock().is_ok()
+        {
+            let _ = Locked(file).0.set_len(0);
+        }
+    }
+}
+
 /// The queue as it is at one moment.
 #[derive(Debug, Default)]
 pub struct Snapshot {
@@ -242,6 +358,13 @@ pub struct Snapshot {
     /// The runs that wait and whose process is alive, ordered by local name, which is not the order
     /// they arrived in.
     pub waiters: Vec<StoredEntry>,
+}
+
+/// Waits for the queue's mutex.
+fn lock_mutex(dir: &OwnedFd) -> std::io::Result<Locked> {
+    let file = open(dir, MUTEX, true)?;
+    file.lock()?;
+    Ok(Locked(file))
 }
 
 /// The holders and waiters of the queue at `dir`, read under its mutex, so no admission happens in
@@ -261,19 +384,13 @@ pub fn snapshot(dir: &Path) -> Result<Snapshot, QueueError> {
         }
         other => other?,
     };
-    let mutex = open(&fd, "queue.lock", true)?;
-    mutex.lock()?;
+    let _mutex = lock_mutex(&fd)?;
     let mut snapshot = Snapshot::default();
 
-    let mut slots: Vec<(u32, String)> = crate::dirs::names_in(dir)?
-        .into_iter()
-        .filter_map(|n| Some((n.strip_prefix("slot-")?.parse().ok()?, n)))
-        .collect();
-    slots.sort();
-    for (_, name) in slots {
-        match open(&fd, &name, false)?.try_lock() {
-            // Free: the lock just taken goes with the file at the end of the `match`.
-            Ok(()) => {}
+    for name in slot_files(&fd)? {
+        let file = open(&fd, &name, false)?;
+        match file.try_lock() {
+            Ok(()) => drop(Locked(file)),
             Err(TryLockError::WouldBlock) => snapshot.holders.push(read_entry(&fd, &name)),
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
@@ -312,7 +429,7 @@ impl Queue {
     ///
     /// Until it returns, the run has a waiting file, mode 0600 in a 0700 directory, that is removed on
     /// every exit; a waiting file that cannot be written does not refuse the run. An admission also
-    /// removes the waiting files of dead processes.
+    /// removes the waiting files of dead processes and empties every slot that is free.
     ///
     /// A ceiling above the whole budget returns `NeverFits` at once; a passed `deadline` returns
     /// `TimedOut`. A held slot counts its entry's `ceilingMiB`, whichever version wrote it; one whose
@@ -347,7 +464,7 @@ impl Queue {
             .recursive(true)
             .mode(0o700)
             .create(&self.dir)?;
-        let dir = open_queue_dir(&self.dir)?;
+        let mut dir = open_queue_dir(&self.dir)?;
         // Removed on every return below, and by `attempt` on admission.
         let mut waiting = Waiting::write(&self.dir, entry);
         let start = Instant::now();
@@ -356,10 +473,13 @@ impl Queue {
             if cancelled() {
                 return Err(QueueError::Cancelled);
             }
-            if let Some(slot) = self.attempt(&dir, entry, &mut waiting)? {
-                sweep(&self.dir);
-                let waited = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                return Ok((slot, waited));
+            match self.attempt(dir, entry, &mut waiting)? {
+                Ok(slot) => {
+                    sweep(&self.dir);
+                    let waited = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    return Ok((slot, waited));
+                }
+                Err(not_taken) => dir = not_taken,
             }
             let mut nap = pause;
             if let Some(d) = deadline {
@@ -374,47 +494,58 @@ impl Queue {
         }
     }
 
-    /// One attempt under the selection mutex; `None` when no slot is free or the budget does not fit.
+    /// One attempt under the selection mutex; `dir`, the queue directory, goes to the slot, and is given back
+    /// when no slot is free or the budget does not fit.
     fn attempt(
         &self,
-        dir: &OwnedFd,
+        dir: OwnedFd,
         entry: &QueueEntry,
         waiting: &mut Option<Waiting>,
-    ) -> Result<Option<Slot>, QueueError> {
-        let mutex = open(dir, "queue.lock", true)?;
-        mutex.lock()?;
-        let mut chosen: Option<File> = None;
+    ) -> Result<Result<Slot, OwnedFd>, QueueError> {
+        let mutex = lock_mutex(&dir)?;
+        let mut chosen: Option<Locked> = None;
         let mut held_mib: u64 = 0;
         for i in 0..self.max_concurrent {
             let name = format!("slot-{i}");
-            let file = open(dir, &name, true)?;
+            let file = open(&dir, &name, true)?;
             match file.try_lock() {
-                Ok(()) if chosen.is_none() => chosen = Some(file),
-                Ok(()) => drop(file),
+                Ok(()) if chosen.is_none() => chosen = Some(Locked(file)),
+                Ok(()) => drop(Locked(file)),
                 Err(TryLockError::WouldBlock) => {
-                    held_mib = held_mib.saturating_add(self.held_ceiling(dir, &name));
+                    held_mib = held_mib.saturating_add(self.held_ceiling(&dir, &name));
                 }
                 Err(TryLockError::Error(e)) => return Err(e.into()),
             }
         }
-        let Some(mut file) = chosen else {
-            return Ok(None);
+        let Some(file) = chosen else {
+            return Ok(Err(dir));
         };
         if held_mib.saturating_add(entry.data.ceiling_mib) > self.budget_mib {
-            return Ok(None);
+            return Ok(Err(dir));
         }
         let mut held = entry.clone();
         held.data.held_since = Some(Timestamp::now().rfc3339());
         let line = held
             .to_line()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        file.set_len(0)?;
-        file.write_all(line.as_bytes())?;
-        file.flush()?;
+        file.0
+            .set_len(0)
+            .and_then(|()| file.0.write_all_at(line.as_bytes(), 0))
+            .inspect_err(|_| {
+                // The run is refused; a part of its command does not stay.
+                let _ = file.0.set_len(0);
+            })?;
+        empty_free_slots(&dir);
         // Removed while the mutex is held, so a snapshot never sees one run as holder and waiter.
         drop(waiting.take());
-        // `mutex` is released on drop, after the entry is on disk, so a peer never reads it stale.
-        Ok(Some(Slot { _file: file }))
+        // Released after the entry is on disk, so a peer never reads it stale.
+        drop(mutex);
+        Ok(Ok(Slot {
+            file,
+            dir,
+            entry: held,
+            line,
+        }))
     }
 
     /// The ceiling recorded in a held slot, as an entry or as the bare number 0.1.2 writes; the whole
@@ -440,7 +571,7 @@ mod tests {
     use std::time::Duration;
 
     fn entry(ceiling_mib: u64) -> QueueEntry {
-        let run = RunContext::mint(Entry::Cli, None);
+        let run = RunContext::mint(Entry::Cli, None, false);
         QueueEntry::waiting(&run, BackendId::AppleContainer, ceiling_mib)
     }
 
@@ -533,6 +664,156 @@ mod tests {
             q.acquire(&entry(10), None),
             Err(QueueError::Io(_))
         ));
+    }
+
+    /// Class: a reader that takes the mutex while slots are taken, given their start and released. It never
+    /// finds a held slot it cannot read, which would count as the whole budget.
+    #[test]
+    fn a_held_slot_is_readable_at_every_moment() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        drop(
+            Queue::new(path.clone(), 1000, 3)
+                .acquire(&entry(1), None)
+                .unwrap(),
+        );
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        let (mut read, mut started) = (0, 0);
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    let q = Queue::new(path.clone(), 1000, 3);
+                    let mut e = entry(10);
+                    e.data.argv = Some(vec!["work".repeat(1000)]);
+                    while !stop.load(relaxed) {
+                        // Three runs, three slots and room for all: none ever waits for another's.
+                        let (slot, _) = q.acquire(&e, soon()).expect("a slot is free");
+                        slot.started();
+                        drop(slot);
+                    }
+                });
+            }
+            let end = Instant::now() + Duration::from_secs(2);
+            let mut unreadable = 0;
+            while Instant::now() < end {
+                for held in snapshot(&path).unwrap().holders {
+                    read += 1;
+                    unreadable += u32::from(held.is_none());
+                    let start = held.map(|h| h.data["startedAt"].is_string());
+                    started += u32::from(start == Some(true));
+                }
+            }
+            stop.store(true, relaxed);
+            assert_eq!(unreadable, 0, "of {read}");
+        });
+        assert!(read > 100 && started > 10, "{started} of {read}");
+    }
+
+    #[test]
+    fn a_released_slot_is_empty_and_free() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        let (slot, _) = Queue::new(path.clone(), 100, 1)
+            .acquire(&entry(1), None)
+            .unwrap();
+        slot.started();
+        assert!(slot_json(&path)["data"]["startedAt"].is_string());
+        // What a child process being started has for a moment. Held and empty would be the whole budget.
+        let _copy = slot.file.0.try_clone().unwrap();
+        drop(slot);
+        assert!(snapshot(&path).unwrap().holders.is_empty());
+        assert_eq!(std::fs::read(path.join("slot-0")).unwrap(), b"");
+        assert!(File::open(path.join("slot-0")).unwrap().try_lock().is_ok());
+    }
+
+    /// Slots a killed process left, one past a cap lowered since included. A held one is not touched.
+    #[test]
+    fn an_admission_empties_every_free_slot() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        let q = Queue::new(path.clone(), 100, 2);
+        let (_held, _) = q.acquire(&entry(10), None).unwrap();
+        let held = std::fs::read(path.join("slot-0")).unwrap();
+        for name in ["slot-1", "slot-2", "slot-7", "notes"] {
+            std::fs::write(path.join(name), "left").unwrap();
+        }
+        // One that cannot be opened refuses nobody.
+        std::os::unix::fs::symlink(path.join("notes"), path.join("slot-9")).unwrap();
+        let (_other, _) = q.acquire(&entry(10), None).unwrap();
+        let read = |name: &str| std::fs::read(path.join(name)).unwrap();
+        assert_eq!(read("slot-0"), held);
+        assert!(read("slot-1").starts_with(b"{"));
+        assert!(read("slot-2").is_empty() && read("slot-7").is_empty());
+        assert_eq!(read("notes"), b"left");
+    }
+
+    /// Class: the file cannot grow, as on a full disk; the limit is the process's, so the check runs in a
+    /// process of its own, this test again.
+    #[test]
+    fn an_entry_that_cannot_be_rewritten_stays_as_it_was() {
+        use std::os::unix::process::CommandExt;
+        const FILE: &str = "ES_REWRITE_FILE";
+        let old = [b'o'; 4000];
+        let new = [b'n'; 4050];
+        if let Some(path) = std::env::var_os(FILE) {
+            let file = File::options().write(true).open(path).unwrap();
+            assert!(rewrite(&file, &old, &new).is_err());
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("f");
+        // Nothing of the new entry fits, some of its end does, and some of its start.
+        for limit in [4000, 4020, 100] {
+            std::fs::write(&path, old).unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "queue::tests::an_entry_that_cannot_be_rewritten_stays_as_it_was",
+                ])
+                .env(FILE, &path)
+                .stdout(std::process::Stdio::piped());
+            // SAFETY: both calls are async-signal-safe and touch only the child.
+            unsafe {
+                command.pre_exec(move || {
+                    let limit = libc::rlimit {
+                        rlim_cur: limit,
+                        rlim_max: limit,
+                    };
+                    libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                    match libc::setrlimit(libc::RLIMIT_FSIZE, &limit) {
+                        0 => Ok(()),
+                        _ => Err(std::io::Error::last_os_error()),
+                    }
+                });
+            }
+            let out = command.output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            assert!(std::fs::read(&path).unwrap() == old, "limit {limit}");
+        }
+        let file = File::options().write(true).open(&path).unwrap();
+        for (from, to) in [(&old[..], &new[..]), (&new[..], &old[..])] {
+            rewrite(&file, from, to).unwrap();
+            assert!(std::fs::read(&path).unwrap() == to);
+        }
+    }
+
+    /// The entry 0.2.0 writes, which has none of the fields added since, and one with all of them.
+    #[test]
+    fn a_held_entry_counts_its_ceiling_with_and_without_the_later_fields() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/run-state");
+        for name in ["queue-holder.json", "queue-holder-started.json"] {
+            let d = tempfile::tempdir().unwrap();
+            let path = d.path().join("q");
+            let q = Queue::new(path.clone(), 600, 2);
+            let (_held, _) = q.acquire(&entry(1), None).unwrap();
+            std::fs::copy(dir.join(name), path.join("slot-0")).unwrap();
+            let refused = q.acquire(&entry(600 - 512 + 1), soon());
+            assert!(matches!(refused, Err(QueueError::TimedOut)), "{name}");
+            q.acquire(&entry(600 - 512), soon()).unwrap();
+        }
     }
 
     fn waiting_names(q: &std::path::Path) -> Vec<String> {
@@ -811,7 +1092,7 @@ mod tests {
         let got = snapshot(&path).unwrap();
         assert!(matches!(got.holders.as_slice(), [None]), "held, no entry");
 
-        // A released slot keeps its last content and is no holder; the lock is released too.
+        // A released slot is no holder.
         drop(held);
         // A child another test forks can hold a copy of the descriptor until it execs.
         let end = Instant::now() + Duration::from_secs(5);

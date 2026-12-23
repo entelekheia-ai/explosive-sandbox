@@ -134,6 +134,70 @@ final class BindingTests: XCTestCase {
     XCTAssertEqual(status.recent, [])
   }
 
+  /// The binding's `run`; inside a test case the bare name is the case's own.
+  private func oneRun(dataDir: String, localName: String) throws -> Run? {
+    try ExplosiveSandboxCore.run(dataDir: dataDir, localName: localName)
+  }
+
+  func testOneRunHasItsCommandAndItsOutput() throws {
+    try write("", to: "journal/journal.lock")
+    try write(
+      Self.line(10, verdict: "ok", peak: "48", diskPeak: "3")
+        + Self.line(11, verdict: "ok", peak: "1", diskPeak: "1"),
+      to: "journal/runs.jsonl")
+
+    let name = "r4242-10-20261210T140310123456789Z"
+    let ended = try XCTUnwrap(try oneRun(dataDir: data.path, localName: name))
+    XCTAssertEqual(ended.entry.id, Self.id(10))
+    XCTAssertEqual(ended.entry.peakMib, 48)
+    XCTAssertEqual(ended.argv, ["cargo", "test"])
+    XCTAssertFalse(ended.argvCut)
+    XCTAssertEqual(ended.stdout, RunText(text: "text", whole: true))
+    XCTAssertEqual(ended.stderr, RunText(text: "", whole: true))
+    XCTAssertEqual(ended.changedFiles, [])
+    XCTAssertEqual(ended.changedFilesLeftOut, 0)
+
+    XCTAssertNil(try oneRun(dataDir: data.path, localName: "r1-0-20261210T140310123456789Z"))
+    XCTAssertTrue(
+      refusal(of: try oneRun(dataDir: data.path, localName: "../journal")).reason.contains("name"))
+  }
+
+  func testALiveRunHasItsTimeInTheStatusAndItsCommandOnlyAlone() throws {
+    let name = "r4242-0-20261210T140310123456789Z"
+    try write(
+      """
+      {"id":"\(Self.id(10))","data":{"formatVersion":1,"localName":"\(name)",\
+      "pid":4242,"entry":"cli","backend":"macos-native","ceilingMiB":512,"heldSince":"2026-12-10T14:03:12Z",\
+      "timeoutMs":60000,"startedAt":"2026-12-10T14:03:13Z","argv":["sh","-c","the sta"],"argvCut":true}}
+      """, to: "queue/slot-0")
+    let slot = open(data.appendingPathComponent("queue/slot-0").path, O_RDWR)
+    XCTAssertGreaterThanOrEqual(slot, 0)
+    defer { close(slot) }
+    XCTAssertEqual(flock(slot, LOCK_EX | LOCK_NB), 0)
+
+    let holder = try XCTUnwrap(try status(dataDir: data.path, recent: 0).holders.first)
+    XCTAssertEqual(holder.timeoutMs, 60000)
+    XCTAssertEqual(holder.startedAt, "2026-12-10T14:03:13Z")
+    XCTAssertNil(holder.argv)
+    XCTAssertFalse(holder.clipped)
+
+    let live = try XCTUnwrap(try oneRun(dataDir: data.path, localName: name))
+    XCTAssertEqual(live.argv, ["sh", "-c", "the sta"])
+    XCTAssertTrue(live.argvCut)
+    XCTAssertNil(live.stdout)
+    XCTAssertEqual(live.entry.localName, name)
+  }
+
+  func testTheStatusGives250Runs() throws {
+    try write("", to: "journal/journal.lock")
+    try write(
+      String(repeating: Self.line(10, verdict: "ok", peak: "1", diskPeak: "1"), count: 260),
+      to: "journal/runs.jsonl")
+    XCTAssertEqual(try status(dataDir: data.path, recent: 250).recent.count, 250)
+    XCTAssertTrue(
+      refusal(of: try status(dataDir: data.path, recent: 251)).reason.contains("at most 250"))
+  }
+
   func testASpecIsResolvedOrRefused() throws {
     let resolved = try validate(
       spec: #"{"argv":["true"],"files":{"a":"b"}}"#, policyPath: policyPath)

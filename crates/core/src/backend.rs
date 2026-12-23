@@ -26,5 +26,14 @@ pub trait Backend {
     ///
     /// Refuses only what never ran. From the moment the command may have started, whatever goes wrong
     /// is an `Ok` whose observations carry an `interruption`, with everything that could be measured.
-    fn run(&self, run: &ResolvedRun, stage: &Self::Stage) -> Result<RunReport, Refusal>;
+    ///
+    /// Calls `started` once, when the command started and its timeout begins to count, and never for a run
+    /// whose command only may have started. The call can take a quarter of a second, in which the run is not
+    /// watched; that time counts against the timeout.
+    fn run(
+        &self,
+        run: &ResolvedRun,
+        stage: &Self::Stage,
+        started: &dyn Fn(),
+    ) -> Result<RunReport, Refusal>;
 }

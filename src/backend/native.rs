@@ -761,14 +761,18 @@ impl Watched {
 /// Waits for the leader, sampling the footprint of every process in the launchers' containers; past
 /// the ceiling or the timeout it sweeps them on every sample until the leader is gone. A wait that fails
 /// ends the watch with what was seen until then; the leader may still run, and the caller ends it.
+/// `started` is called once, first.
 fn wait_watching(
     child: &mut Child,
     path_of: ContainerPathFn,
     ours: &[Vec<u8>],
     ceiling: u64,
     timeout: Duration,
+    started: &dyn Fn(),
 ) -> Watched {
+    // Read before the call, whose time counts against the timeout and does not extend it.
     let start = Instant::now();
+    started();
     let mut peak = None;
     let (mut timed_out, mut oom) = (false, false);
     loop {
@@ -938,7 +942,12 @@ impl Backend for NativeBackend {
     /// already seen the run pass its timeout or its ceiling. The `interruption` says whether the drain
     /// ended it; one it did not end keeps every later native stage refused while it runs. A failed wait
     /// for the leader is an interruption too, after the same sweep.
-    fn run(&self, run: &ResolvedRun, stage: &Stage) -> Result<RunReport, Refusal> {
+    fn run(
+        &self,
+        run: &ResolvedRun,
+        stage: &Stage,
+        on_start: &dyn Fn(),
+    ) -> Result<RunReport, Refusal> {
         // The lock this stage was built under; every return below releases it.
         let _held = {
             let mut h = held();
@@ -991,7 +1000,7 @@ impl Backend for NativeBackend {
         let ceiling = run.limits.memory_mib.saturating_mul(1024 * 1024);
         let timeout = Duration::from_millis(run.limits.timeout_ms);
         // The command runs from here on: nothing below returns an error.
-        let watched = wait_watching(&mut child, path_of, &ours, ceiling, timeout);
+        let watched = wait_watching(&mut child, path_of, &ours, ceiling, timeout, on_start);
         if watched.status.is_err() {
             let _ = child.kill();
         }
@@ -1226,7 +1235,14 @@ mod tests {
         let got = unsafe { libc::waitpid(child.id() as libc::pid_t, std::ptr::null_mut(), 0) };
         assert_eq!(got, child.id() as libc::pid_t);
         let path_of = container_path_fn().expect("the SPI exists");
-        let watched = wait_watching(&mut child, path_of, &[], u64::MAX, Duration::from_secs(5));
+        let watched = wait_watching(
+            &mut child,
+            path_of,
+            &[],
+            u64::MAX,
+            Duration::from_secs(5),
+            &|| (),
+        );
         assert!(watched.status.is_err());
         let v = verdict_of(&watched, &Cleared::Empty);
         assert_eq!(v.verdict, crate::verdict::VerdictKind::Interrupted, "{v:?}");
@@ -1749,13 +1765,31 @@ mod acceptance {
                 &[],
             )
             .unwrap();
-        let report = rig.backend.run(run, &stage).unwrap();
+        let report = rig.backend.run(run, &stage, &|| ()).unwrap();
         Verdict::finished(
             &report.observations,
             BackendId::MacosNative,
             rig.backend.enforced(run),
             report.outcome,
         )
+    }
+
+    /// Called once for a command that started, and never for one refused before the launcher was.
+    #[test]
+    fn the_start_of_a_command_is_told_once() {
+        let rig = rig();
+        for (program, times) in [("/bin/echo", 1), ("/no/such/program", 0)] {
+            let run = spec(&[program], None, 512, 10_000);
+            let stage = rig
+                .backend
+                .stage("start", None, &run.files, None, 65536, &[])
+                .unwrap();
+            let starts = std::cell::Cell::new(0);
+            let ran = rig
+                .backend
+                .run(&run, &stage, &|| starts.set(starts.get() + 1));
+            assert_eq!((ran.is_ok(), starts.get()), (times == 1, times), "{ran:?}");
+        }
     }
 
     fn digest(dir: &Path) -> String {
@@ -1910,7 +1944,7 @@ mod acceptance {
             )
             .unwrap();
         let t0 = Instant::now();
-        let report = rig.backend.run(run, &stage).unwrap();
+        let report = rig.backend.run(run, &stage, &|| ()).unwrap();
         (stage, report, t0.elapsed())
     }
 
@@ -2187,7 +2221,7 @@ int main(int argc, char **argv) {
                 )
                 .unwrap();
             staged_tx.send(()).unwrap();
-            let r = backend.run(&run, &stage);
+            let r = backend.run(&run, &stage, &|| ());
             (r, stage)
         });
         staged_rx.recv().unwrap();
@@ -2214,7 +2248,7 @@ int main(int argc, char **argv) {
                     &[],
                 )
                 .unwrap();
-            let report = backend.run(&run, &stage).unwrap();
+            let report = backend.run(&run, &stage, &|| ()).unwrap();
             Verdict::finished(
                 &report.observations,
                 BackendId::MacosNative,
@@ -2272,7 +2306,7 @@ int main(int argc, char **argv) {
                 .stage("slow", None, &run.files, None, 65536, &[])
                 .unwrap();
             staged_tx.send(()).unwrap();
-            backend.run(&run, &stage).unwrap()
+            backend.run(&run, &stage, &|| ()).unwrap()
         });
         staged_rx.recv().unwrap();
         std::thread::sleep(Duration::from_millis(300));
@@ -2317,7 +2351,7 @@ int main(int argc, char **argv) {
 
         let run = spec(&["/bin/echo", "hi"], None, 512, 10_000);
         let outside = Stage::create(&rig.work, "outside", None, &run.files, None, 65536).unwrap();
-        let err = rig.backend.run(&run, &outside).unwrap_err();
+        let err = rig.backend.run(&run, &outside, &|| ()).unwrap_err();
         assert!(err.reason.contains("NativeBackend::stage"), "{err:?}");
 
         // A native stage dropped unrun releases the lock: the next one, from another thread, is built.

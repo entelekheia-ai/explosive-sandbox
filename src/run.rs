@@ -238,7 +238,7 @@ mod tests {
     use crate::verdict::VerdictKind;
 
     fn context() -> RunContext {
-        RunContext::mint(crate::state::Entry::Cli, None)
+        RunContext::mint(crate::state::Entry::Cli, None, false)
     }
 
     fn run_id() -> String {

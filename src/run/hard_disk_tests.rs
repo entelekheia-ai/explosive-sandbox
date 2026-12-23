@@ -227,7 +227,7 @@ mod attached {
 
         let stopped = RefCell::new(Vec::new());
         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let id = RunContext::mint(crate::state::Entry::Cli, None).local_name;
+            let id = RunContext::mint(crate::state::Entry::Cli, None, false).local_name;
             let stage = container_stage(
                 &data,
                 &id,
@@ -283,7 +283,7 @@ mod attached {
         let t = tempfile::tempdir().unwrap();
         let data = data::canonical(t.path());
         let root = data::container_root(&data);
-        let id = RunContext::mint(crate::state::Entry::Cli, None).local_name;
+        let id = RunContext::mint(crate::state::Entry::Cli, None, false).local_name;
         let got = std::panic::catch_unwind(|| {
             let stage = container_stage(
                 &data,

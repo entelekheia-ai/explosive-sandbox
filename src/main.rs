@@ -252,7 +252,7 @@ fn main() -> ExitCode {
                     && text
                         .as_ref()
                         .is_ok_and(|t| journal::unreadable_asks_for_secure(t));
-            let context = RunContext::mint(Entry::Cli, parsed.as_ref());
+            let context = RunContext::mint(Entry::Cli, parsed.as_ref(), secure);
             let verdict = match text.and_then(|text| {
                 let policy_path = match policy {
                     Some(p) => p,
@@ -264,7 +264,7 @@ fn main() -> ExitCode {
                 Err(refusal) => Verdict::refused(refusal, None, None),
             };
             // Before printing, so a reader that has closed the pipe still leaves a line.
-            journal::record_ended(&context, parsed.as_ref(), &verdict, secure);
+            journal::record_ended(&context, parsed.as_ref(), &verdict);
             let text = serde_json::to_string(&verdict).expect("a verdict serializes");
             if print_line(&text) {
                 ExitCode::SUCCESS
@@ -305,7 +305,7 @@ fn main() -> ExitCode {
             hold_ms,
         } => {
             let queue = queue::Queue::new(dir, budget_mib, max_concurrent);
-            let context = RunContext::mint(Entry::Cli, None);
+            let context = RunContext::mint(Entry::Cli, None, false);
             let entry = QueueEntry::waiting(&context, BackendId::AppleContainer, ceiling_mib);
             match queue.acquire(&entry, None) {
                 Ok((_slot, queued_ms)) => {

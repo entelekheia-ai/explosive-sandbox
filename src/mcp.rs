@@ -69,7 +69,7 @@ struct Sandbox {
     capped: Arc<tokio::sync::Mutex<()>>,
     /// Held by the one read of the status in progress, also after its caller got no answer in time.
     reading: Arc<tokio::sync::Mutex<()>>,
-    /// Whether the journal keeps sizes in place of text.
+    /// Whether no text of a run is kept, in the queue or in the journal.
     secure: bool,
 }
 
@@ -134,8 +134,8 @@ impl Sandbox {
             };
             let verdict = blocking(move || {
                 let _turn = turn;
-                let run = RunContext::mint(Entry::Mcp, Some(&spec));
-                journal::record_ended(&run, Some(&spec), &verdict, secure);
+                let run = RunContext::mint(Entry::Mcp, Some(&spec), secure);
+                journal::record_ended(&run, Some(&spec), &verdict);
                 verdict
             })
             .await?;
@@ -145,14 +145,14 @@ impl Sandbox {
         let cancel = context.ct;
         let verdict = blocking(move || {
             let _place = place;
-            let context = RunContext::mint(Entry::Mcp, Some(&spec));
+            let context = RunContext::mint(Entry::Mcp, Some(&spec), secure);
             let verdict = match crate::data::policy_path_from_env() {
                 Ok(policy) => {
                     crate::run::run_text_unless(&text, &policy, &context, &|| cancel.is_cancelled())
                 }
                 Err(refusal) => Verdict::refused(refusal, None, None),
             };
-            journal::record_ended(&context, Some(&spec), &verdict, secure);
+            journal::record_ended(&context, Some(&spec), &verdict);
             verdict
         })
         .await?;

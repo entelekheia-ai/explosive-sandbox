@@ -17,7 +17,7 @@ use serde_json::Value;
 pub struct Entry {
     /// The name in `id`, which is only the case in `unnamed` when that is present.
     pub project: Option<String>,
-    /// Milliseconds from the run's start to `taken_at` of the status; not how long a run that ended took.
+    /// Milliseconds from the run's start to `taken_at` of the status, or to the read of the one run; not how long a run that ended took.
     pub elapsed_ms: Option<u64>,
     /// Whether the core cut the entry for its size or removed text it does not know. Any text of the entry
     /// may then be short, and `argv` may lack items or parts of them: show the command as incomplete.
@@ -47,9 +47,15 @@ pub struct Entry {
     pub ceiling_mib: Option<u64>,
     /// When the run got its slot, RFC 3339 in UTC.
     pub held_since: Option<String>,
+    /// How long the command of a run in the queue may run, in milliseconds. Absent when an older version
+    /// wrote the entry.
+    pub timeout_ms: Option<u64>,
+    /// When the command of a run in the queue started and `timeout_ms` began to count, RFC 3339 in UTC.
+    /// Absent while the run waits or is prepared, and when the moment could not be written.
+    pub started_at: Option<String>,
     /// When the run ended, RFC 3339 in UTC.
     pub ended_at: Option<String>,
-    /// The command.
+    /// The command of a run that ended. A run in the queue has none here: `run` gives it.
     pub argv: Option<Vec<String>>,
     /// How the run ended.
     pub verdict: Option<String>,
@@ -135,6 +141,8 @@ impl From<StatusEntry> for Entry {
             unnamed: text("/unnamed"),
             ceiling_mib: count("/ceilingMiB"),
             held_since: text("/heldSince"),
+            timeout_ms: count("/timeoutMs"),
+            started_at: text("/startedAt"),
             ended_at: text("/endedAt"),
             argv: at("/argv").and_then(argv),
             verdict: text("/verdict/verdict"),
@@ -211,6 +219,8 @@ mod tests {
             "unnamed": "inline-files",
             "ceilingMiB": 512,
             "heldSince": "2026-12-10T14:03:12Z",
+            "timeoutMs": 60000,
+            "startedAt": "2026-12-10T14:03:13Z",
             "endedAt": "2026-12-10T14:03:31Z",
             "argv": ["cargo", "test"],
             "omitted": {
@@ -275,6 +285,8 @@ mod tests {
                 unnamed: Some("inline-files".into()),
                 ceiling_mib: Some(512),
                 held_since: Some("2026-12-10T14:03:12Z".into()),
+                timeout_ms: Some(60000),
+                started_at: Some("2026-12-10T14:03:13Z".into()),
                 ended_at: Some("2026-12-10T14:03:31Z".into()),
                 argv: Some(vec!["cargo".into(), "test".into()]),
                 verdict: Some("ok".into()),
@@ -323,6 +335,8 @@ mod tests {
             ("/unnamed", text(), |e| e.unnamed = None),
             ("/ceilingMiB", count(), |e| e.ceiling_mib = None),
             ("/heldSince", text(), |e| e.held_since = None),
+            ("/timeoutMs", count(), |e| e.timeout_ms = None),
+            ("/startedAt", text(), |e| e.started_at = None),
             ("/endedAt", text(), |e| e.ended_at = None),
             (
                 "/argv",

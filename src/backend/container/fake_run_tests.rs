@@ -109,10 +109,12 @@ fn the_run_itself() {
     let backend = ContainerBackend::new("alpine");
     let enforced = backend.enforced(&run);
     let stage = Stage::create(&rig.join("work"), "fake", None, &run.files, None, 65536).unwrap();
-    let verdict = match backend.run(&run, &stage) {
+    let starts = std::cell::Cell::new(0);
+    let verdict = match backend.run(&run, &stage, &|| starts.set(starts.get() + 1)) {
         Ok(r) => Verdict::finished(&r.observations, backend.id(), enforced, r.outcome),
         Err(r) => Verdict::refused(r, Some(backend.id()), Some(enforced)),
     };
+    std::fs::write(rig.join("starts"), starts.get().to_string()).unwrap();
     std::fs::write(
         rig.join("verdict.json"),
         serde_json::to_vec(&verdict).unwrap(),
@@ -130,7 +132,8 @@ fn the_vm_itself() {
 }
 
 /// Runs the backend with the fake misbehaving as `case` says, and returns the verdict, whose `enforced`
-/// it checks. The container was stopped exactly once and its VM is gone.
+/// it checks. The container was stopped exactly once, its VM is gone, and the start of the command was told
+/// once, or never when the release did not say that it started.
 fn run_case(case: &str, timeout_ms: u64) -> Verdict {
     let t = tempfile::tempdir().unwrap();
     let rig = std::fs::canonicalize(t.path()).unwrap();
@@ -176,6 +179,10 @@ fn run_case(case: &str, timeout_ms: u64) -> Verdict {
         .unwrap();
     // SAFETY: signal 0 only asks whether the process exists.
     assert_eq!(unsafe { libc::kill(vm, 0) }, -1, "{case}: the VM is left");
+
+    let starts = std::fs::read_to_string(rig.join("starts")).unwrap();
+    let unsure = ["release-fails", "no-process"].contains(&case);
+    assert_eq!(starts, if unsure { "0" } else { "1" }, "{case}");
 
     let v: Verdict =
         serde_json::from_slice(&std::fs::read(rig.join("verdict.json")).unwrap()).unwrap();

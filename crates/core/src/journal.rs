@@ -3,13 +3,15 @@
 //! two files: `runs.jsonl` and the one before it, `runs.1.jsonl`.
 
 use std::collections::VecDeque;
-use std::fs::{File, TryLockError};
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileExt};
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use serde::Deserialize;
 
 use crate::context::RunContext;
 use crate::data;
@@ -65,11 +67,11 @@ pub fn unreadable_asks_for_secure(text: &str) -> bool {
 }
 
 /// Records that `run` ended with `verdict` in the journal of this process's data directory; `spec` is
-/// `None` when it could not be read. With `secure`, or a spec that asks for it, sizes are kept in place
-/// of text ([`JournalEntry::ended_without_text`]). Never fails: why a run was not recorded goes to
+/// `None` when it could not be read. For a [`secure`](RunContext::secure) run sizes are kept in place of
+/// text ([`JournalEntry::ended_without_text`]). Never fails: why a run was not recorded goes to
 /// standard error. Waits at most [`LOCK_WAIT`] while another process records.
-pub fn record_ended(run: &RunContext, spec: Option<&RunSpec>, verdict: &Verdict, secure: bool) {
-    let entry = if secure || spec.is_some_and(|s| s.secure) {
+pub fn record_ended(run: &RunContext, spec: Option<&RunSpec>, verdict: &Verdict) {
+    let entry = if run.secure {
         JournalEntry::ended_without_text(run, spec, verdict)
     } else {
         JournalEntry::ended(run, spec, verdict.clone())
@@ -116,27 +118,13 @@ fn is_new(reported: &mut Vec<String>, why: &str) -> bool {
 
 /// Takes the lock on `file`, shared or not, or errors after [`LOCK_WAIT`].
 fn lock(file: &File, shared: bool) -> io::Result<()> {
-    let end = Instant::now() + LOCK_WAIT;
-    loop {
-        let tried = if shared {
-            file.try_lock_shared()
-        } else {
-            file.try_lock()
-        };
-        match tried {
-            Ok(()) => return Ok(()),
-            Err(TryLockError::Error(e)) => return Err(e),
-            Err(TryLockError::WouldBlock) if Instant::now() < end => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(TryLockError::WouldBlock) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("another process has held {LOCK} for over {LOCK_WAIT:?}"),
-                ));
-            }
-        }
+    if queue::lock_within(file, shared, LOCK_WAIT)? {
+        return Ok(());
     }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("another process has held {LOCK} for over {LOCK_WAIT:?}"),
+    ))
 }
 
 /// Opens the journal directory with the check the queue directory has.
@@ -241,20 +229,7 @@ fn absent_is_none<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 /// Errors when the journal directory is not private to the user, or a file of it cannot be read.
 pub fn recent(data: &Path, n: usize) -> io::Result<Vec<StoredEntry>> {
     let mut found = Vec::new();
-    let Some(dir) = absent_is_none(open_journal(&data::journal_dir(data)))? else {
-        return Ok(found);
-    };
-    let Some(mutex) = absent_is_none(queue::open(&dir, LOCK, false))? else {
-        return Ok(found);
-    };
-    // Both files are opened under the lock, so a rotation cannot show one of them twice.
-    lock(&mutex, true)?;
-    let files = [
-        absent_is_none(queue::open(&dir, FILE, false))?,
-        absent_is_none(queue::open(&dir, PREVIOUS, false))?,
-    ];
-    drop(mutex);
-    for file in files.into_iter().flatten() {
+    for file in files(data)? {
         let wanted = n - found.len();
         if wanted == 0 {
             break;
@@ -262,6 +237,52 @@ pub fn recent(data: &Path, n: usize) -> io::Result<Vec<StoredEntry>> {
         found.extend(last_entries(file, wanted)?.into_iter().rev());
     }
     Ok(found)
+}
+
+/// The entry of the journal under `data` whose `data.localName` is `local_name`, from either file, holding one
+/// line at a time; `None` when there is none, as for a run that was rotated out. A line that is not an
+/// envelope is passed over. Creates nothing, and errors as [`recent`] does.
+pub fn find(data: &Path, local_name: &str) -> io::Result<Option<StoredEntry>> {
+    /// The one field looked at: the rest of a line, megabytes of output in some, is only skipped.
+    #[derive(Deserialize)]
+    struct Named {
+        data: LocalName,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LocalName {
+        local_name: String,
+    }
+    for file in files(data)? {
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        while reader.read_until(b'\n', &mut line)? > 0 {
+            if serde_json::from_slice::<Named>(&line).is_ok_and(|n| n.data.local_name == local_name)
+                && let Ok(entry) = serde_json::from_slice(&line)
+            {
+                return Ok(Some(entry));
+            }
+            line.clear();
+        }
+    }
+    Ok(None)
+}
+
+/// The files of the journal under `data`, the current one first; none when there is no journal.
+fn files(data: &Path) -> io::Result<Vec<File>> {
+    let Some(dir) = absent_is_none(open_journal(&data::journal_dir(data)))? else {
+        return Ok(Vec::new());
+    };
+    let Some(mutex) = absent_is_none(queue::open(&dir, LOCK, false))? else {
+        return Ok(Vec::new());
+    };
+    // Both files are opened under the lock, so a rotation cannot show one of them twice.
+    lock(&mutex, true)?;
+    let files = [
+        absent_is_none(queue::open(&dir, FILE, false))?,
+        absent_is_none(queue::open(&dir, PREVIOUS, false))?,
+    ];
+    Ok(files.into_iter().flatten().collect())
 }
 
 /// The last `n` envelopes of `file`, oldest first, holding one line and `n` entries at a time.
@@ -285,6 +306,7 @@ fn last_entries(file: File, n: usize) -> io::Result<VecDeque<StoredEntry>> {
 mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+    use std::time::Instant;
 
     use super::*;
     use crate::policy::{Policy, Refusal};
@@ -339,7 +361,7 @@ mod tests {
 
     /// An entry whose command is `name`.
     fn entry(name: &str) -> JournalEntry {
-        let run = RunContext::mint(Entry::Cli, None);
+        let run = RunContext::mint(Entry::Cli, None, false);
         JournalEntry::ended(&run, Some(&spec(name)), finished("", "", Vec::new()))
     }
 
@@ -638,7 +660,7 @@ mod tests {
                 },
             ],
         );
-        let run = RunContext::mint(Entry::Cli, None);
+        let run = RunContext::mint(Entry::Cli, None, false);
         let kept = JournalEntry::ended_without_text(&run, Some(&spec("MARK-argv")), &verdict);
         assert!(!kept.to_line().unwrap().contains("MARK"));
         assert_eq!(
@@ -686,7 +708,7 @@ mod tests {
                         truncated: true,
                     }],
                 );
-                let run = RunContext::mint(Entry::Cli, None);
+                let run = RunContext::mint(Entry::Cli, None, false);
                 let line = line_bytes(&JournalEntry::ended(&run, Some(&spec("sh")), verdict));
                 let texts = (3 * cap - 1) as u64 * cost;
                 assert!(line >= texts && line < texts + 2048, "{cap} {cost}: {line}");

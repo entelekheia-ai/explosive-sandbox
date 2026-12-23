@@ -59,21 +59,23 @@ fn slot_ceiling(rig: &Rig) -> Option<u64> {
 #[test]
 fn a_cancelled_run_queued_behind_a_held_slot_never_takes_it() {
     let (rig, spec) = rig_with_one_slot();
-    let mut holder = hold_slot(&rig, 3000);
+    let mut holder = hold_slot(&rig, 60_000);
     let mut client = McpClient::start(&rig.data);
     let id = client.send_call("sandbox_run", &spec);
     std::thread::sleep(Duration::from_millis(800));
     client.cancel(id);
     std::thread::sleep(Duration::from_millis(400));
-    // Leave the client open past the holder: the slot is then free for a run that still wanted it.
-    std::thread::sleep(Duration::from_millis(3000));
+    // Leave the client open past the holder: the slot is then free for a run that still wanted it. A killed
+    // holder leaves its entry there, which only a run that takes the slot replaces.
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(
         slot_ceiling(&rig),
         Some(1),
         "the cancelled run took the slot"
     );
     assert!(client.close_and_wait(Duration::from_secs(6)).is_some());
-    holder.wait().unwrap();
 }
 
 #[test]

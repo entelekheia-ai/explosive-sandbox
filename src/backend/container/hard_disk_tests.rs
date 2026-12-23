@@ -153,7 +153,7 @@ mod on_container {
             )
             .unwrap();
             let backend = ContainerBackend::new("alpine");
-            let report = backend.run(&r, &stage).unwrap();
+            let report = backend.run(&r, &stage, &|| ()).unwrap();
             let v = Verdict::finished(
                 &report.observations,
                 BackendId::AppleContainer,
@@ -253,7 +253,7 @@ fn a_hard_run_on_a_stage_without_an_image_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let stage = Stage::create(tmp.path(), "r1-a-0", None, &BTreeMap::new(), None, 1 << 20).unwrap();
     let refusal = ContainerBackend::new("alpine")
-        .run(&run(DiskMode::Hard), &stage)
+        .run(&run(DiskMode::Hard), &stage, &|| ())
         .expect_err("a hard run on a plain stage was not refused");
     assert!(refusal.reason.contains("disk image"), "{refusal:?}");
     assert_eq!(refusal.key, None);

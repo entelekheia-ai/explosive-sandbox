@@ -12,7 +12,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::context::{RunContext, Timestamp};
-use crate::policy::Refusal;
+use crate::policy::{Refusal, ResolvedRun};
 use crate::spec::{BackendId, Limits, RunSpec};
 use crate::verdict::Verdict;
 
@@ -131,10 +131,79 @@ pub struct QueueData {
     /// When the run got its slot, RFC 3339 in UTC; absent while it waits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_since: Option<String>,
+    /// How long the command may run, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// When the command started and its timeout began to count, RFC 3339 in UTC; absent while the run waits
+    /// or is prepared, and when it could not be written in time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    /// The command, at most 8 KiB as JSON; absent when the run asked that no text of it be kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv: Option<Vec<String>>,
+    /// True when `argv` is not the whole command; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv_cut: Option<bool>,
+}
+
+/// The most bytes a bounded command has as JSON, its brackets and escapes included.
+pub const MAX_ARGV_BYTES: usize = 8 * 1024;
+
+/// `argv` cut to [`MAX_ARGV_BYTES`] as JSON, and whether anything is missing: the items from the first while
+/// they fit, then the start of the one that does not, up to a character and unless nothing of it fits. The
+/// items after that one are left out.
+pub fn bounded_argv<T: AsRef<str>>(argv: &[T]) -> (Vec<String>, bool) {
+    let mut kept = Vec::new();
+    let mut left = MAX_ARGV_BYTES - "[]".len();
+    for item in argv {
+        let item = item.as_ref();
+        let around = if kept.is_empty() { 2 } else { 3 }; // Its quotes, and a comma before it.
+        let Some(mut room) = left.checked_sub(around) else {
+            return (kept, true);
+        };
+        let fits = |c: char| {
+            let cost = json_bytes(c);
+            let fits = cost <= room;
+            room -= if fits { cost } else { 0 };
+            fits
+        };
+        let end = item.len() - item.trim_start_matches(fits).len();
+        if end < item.len() {
+            if end > 0 {
+                kept.push(item[..end].to_owned());
+            }
+            return (kept, true);
+        }
+        kept.push(item.to_owned());
+        left = room;
+    }
+    (kept, false)
+}
+
+/// The bytes `c` takes inside a JSON string as `serde_json` writes it.
+fn json_bytes(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        '\0'..='\u{1f}' => 6,
+        _ => c.len_utf8(),
+    }
 }
 
 impl QueueEntry {
-    /// The entry of a run that waits.
+    /// The entry of `run` while it waits to be carried out as `resolved`. It holds the command, bounded by
+    /// [`bounded_argv`], unless the run is [`secure`](RunContext::secure).
+    pub fn of_run(run: &RunContext, resolved: &ResolvedRun) -> QueueEntry {
+        let mut entry = QueueEntry::waiting(run, resolved.backend, resolved.limits.memory_mib);
+        entry.data.timeout_ms = Some(resolved.limits.timeout_ms);
+        if !run.secure {
+            let (argv, cut) = bounded_argv(&resolved.argv);
+            entry.data.argv = Some(argv);
+            entry.data.argv_cut = cut.then_some(true);
+        }
+        entry
+    }
+
+    /// The entry of a run that waits, with no command and no timeout.
     pub fn waiting(run: &RunContext, backend: BackendId, ceiling_mib: u64) -> QueueEntry {
         Envelope {
             id: run.id.clone(),
@@ -148,6 +217,10 @@ impl QueueEntry {
                 backend,
                 ceiling_mib,
                 held_since: None,
+                timeout_ms: None,
+                started_at: None,
+                argv: None,
+                argv_cut: None,
             },
         }
     }
@@ -292,6 +365,95 @@ mod tests {
         TreeEnforcement, VerdictKind,
     };
 
+    #[test]
+    fn a_character_is_counted_as_it_is_written() {
+        for c in '\0'..=char::MAX {
+            let written = serde_json::to_string(&c.to_string()).unwrap().len() - 2;
+            assert_eq!(json_bytes(c), written, "{c:?}");
+        }
+    }
+
+    /// Class: commands past the bound, in every way they get there. What is kept is as much as fits.
+    #[test]
+    fn a_bounded_command_is_the_start_of_the_command_as_far_as_it_fits() {
+        let size = |argv: &[String]| serde_json::to_vec(argv).unwrap().len();
+        let huge = |unit: &str| vec!["sh".to_owned(), "-c".to_owned(), unit.repeat(1 << 20)];
+        for (what, argv, spare) in [
+            ("one huge item", huge("a"), 0),
+            ("control characters", huge("\u{1}"), 5),
+            ("quotes and newlines", huge("\"\n"), 1),
+            ("two-byte characters", huge("é"), 1),
+            ("four-byte characters", huge("𝄞"), 3),
+            ("countless items", vec!["ab".to_owned(); 100_000], 4),
+            ("countless empty items", vec![String::new(); 100_000], 2),
+        ] {
+            let (kept, cut) = bounded_argv(&argv);
+            assert!(cut, "{what}");
+            let size = size(&kept);
+            assert!(size <= MAX_ARGV_BYTES, "{what}: {size}");
+            assert!(size + spare >= MAX_ARGV_BYTES, "{what}: {size}");
+            let last = kept.len() - 1;
+            assert_eq!(kept[..last], argv[..last], "{what}");
+            assert!(!kept[last].is_empty() || argv[last].is_empty(), "{what}");
+            assert!(argv[last].starts_with(&kept[last]), "{what}");
+            let (again, cut) = bounded_argv(&kept);
+            assert_eq!((again, cut), (kept, false), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_just_fits_is_whole_and_one_byte_more_is_not() {
+        let fits = vec!["a".repeat(MAX_ARGV_BYTES - 9), "bc".to_owned()];
+        assert_eq!(bounded_argv(&fits), (fits.clone(), false));
+        let mut over = fits.clone();
+        over[1].push('d');
+        assert_eq!(bounded_argv(&over), (fits, true));
+        // An item nothing of which fits is not shown as an empty one.
+        let full = vec!["a".repeat(MAX_ARGV_BYTES - 7), "bc".to_owned()];
+        assert_eq!(bounded_argv(&full), (full[..1].to_vec(), true));
+        assert_eq!(bounded_argv::<&str>(&[]), (Vec::new(), false));
+    }
+
+    fn resolved(argv: Vec<String>) -> ResolvedRun {
+        let policy = crate::policy::Policy::default();
+        let spec = serde_json::json!({"argv": argv, "files": {"a": "b"}});
+        crate::policy::resolve(&serde_json::from_value(spec).unwrap(), &policy).unwrap()
+    }
+
+    /// A reader counts a slot over 64 KiB as the whole budget.
+    #[test]
+    fn an_entry_with_the_longest_command_and_identifier_stays_far_below_what_a_reader_takes() {
+        let mut run = RunContext::mint(Entry::Cli, None, false);
+        let resolved = resolved(vec!["\u{1}\"é".repeat(100_000); 3]);
+        let plain = QueueEntry::of_run(&run, &resolved);
+        assert_eq!(plain.data.argv_cut, Some(true));
+        assert!(plain.to_line().unwrap().len() < 10 * 1024);
+        run.id = "i".repeat(MAX_ID_BYTES);
+        let line = serde_json::to_string(&QueueEntry::of_run(&run, &resolved)).unwrap();
+        assert!(line.len() < 16 * 1024, "{}", line.len());
+    }
+
+    #[test]
+    fn a_secure_run_has_no_command_in_its_entry_whoever_asked() {
+        let spec = |secure: bool| -> RunSpec {
+            serde_json::from_value(serde_json::json!({
+                "argv": ["MARK"], "files": {"a": "b"}, "secure": secure
+            }))
+            .unwrap()
+        };
+        let resolved = resolved(vec!["MARK".into()]);
+        for (asked, in_spec) in [(false, false), (true, false), (false, true), (true, true)] {
+            let run = RunContext::mint(Entry::Cli, Some(&spec(in_spec)), asked);
+            assert_eq!(run.secure, asked || in_spec);
+            let entry = QueueEntry::of_run(&run, &resolved);
+            assert_eq!(entry.data.argv.is_none(), run.secure);
+            assert_eq!(entry.data.argv_cut, None);
+            assert_eq!(entry.data.timeout_ms, Some(resolved.limits.timeout_ms));
+            assert_eq!(entry.to_line().unwrap().contains("MARK"), !run.secure);
+        }
+        assert!(RunContext::mint(Entry::Cli, None, true).secure);
+    }
+
     /// An interruption quotes what a tool of the host printed, so `--secure` replaces it as it does a
     /// refusal's reason; the kind and what was enforced stay.
     #[test]
@@ -313,7 +475,7 @@ mod tests {
             enforced,
             RunOutcome::default(),
         );
-        let run = RunContext::mint(Entry::Cli, None);
+        let run = RunContext::mint(Entry::Cli, None, false);
         let kept = JournalEntry::ended_without_text(&run, None, &verdict);
         assert!(!kept.to_line().unwrap().contains("MARK"));
         assert_eq!(kept.data.verdict.verdict, VerdictKind::Interrupted);

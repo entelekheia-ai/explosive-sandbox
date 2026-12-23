@@ -12,6 +12,7 @@ shaped for Linux and Windows later.
 | The run spec and the verdict | the Rust types in `crates/core/src/spec.rs` and `verdict.rs` — the published JSON Schema is generated from them, never hand-edited |
 | The journal of ended runs: what is written, where, rotation and reading back | `crates/core/src/journal.rs`; the line's format is `JournalEntry` in `crates/core/src/state.rs` |
 | The status document: the queue and the last runs as one view, and what of an entry it leaves out | `crates/core/src/status.rs` |
+| One run by its name, with its command and what it printed, which the status leaves out | `crates/core/src/run_data.rs` |
 | What is portable and what is macOS's | `crates/core` builds with no Darwin-only API and names no backend; stages, launchers, `container`, `setup`, the CLI and the MCP server are in `src/` |
 | What the macOS app calls of the core, and the shape it gets it in | `crates/ffi/src/`, the one crate that knows UniFFI; the Swift source and the XCFramework under `crates/ffi/swift/generated/` are built from it, never edited or committed |
 | Decisions | [`project/adr/`](project/adr/) |

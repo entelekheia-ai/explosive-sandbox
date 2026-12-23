@@ -402,7 +402,7 @@ mod tests {
 
     #[test]
     fn a_new_entry_round_trips() {
-        let run = RunContext::mint(Entry::Mcp, None);
+        let run = RunContext::mint(Entry::Mcp, None, false);
         let verdict = Verdict::refused(Refusal::unkeyed("no"), None, None);
         round_trip(
             Document::JournalEntry,
