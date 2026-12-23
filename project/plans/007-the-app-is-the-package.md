@@ -103,7 +103,8 @@ A run of `sleep 0`, mean of three:
 | **Until the answer** | **4.6 s** | **2.2 s, estimated** |
 
 A run of `sleep 10` used 4.9 s of processor more than one of `sleep 0`: the soft disk limit walks the whole
-clone again 100 ms after each walk (`DISK_POLL`, `src/backend/container.rs`).
+clone again 100 ms after each walk (`DISK_POLL`, `src/backend/container.rs`). Version 0.2.0 does the same, with
+5.0 s.
 
 ### What is worth centralising
 
@@ -220,11 +221,24 @@ flowchart TD
 - The bound of four pending runs per session stays, in the hooks module and in the MCP server.
 
 **Stopping from the app or the terminal.** Plan-005 chose a request file, because one server owned up to four
-runs and a signal would end them all. That reason is gone. `explosive-sandbox stop <localName>` reads the live
-entry under `queue.lock`, while the lock on its slot, or on its waiting file, proves that its owner lives, and
-signals that pid. The entry says that its owner takes the signal; an entry of 0.2.0 does not, and `stop` then
-refuses and says that the run ends with its session. There is no file to plant and nothing to poll. The app uses
-the same command.
+runs and a signal would end them all. That reason is gone. `explosive-sandbox stop <localName>` signals the
+process of the run. There is no file to plant and nothing to poll. The app uses the same command.
+
+- **Whose pid it is.** `stop` holds `queue.lock` from the reading to the signal. It asks for two proofs: the
+  lock on the run's slot, or on its waiting file, is held; and the pid's start, as the kernel gives it, equals
+  the one the entry has in its new field `ownerStart`. The two are compared for equality and never with the
+  clock, which can be set back.
+- **An entry with no `ownerStart`** is of 0.2.0, whose process may own other runs and has no handler. `stop`
+  refuses it, and says that the run ends with its session.
+- **A run that waits, or is being prepared**, leaves the queue and is `refused`, since it never ran. No virtual
+  machine is started after the signal: the flag is asked once more right before `container run`.
+- **A run at work** ends as a timeout does, and its verdict is `interrupted` only after `container` no longer
+  lists its virtual machine, or the sweep found no process of a native one. When that cannot be shown, the
+  reason says so, and the next run's sweep takes what is left, as it does today.
+- **A process that does not answer** is never killed: that would leave the virtual machine alive and no line in
+  the journal. `stop` waits thirty seconds for the entry to go, then fails and says that the run did not stop
+  and when its timeout ends it. The app shows the same.
+- **A run that ends by itself first** keeps its verdict.
 
 ### The cost of a run
 
@@ -379,7 +393,8 @@ the plugin's manifest and the app, and the tag must match them.
 | 5 | nothing | the launchers signed by the release: only the app's release has a place for them |
 | 7 | nothing | stopping a run, by signal in place of a request file; memory while it works, with the host's side added |
 
-It is a proposal to the session that coordinates both plans; Plan-005 is not edited from here.
+Plan-005 is not edited from here. Plans 005 and 006 close and reach the default branch together, and this plan
+starts from there.
 
 ## Tracks
 
@@ -395,10 +410,12 @@ after the other, after Track 2. Tracks 5 and 6 are the app's and can run beside 
       the MCP server that starts a process per run, and the tools in the hooks module. At the end, on each
       backend, an interrupted run ends as `interrupted` with its output and a line in the journal, its virtual
       machine or processes gone; Escape in an interactive session and killing Claude Code do the same, and touch
-      no run of another session; of four runs, killing one process leaves three; `stop` refuses a run of 0.2.0
-      and a name that is not alive; with `secure` on, no text of a run is in the queue or the journal; and with
-      a session and its pane open and no run, no process of the product exists. It writes ADR-0003: no process
-      at rest, and one for each run. A security review on the strongest model reads it before it merges.
+      no run of another session; of four runs, killing one process leaves three; `stop` refuses a run of 0.2.0,
+      a name that is not alive and a pid whose start is not the entry's; it ends one that waits as `refused`;
+      and it fails, killing nothing, when the process is suspended; with `secure` on, no text of a run is in the
+      queue or the journal; and with a session and its pane open and no run, no process of the product exists.
+      It writes ADR-0003: no process at rest, and one for each run. A security review on the strongest model
+      reads it before it merges.
 - [ ] **Track 3 — What a run costs.** The trash, the single probe, the disk watch, the journal read from its
       end. At the end, on a project of some 17,000 files, a run answers in half the time of before, measured on
       the same machine; an idle run uses at most 5% of a core; a deletion that was killed is finished by the
@@ -497,6 +514,13 @@ after the other, after Track 2. Tracks 5 and 6 are the app's and can run beside 
 - Decision: a run is stopped by a signal to its own process. Replaces the request file of Plan-005.
   Rationale: the reason against a signal was one process that owned four runs.
   Date / Author: 2026-12-23 / the session writing this plan, revertible by the maintainer
+
+- Decision: coordinator ruling 21, revertible by the maintainer. Plan-005 keeps its Track 3 and a smaller Track
+  4, the policy editor and starting the container system. The setup in the app, the launchers signed in advance
+  (its Track 5) and stopping a run with its live memory (its Track 7) come here. Plans 005 and 006 are merged
+  together, and this plan starts from there. The shim leaves the default branch only with the app's release.
+  Rationale: what moved needs the executable in the bundle, the app's release, or one process per run.
+  Date / Author: 2026-12-23 / the coordinating session
 
 ## Outcomes & Retrospective
 
