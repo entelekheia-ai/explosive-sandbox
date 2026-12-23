@@ -246,11 +246,41 @@ impl Verdict {
             truncated: run.truncated,
             changed_files: run.changed_files,
             refusal: None,
-            interruption: o.interruption.clone().filter(|_| interrupted),
+            interruption: o
+                .interruption
+                .as_deref()
+                .filter(|_| interrupted)
+                .map(printable),
             backend: Some(backend),
             enforced: Some(enforced),
         }
     }
+}
+
+/// The most characters of an `interruption`.
+const INTERRUPTION_MAX: usize = 1024;
+
+/// `why` as one line of at most [`INTERRUPTION_MAX`] characters: it can quote what a tool printed. Each run
+/// of white space and control characters becomes one space, and what is too long loses its middle, because
+/// the end is where a reason says what could not be ruled out.
+fn printable(why: &str) -> String {
+    const CUT: &str = " [...] ";
+    let blank = |c: char| c.is_control() || c.is_whitespace();
+    let words: Vec<&str> = why.split(blank).filter(|w| !w.is_empty()).collect();
+    let line: Vec<char> = words.join(" ").chars().collect();
+    if line.is_empty() {
+        return "no reason was given".to_owned();
+    }
+    if line.len() <= INTERRUPTION_MAX {
+        return line.into_iter().collect();
+    }
+    let kept = INTERRUPTION_MAX - CUT.len();
+    let (head, tail) = (kept / 2, kept - kept / 2);
+    let (head, tail) = (&line[..head], &line[line.len() - tail..]);
+    head.iter()
+        .chain(&CUT.chars().collect::<Vec<_>>())
+        .chain(tail)
+        .collect()
 }
 
 /// The facts a backend observed about a run.
@@ -386,6 +416,35 @@ mod tests {
                 o.interruption = Some("the VM is gone".into())
             }),
         ]
+    }
+
+    /// The reason can quote a tool: no control character of it reaches a terminal or a line of the
+    /// journal, and its size is bounded with both ends kept, since the last words say what is unknown.
+    #[test]
+    fn an_interruption_is_one_bounded_line_of_printable_text() {
+        let told = |why: String| {
+            let o = Observations {
+                interruption: Some(why),
+                ..Default::default()
+            };
+            let run = RunOutcome::default();
+            Verdict::finished(&o, BackendId::AppleContainer, enforced(), run)
+                .interruption
+                .unwrap()
+        };
+        assert_eq!(
+            told("a\u{1b}[31mb\r\n\tc\u{0}\u{9b}d".into()),
+            "a [31mb c d"
+        );
+        assert_eq!(
+            told("é".repeat(INTERRUPTION_MAX)),
+            "é".repeat(INTERRUPTION_MAX)
+        );
+        let long = told(format!("first {} last", "é".repeat(70_000)));
+        assert_eq!(long.chars().count(), INTERRUPTION_MAX, "{long}");
+        assert!(long.starts_with("first é") && long.ends_with("é last"));
+        assert!(long.contains(" [...] "));
+        assert!(!told("\n".into()).is_empty(), "a reason is never blank");
     }
 
     /// `interruption` stands beside `interrupted` and nothing else, and the exit code and signal of a

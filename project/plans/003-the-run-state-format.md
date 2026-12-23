@@ -314,12 +314,12 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
       test records whether the workload can cause `interrupted` to hide an `oom` or a `pid_limit`, and the
       journal's fixtures, the schema and the documents list the new kind. It depends on Track 3 and starts from a
       branch that has merged `main`.
-- [ ] **Before the next release — an independent security review of Track 5.** It did not happen: the
-      review was started on 2026-12-22 and the model's own safeguards against cyber-security content
-      stopped it before it wrote a finding. A review of correctness and contract was made in its place, and
-      the hostile attempts in the dossier are the implementer's own. The item is done when an independent
-      review is triaged, or when the maintainer accepts the risk in writing; the record then says "not
-      performed, risk accepted by the maintainer", with the date and the hostile tests that exist.
+- [x] **Before the next release — an independent security review of Track 5.** Done on 2026-12-22 by
+      `claude-opus-5-5`, read-only over `808b338...939d15c`: no blocker, no major finding, three minor ones
+      and three notes, and "ready for the release". A first attempt on another model the same day was
+      stopped by that model's safeguards before it wrote a finding. The findings came from reading the
+      code; two of them were not reproduced. Two minor findings and one note are fixed; the third is the
+      known limit in Outcomes.
 - [x] **Before the next release — the `ref-id` dependency comes from crates.io.** Replaces the git `rev`
       in `Cargo.toml` with the published version that exports `name` (0.8.0 is expected) and updates
       `Cargo.lock`. At the end, `grep -c 'git = ' Cargo.toml` prints `0` and the whole gate passes. It
@@ -522,7 +522,12 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
 
 ## Outcomes & Retrospective
 
-*Not started.*
+*The retrospective is written when the plan closes.*
+
+- Known limit, left as debt for a later plan: the container backend reads the guest's memory and process
+  counters once, after the command ends. A workload that brought its VM down would lose them, and an `oom`
+  or a `pid_limit` it had already hit would be reported as `interrupted`, never as `ok`. No attempt made it
+  happen. Reading the counters while the command works, and keeping the last values seen, would close it.
 
 ---
 

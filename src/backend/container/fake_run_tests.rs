@@ -55,7 +55,10 @@ case "$*" in
   : > "$d/killed"
   up || { echo 'container is not running' >&2; exit 1; }
   [ "$ES_FAKE_CASE" != timeout-counters-lost ] || exit 1
-  printf '== memory.peak\n10485760\n== memory.events\noom_kill 0\n== pids.peak\n3\n== pids.events\nmax 0\n'
+  oom=0
+  case $ES_FAKE_CASE in still-populated*) echo '== populated' ;; esac
+  [ "$ES_FAKE_CASE" != still-populated-oom ] || oom=1
+  printf "== memory.peak\n10485760\n== memory.events\noom_kill $oom\n== pids.peak\n3\n== pids.events\nmax 0\n"
   [ "$ES_FAKE_CASE" != vm-gone-after-counters ] || end_vm ;;
 *cgroup.kill*) : > "$d/killed" ;;
 *) echo "the fake does not know: $*" >&2; exit 64 ;;
@@ -259,6 +262,19 @@ fn a_vm_gone_right_after_the_counters_is_interrupted_with_its_peak() {
         !v.interruption.as_deref().unwrap().contains("ruled out"),
         "the counters were read: {v:?}"
     );
+    assert_eq!(v.peak_mib, Some(10));
+}
+
+/// Processes were left when the counters were read: a limit already counted is the verdict, and without
+/// one the run is `interrupted`, never the `ok` its exit code would give.
+#[test]
+fn processes_left_at_the_counters_hide_no_limit_and_never_pass_for_ok() {
+    let v = run_case("still-populated-oom", 20_000);
+    assert_eq!(v.verdict, VerdictKind::Oom, "{v:?}");
+    assert_eq!((v.peak_mib, v.interruption.as_deref()), (Some(10), None));
+    assert_kept(&v);
+    let v = run_case("still-populated", 20_000);
+    assert_interrupted(&v, "ruled out");
     assert_eq!(v.peak_mib, Some(10));
 }
 

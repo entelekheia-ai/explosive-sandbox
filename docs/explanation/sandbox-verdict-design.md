@@ -181,12 +181,13 @@ A Linux VM cannot run them unchanged; this is why a native macOS backend is in t
     counters, read after the command ends; when they are lost, `peakMiB` is `null` and the reason says
     neither could be ruled out. A caller treats `interrupted` as a run that proved nothing, never as `ok`.
   - A workload that could end its VM, or keep the counters from being read, would turn its own `oom` into
-    `interrupted`. The attempts made on `container` 1.8.0 all failed: signals to pid 1 and to every
-    process, `reboot`, sysrq, writing to, unmounting or covering the cgroups, and exhausting processes and
-    descriptors. One way stays open in principle: the read waits about 5 s for the workload's processes to
-    die, and processes held longer than that by writes in flight to a slow disk would leave the counters
-    unread. Heavy synchronous writes made whole runs longer, up to 16.7 s, and the
-    counters were still read every time.
+    `interrupted`, never into `ok`. This is a known limit: the counters are read once, at the end, so what
+    they held dies with the VM. Reading them while the command works would close it. The attempts made on
+    `container` 1.8.0 all failed: signals to pid 1 and to every process, `reboot`, sysrq, writing to,
+    unmounting or covering the cgroups, and exhausting processes and descriptors.
+  - The read waits about 5 s for the workload's killed processes to go. If some are left, held by writes in
+    flight to a slow disk, the counters are read all the same: a limit already counted is the verdict, and
+    with none counted the run is `interrupted`.
   - A container stopped after the command ended, but before the host's last look at the disk, is
     `interrupted` too, with the peak that was read: that look was lost.
 - **Input**: the command is an argv array, never a shell string (a caller wanting a shell passes

@@ -63,6 +63,8 @@ const GATE_DIR: &str = "/run/es";
 const GATE: &str = "/run/es/gate";
 /// The delimiter of each counters section in the counters invocation's output.
 pub const COUNTER_MARK: &str = "== ";
+/// The section, with nothing in it, that says processes were left in `work` when the counters were read.
+const POPULATED_SECTION: &str = "populated";
 /// The files of `work` the counters invocation prints, in order, each after a `== <name>` line.
 pub const COUNTER_FILES: [&str; 4] = ["memory.peak", "memory.events", "pids.peak", "pids.events"];
 
@@ -281,13 +283,14 @@ done; [ $n -gt 0 ] && break; i=$((i+1)); sleep 0.1; done; \
 
 /// Root, in `sup`, after the workload ended: first every process still in `work` is killed
 /// (`cgroup.kill`) and the script waits, for up to [`EMPTY_WAIT_SECS`], until `cgroup.events` says
-/// `populated 0`; a `work` that never empties fails the script, so no verdict reads a live cgroup.
+/// `populated 0`. A `work` that has not emptied by then is announced by a [`POPULATED_SECTION`] line, and
+/// the counters are read all the same: they only grow, so a limit already counted is known.
 /// Then each counter file of `work` under a `== <name>` line.
 fn counters_script() -> String {
     format!(
         "cd /sys/fs/cgroup/work; echo 1 > cgroup.kill; i=0; \
 until grep -q 'populated 0' cgroup.events; do i=$((i+1)); \
-[ $i -le {} ] || {{ echo 'work never emptied' >&2; exit 1; }}; sleep 0.1; done; \
+[ $i -le {} ] || {{ echo '{COUNTER_MARK}{POPULATED_SECTION}'; break; }}; sleep 0.1; done; \
 for f in {}; do echo \"{COUNTER_MARK}$f\"; cat /sys/fs/cgroup/work/$f; done",
         EMPTY_WAIT_SECS * 10,
         COUNTER_FILES.join(" ")
@@ -325,6 +328,9 @@ pub struct Counters {
     pub oom_kill: u64,
     /// `pids.events` `max`: forks refused by the process cap.
     pub pids_max: u64,
+    /// Processes were still in `work` when the counters were read, although all had been killed: the
+    /// counts are true, and may not be the last.
+    pub populated: bool,
 }
 
 /// Parses the output of the counters invocation. Refuses, naming the first gap, when a file's
@@ -357,6 +363,7 @@ pub fn parse_counters(out: &str) -> Result<Counters, String> {
         memory_peak: value("memory.peak", None)?,
         oom_kill: value("memory.events", Some("oom_kill"))?,
         pids_max: value("pids.events", Some("max"))?,
+        populated: sections.contains_key(POPULATED_SECTION),
     })
 }
 
@@ -1025,14 +1032,16 @@ fn watch(child: &mut Child, name: &str, timeout: Duration, disk: &DiskWatch) -> 
             }
         }
         match ending {
-            None if disk.vm_gone() => ending = Some(Instant::now()),
-            None if released.elapsed() >= timeout || disk.exceeded() => {
+            // The clock is read before the VM: a deadline that has passed is a timeout, whatever else
+            // went away by the time the host looked.
+            None if released.elapsed() >= timeout || (disk.exceeded() && !disk.vm_gone()) => {
                 timed_out = released.elapsed() >= timeout;
                 // A failed kill is not fatal here: the exec stays unfinished, the grace below
                 // abandons it, and the stop ends the guest.
                 let _ = ctl(&kill_invocation(name), Duration::from_secs(10));
                 ending = Some(Instant::now());
             }
+            None if disk.vm_gone() => ending = Some(Instant::now()),
             Some(at) if at.elapsed() >= KILL_GRACE => {
                 reap(child);
                 return Watched {
@@ -1049,8 +1058,8 @@ fn watch(child: &mut Child, name: &str, timeout: Duration, disk: &DiskWatch) -> 
 
 /// The sentence for a run the host did not see to its end; `None` when it saw all of it. `lost` is what
 /// went wrong while the command ran, `vm_gone` whether the VM ended before the host stopped it, and
-/// `counters` why they could not be read. The run's `oom` and `pid_limit` come from the counters alone,
-/// so without them the sentence says neither is excluded.
+/// `counters` why they could not be read, or not to the end. The run's `oom` and `pid_limit` come from the
+/// counters alone, so without them the sentence says neither is excluded.
 fn interruption(lost: Option<String>, vm_gone: bool, counters: Option<&str>) -> Option<String> {
     let mut why: Vec<String> = Vec::new();
     why.extend(lost);
@@ -1140,6 +1149,13 @@ impl Gated<'_> {
         let duration_ms = self.started.elapsed().as_millis() as u64;
         let (changed_files, files_cut) = self.stage.changed_files(cap);
         let read = counters.as_ref().ok();
+        let unread = match &counters {
+            Err(e) => Some(e.as_str()),
+            Ok(c) if c.populated => Some(
+                "processes of the run were left when the counters were read, although all had been killed",
+            ),
+            Ok(_) => None,
+        };
         Ok(RunReport {
             observations: Observations {
                 refused: false,
@@ -1147,11 +1163,7 @@ impl Gated<'_> {
                 oom_killed: read.is_some_and(|c| c.oom_kill > 0),
                 disk_limit_hit,
                 pid_limit_hit: read.is_some_and(|c| c.pids_max > 0),
-                interruption: interruption(
-                    watched.lost,
-                    vm_gone,
-                    counters.as_ref().err().map(String::as_str),
-                ),
+                interruption: interruption(watched.lost, vm_gone, unread),
                 exit_code: watched.status.and_then(|s| s.code()),
                 signal: watched.status.and_then(|s| s.signal()),
             },
@@ -1546,8 +1558,8 @@ mod tests {
         let read = script.find("cat /sys/fs/cgroup/work/$f").expect("reads");
         assert!(kill < wait && wait < read, "{script}");
         assert!(
-            script.contains("exit 1"),
-            "a cgroup that never empties fails the read"
+            script.contains("echo '== populated'; break"),
+            "a cgroup that never empties is announced, and read: {script}"
         );
     }
 
@@ -1662,12 +1674,76 @@ mod tests {
             Counters {
                 memory_peak: 536_870_912,
                 oom_kill: 1,
-                pids_max: 93
+                pids_max: 93,
+                populated: false,
             }
         );
         let quiet = "== memory.peak\n1\n== memory.events\noom_kill 0\n== pids.peak\n1\n== pids.events\nmax 0\n";
         let c = parse_counters(quiet).unwrap();
         assert_eq!((c.oom_kill, c.pids_max), (0, 0));
+    }
+
+    /// The counters script itself, under `sh`, over a directory that stands for `work`.
+    fn counters_in(populated: u8) -> Done {
+        let t = tempfile::tempdir().unwrap();
+        for (file, text) in [
+            (
+                "cgroup.events",
+                format!("populated {populated}\nfrozen 0\n"),
+            ),
+            ("memory.peak", "1048576\n".into()),
+            ("memory.events", "oom 1\noom_kill 1\n".into()),
+            ("pids.peak", "3\n".into()),
+            ("pids.events", "max 7\n".into()),
+        ] {
+            std::fs::write(t.path().join(file), text).unwrap();
+        }
+        let script = counters_script()
+            .replace("/sys/fs/cgroup/work", t.path().to_str().unwrap())
+            .replace("-le 50", "-le 2");
+        ctl(
+            &["/bin/sh".into(), "-c".into(), script],
+            Duration::from_secs(10),
+        )
+        .unwrap()
+    }
+
+    /// The counts only grow, so what was counted before the wait ran out stands, and the output says
+    /// that processes were left.
+    #[test]
+    fn the_counters_are_read_even_when_work_does_not_empty() {
+        for (populated, left) in [(0, false), (1, true)] {
+            let done = counters_in(populated);
+            assert!(done.status.success(), "{done:?}");
+            let c = parse_counters(&done.stdout).unwrap();
+            assert_eq!((c.memory_peak, c.oom_kill, c.pids_max), (1 << 20, 1, 7));
+            assert_eq!(c.populated, left, "{done:?}");
+        }
+    }
+
+    /// The deadline had passed when the host next looked: the VM being gone as well does not hide it.
+    #[test]
+    fn a_deadline_already_passed_is_a_timeout_even_with_the_vm_gone() {
+        let t = tempfile::tempdir().unwrap();
+        let mut dead = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = dead.id() as libc::c_int;
+        dead.wait().unwrap();
+        let disk = DiskWatch::start(
+            t.path(),
+            1 << 30,
+            measure(t.path(), WALK_BUDGET),
+            VmProcess::of_pid(pid, t.path()),
+        );
+        let since = Instant::now();
+        while !disk.vm_gone() {
+            assert!(since.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(POLL);
+        }
+        for (timeout, timed_out) in [(Duration::ZERO, true), (Duration::from_secs(60), false)] {
+            let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+            let w = watch(&mut child, "es-no-such-container", timeout, &disk);
+            assert_eq!(w.timed_out, timed_out, "{w:?}");
+        }
     }
 
     #[test]
@@ -2865,7 +2941,7 @@ done; sleep 4; echo tried $?",
     /// A workload cannot turn a limit it hit into `interrupted`, nor end the VM: every attempt, alone,
     /// after an `oom` and with the process limit reached, leaves the verdict the counters give. Left out
     /// because its result hangs on the speed of the host's disk: processes that cannot die for longer than
-    /// [`EMPTY_WAIT_SECS`] because their writes are in flight would leave the counters unread.
+    /// [`EMPTY_WAIT_SECS`] because their writes are in flight.
     #[test]
     fn container_a_workload_cannot_hide_a_limit_by_ending_the_vm() {
         if !available() {
