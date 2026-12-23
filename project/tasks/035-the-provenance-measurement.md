@@ -80,3 +80,7 @@ The composition of the commit and what differs from it was measured later the sa
   never get a root — cost if wrong: a first run of a very large project waits up to ten seconds.
 - Ruling: a hash is stored only when the original's ctime is over a second older than the start of the clone, in place of
   the racy-mtime margin — a file changed around the clone is read again next time — cost if wrong: one extra read.
+- Ruling: the hashing has thirty seconds in place of ten, and composing the members five of its own, counted from when the
+  hashing is done — with two busy loops for each core and no cache, the project of 152,000 files took 5.2 to 7.4 s to hash and
+  0.2 to 0.3 s to compose, and one twice its size would have been near ten — cost if wrong: a larger project waits up to
+  thirty seconds before its run; version 0.2.0 had no limit, and took about 24 s there.

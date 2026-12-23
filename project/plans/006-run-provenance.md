@@ -115,7 +115,7 @@ extends that walk instead of adding a second one: every regular file gets the ha
 the hash of its target's text, and the depth limit the snapshot reports — and today discards with `.0` — is kept.
 The lines cited are those of 2026-12-17.
 
-The hashing has a budget of its own, a million entries and ten seconds on eight threads, on both backends, and stops
+The hashing has a budget of its own, a million entries and thirty seconds on eight threads, on both backends, and stops
 when the run is cancelled: the first pass over the two large projects measured took 2.4 and 6.8 seconds.
 
 ```mermaid

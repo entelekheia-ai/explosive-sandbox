@@ -54,7 +54,8 @@ Done means: the acceptance the plan states, each line with a test in `src/compos
   a pack's index, and a panic that would have lost the run.
 - Deferred minor: a pack entry that yields nothing is read to the pack's end between two looks at the clock, about a
   second for each GB.
-- Deferred minor: a repository named `.GIT` on a volume that ignores case is found, and is also in the root.
+- Observation: a repository named `.GIT`, which a volume that ignores case finds as `.git`, is in the root as any folder is:
+  more is covered and nothing is left out. There is a test.
 - Reviewed: 260f825, second pass. Fixed: a bound on the bytes of the tracked paths together, and one root for the same
   files when the repository is slow.
 - Deferred minor: a `.git` that is no repository hides the one above it, where git goes on; the list then has no commit.

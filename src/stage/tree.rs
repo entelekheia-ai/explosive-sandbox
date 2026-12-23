@@ -25,8 +25,9 @@ pub(crate) type Id = [u8; 20];
 /// The project's own repository, whose content is no part of the project's.
 pub(crate) const GIT: &str = ".git";
 
-/// How long one reading of a stage may hash. It bounds the start of a run, never whether it runs.
-pub(super) const BUDGET: Duration = Duration::from_secs(10);
+/// How long the hashing of a stage before its run may take, apart from the time the composition has. It bounds the start
+/// of a run, never whether it runs. The largest project measured, 152,000 files, took five to seven seconds.
+pub(super) const BUDGET: Duration = Duration::from_secs(30);
 
 /// How long the hashing of what a run changed may take: the workload chooses the files, and the verdict waits.
 pub(super) const BUDGET_AFTER: Duration = Duration::from_secs(2);

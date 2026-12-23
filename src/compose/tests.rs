@@ -530,6 +530,39 @@ fn a_repository_that_is_too_slow_gives_no_list() {
     assert_eq!(got, Err(Incomplete::OutOfTime));
 }
 
+/// The time a stage took to make and to hash is not taken from its composition's.
+#[test]
+fn a_stage_that_was_slow_to_hash_still_has_its_members() {
+    let rig = Rig::new(&[("a", "1")]);
+    let project = rig.at("p");
+    let stage = Stage::create(&rig.at("w"), "r", Some(&project), &BTreeMap::new(), None).unwrap();
+    stage.hash(&Reading {
+        project: Some(&project),
+        cache: &rig.at("cache"),
+        secure: false,
+        cancelled: &|| false,
+    });
+    std::thread::sleep(crate::repo::BUDGET + Duration::from_millis(200));
+    let members = stage.members(("folder", "x"), Some(&project), &|| false);
+    assert_eq!(members.unwrap().list, [rig.head()]);
+}
+
+/// Class: a repository left out of the root under a name that is not its own. A volume that ignores case finds `.GIT` as
+/// the repository; only `.git` is left out, so what is in `.GIT` is in a member.
+#[test]
+fn a_repository_by_another_case_is_covered() {
+    let rig = Rig::new(&[("a", "1")]);
+    std::fs::rename(rig.at("p/.git"), rig.at("p/moved")).unwrap();
+    std::fs::rename(rig.at("p/moved"), rig.at("p/.GIT")).unwrap();
+    let before = rig.members();
+    assert!(
+        before.list.iter().any(|m| m.ends_with("#.GIT;kind=dir")),
+        "{before:?}"
+    );
+    std::fs::write(rig.at("p/.GIT/hidden"), "x").unwrap();
+    assert_ne!(rig.members().root, before.root);
+}
+
 /// Class: a repository that sends the reader elsewhere on the disk.
 #[test]
 fn a_link_inside_a_repository_is_not_followed() {
