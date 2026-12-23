@@ -274,7 +274,7 @@ because the shim runs the release of its own `VERSION`. The release notes say to
 Track 1 is the contract and lands first. Tracks 2 and 3 touch disjoint files and run in parallel once it
 has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
 
-- [x] **Track 1 — The contract.** ([dossier](../tasks/014-the-run-state-contract.md)) Adds the `ref-id` dependency and `RunContext`, which builds the
+- [x] **Track 1 — The contract.** (dossier (closed dossier — `git show d05dd82b34eb365dd24fcb7297f93be1fc56312a:project/tasks/014-the-run-state-contract.md`)) Adds the `ref-id` dependency and `RunContext`, which builds the
       identifier through `ref_id::build` — project name, `by=`, `when=` — and derives `local_name`; it is minted
       in `src/main.rs` and `src/mcp.rs` and threaded into `src/run.rs` in place of `run_id()`, and the
       hidden `queue-hold` subcommand (`src/main.rs`, lines 76-94 and 326-347), which calls the queue
@@ -284,7 +284,7 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
       refusals before and after the queue included. At the end, the fixtures validate against the printed
       schemas in a round-trip test, every fixture is an envelope `validate_envelope` admits, and the
       stage directory of a real run is its `data.localName`.
-- [x] **Track 2 — The queue entry.** ([dossier](../tasks/015-the-queue-entry.md)) Changes `src/queue.rs` to write and read the queue entry, adds the
+- [x] **Track 2 — The queue entry.** (dossier (closed dossier — `git show d05dd82b34eb365dd24fcb7297f93be1fc56312a:project/tasks/015-the-queue-entry.md`)) Changes `src/queue.rs` to write and read the queue entry, adds the
       waiting files and their sweep, and adds `queue::snapshot`. At the end, the hidden `queue-hold`
       subcommand holding a slot leaves a parsing entry in `slot-0`; a second process waiting for it has
       a file under `queue/waiting/` that disappears when it is admitted, times out or is cancelled;
@@ -300,13 +300,13 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
       asserts its `enforced`. The source-of-truth table in `AGENTS.md` gains the journal's row, pointing
       at `src/journal.rs`. A security review on the strongest model reads it before it merges, because it
       writes the command line to disk.
-- [x] **Track 4 — One data directory.** ([dossier](../tasks/017-one-data-directory.md)) Removes `EXPLOSIVE_SANDBOX_DATA` from
+- [x] **Track 4 — One data directory.** (dossier (closed dossier — `git show d05dd82b34eb365dd24fcb7297f93be1fc56312a:project/tasks/017-one-data-directory.md`)) Removes `EXPLOSIVE_SANDBOX_DATA` from
       `.claude-plugin/plugin.json` and `--data` from `commands/setup.md`, adds `--adopt-policy-from` to
       `setup`, and updates the data directory section of `README.md`. At the end, the MCP server started
       as the plugin starts it and the CLI with no flag resolve the same directory, and `setup` with an
       old directory holding a policy copies it once and leaves an existing one untouched, while a
       relative source and a source whose `policy.json` is group-writable are both refused.
-- [x] **Track 5 — A run stopped from outside is `interrupted`.** ([dossier](../tasks/018-the-interrupted-verdict.md))
+- [x] **Track 5 — A run stopped from outside is `interrupted`.** (dossier (closed dossier — `git show d05dd82b34eb365dd24fcb7297f93be1fc56312a:project/tasks/018-the-interrupted-verdict.md`))
       Adds the verdict kind `interrupted` to both backends: once the command started, no failure ends as
       `refused`. The run's output, changed files and duration are kept, and a peak nobody could measure is
       `null`. At the end, a container run stopped with `container stop` while it works returns `interrupted`
@@ -585,3 +585,10 @@ None.
 ## Related
 
 - [Plan-002](./shipped/002-milestone-2.md) — the mod in `hooks/` that Plan-004 extends.
+
+- Task dossiers closed and removed per the task lifecycle (`Planned → In Progress → Done → file removed, git history is the archive`):
+  - `git show d05dd82b34eb365dd24fcb7297f93be1fc56312a:project/tasks/014-the-run-state-contract.md`
+  - `git show d05dd82b34eb365dd24fcb7297f93be1fc56312a:project/tasks/015-the-queue-entry.md`
+  - `git show d05dd82b34eb365dd24fcb7297f93be1fc56312a:project/tasks/016-the-journal.md`
+  - `git show d05dd82b34eb365dd24fcb7297f93be1fc56312a:project/tasks/017-one-data-directory.md`
+  - `git show d05dd82b34eb365dd24fcb7297f93be1fc56312a:project/tasks/018-the-interrupted-verdict.md`
