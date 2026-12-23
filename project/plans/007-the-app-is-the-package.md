@@ -214,9 +214,13 @@ stops the network. A run that a tool asked for says so with `--entry mcp`, and t
 
 **The model cannot approve itself.** The flag is no field of the tool's schema, whose unknown fields are
 refused. The module writes it on every call from its own answer, and takes nothing for it from what the model
-sent. In Plan-006 the module speaks to the MCP server and sends the approval as `verifyApproved`, an argument
-outside the schema. Here it starts the process itself, so the MCP server stops taking that argument: a model in
-another harness, where no module rewrites the call, could send it.
+sent. The MCP server takes no approval at all: under "ask" it is always offline.
+
+The flag, `--network-approved`, is new here and proves nothing by itself: it is the module's word that a person
+was asked. An agent that may run commands on the host can write it too, and could as well ask the registry
+without this product. What keeps an agent from that is the harness's own permission for its shell. The flag
+exists so that a request through the tool, the one way the module guards, is never approved by the one who makes
+it.
 
 **The container system.** `containerService` keeps its values, `refuse` meaning "ask" and `start` "always
 allow", and gains `never`. The plugin's `container_service` goes, since two settings would decide one thing;
@@ -229,8 +233,7 @@ offline". It comes before the run, which then holds no slot while it waits, and 
 offline. The question about the container system stays where it is, after the refusal, and both use one function
 of the module.
 
-This protects from an agent's request and from what runs in the sandbox. An agent with a shell on the host can
-edit the policy, as it can any file of the user.
+The same holds for the policy: an agent with a shell on the host can edit it, as it can any file of the user.
 
 ### A run is a process, and can be ended
 
