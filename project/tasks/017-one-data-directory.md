@@ -125,3 +125,6 @@ Observation: the plugin's shim runs the release its `VERSION` pins (0.1.2), whic
 Observation: a native run with no launchers is refused as "no offline launcher at <path>: `setup` has not
 run" (`src/backend/native.rs:295-299`). It names `setup`, not `/explosive-sandbox:setup`; the file belongs
 to Track 5.
+- Observation: Claude Code 2.1.354 passes `false`, the manifest's default, for a `secure` setting the user never
+  set, and `true` when it is set; measured on 2026-12-22 with a plugin whose server only wrote down its
+  environment.
