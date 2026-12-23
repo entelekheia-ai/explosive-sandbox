@@ -19,7 +19,7 @@ vibe-ops-template: plan@3
 | Status | Backlog |
 | Created | 2026-12-17 |
 | Author | Danilo Borges |
-| Depends on | [Plan-003](./003-the-run-state-format.md) |
+| Depends on | [Plan-003](./shipped/003-the-run-state-format.md) |
 
 ---
 
@@ -235,4 +235,4 @@ Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Trac
 ## Related
 
 - [Plan-002](./shipped/002-milestone-2.md) — the hooks module this pane joins.
-- [Plan-003](./003-the-run-state-format.md) — the queue entry, the journal and the run identifier.
+- [Plan-003](./shipped/003-the-run-state-format.md) — the queue entry, the journal and the run identifier.

@@ -16,10 +16,10 @@ vibe-ops-template: plan@3
 
 | Field | Value |
 |---|---|
-| Status | In Progress |
+| Status | Shipped |
 | Created | 2026-12-10 |
 | Author | Danilo Borges |
-| Depends on | [Plan-002](./shipped/002-milestone-2.md) |
+| Depends on | [Plan-002](./002-milestone-2.md) |
 
 ---
 
@@ -144,7 +144,7 @@ ref:folder:my-project;by=ref:pkg:cargo/explosive-sandbox@0.2.0;when=2026-12-10T1
 - **`state=none` is declared.** The scheme's `state=` freezes the content that was read, and this plan
   does not yet know it: the identifier says so with the declared level `none`, which differs from saying
   nothing. Hashing the files that ran, and replacing `none` with that hash, is
-  [Plan-006](./006-run-provenance.md).
+  [Plan-006](../006-run-provenance.md).
 
 ### The envelope
 
@@ -325,7 +325,7 @@ has landed; Track 4 follows Track 3, with which it shares `src/main.rs`.
       `Cargo.lock`. At the end, `grep -c 'git = ' Cargo.toml` prints `0` and the whole gate passes. It
       waits for that version to be published, blocks no other track, and no release of this repository is
       cut while it is open.
-- [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
+- [x] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
       itself is kept. Stays unchecked until the plan is actually closed; a track list that is otherwise
       complete but has this box open is not finished.
 
@@ -569,7 +569,7 @@ binary ship together.
 
 - A native run without launchers is refused naming `setup`, not the plugin's `/explosive-sandbox:setup`.
 - A repository whose name starts with a dot is not named after it, but after its manifest or as unnamed.
-- [Plan-006](./006-run-provenance.md) has to keep `state=none` in the journal's identifier, or the queue's
+- [Plan-006](../006-run-provenance.md) has to keep `state=none` in the journal's identifier, or the queue's
   identifier no longer covers it.
 - `writers_that_create_the_journal_at_once_all_record` failed in 4 of 28 runs of code modified for a review,
   with no message kept, and in none of about 150 of the real code.
@@ -584,7 +584,7 @@ None.
 
 ## Related
 
-- [Plan-002](./shipped/002-milestone-2.md) — the mod in `hooks/` that Plan-004 extends.
+- [Plan-002](./002-milestone-2.md) — the mod in `hooks/` that Plan-004 extends.
 
 - Task dossiers closed and removed per the task lifecycle (`Planned → In Progress → Done → file removed, git history is the archive`):
   - `git show d05dd82b34eb365dd24fcb7297f93be1fc56312a:project/tasks/014-the-run-state-contract.md`
