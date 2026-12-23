@@ -128,3 +128,7 @@ to Track 5.
 - Observation: Claude Code 2.1.354 passes `false`, the manifest's default, for a `secure` setting the user never
   set, and `true` when it is set; measured on 2026-12-22 with a plugin whose server only wrote down its
   environment.
+
+## Closure
+
+- [ ] Run `/vibe-ops:close-task` — do not just delete this file.

@@ -108,3 +108,7 @@ Ruling: the temporary file is `<localName>.json.tmp`, and nothing is written for
 Ruling: the waiting directory is opened with `open_queue_dir` on its path, after the queue directory passed the same check, and its names are listed with `stage::names_in`; files are opened, renamed and unlinked through the descriptor — the `openat` helpers in `src/stage.rs` are private — only this user could swap `queue/` between the two opens.
 
 Ruling: neither the write of a waiting file nor the sweep holds the mutex (rename is atomic, a dead pid writes nothing); the run's own waiting file is removed under it, after the slot write, so `snapshot` never sees one run twice — a snapshot between a sweep and its admission is unaffected because it filters dead pids — if wrong, a snapshot shows a stale or doubled waiter, never a wrong admission.
+
+## Closure
+
+- [ ] Run `/vibe-ops:close-task` — do not just delete this file.

@@ -156,3 +156,7 @@ source-of-truth table in `AGENTS.md` gains the journal's row.
   pauses between tries; the message of a failure in CI would say more.
 - Deferred minor: an access control list inherited from the directory the user chose is not refused, for
   the journal as for the queue; `README.md` says so.
+
+## Closure
+
+- [ ] Run `/vibe-ops:close-task` — do not just delete this file.

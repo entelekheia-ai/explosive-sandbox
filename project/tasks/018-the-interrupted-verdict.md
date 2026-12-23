@@ -215,3 +215,7 @@ fixture shows the entry. With `--secure` the interruption's text is omitted, as 
   slightly under the true one, beside `interrupted` or a limit.
 - Ruling: an `interruption` that is too long loses its middle, not its end — the end says that an `oom` or a
   `pid_limit` could not be ruled out — cost if wrong: part of a tool's message is lost.
+
+## Closure
+
+- [ ] Run `/vibe-ops:close-task` — do not just delete this file.

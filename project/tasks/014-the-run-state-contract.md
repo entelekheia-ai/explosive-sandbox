@@ -89,3 +89,7 @@ schema documents; fixtures for every verdict kind and every case with no project
 - Deferred minor: Plan-006 says its journal identifier drops `state=none`, and then the queue's identifier
   does not cover it (`covers` is false; keeping `state=none` beside `over=` gives true). Nothing changes
   here; Plan-006 has to keep it.
+
+## Closure
+
+- [ ] Run `/vibe-ops:close-task` — do not just delete this file.
