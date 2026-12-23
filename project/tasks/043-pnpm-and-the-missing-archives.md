@@ -1,0 +1,52 @@
+---
+vibe-ops-template: task@3
+---
+
+<!--
+ Copyright (c) 2026 Danilo Borges (https://github.com/daniloborges)
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+ https://www.apache.org/licenses/LICENSE-2.0
+-->
+
+# Task: pnpm, and the archives that are not at hand
+
+| Field | Value |
+|---|---|
+| Status | In Progress |
+| Created | 2026-12-23 |
+| Author | Danilo Borges |
+| Issue | none; the plan holds the summary |
+| Plan | [Plan-006](../plans/006-run-provenance.md), pnpm |
+
+---
+
+## Context
+
+`src/pnpm.rs` reads what pnpm writes: its lockfile, its scripts, and the settings that lead it to another registry. `src/packages.rs` finds the
+packages and judges what is beside them, `src/compose.rs` gives the links one member, and `src/signed.rs` fetches archives. The plan's
+"The members and the root" and "Verifying a run against a commit" have the rules.
+
+Done means: the acceptance the plan states, with the tests in `src/pnpm/tests.rs` and `src/signed/tests.rs`, and a `verify` of real projects.
+
+## Work items
+
+| # | Priority | Item | Effort |
+|---|---|---|---|
+| 1 | P0 | The lockfile, the links and the scripts | M |
+| 2 | P0 | The names that are told to no one | S |
+| 3 | P0 | The archives that are fetched | M |
+
+## Surprises & Discoveries
+
+- Observation: in five real projects 109 of 109, 100 of 100, 26 of 26 and 225 of 225 packages of pnpm, and 426 of 427 of npm, were signed. The one is
+  `esbuild`, whose install script puts another file in the place of one of its own. `verify` took 2 to 16 s.
+- Observation: all 68 scripts in the `.bin` folders of real projects had the one form that is let through.
+- Observation: some archives have one file twice, as `package/./x` and `package/x`. Evidence: four packages of Rollup's.
+- Observation: a member written for a package was used for the whole folder at its path when the list was made coarser. Evidence:
+  reading; the members are now kept by path and kind.
+- Ruling: a file of pnpm's settings in YAML that speaks of a registry is taken to speak of every name — no YAML is parsed — cost if wrong: a
+  project that names registries for one scope has no package proved.

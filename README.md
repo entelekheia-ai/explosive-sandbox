@@ -203,33 +203,36 @@ lists have the paths. Its `result`, and the exit code, is one of:
 by line endings or large-file storage, is one that differs. A folder in which nothing was tracked is recorded as one: the
 answer does not say which file in it is new.
 
-**npm packages.** npm's registry signs the name, the version and the hash of every archive it publishes. `verify` checks that
-signature with npm's keys, which are in this program, finds the signed archive in npm's cache on this machine, and compares
-its files with those the run had. A package is one of three things:
+**npm packages**, installed by npm or pnpm. npm's registry signs the name, the version and the hash of every archive it publishes.
+`verify` checks that signature with npm's keys, which are in this program, takes the signed archive from npm's cache on this machine or
+else from the registry, and compares its files with those the run had. A package is one of three things:
 
 - *signed*: every file is that of the archive npm signed, and there is no other;
-- *different*: `packages-altered` when files were changed after npm installed them, with what differs; `packages-not-signed` when
-  npm's cache already had another archive in the place of the signed one;
-- *without proof*: `signatures.unproven` says why: no signature, no answer, a key this version does not know, or no signed archive in
-  the cache. `npm cache clean` empties it, and `npm ci` fills it again for the next run. Packages of pnpm, yarn and bun are
-  always without proof.
+- *different*: `packages-altered` when the run found files that are not those of the archive in npm's cache, with what differs;
+  `packages-not-signed` when they are not those of the signed one. `signatures.otherInCache` counts those that came so from npm's cache.
+  A package that changes itself as it is installed, as `esbuild` does, and one changed by `pnpm patch` are different too;
+- *without proof*: the `summary` says why, as no signature, no answer, or a package not known to come from the public registry.
+  Packages of yarn and bun always are.
 
 A signature says that npm published the package, not that the package is safe. Names and versions are what the packages
 declare. A workspace is as good as its folder in the commit.
 
-**What is asked of the network.** Runs ask nothing. `verify` asks `registry.npmjs.org` for the signatures the cache does not have, which
-tells npm the names and versions of those packages. It asks only about packages whose archive npm got from there, never about one from
-another registry, a git repository or a folder, and reads no `.npmrc` and no proxy setting. `--offline` asks nothing, and leaves
-those packages without proof.
+**What is asked of the network.** Runs ask nothing. `verify` asks `registry.npmjs.org`, and no other, for the signatures and the archives
+that npm's cache does not have. An archive is read and thrown away: nothing is installed, kept or run. This tells npm the names and
+versions of those packages. It asks only about packages that the lockfile has from the public registry, and about none for whose name
+your npm or pnpm settings, or the project's, have another registry; of those settings the run looks at the registries' addresses alone. It uses no
+proxy. `--offline` asks nothing, and leaves without proof what npm's cache does not prove.
 
 **What is let through.** Two kinds of file leave a run `verified` with nothing to vouch for them, and the first line names them, as in
 `verified, except 2 files not checked, react@19.0.0 + .DS_Store, node_modules/.package-lock.json: …`:
 
 - a `.DS_Store` that starts as Finder writes it;
-- npm's own list, `.package-lock.json` in a `node_modules`, whatever it holds.
+- what npm and pnpm keep of what they installed, whatever it holds: `.package-lock.json`, `.modules.yaml` and
+  `.pnpm-workspace-state-v1.json` in a `node_modules`, and `.pnpm/lock.yaml`.
 
 Neither may be executable, and their hashes are in the run's list. A script that runs every hidden file it finds would run them too. In
-`node_modules/.bin` only links to the commands a package declares are let through.
+`node_modules/.bin` only links to the commands a package declares are let through, and the scripts pnpm writes for them, which are
+compared to the last character.
 
 **What this does not prove:**
 

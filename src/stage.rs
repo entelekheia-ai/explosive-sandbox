@@ -144,6 +144,7 @@ fn packages_found(found: &packages::Found) -> Option<PackagesFound> {
         loose,
         linked,
         npmrc,
+        placed: _,
     } = found;
     let count = |standing| packages.values().filter(|p| p.standing == standing).count() as u64;
     let mut left = MAX_PACKAGES;
@@ -158,7 +159,7 @@ fn packages_found(found: &packages::Found) -> Option<PackagesFound> {
     any.then(|| PackagesFound {
         intact: count(Standing::Intact),
         altered: count(Standing::Altered),
-        unconfirmed: count(Standing::Unconfirmed),
+        unconfirmed: count(Standing::Unconfirmed) + count(Standing::Claimed),
         doubted: packages.values().filter(|p| p.doubted.is_some()).count() as u64,
         loose: loose.len() as u64,
         altered_list: Some(altered),
@@ -416,14 +417,14 @@ impl Stage {
     /// Reads and hashes what the stage holds, once, before its run: a second call gives what the first read. Nothing is
     /// kept for another run, since a program that has a file mapped can change it and leave no trace in what the system
     /// says of it. Gives up after [`tree::BUDGET`] or when cancelled.
-    pub(crate) fn hash(&self, npm: Option<&Path>, cancelled: &dyn Fn() -> bool) -> &Contents {
+    pub(crate) fn hash(&self, npm: packages::Npm, cancelled: &dyn Fn() -> bool) -> &Contents {
         self.read
             .get_or_init(|| self.hash_now(npm, cancelled, tree::BUDGET))
     }
 
     fn hash_now(
         &self,
-        npm: Option<&Path>,
+        npm: packages::Npm,
         cancelled: &dyn Fn() -> bool,
         budget: Duration,
     ) -> Contents {

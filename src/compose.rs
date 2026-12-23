@@ -2,6 +2,7 @@
 //! The list that fixes what a run started from: the commit the project is at, and what the stage holds otherwise.
 //! The plan's "The members and the root" (`project/plans/006-run-provenance.md`) has the forms.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ref_id::{BuildParts, FragmentParts, Pair, QualifierValue};
@@ -44,6 +45,8 @@ enum What {
     Package(Id),
     /// A file that is let through wherever it is.
     Tolerated(Id),
+    /// The links to packages in a `node_modules` and below it, as a folder that has nothing else.
+    Links(Id),
     Absent,
 }
 
@@ -63,6 +66,9 @@ struct Tree<'a> {
     ids: &'a HashMap<String, Id>,
     packages: &'a BTreeMap<String, Installed>,
     tolerated: &'a HashSet<String>,
+    placed: &'a HashSet<String>,
+    /// Those of [`Tree::placed`] that are not tracked, met on the way.
+    folded: RefCell<Vec<String>>,
     /// The names in each folder.
     names: HashMap<&'a str, Vec<&'a str>>,
 }
@@ -79,6 +85,8 @@ impl<'a> Tree<'a> {
             ids: &contents.ids,
             packages: &contents.packages.packages,
             tolerated: &contents.tolerated,
+            placed: &contents.packages.placed,
+            folded: RefCell::default(),
             names,
         }
     }
@@ -117,36 +125,69 @@ impl<'a> Tree<'a> {
         folder_of(files?.into_iter())
     }
 
-    /// Adds `path`, which the base does not have, and what is there. A folder that holds packages gives one
+    /// Adds `path`, which the base has otherwise, and what is there.
+    fn add_changed(&self, path: String, out: &mut Vec<Difference>) {
+        self.add(path, true, out);
+    }
+
+    /// Adds `path`, which the base does not have.
+    fn add_new(&self, path: String, out: &mut Vec<Difference>) {
+        self.add(path, false, out);
+    }
+
+    /// Adds `path` and what is there. A folder that holds packages gives one
     /// difference for each.
-    fn add(&self, path: String, out: &mut Vec<Difference>) {
+    /// A link to a package is only noted when it is not `tracked`: one member stands for all of them.
+    fn add(&self, path: String, tracked: bool, out: &mut Vec<Difference>) {
         let Some(what) = self.what(&path) else {
             return;
         };
+        if !tracked && self.placed.contains(&path) {
+            self.folded.borrow_mut().push(path);
+            return;
+        }
         if matches!(what, What::Package(_)) {
             let installed = format!("{path}/node_modules");
             if self.entries.contains_key(&installed) {
-                self.add(installed, out);
+                self.add(installed, tracked, out);
             }
             let below = format!("{path}/");
             let inside = self.entries.range(below.clone()..);
             let inside = inside.take_while(|(path, _)| path.starts_with(&below));
             for (path, _) in inside.filter(|(path, _)| self.tolerated.contains(path.as_str())) {
                 if !is_nested(&path[below.len()..]) {
-                    self.add(path.clone(), out);
+                    self.add(path.clone(), tracked, out);
                 }
             }
         }
         if matches!(what, What::Dir(_)) && holds_packages(&path) {
-            let before = out.len();
+            let before = (out.len(), self.folded.borrow().len());
             for name in self.names.get(path.as_str()).into_iter().flatten() {
-                self.add(format!("{path}/{name}"), out);
+                self.add(format!("{path}/{name}"), tracked, out);
             }
-            if out.len() > before {
+            if (out.len(), self.folded.borrow().len()) != before {
                 return;
             }
         }
         out.push((path.into_bytes(), what));
+    }
+
+    /// One difference for the links noted below each outermost `node_modules`.
+    fn links(&self, out: &mut Vec<Difference>) {
+        let mut tops: BTreeMap<String, Vec<(String, Kind, Id)>> = BTreeMap::new();
+        for path in self.folded.take() {
+            let mut ends = path.match_indices('/').map(|(end, _)| end);
+            let top = ends.find(|end| split(&path[..*end]).1 == "node_modules");
+            if let Some((top, id)) = top.zip(self.ids.get(&path)) {
+                let one = (path[top + 1..].to_owned(), Kind::Link, *id);
+                tops.entry(path[..top].to_owned()).or_default().push(one);
+            }
+        }
+        for (top, links) in tops {
+            if let Some(id) = folder_of(links.into_iter()) {
+                out.push((top.into_bytes(), What::Links(id)));
+            }
+        }
     }
 
     /// Adds what the folder at `path`, empty at the root, has otherwise than the tree object `tree`.
@@ -185,13 +226,13 @@ impl<'a> Tree<'a> {
             if folder && entry.mode == Mode::Dir {
                 self.compare(repo, entry.id, &here, left, out)?;
             } else if !same {
-                self.add(here, out);
+                self.add_changed(here, out);
             }
             tracked.insert(entry.name);
         }
         for name in self.names.get(path).into_iter().flatten() {
             if !tracked.contains(name.as_bytes()) {
-                self.add(join(path, name), out);
+                self.add_new(join(path, name), out);
             }
         }
         Ok(())
@@ -214,9 +255,13 @@ impl<'a> Tree<'a> {
             let id = path.and_then(|path| self.ids.get(path));
             differences.push((folder, id.map_or(What::Absent, |id| What::Dir(*id))));
         }
-        // Where a package now has a member that covers what is installed in it too, that one stands.
-        let is_package = |what: &What| matches!(what, What::Package(_));
-        differences.sort_by(|a, b| (&a.0, is_package(&a.1)).cmp(&(&b.0, is_package(&b.1))));
+        // The member of a folder covers what is installed in the package there, and the links in it.
+        let order = |what: &What| match what {
+            What::Package(_) => 1,
+            What::Links(_) => 2,
+            _ => 0,
+        };
+        differences.sort_by(|a, b| (&a.0, order(&a.1)).cmp(&(&b.0, order(&b.1))));
         differences.dedup_by(|a, b| a.0 == b.0);
     }
 
@@ -230,6 +275,7 @@ impl<'a> Tree<'a> {
             What::Link(id) => (swhid(Kind::Link, id), Some("link")),
             What::Tolerated(id) => (swhid(Kind::File { exec: false }, id), Some("tolerated")),
             What::Dir(id) => (swhid(Kind::Dir, id), Some("dir")),
+            What::Links(id) => (swhid(Kind::Dir, id), Some("links")),
             What::Package(id) => {
                 let state = swhid(Kind::Dir, id);
                 let path = std::str::from_utf8(path).ok()?;
@@ -253,6 +299,7 @@ impl<'a> Tree<'a> {
         let kind = match installed.standing {
             Standing::Intact => "intact",
             Standing::Altered => "altered",
+            Standing::Claimed => "claimed",
             Standing::Unconfirmed => "unconfirmed",
         };
         let claims = installed.package.as_ref();
@@ -270,11 +317,12 @@ fn join(folder: &str, name: &str) -> String {
     }
 }
 
-/// Whether the folder at `path` has packages in it and is none: a `node_modules`, a scope in one, and pnpm's store.
+/// Whether the folder at `path` has packages in it and is none: a `node_modules`, a scope in one, pnpm's store and each folder in it.
 fn holds_packages(path: &str) -> bool {
     let (above, name) = split(path);
     let in_modules = split(above).1 == "node_modules";
-    name == "node_modules" || in_modules && (name.starts_with('@') || name == ".pnpm")
+    let in_store = split(above).1 == ".pnpm" && split(split(above).0).1 == "node_modules";
+    name == "node_modules" || in_modules && (name.starts_with('@') || name == ".pnpm") || in_store
 }
 
 /// Composes the members of a stage read whole. `subject` is the type and the locator of the run's identifier,
@@ -313,29 +361,30 @@ pub(crate) fn compose(
         Err(NoCommit::OutOfTime) => return Err(Incomplete::OutOfTime),
         Err(why) => {
             let mut differences = Vec::new();
+            tree.folded.take();
             for name in tree.names.get("").into_iter().flatten() {
-                tree.add((*name).to_owned(), &mut differences);
+                tree.add_new((*name).to_owned(), &mut differences);
             }
             (None, differences, Some(why))
         }
     };
-    // A path has one difference, so a member is written once however often the list is.
-    let mut written: HashMap<Vec<u8>, String> = HashMap::new();
+    tree.links(&mut differences);
+    // A path has one difference of a kind, so a member is written once however often the list is.
+    let mut written: HashMap<_, String> = HashMap::new();
     let mut write = |base: &Option<Base>, differences: &[Difference]| {
         let mut list = Vec::with_capacity(differences.len() + 1);
         for difference in differences {
             if late() {
                 return Err(Incomplete::OutOfTime);
             }
-            let member = match written.get(&difference.0) {
+            let key = (difference.0.clone(), std::mem::discriminant(&difference.1));
+            let member = match written.get(&key) {
                 Some(member) => member.clone(),
                 None => tree
                     .member(subject, difference)
                     .ok_or(Incomplete::Unreadable)?,
             };
-            written
-                .entry(difference.0.clone())
-                .or_insert_with(|| member.clone());
+            written.entry(key).or_insert_with(|| member.clone());
             list.push(member);
         }
         list.sort_unstable();

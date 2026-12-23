@@ -413,11 +413,15 @@ fn a_hostile_archive_is_no_reference() {
         "package/a/../b",
         "./package/x",
         "package//x",
-        "package/./x",
     ] {
         assert!(of(&[(bad, file, 0o644, b"x")]).is_none(), "{bad}");
     }
-    for twice in ["package/x", "package/X", "other/x"] {
+    let same = [
+        ("package/x", file, 0o644, &b"1"[..]),
+        ("package/./x", file, 0o644, b"1"),
+    ];
+    assert!(of(&same).is_some());
+    for twice in ["package/x", "package/./x", "package/X", "other/x"] {
         let both = [
             ("package/x", file, 0o644, &b"1"[..]),
             (twice, file, 0o644, &b"2"[..]),
@@ -742,7 +746,8 @@ fn a_link_to_a_folder_of_the_project_with_its_name_is_told_apart() {
     assert_eq!((found.linked, linked.len()), (1, 1));
     let one = (linked[0].path.as_str(), linked[0].target.as_str());
     assert_eq!(one, ("node_modules/@s/w", "../../packages/w"));
-    assert_eq!(found.loose, 10);
+    // One is a link to a package that has the link's name, and so judged as that package.
+    assert_eq!(found.loose, 9);
 }
 
 /// Class: a project that had npm given another archive than the registry's, as far as it still shows.

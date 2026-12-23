@@ -14,6 +14,16 @@ const REACT: &str = r#"{"name": "react", "version": "19.0.0", "dist": {"integrit
 
 const KEY: &str = "SHA256:test";
 
+type Ask<'a> = &'a dyn Fn(&[&Package]) -> Vec<Answer>;
+
+/// A registry that is asked and gives no archive.
+fn only(ask: Ask) -> Registry {
+    Registry {
+        ask,
+        fetch: &|_| None,
+    }
+}
+
 fn signer() -> SigningKey {
     SigningKey::from_slice(&[7; 32]).unwrap()
 }
@@ -121,7 +131,8 @@ fn a_content_is_proved_by_the_signed_archive_and_by_nothing_else() {
         let answer = |p: &&Package| Answer::Record(record(p, &integrity(&good)));
         asked.iter().map(answer).collect()
     };
-    let one = |id: Id, ask: Option<Ask>| prove(&[(a.clone(), id)], Some(&cache), ask, &keys)[0];
+    let one =
+        |id: Id, ask: Option<Ask>| prove(&[(a.clone(), id)], Some(&cache), ask.map(only), &keys)[0];
     let unproven = Proof::Unproven;
     assert_eq!(
         one(content, Some(&signs_good)),
@@ -152,6 +163,35 @@ fn a_content_is_proved_by_the_signed_archive_and_by_nothing_else() {
     assert_eq!(one(content, Some(&other)), unproven(Unproven::NoSignature));
 }
 
+/// Class: an archive from the network that is not the signed one.
+#[test]
+fn an_archive_that_is_fetched_counts_only_with_the_signed_hash() {
+    let (good, content) = packed("good");
+    let (bad, bad_content) = packed("bad");
+    let a = package("a", "1.0.0");
+    let ask = |asked: &[&Package]| -> Vec<Answer> {
+        let answer = |p: &&Package| Answer::Record(record(p, &integrity(&good)));
+        asked.iter().map(answer).collect()
+    };
+    let one = |id: Id, given: &[u8]| {
+        let given = given.to_vec();
+        let fetch = move |_: &Package| -> Option<Box<dyn Read>> {
+            Some(Box::new(std::io::Cursor::new(given.clone())))
+        };
+        let registry = Registry {
+            ask: &ask,
+            fetch: &fetch,
+        };
+        prove(&[(a.clone(), id)], None, Some(registry), &keys())[0]
+    };
+    assert_eq!(one(content, &good), Proof::Signed);
+    assert_eq!(one(bad_content, &good), Proof::Other);
+    let none = Proof::Unproven(Unproven::NoArchive);
+    assert_eq!(one(bad_content, &bad), none);
+    assert_eq!(one(content, &good[..good.len() - 1]), none);
+    assert_eq!(one(content, &[&good[..], b"x"].concat()), none);
+}
+
 #[test]
 fn a_signature_in_the_cache_is_used_and_no_one_is_asked() {
     let rig = Rig::bare();
@@ -177,7 +217,7 @@ fn a_signature_in_the_cache_is_used_and_no_one_is_asked() {
     let cache = rig.at("npm");
     // Installed twice, it is asked about once.
     let twice = [(scoped.clone(), content), (scoped.clone(), content)];
-    let proofs = || prove(&twice, Some(&cache), Some(&ask), &keys());
+    let proofs = || prove(&twice, Some(&cache), Some(only(&ask)), &keys());
     assert_eq!(proofs(), [Proof::Signed; 2]);
     assert_eq!(*asked.lock().unwrap(), 0);
     npm.cache(&address, all("eA==").as_bytes());
@@ -195,7 +235,7 @@ fn no_name_that_is_none_is_asked_about() {
         package("a", "../../b"),
     ];
     for one in hostile {
-        let proof = prove(&[(one, [0; 20])], None, Some(&ask), KEYS);
+        let proof = prove(&[(one, [0; 20])], None, Some(only(&ask)), KEYS);
         assert_eq!(proof, [Proof::Unproven(Unproven::NoSignature)]);
     }
     let config = config(&[&package("@s/a", "1.0.0+b")]);
@@ -234,7 +274,7 @@ fn what_an_archive_holds_is_the_same_however_npm_lays_it_out() {
         ("package/package.json", r, 0o644, manifest),
         ("package/cmd.js", r, 0o644, b"#!/usr/bin/env node\r\nx"),
         ("package/.gitignore", r, 0o644, b"x"),
-        ("package/any", r, 0o611, b"x"),
+        ("package/./any", r, 0o611, b"x"),
         ("package/empty", d, 0o755, b""),
         ("package/notes/.DS_Store", r, 0o644, b"text"),
         ("package/test/node_modules/util/index.js", r, 0o644, b"x"),
@@ -283,7 +323,7 @@ fn what_an_archive_holds_is_the_same_however_npm_lays_it_out() {
             prove(
                 &[(package("a", "1.0.0"), id)],
                 Some(&rig.at("npm")),
-                Some(&ask),
+                Some(only(&ask)),
                 &keys(),
             )
         };

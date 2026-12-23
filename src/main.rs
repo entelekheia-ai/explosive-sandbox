@@ -5,6 +5,7 @@ mod backend;
 mod compose;
 mod mcp;
 mod packages;
+mod pnpm;
 mod repo;
 mod run;
 mod setup;
@@ -93,7 +94,7 @@ enum Command {
     /// Compare the files a recorded run started from with a git commit, running no git, and print a report as JSON. The
     /// exit code is 0 when it is verified, 1 when something differs, 2 when there is no answer, and 3 when nothing differs
     /// but something is not known to be the commit's or a published package's. Asks npm's public registry for the
-    /// signatures of the packages that npm's cache has none for.
+    /// signatures and the archives that npm's cache does not have; the archives are read and thrown away.
     Verify {
         /// The run: its local name, as `status` shows it, or its identifier.
         #[arg(long)]
@@ -104,8 +105,8 @@ enum Command {
         /// The commit: `HEAD`, a branch, a tag, or an object name of at least seven digits.
         #[arg(long)]
         commit: String,
-        /// Ask no registry: the names of the packages stay on this machine, and those without a signature in npm's cache
-        /// are not verified.
+        /// Ask no registry: the names of the packages stay on this machine, and those whose signature and archive are not
+        /// both in npm's cache are not verified.
         #[arg(long)]
         offline: bool,
     },
@@ -314,7 +315,10 @@ fn main() -> ExitCode {
             let cache = packages::npm_cache();
             let npm = verify::Npm {
                 cache: cache.as_deref(),
-                ask: (!offline).then_some(&signed::ask_registry),
+                registry: (!offline).then_some(signed::Registry {
+                    ask: &signed::ask_registry,
+                    fetch: &signed::fetch_from_registry,
+                }),
                 keys: signed::KEYS,
             };
             let report =

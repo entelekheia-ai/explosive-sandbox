@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::packages::{Hash, Package, REGISTRY, cached, came_as, is_name, is_version, sha512_of};
-use crate::packages::{unpacked, url_of};
+use crate::packages::{MAX_ARCHIVE, checked, unpacked, url_of};
 use crate::stage::tree::Id;
 
 /// The keys of npm's registry, by their identifier, as <https://registry.npmjs.org/-/npm/v1/keys> had them on
@@ -41,6 +41,8 @@ pub(crate) const KEYS: &[(&str, &str)] = &[
 const MAX_ASKED: usize = 10_000;
 const ASKING: Duration = Duration::from_secs(60);
 const READING: Duration = Duration::from_secs(60);
+/// How much longer the reading may take when archives are fetched.
+const FETCHING: Duration = Duration::from_secs(240);
 /// The most bytes of the registry's word on one version, and on every version of a package as the cache has it.
 const MAX_RECORD: u64 = 1 << 20;
 const MAX_RECORDS: u64 = 64 << 20;
@@ -74,7 +76,7 @@ pub(crate) enum Unproven {
     UnknownKey,
     /// The signature is not over this name, version and hash.
     BadSignature,
-    /// The cache does not have the archive that is signed.
+    /// The cache does not have the archive that is signed, nor was it fetched.
     NoArchive,
     /// There was no time left, or there were too many packages.
     OutOfTime,
@@ -89,7 +91,7 @@ impl Unproven {
             Unproven::NoSignature => "the registry has no signature for",
             Unproven::UnknownKey => "signed with a key this version does not know",
             Unproven::BadSignature => "with a signature that does not hold",
-            Unproven::NoArchive => "whose signed archive is not in npm's cache",
+            Unproven::NoArchive => "whose signed archive could not be had",
             Unproven::OutOfTime => "not looked at in the time there is",
         }
     }
@@ -124,8 +126,14 @@ pub(crate) enum Answer {
     Unreachable,
 }
 
-/// Asks a registry about some versions, and gives an answer for each, in their order.
-pub(crate) type Ask<'a> = &'a dyn Fn(&[&Package]) -> Vec<Answer>;
+/// A registry, as it is asked.
+#[derive(Clone, Copy)]
+pub(crate) struct Registry<'a> {
+    /// Its word on each of some versions, in their order.
+    pub ask: &'a dyn Fn(&[&Package]) -> Vec<Answer>,
+    /// The bytes of the archive of one.
+    pub fetch: &'a (dyn Fn(&Package) -> Option<Box<dyn Read>> + Sync),
+}
 
 /// The hash that is signed for `package`, by `dist`.
 fn signed_hash(package: &Package, dist: &Dist, keys: &[(&str, &str)]) -> Result<Hash, Unproven> {
@@ -203,12 +211,13 @@ impl<'de, S: DeserializeSeed<'de>> Visitor<'de> for At<'_, S> {
     }
 }
 
-/// What is known of each of `packages`, whose content has the hash beside it. The registry is asked by `ask`, and not at
-/// all without it, only about those of which the cache has no signature that holds by one of `keys`.
+/// What is known of each of `packages`, whose content has the hash beside it. Without a `registry` none is asked. It
+/// is asked only for the signatures that hold by one of `keys` and the archives that the cache does not have, and nothing it gives is
+/// kept or run.
 pub(crate) fn prove(
     packages: &[(Package, Id)],
     cache: Option<&Path>,
-    ask: Option<Ask>,
+    registry: Option<Registry>,
     keys: &[(&str, &str)],
 ) -> Vec<Proof> {
     let cache = cache.map(|cache| cache.join("_cacache"));
@@ -232,13 +241,13 @@ pub(crate) fn prove(
             None if !is_name(&package.name) || !is_version(&package.version) => {
                 hashes.insert(key, Err(Unproven::NoSignature));
             }
-            None if ask.is_none() => _ = hashes.insert(key, Err(Unproven::Offline)),
+            None if registry.is_none() => _ = hashes.insert(key, Err(Unproven::Offline)),
             None if open.len() == MAX_ASKED => _ = hashes.insert(key, Err(Unproven::OutOfTime)),
             None => open.push(*package),
         }
     }
-    if let Some(ask) = ask.filter(|_| !open.is_empty()) {
-        for (package, answer) in open.iter().zip(ask(&open)) {
+    if let Some(registry) = registry.filter(|_| !open.is_empty()) {
+        for (package, answer) in open.iter().zip((registry.ask)(&open)) {
             let hash = match answer {
                 Answer::Record(r) if r.name == package.name && r.version == package.version => {
                     signed_hash(package, &r.dist, keys)
@@ -249,10 +258,11 @@ pub(crate) fn prove(
             hashes.insert((&package.name, &package.version), hash);
         }
     }
-    let end = Instant::now() + READING;
+    let end = Instant::now() + READING + registry.map_or(Duration::ZERO, |_| FETCHING);
     let late = || Instant::now() >= end;
     // The content of an archive, once for each: the same package is often installed in many places.
     let content = |hash: &Hash| Some(unpacked(cache?, hash, &late)?.contents);
+    let fetch = registry.map(|registry| registry.fetch);
     let archives = each(&names, |package| {
         let key = (&package.name[..], &package.version[..]);
         let signed = hashes.get(&key).copied();
@@ -260,12 +270,15 @@ pub(crate) fn prove(
         if late() {
             return Err(Unproven::OutOfTime);
         }
-        let original = content(&signed);
         // The one npm was given under the address of this version, when it is another.
         let given = cache.and_then(|cache| came_as(cache, &url_of(package)));
         let other = given.filter(|given| *given != signed);
         let other = other.and_then(|other| content(&other));
-        Ok((original, other))
+        let fetched = || {
+            let archive = (fetch?)(package)?;
+            Some(checked(archive, &signed, &late)?.contents)
+        };
+        Ok((content(&signed).or_else(fetched), other))
     });
     let archives: BTreeMap<_, _> = names
         .iter()
@@ -351,23 +364,37 @@ fn config(packages: &[&Package]) -> String {
     packages.iter().map(line).collect()
 }
 
-fn run_curl(config: &str, count: usize, end: Instant) -> Option<Vec<Answer>> {
-    // After each answer a line with its status, 000 for none: a body is JSON and has no line break of its own.
+/// The archive of `package` from npm's public registry, as it comes: what is read is not known to be it.
+pub(crate) fn fetch_from_registry(package: &Package) -> Option<Box<dyn Read>> {
+    struct Coming(Child, ChildStdout);
+    impl Read for Coming {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.1.read(buf)
+        }
+    }
+    impl Drop for Coming {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let config = format!("url = \"{}\"\n", url_of(package).replace('+', "%2b"));
+    let most = MAX_ARCHIVE.to_string();
+    let args = ["--fail", "--max-time", "120", "--max-filesize", &most];
+    let mut child = curl(&args, &config)?;
+    let out = child.stdout.take()?;
+    Some(Box::new(Coming(child, out)))
+}
+
+/// A `curl` that asks for the addresses of `config` over HTTPS alone, follows no redirect and reads no setting.
+fn curl(args: &[&str], config: &str) -> Option<Child> {
     let mut child = Command::new(CURL)
         // First, or a file of the user's own is read.
         .arg("-q")
-        .args([
-            "--silent",
-            "--fail-early",
-            "--globoff",
-            "--proto",
-            "=https",
-            "--noproxy",
-            "*",
-        ])
-        .args(["--connect-timeout", "10", "--max-time", "20"])
-        .args(["--max-filesize", &MAX_RECORD.to_string()])
-        .args(["--write-out", "\n%{http_code}\n", "--config", "-"])
+        .args(["--silent", "--fail-early", "--globoff", "--proto", "=https"])
+        .args(["--noproxy", "*", "--connect-timeout", "10"])
+        .args(args)
+        .args(["--config", "-"])
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -376,6 +403,26 @@ fn run_curl(config: &str, count: usize, end: Instant) -> Option<Vec<Answer>> {
         .ok()?;
     // It reads all of it before it asks.
     let written = child.stdin.take()?.write_all(config.as_bytes());
+    if written.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    Some(child)
+}
+
+fn run_curl(config: &str, count: usize, end: Instant) -> Option<Vec<Answer>> {
+    // After each answer a line with its status, 000 for none: a body is JSON and has no line break of its own.
+    let most = MAX_RECORD.to_string();
+    let args = [
+        "--max-time",
+        "20",
+        "--max-filesize",
+        &most,
+        "--write-out",
+        "\n%{http_code}\n",
+    ];
+    let mut child = curl(&args, config)?;
     let out = child.stdout.take()?;
     let ended = AtomicBool::new(false);
     let mut text = Vec::new();
@@ -391,7 +438,6 @@ fn run_curl(config: &str, count: usize, end: Instant) -> Option<Vec<Answer>> {
         let _ = out.take(most).read_to_end(&mut text);
         ended.store(true, Ordering::Relaxed);
     });
-    written.ok()?;
     Some(answers(&String::from_utf8_lossy(&text)))
 }
 

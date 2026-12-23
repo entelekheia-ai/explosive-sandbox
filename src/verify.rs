@@ -226,8 +226,9 @@ struct Content {
     altered: u64,
     /// And of one that nothing confirms.
     unconfirmed: u64,
-    /// The packages that were as npm's cache had them, by their folder.
-    intact: BTreeMap<Vec<u8>, (Package, Id)>,
+    /// The packages that a signature can speak for, by their folder: those that were as npm's cache had them, and those it had
+    /// nothing of that the lockfile has from the public registry.
+    named: BTreeMap<Vec<u8>, (Package, Id)>,
     /// The files that were let through for what they are.
     tolerated: BTreeSet<Vec<u8>>,
     /// What replaces the commit's, or is all there is, by path.
@@ -238,7 +239,7 @@ struct Content {
 #[derive(Clone, Copy)]
 pub(crate) struct Npm<'a> {
     pub cache: Option<&'a Path>,
-    pub ask: Option<signed::Ask<'a>>,
+    pub registry: Option<signed::Registry<'a>>,
     pub keys: &'a [(&'a str, &'a str)],
 }
 
@@ -324,7 +325,7 @@ pub(crate) fn verify(
     let (at, asked): (Vec<_>, Vec<_>) = to_prove.into_iter().unzip();
     for (path, proof) in at
         .iter()
-        .zip(signed::prove(&asked, npm.cache, npm.ask, npm.keys))
+        .zip(signed::prove(&asked, npm.cache, npm.registry, npm.keys))
     {
         match proof {
             Proof::Signed => report.signatures.signed += 1,
@@ -395,7 +396,7 @@ fn places(unknown: &BTreeMap<Vec<u8>, u64>) -> Vec<At> {
 }
 
 /// The sentence of `report`, whose result and reasons are set: they come first, and of the `all` places three are named.
-/// `unmatched` packages had no archive when the run compared them.
+/// `unmatched` packages are not known to come from the public registry.
 fn summary(
     report: &Report,
     all: usize,
@@ -453,7 +454,7 @@ fn summary(
     let mut each: Vec<_> = each.map(|(why, n)| format!("{n} {}", why.says())).collect();
     if unmatched > 0 {
         each.push(format!(
-            "{unmatched} the run had no archive to compare with"
+            "{unmatched} not known to come from the public registry"
         ));
     }
     if !each.is_empty() {
@@ -481,7 +482,7 @@ fn excepted(paths: &Paths, content: &Content) -> String {
         let above = path.match_indices('/').map(|(end, _)| &path[..end]);
         let package = above
             .rev()
-            .find_map(|folder| content.intact.get(folder.as_bytes()));
+            .find_map(|folder| content.named.get(folder.as_bytes()));
         let package = package.filter(|(p, _)| is_name(&p.name) && is_version(&p.version));
         // The name of the file, which is one of a few, comes first; the folder is the project's text, quoted and cut.
         let (folder, name) = split(path);
@@ -602,10 +603,12 @@ fn read_member(member: &str, first: bool, content: &mut Content) -> Option<()> {
         let named = member.strip_prefix("ref:pkg:npm/")?.split(';').next()?;
         let named = named.replacen("%40", "@", 1);
         let package = package_of(&named)?;
-        content.intact.insert(path.clone(), (package, content_id));
+        content.named.insert(path.clone(), (package, content_id));
         (path, Had::Package(content_id))
     } else if let Some(fragment) = &parsed.fragment {
         let kind = fragment.refinements.iter().find(|r| r.key == "kind");
+        let claims = fragment.refinements.iter().find(|r| r.key == "claims");
+        let claims = claims.map(|c| c.value.as_str());
         let had = match kind.map(|k| k.value.as_str()) {
             None => Had::At(Mode::File { exec: false }, id("swh:1:cnt:")?),
             Some("exec") => Had::At(Mode::File { exec: true }, id("swh:1:cnt:")?),
@@ -615,14 +618,15 @@ fn read_member(member: &str, first: bool, content: &mut Content) -> Option<()> {
                 Had::At(Mode::File { exec: false }, id("swh:1:cnt:")?)
             }
             Some("dir") => Had::At(Mode::Dir, id("swh:1:dir:")?),
-            Some(standing @ ("intact" | "altered" | "unconfirmed")) => {
+            Some("links") => return id("swh:1:dir:").map(|_| ()),
+            Some(standing @ ("intact" | "claimed" | "altered" | "unconfirmed")) => {
                 content.altered += u64::from(standing == "altered");
                 content.unconfirmed += u64::from(standing == "unconfirmed");
                 let content_id = id("swh:1:dir:")?;
-                if standing == "intact" {
-                    let named = String::from_utf8(decode(qualifier("claims")?)?).ok()?;
+                if matches!(standing, "intact" | "claimed") {
+                    let named = String::from_utf8(decode(claims?)?).ok()?;
                     let at = decode(&fragment.path)?;
-                    content.intact.insert(at, (package_of(&named)?, content_id));
+                    content.named.insert(at, (package_of(&named)?, content_id));
                 }
                 Had::Package(content_id)
             }
@@ -653,12 +657,12 @@ fn within(path: &[u8]) -> Result<(), NoCommit> {
     Ok(())
 }
 
-fn is_npms_list(path: &[u8], mode: Mode) -> bool {
+fn is_own_list(path: &[u8], mode: Mode) -> bool {
     let kind = match mode {
         Mode::File { exec } => Kind::File { exec },
         _ => return false,
     };
-    std::str::from_utf8(path).is_ok_and(|path| packages::is_npms_list(path, kind))
+    std::str::from_utf8(path).is_ok_and(|path| packages::is_own_list(path, kind))
 }
 
 struct Compare<'a> {
@@ -728,7 +732,7 @@ impl Compare<'_> {
                         // Each has been counted by its level.
                         None => {
                             self.report.untracked.add(&path);
-                            if let Some((package, id)) = self.content.intact.get(&path) {
+                            if let Some((package, id)) = self.content.named.get(&path) {
                                 self.to_prove.push((path.clone(), (package.clone(), *id)));
                             }
                         }
@@ -750,7 +754,7 @@ impl Compare<'_> {
                 (None, None) => {}
                 (None, Some((mode, _))) => {
                     self.report.untracked.add(&path);
-                    if self.content.tolerated.contains(&path) || is_npms_list(&path, mode) {
+                    if self.content.tolerated.contains(&path) || is_own_list(&path, mode) {
                         self.report.excepted.add(&path);
                     } else if !self.is_npms(&path, mode) {
                         let top = path.split(|b| *b == b'/').next().unwrap_or(&path);

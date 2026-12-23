@@ -77,7 +77,10 @@ fn check_at(rig: &Rig, run: &str, project: &Path, commit: &str) -> Result<Report
     let cache = rig.at("npm");
     let npm = Npm {
         cache: Some(&cache),
-        ask: Some(&crate::signed::tests::honest(&cache)),
+        registry: Some(crate::signed::Registry {
+            ask: &crate::signed::tests::honest(&cache),
+            fetch: &|_| None,
+        }),
         keys: &crate::signed::tests::keys(),
     };
     verify(&rig.at("data"), run, project, commit, npm)

@@ -155,7 +155,9 @@ each later one replaces what the base has at its path, a folder replacing all th
 | a folder in which nothing is tracked, `target` for one | `ref:folder:x;state=swh:1:dir:<hash>#target;kind=dir` |
 | an installed package that is the published one, file by file | `ref:pkg:npm/react@19.0.0;state=swh:1:dir:<hash>;corpus=node_modules/react/package.json` |
 | one that is not | `ref:folder:x;state=swh:1:dir:<hash>#node_modules/react;kind=altered;claims=react@19.0.0` |
-| one with nothing published at hand to compare with | the same with `;kind=unconfirmed` |
+| one with nothing published at hand to compare with, that the lockfile has from the public registry | the same with `;kind=claimed` |
+| one with nothing to compare with, from elsewhere or unknown | the same with `;kind=unconfirmed` |
+| the links to packages below an outermost `node_modules` | one for all, `#<that folder>;kind=links`, as a tree of the links alone |
 
 `swh:1:cnt` and `swh:1:dir` are SWHIDs (ISO/IEC 18670), the scheme's own form for frozen content and a frozen
 folder. They are computed as git computes a blob and a tree: SHA-1 over the bytes and over the sorted entries,
@@ -195,6 +197,12 @@ reason in `data`; a repository that is not read in five seconds means `over=unkn
 - **What stands beside the packages** and Node can load, a file or a link in a `node_modules`, a folder there whose name starts
   with a dot, or Yarn's `.pnp.cjs`, is counted as `loose`. npm's own list and its links in
   `.bin` to a command a package declares are left out.
+- **pnpm** keeps every package in `node_modules/.pnpm/<name>/node_modules/<name>` and links to it. The packages are found there. A link is
+  let through when it leads to the folder of a package that declares the link's name; these can be three for each package, so one
+  member has the hash of all of them. In `.bin` it writes scripts: one is let through only when it is what pnpm writes, to the last
+  character, and runs a file the package declares under that name. `pnpm-lock.yaml` (versions 6 and 9) says which packages came
+  from the registry, not which registry: a name for which the settings of the user or the project have another is `unconfirmed`, and
+  never asked about. pnpm keeps no archive, so the run has nothing to compare with and `verify` does all of it.
 - **A workspace**, a link that the lockfile has as one to a folder of the project whose manifest has the link's name, is counted as `linked` with its
   target. `verify` takes it as confirmed when the list of files has that target and the commit has that folder.
 - **A `.npmrc`** of the project that sets a registry, a proxy or how certificates are checked is recorded by the setting's
@@ -238,7 +246,8 @@ else: a `.DS_Store` as Finder writes it, and npm's own `.package-lock.json`. Nei
 The run compares a package with what npm's cache has, offline, and calls it `intact`; that proves nothing of the cache. `verify` does
 not go by it. For each package the list names as the registry's it takes npm's signature over the name, the version and the SHA-512 of
 the archive, from the cache or else from `registry.npmjs.org`, checks it with the keys in the binary, unpacks the archive with that hash
-from the cache, and compares its content's hash with the one the list has. So the journal needs no field for it, and a run
+from the cache or else from the registry, and compares its content's hash with the one the list has. npm and pnpm do not make the same of
+an archive, by names and executable bits, and either is a proof. So the journal needs no field for it, and a run
 recorded before is checked too. When the content is that of the archive the cache has under this version's address and that is not the
 signed one, the answer is `differs`, and says that it came so from the cache.
 
@@ -246,7 +255,8 @@ signed one, the answer is `differs`, and says that it came so from the cache.
   versions are checked before they are in an address. The number, the size of an answer and the time in all are bounded.
 - A key that has ended still speaks for what it signed: what is signed has no date. A key the binary does not have, no answer, no
   signature or no archive leave the package without proof, never different.
-- Only a package the run found to be the archive of the public registry is asked about; any other could be private.
+- An archive is hashed as it is read, thrown away, and counts only with the signed hash. Nothing is installed or run.
+- Only a package that is `intact` or `claimed` is asked about; any other could be private.
 - `--offline` asks nothing.
 
 `explosive-sandbox verify --run <id or local name> --repo <dir> --commit <rev>` reads the commit's tree
@@ -286,6 +296,10 @@ composition.
       signature. At the end, only the content of a signed archive counts as a package's; one that came changed from the
       cache differs and says so; whatever cannot be checked says why; hostile names reach no address; and nothing but
       `verify` uses the network. A security review on the strongest model reads it before it merges.
+- [ ] **pnpm — Its packages, and the archives that are not at hand.** ([dossier](../tasks/043-pnpm-and-the-missing-archives.md)) At the end, a
+      project installed by pnpm can be `verified`; a link, a script or a file that pnpm did not write keeps it from that; the name of a
+      package of another registry is told to no one; and an archive missing from the cache is fetched, checked and thrown away. A
+      security review on the strongest model reads it before it merges.
 - [x] **Track 3 — The certificate.** ([dossier](../tasks/039-the-certificate.md)) Adds `over=` and `sets.over` to the journal envelope, the change
       record with deletions, and `hashMs` and `stageMs` to `data`. At the end, every journal line of a
       staged run passes `validate_envelope`, its root recomputes from its members, a deleted file appears
@@ -467,6 +481,13 @@ composition.
   Rationale: a link or a file beside intact packages was loaded in the place of one and the run was verified; and of a
   clean checkout the tree's hash is a name anyone can look up. Found by the final review.
   Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: pnpm enters this plan, and `verify` fetches the archives that are not in npm's cache, for npm and pnpm alike: only from the
+  public registry, only what is missing, only packages the lockfile has from it, checked in memory and thrown away, within bounds of
+  size and time, and not with `--offline`.
+  Rationale: the maintainer is moving projects to pnpm, which keeps files and a list of its own, unsigned, and no archive; npm signs
+  only the hash of the archive. Measured: 3 to 44 MB for each of eight projects.
+  Date / Author: 2026-12-23 / Danilo Borges
 
 - Decision: `verified` promises that all is proved but for the files its first line names, a package's as `react@19.0.0 + .DS_Store`.
   Replaces the files let through for their name alone.
