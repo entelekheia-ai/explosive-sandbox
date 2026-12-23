@@ -105,6 +105,11 @@ impl<'a> Npm<'a> {
         put(index, format!("\nhash\t{line}").as_bytes());
     }
 
+    /// The lockfile's word that `path` is a link to `folder`, as for a workspace.
+    pub(crate) fn workspace(&self, path: &str, folder: &str) {
+        self.locked(path, serde_json::json!({"resolved": folder, "link": true}));
+    }
+
     fn locked(&self, folder: &str, entry: serde_json::Value) {
         self.lock.borrow_mut().insert(folder.to_owned(), entry);
     }
@@ -371,10 +376,17 @@ fn a_hostile_archive_is_no_reference() {
         got,
         [("bin/run", true), ("package.json", false), ("x", true)]
     );
-    for bad in ["package/../../out", "/package/x", "package/a/../b"] {
+    for bad in [
+        "package/../../out",
+        "/package/x",
+        "package/a/../b",
+        "./package/x",
+        "package//x",
+        "package/./x",
+    ] {
         assert!(of(&[(bad, file, 0o644, b"x")]).is_none(), "{bad}");
     }
-    for twice in ["package/x", "package/X", "package/./x", "other/x"] {
+    for twice in ["package/x", "package/X", "other/x"] {
         let both = [
             ("package/x", file, 0o644, &b"1"[..]),
             (twice, file, 0o644, &b"2"[..]),
@@ -594,6 +606,9 @@ fn extended_headers_give_a_path_and_nothing_else() {
     assert_eq!(of(local, &record("path", "package/../../out")), None);
     assert_eq!(of(local, &record("size", "9")), None);
     assert_eq!(of(global, &record("path", &long)), None);
+    assert_eq!(of(local, &record("mode", "755")), None);
+    let hidden = record("comment", "x\n30 path=package/index.js");
+    assert_eq!(of(local, &hidden), None);
     assert_eq!(of(local, "999 path=x\n"), None);
     assert_eq!(of(local, &record("comment", &"x".repeat(70_000))), None);
     assert_eq!(
@@ -669,19 +684,38 @@ fn a_link_to_a_folder_of_the_project_with_its_name_is_told_apart() {
         ("../packages/through", "evil"),
     ] {
         std::os::unix::fs::symlink(target, rig.at("p/node_modules").join(path)).unwrap();
+        let to = target.trim_start_matches("./").trim_start_matches("../");
+        npm.workspace(&format!("node_modules/{path}"), to);
     }
+    // The same as the good one, and the lockfile has it as the registry's, elsewhere, or not at all.
+    rig.write(&[
+        ("packages/x/package.json", r#"{"name":"x"}"#),
+        ("packages/y/package.json", r#"{"name":"y"}"#),
+        ("packages/z/package.json", r#"{"name":"z"}"#),
+    ]);
+    for name in ["x", "y", "z"] {
+        let path = rig.at("p/node_modules").join(name);
+        std::os::unix::fs::symlink(format!("../packages/{name}"), path).unwrap();
+    }
+    npm.locked(
+        "node_modules/x",
+        serde_json::json!({
+            "version": "1.0.0", "resolved": url("x", "1.0.0"), "integrity": "sha512-x",
+        }),
+    );
+    npm.workspace("node_modules/y", "packages/w");
     let found = npm.found();
     let linked = found.linked_list.unwrap();
     assert_eq!((found.linked, linked.len()), (1, 1));
     let one = (linked[0].path.as_str(), linked[0].target.as_str());
     assert_eq!(one, ("node_modules/@s/w", "../../packages/w"));
-    assert_eq!(found.loose, 7);
+    assert_eq!(found.loose, 10);
 }
 
 /// Class: a project that had npm given another archive than the registry's, as far as it still shows.
 #[test]
 fn the_settings_that_lead_npm_elsewhere_are_named_without_their_values() {
-    use NpmSetting::{Ca, Proxy, Registry, StrictSsl, Unread};
+    use NpmSetting::{Ca, OtherFile, Proxy, Registry, StrictSsl, Unread};
     let of = |text: &str| {
         let rig = Rig::bare();
         let npm = Npm::new(&rig);
@@ -699,4 +733,63 @@ fn the_settings_that_lead_npm_elsewhere_are_named_without_their_values() {
     let all = "\"strict-ssl\" = false\nPROXY=SECRET\nregistry=https://SECRET\ncafile=/SECRET\nca[]=SECRET";
     assert_eq!(of(all), [Registry, Proxy, StrictSsl, Ca]);
     assert_eq!(of(&"x".repeat(MAX_MANIFEST as usize + 1)), [Unread]);
+    assert_eq!(of("https-prox${NOPE?}y=SECRET"), [Unread]);
+    assert_eq!(of("\"https-pro\\u0078y\"=SECRET"), [Unread]);
+    assert_eq!(of("userconfig=/SECRET"), [OtherFile]);
+}
+
+/// Class: a small archive, lockfile or link that costs the host much more than its size.
+#[test]
+fn what_a_name_costs_is_bounded() {
+    let file = tar::EntryType::Regular;
+    for (steps, taken) in [(MAX_DEPTH - 2, true), (MAX_DEPTH, false)] {
+        let body = format!(" path=package/{}f\n", "d/".repeat(steps));
+        let record = format!("{}{body}", body.len() + 3);
+        let entries = [
+            ("x", tar::EntryType::XHeader, 0o644, record.as_bytes()),
+            ("y", file, 0o644, &b"1"[..]),
+        ];
+        assert_eq!(
+            unpack(&archive(&entries)[..], &|| false).is_some(),
+            taken,
+            "{steps}"
+        );
+    }
+    // A folder with a body, which npm reads as entries.
+    let body = archive(&[("package/index.js", file, 0o644, b"evil")]);
+    let folder = [("package/lib", tar::EntryType::Directory, 0o755, &body[..])];
+    assert!(unpack(&archive(&folder)[..], &|| false).is_none());
+
+    let is_there = |folder: &str| folder == "node_modules/a";
+    let text = r#"{"lockfileVersion":3,"packages":{"":{"name":"x"},"node_modules/a":{"version":"1"},"b":7}}"#;
+    let lock = Lock::read(text, &is_there).unwrap();
+    assert_eq!(lock.packages.len(), 1);
+    for bad in [
+        "",
+        "[]",
+        "{} {}",
+        r#"{"packages":[]}"#,
+        r#"{"packages":{"node_modules/a":7}}"#,
+    ] {
+        assert!(Lock::read(bad, &is_there).is_none(), "{bad}");
+    }
+}
+
+/// Class: a link that leads elsewhere than its text says, when a step of it is a link too.
+#[test]
+fn a_link_that_goes_up_again_after_a_name_is_not_followed() {
+    let at = "node_modules/.bin/tsc";
+    assert_eq!(
+        led_to(at, "../a/x.js").as_deref(),
+        Some("node_modules/a/x.js")
+    );
+    assert_eq!(led_to(at, "./../../w").as_deref(), Some("w"));
+    for bad in [
+        "../../alias/../node_modules/a/x.js",
+        "../../../out",
+        "/a",
+        "x/..",
+    ] {
+        assert_eq!(led_to(at, bad), None, "{bad}");
+    }
 }

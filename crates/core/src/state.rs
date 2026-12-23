@@ -362,7 +362,8 @@ pub struct PackagesFound {
     /// `node_modules`, a folder there whose name starts with a dot, or Yarn's table of packages kept elsewhere. There is
     /// nothing to compare one with.
     pub loose: u64,
-    /// Links in a `node_modules` to a folder of the project that has the link's name, as npm makes of a workspace.
+    /// Links in a `node_modules` that the lockfile has as links to a folder of the project, which has the link's name:
+    /// npm's workspaces.
     pub linked: u64,
     /// Settings in a `.npmrc` of the project by which npm can have been given another archive than the registry's, by
     /// name; absent when there is none. That there is none proves nothing: it can have been there when npm ran.
@@ -409,7 +410,9 @@ pub enum NpmSetting {
     StrictSsl,
     /// Certificates are checked against others than the system's.
     Ca,
-    /// A `.npmrc` that is no text of at most 1 MiB.
+    /// Another file with settings.
+    OtherFile,
+    /// Something in them could not be read: a file over 1 MiB, one of too many, or a key npm makes of something else.
     Unread,
 }
 

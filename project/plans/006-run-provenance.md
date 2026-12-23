@@ -190,9 +190,9 @@ reason in `data`; a repository that is not read in five seconds means `over=unkn
 - **An altered package** is a folder of the project with what it claims to be. `data.packages` has the first fifty
   differences of each, with both hashes, within 64 KiB in all; the counts are never cut.
 - **What stands beside the packages** and Node can load, a file or a link in a `node_modules`, a folder there whose name starts
-  with a dot, or Yarn's `.pnp.cjs`, is counted as `loose`: `verify` takes it as unconfirmed. npm's own list and its links in
+  with a dot, or Yarn's `.pnp.cjs`, is counted as `loose`. npm's own list and its links in
   `.bin` to a file of a package are left out.
-- **A workspace**, a link to a folder of the project whose manifest has the link's name, is counted as `linked` with its
+- **A workspace**, a link that the lockfile has as one to a folder of the project whose manifest has the link's name, is counted as `linked` with its
   target. `verify` takes it as confirmed when the list of files has that target and the commit has that folder.
 - **A `.npmrc`** of the project that sets a registry, a proxy or how certificates are checked is recorded by the setting's
   name, never its value, and leaves the answer `unconfirmed`. Its absence proves nothing.
@@ -225,6 +225,11 @@ did not move is not read again: they are the copy's, and no process that could h
 `changedFiles` lists only created and modified files (test at `src/stage.rs`, line 1721).
 
 ### Verifying a run against a commit
+
+A run is `verified` only when every file it had is the commit's or a published package's. Whatever is neither leaves it
+`unconfirmed`, wherever it is and whatever it is called: Node, npm and the file system give a meaning to names in more ways
+than a list of them holds. Only npm's own list, its links to the commands of the packages, and the links of workspaces are
+let through, each judged when the run is recorded.
 
 `explosive-sandbox verify --run <id or local name> --repo <dir> --commit <rev>` reads the commit's tree
 in-process with the reader the composition uses, and never through a `git`
@@ -437,6 +442,12 @@ composition.
 - Decision: the lists of what stands beside the packages, and a `secure` run without `data.files.tree`.
   Rationale: a link or a file beside intact packages was loaded in the place of one and the run was verified; and of a
   clean checkout the tree's hash is a name anyone can look up. Found by the final review.
+  Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: `verified` means that no file of the run is of unknown origin, in place of the tracked files and the packages
+  being right.
+  Rationale: three reviews in a row found code beside what was compared that Node loads, each by another name or link. The
+  cost: a project with build output, or any file never committed, is `unconfirmed`.
   Date / Author: 2026-12-23 / ruling of the run
 
 - Decision: the documentation tells two questions apart: what ran, and what happened. The tool observes results, does not

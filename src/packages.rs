@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::stage::tree::{Blob, Entries, Id, Kind, in_git, object, split};
@@ -38,6 +39,9 @@ const MAX_FILES: usize = 100_000;
 /// The most bytes of a header that extends another, and of a path.
 const MAX_HEADER: u64 = 64 * 1024;
 const MAX_PATH: usize = 4096;
+/// The most folders on the way to a file of an archive, and the most bytes their names take together.
+const MAX_DEPTH: usize = 64;
+const MAX_NAMES: usize = 32 << 20;
 /// The most lockfiles read, those nearest the root.
 const MAX_LOCKS: usize = 64;
 /// The most differences listed for one package.
@@ -52,7 +56,7 @@ const MODULES: &str = "node_modules";
 /// package with one file more is not the one that was published. This is the one place that says so.
 const TOLERATED: &[&str] = &[];
 
-fn is_tolerated(path: &str) -> bool {
+pub(crate) fn is_tolerated(path: &str) -> bool {
     TOLERATED.contains(&split(path).1)
 }
 
@@ -89,11 +93,88 @@ pub(crate) struct Installed {
     pub doubted: Option<PackageDoubted>,
 }
 
-#[derive(Deserialize)]
+/// What a lockfile says, by the package's folder, of the folders the stage has. Only one of version 2 or later says so.
+#[derive(Default)]
 struct Lock {
-    /// By the package's folder. Only in a lockfile of version 2 or later.
-    #[serde(default)]
     packages: HashMap<String, Locked>,
+}
+
+impl Lock {
+    /// Reads `text`, keeping only what is of a folder or link that `is_there`: a lockfile can have any number more.
+    fn read(text: &str, is_there: &dyn Fn(&str) -> bool) -> Option<Lock> {
+        let mut lock = Lock::default();
+        let mut json = serde_json::Deserializer::from_str(text);
+        let whole = Whole {
+            is_there,
+            lock: &mut lock,
+        };
+        whole.deserialize(&mut json).ok()?;
+        json.end().ok()?;
+        Some(lock)
+    }
+}
+
+struct Whole<'a> {
+    is_there: &'a dyn Fn(&str) -> bool,
+    lock: &'a mut Lock,
+}
+
+impl<'de> DeserializeSeed<'de> for Whole<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<(), D::Error> {
+        from.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Whole<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a lockfile")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "packages" {
+                let packages = Packages {
+                    is_there: self.is_there,
+                    lock: self.lock,
+                };
+                map.next_value_seed(packages)?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Packages<'a> {
+    is_there: &'a dyn Fn(&str) -> bool,
+    lock: &'a mut Lock,
+}
+
+impl<'de> DeserializeSeed<'de> for Packages<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<(), D::Error> {
+        from.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Packages<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the packages of a lockfile")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(folder) = map.next_key::<String>()? {
+            if (self.is_there)(&folder) {
+                let locked = map.next_value()?;
+                self.lock.packages.insert(folder, locked);
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What the lockfile says of one folder.
@@ -127,8 +208,8 @@ pub(crate) struct Found {
     /// What Node can load as a package, or in the place of one, and is no package's folder: a file or a link in a
     /// `node_modules`, a folder whose name starts with a dot, or Yarn's table of packages kept elsewhere.
     pub loose: Vec<String>,
-    /// The links in a `node_modules` to a folder of the project whose manifest has the link's name, as npm makes of a
-    /// workspace.
+    /// The links in a `node_modules` that the lockfile has as links to a folder of the project, whose manifest has the
+    /// link's name: npm's workspaces.
     pub linked: Vec<PackageLinked>,
     /// The settings in the project's `.npmrc` files by which npm can have been given another archive than the registry's.
     pub npmrc: Vec<NpmSetting>,
@@ -241,11 +322,16 @@ pub(crate) fn inspect(
             continue;
         };
         left -= text.len() as u64;
-        if let Ok(lock) = serde_json::from_str::<Lock>(&text) {
-            locks.insert(split(path).0.to_owned(), lock);
+        let above = split(path).0;
+        let is_there = |folder: &str| {
+            let path = join(above, folder);
+            owner(&path) == Some(&path) && stage.entries.contains_key(&path)
+        };
+        if let Some(lock) = Lock::read(&text, &is_there) {
+            locks.insert(above.to_owned(), lock);
         }
     }
-    let (loose, linked) = loose(stage, &contents);
+    let (loose, linked) = loose(stage, &contents, &locks, &|| late() || cancelled())?;
     let npmrc = npm_settings(stage);
     let (stage_of, folders) = (Shared::of(stage), contents.into_iter().collect::<Vec<_>>());
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
@@ -306,8 +392,26 @@ pub(crate) fn inspect(
     })
 }
 
-/// The path that `target`, the text of the link at `path`, leads to, followed step by step as text; `None` when it is
-/// absolute or leaves the project.
+/// The path of `path` from the folder `above` it.
+fn key_in<'a>(above: &str, path: &'a str) -> &'a str {
+    if above.is_empty() {
+        path
+    } else {
+        &path[above.len() + 1..]
+    }
+}
+
+fn join(folder: &str, name: &str) -> String {
+    if folder.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{folder}/{name}")
+    }
+}
+
+/// The path that `target`, the text of the link at `path`, leads to; `None` when it is
+/// absolute or leaves the project, and when it goes up again after a name: that could be a link too, and up from where
+/// it leads. npm writes none so.
 pub(crate) fn led_to(path: &str, target: &str) -> Option<String> {
     let mut at: Vec<&str> = split(path)
         .0
@@ -317,11 +421,16 @@ pub(crate) fn led_to(path: &str, target: &str) -> Option<String> {
     if target.starts_with('/') {
         return None;
     }
+    let mut named = false;
     for step in target.split('/') {
         match step {
             "" | "." => {}
+            ".." if named => return None,
             ".." => drop(at.pop()?),
-            step => at.push(step),
+            step => {
+                named = true;
+                at.push(step);
+            }
         }
     }
     Some(at.join("/"))
@@ -333,7 +442,9 @@ pub(crate) fn led_to(path: &str, target: &str) -> Option<String> {
 fn loose(
     stage: &Stage,
     packages: &BTreeMap<&str, Vec<(&str, &str)>>,
-) -> (Vec<String>, Vec<PackageLinked>) {
+    locks: &BTreeMap<String, Lock>,
+    late: &dyn Fn() -> bool,
+) -> Result<(Vec<String>, Vec<PackageLinked>), Incomplete> {
     let in_package = |path: &str| {
         let to = || led_to(path, &(stage.target)(path)?);
         to().is_some_and(|to| {
@@ -342,23 +453,36 @@ fn loose(
                 && owner(&to).is_some_and(|folder| packages.contains_key(folder))
         })
     };
-    let to_project = |path: &str| {
+    // The names the manifests of the project's folders declare, each read once.
+    let mut names: HashMap<String, Option<String>> = HashMap::new();
+    let mut to_project = |path: &str| {
         let target = (stage.target)(path)?;
         let to = led_to(path, &target)?;
+        let (above, lock) = lock_of(locks, path)?;
+        let locked = lock.packages.get(key_in(above, path)).filter(|l| l.link)?;
+        let is_locked = join(above, locked.resolved.as_deref()?) == to;
         let is_own = stage.entries.get(&to)?.kind == Kind::Dir
             && !in_git(&to)
             && !is_nested(&to)
             && !to.is_empty();
-        let text = (stage.text)(&format!("{to}/package.json"), MAX_MANIFEST)?;
-        let manifest: Manifest = serde_json::from_str(&text).ok()?;
-        (is_own && manifest.name.as_deref() == named_by(path)).then(|| PackageLinked {
+        if !is_locked || !is_own {
+            return None;
+        }
+        let name = names.entry(to).or_insert_with_key(|to| {
+            let text = (stage.text)(&format!("{to}/package.json"), MAX_MANIFEST)?;
+            serde_json::from_str::<Manifest>(&text).ok()?.name
+        });
+        (name.as_deref() == named_by(path)).then(|| PackageLinked {
             path: path.to_owned(),
             target,
         })
     };
     let mut linked = Vec::new();
     let mut loose = Vec::new();
-    for (path, entry) in stage.entries.iter().filter(|(path, _)| !in_git(path)) {
+    for (n, (path, entry)) in stage.entries.iter().enumerate() {
+        if in_git(path) {
+            continue;
+        }
         let (folder, name) = split(path);
         let is_folder = entry.kind == Kind::Dir;
         let modules = split(folder).1 == MODULES;
@@ -381,22 +505,25 @@ fn loose(
         if !counts || is_tolerated(path) {
             continue;
         }
-        let link = (entry.kind == Kind::Link && (modules || scoped)).then(|| to_project(path));
-        match link.flatten() {
+        let is_link = entry.kind == Kind::Link && (modules || scoped);
+        if (is_link || n % 1024 == 0) && late() {
+            return Err(Incomplete::OutOfTime);
+        }
+        match is_link.then(|| to_project(path)).flatten() {
             Some(link) => linked.push(link),
             None => loose.push(path.clone()),
         }
     }
-    (loose, linked)
+    Ok((loose, linked))
 }
 
 /// The settings of [`Found::npmrc`], by name alone: a value can hold a password.
 fn npm_settings(stage: &Stage) -> Vec<NpmSetting> {
-    let files = stage.entries.iter().filter(|(path, e)| {
+    let mut files = stage.entries.iter().filter(|(path, e)| {
         split(path).1 == ".npmrc" && e.kind != Kind::Dir && !in_git(path) && !is_nested(path)
     });
     let mut found = HashSet::new();
-    for (path, _) in files.take(MAX_LOCKS) {
+    for (path, _) in files.by_ref().take(MAX_LOCKS) {
         let Some(text) = (stage.text)(path, MAX_MANIFEST) else {
             found.insert(NpmSetting::Unread);
             continue;
@@ -410,10 +537,16 @@ fn npm_settings(stage: &Stage) -> Vec<NpmSetting> {
                 "proxy" | "http-proxy" | "https-proxy" => NpmSetting::Proxy,
                 "strict-ssl" if value != "true" => NpmSetting::StrictSsl,
                 "ca" | "ca[]" | "cafile" => NpmSetting::Ca,
+                "userconfig" | "globalconfig" => NpmSetting::OtherFile,
+                // A key that npm makes of a variable or of an escape could be any of them.
+                key if key.contains(['$', '\\']) => NpmSetting::Unread,
                 _ => continue,
             };
             found.insert(setting);
         }
+    }
+    if files.next().is_some() {
+        found.insert(NpmSetting::Unread);
     }
     let mut found: Vec<_> = found.into_iter().collect();
     found.sort_unstable();
@@ -456,14 +589,7 @@ fn inspect_one(
             version: m.version.clone().filter(short)?,
         })
     });
-    let locked = lock.and_then(|(at, lock)| {
-        let key = if at.is_empty() {
-            folder
-        } else {
-            &folder[at.len() + 1..]
-        };
-        lock.packages.get(key)
-    });
+    let locked = lock.and_then(|(at, lock)| lock.packages.get(key_in(at, folder)));
     let source = locked.and_then(|locked| Source::of(folder, locked));
     let doubted = doubt(
         folder,
@@ -484,7 +610,7 @@ fn inspect_one(
     let Some(published) = published(cache, &source, late)? else {
         return Ok(unconfirmed);
     };
-    let mut differences = Vec::new();
+    let mut differences = Differences::default();
     let mut seen = HashSet::new();
     let mut filled: HashSet<&str> = HashSet::new();
     for (path, _) in files {
@@ -504,7 +630,7 @@ fn inspect_one(
         let same =
             want.is_some_and(|(want, exec)| Some(want) == id && kind == Kind::File { exec: *exec });
         if !same {
-            differences.push(PackageDifference {
+            differences.add(PackageDifference {
                 path: (*rest).to_owned(),
                 kind: match want {
                     Some(_) => PathDifference::Modified,
@@ -522,7 +648,7 @@ fn inspect_one(
                 path.strip_prefix(m.as_str())
                     .is_some_and(|end| end.is_empty() || end.starts_with('/'))
             };
-            differences.push(PackageDifference {
+            differences.add(PackageDifference {
                 path: rest.clone(),
                 kind: match stage.masked.iter().any(masked) {
                     true => PathDifference::Masked,
@@ -533,7 +659,7 @@ fn inspect_one(
             });
         }
     }
-    if differences.is_empty() {
+    if differences.count == 0 {
         return Ok(Installed {
             standing: Standing::Intact,
             package: Some(source.package),
@@ -541,10 +667,6 @@ fn inspect_one(
             doubted,
         });
     }
-    differences.sort_by(|a, b| a.path.cmp(&b.path));
-    let count = differences.len() as u64;
-    differences.truncate(MAX_DIFFERENCES);
-    differences.shrink_to_fit();
     Ok(Installed {
         standing: Standing::Altered,
         altered: Some(PackageAltered {
@@ -552,12 +674,29 @@ fn inspect_one(
             claims: declared.as_ref().map(Package::to_string),
             published: source.package.to_string(),
             integrity: source.integrity,
-            count,
-            differences,
+            count: differences.count,
+            differences: differences.first.into_values().collect(),
         }),
         package: declared,
         doubted,
     })
+}
+
+/// The differences of a package: how many, and the first by path.
+#[derive(Default)]
+struct Differences {
+    count: u64,
+    first: BTreeMap<String, PackageDifference>,
+}
+
+impl Differences {
+    fn add(&mut self, one: PackageDifference) {
+        self.count += 1;
+        self.first.insert(one.path.clone(), one);
+        if self.first.len() > MAX_DIFFERENCES {
+            self.first.pop_last();
+        }
+    }
 }
 
 fn original(id: &Id) -> String {
@@ -794,6 +933,7 @@ fn unpack(archive: impl Read, late: &dyn Fn() -> bool) -> Option<Published> {
     let mut folders = HashSet::new();
     // Each path by its name in lowercase: two that differ only so are one on most Macs.
     let mut cases: HashMap<String, String> = HashMap::new();
+    let mut names = MAX_NAMES;
     let mut manifest = None;
     let mut long = None;
     // Raw, since a header that extends the next entry is otherwise held whole at any size.
@@ -837,25 +977,29 @@ fn unpack(archive: impl Read, late: &dyn Fn() -> bool) -> Option<Published> {
         if !is_folder && !kind.is_file() && !kind.is_contiguous() {
             continue;
         }
-        // The first folder is the archive's own, `package` as a rule.
-        let mut steps = path.split('/').filter(|step| !matches!(*step, "" | "."));
-        steps.next()?;
-        let steps: Vec<&str> = steps.collect();
-        if path.starts_with('/') || steps.contains(&"..") {
+        // The first folder is the archive's own, `package` as a rule. A step that is no name is one npm could count.
+        let steps: Vec<&str> = path.strip_suffix('/').unwrap_or(&path).split('/').collect();
+        if steps.len() > MAX_DEPTH || steps.iter().any(|step| matches!(*step, "" | "." | "..")) {
             return None;
         }
-        let rest = steps.join("/");
+        // npm reads what a folder has for a body as entries.
+        if is_folder && entry.size() > 0 {
+            return None;
+        }
+        let rest = steps[1..].join("/");
         if rest.is_empty() || is_nested(&rest) {
             continue;
         }
         for (end, _) in rest.match_indices('/').chain([(rest.len(), "")]) {
             let part = &rest[..end];
-            if cases
-                .entry(part.to_lowercase())
-                .or_insert_with(|| part.to_owned())
-                != part
-            {
-                return None;
+            let folded = part.to_lowercase();
+            match cases.get(&folded) {
+                Some(one) if one == part => {}
+                Some(_) => return None,
+                None => {
+                    names = names.checked_sub(part.len() + folded.len())?;
+                    cases.insert(folded, part.to_owned());
+                }
             }
         }
         if is_folder {
@@ -951,8 +1095,8 @@ impl Extends {
     }
 }
 
-/// The path in the pax records `content`, if any. `None` for broken records, and for a size of its own, by which a reader
-/// that heeds it finds other entries than one that does not.
+/// The path in the pax records `content`, if any. `None` for broken records, and for those that readers do not all heed
+/// alike.
 fn pax_path(mut content: &[u8]) -> Option<Option<Vec<u8>>> {
     let mut path = None;
     while !content.is_empty() {
@@ -961,8 +1105,10 @@ fn pax_path(mut content: &[u8]) -> Option<Option<Vec<u8>>> {
         let record = content.get(space + 1..len)?.strip_suffix(b"\n")?;
         let equals = record.iter().position(|b| *b == b'=')?;
         match &record[..equals] {
+            // npm heeds these, and takes a line break in a value for the end of the record.
+            b"size" | b"mode" | b"type" => return None,
+            _ if record.contains(&b'\n') => return None,
             b"path" => path = Some(record[equals + 1..].to_vec()),
-            b"size" => return None,
             _ => {}
         }
         content = &content[len..];

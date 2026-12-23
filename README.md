@@ -187,36 +187,34 @@ what it can against what is on this machine, the project's commit and npm's cach
 explosive-sandbox verify --run <localName> --repo <project> --commit HEAD
 ```
 
-`--run` takes the `localName` that `status` shows, or the run's identifier; `--commit` takes `HEAD`, a branch, a tag or
-an object name. The answer is JSON: how many tracked files ran with the commit's content, and which differ, were
-missing, or ran without being tracked. Its `result`, and the exit code, is one of:
+`--run` takes the `localName` that `status` shows, or the run's identifier. `--repo` is the folder that ran, in a checkout
+with both the commit asked for and the one the project was at. `--commit` takes `HEAD`, a branch, a tag or an object name.
+The answer is JSON, with the paths behind each count. Its `result`, and the exit code, is one of:
 
 | `result` | Exit | |
 |---|---|---|
-| `verified` | 0 | every tracked file ran with the commit's content, and everything in a `node_modules` is an npm package as published |
-| `differs` | 1 | a tracked file or a package is not |
-| — | 2 | there is no answer: the run or the commit is not there, or no list of files was kept |
-| `unconfirmed` | 3 | nothing differs, and there was nothing to compare a package, something beside one, or a submodule with |
+| `verified` | 0 | every file the run had is the commit's or a published npm package's, and every tracked one was there |
+| `differs` | 1 | a tracked file is missing or not the commit's, or an npm package was altered |
+| none | 2 | there is no answer: the run or the commit is not there, no command ran, or no list of files was kept |
+| `unconfirmed` | 3 | nothing differs, and some of what the run had could not be compared: built output, a file never committed, a submodule, or a package with nothing to compare it with |
 
- `--repo` is
-the folder that ran, in a checkout with both the commit asked for and the one the project was at. A submodule is another repository and is
-never compared, so a project with one is `unconfirmed` at best.
+**Tracked files.** `verify` runs no `git`, checks nothing out and obeys no configuration. A file that git converts on checkout,
+by line endings or large-file storage, is one that differs. A folder in which nothing was tracked is recorded as one: the
+answer does not say which file in it is new.
 
-It runs no `git`, checks nothing out and obeys no configuration, so a file that git converts on checkout, by line
-endings or large-file storage, is one that differs. A folder in which nothing was tracked is
-recorded as one: the answer says that it differs, not which file does.
+**npm packages.** Each is compared, file by file, with the archive that npm's cache on this machine has from the public
+registry. Nothing is downloaded. The answer tells apart the packages that are as published, the *altered* ones, with what
+they claim to be and what differs, and the *unconfirmed* ones, for which there is no archive. Packages of pnpm, yarn and
+bun are always unconfirmed. Names and versions are what the packages declare. A workspace is as good as its folder in the
+commit.
 
-Each installed npm package is compared, file by file, with the archive that npm's cache on this machine has from the public
-registry; nothing is downloaded. **That archive is what npm was given**: a project whose `.npmrc` sent npm through a
-proxy can have had it store another one under the registry's name, so do not install a project you do not trust outside the
-sandbox. A `.npmrc` in the project with such a setting leaves the answer `unconfirmed` and is named in it, without its value.
-That there is none proves nothing: it can have been removed after npm ran. The answer tells apart the packages that are as published, the **altered** ones, with what they
-claim to be and what differs, and the **unconfirmed** ones, for which there was no archive to compare with. A run with an
-altered package `differs`. An unconfirmed package may be anything, and packages of pnpm, yarn and bun are always
-unconfirmed. So is what stands in a `node_modules` and is no package, which Node can load as one: a file, a link, or a tool's cache. A link to a
-folder of the project itself that has the link's name, as npm makes of a workspace, counts as the project's code: it is
-confirmed when the commit has that folder. Names and versions are what the packages declare. The project's own `.git` is not covered,
-although the run could read it, and nothing signs the record.
+**What this does not prove:**
+
+- "Published" is what npm was given. A project whose `.npmrc` sent npm through a proxy can have had it store another archive
+  under the registry's name, so do not install a project you do not trust outside the sandbox. While such a setting is in
+  the project, the answer is `unconfirmed` and names it; that there is none proves nothing, since it can have been removed.
+- The project's own `.git` is not covered, although the run could read it.
+- Nothing signs the record.
 
 ### Disk ceiling
 

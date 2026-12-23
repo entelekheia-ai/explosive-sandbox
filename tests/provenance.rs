@@ -176,8 +176,9 @@ fn a_run_is_verified_against_its_commit_and_nothing_the_repository_names_runs() 
         (out.status.code(), report)
     };
     let (code, report) = check(&rig);
-    assert_eq!((code, &report["matched"]), (Some(0), &json!(3)), "{report}");
-    assert_eq!(report["result"], "verified");
+    // What the build left is neither the commit's nor a package's.
+    assert_eq!((code, &report["matched"]), (Some(3), &json!(3)), "{report}");
+    assert_eq!(report["result"], "unconfirmed");
     assert_eq!(
         report["untracked"],
         json!({"count": 1, "paths": ["target"]})
@@ -192,6 +193,9 @@ fn a_run_is_verified_against_its_commit_and_nothing_the_repository_names_runs() 
     verify.arg(line["data"]["localName"].as_str().unwrap());
     let out = verify.arg("--repo").arg(&project).output().unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
+    std::fs::remove_dir_all(project.join("target")).unwrap();
+    let (code, report) = check(&rig);
+    assert_eq!((code, &report["result"]), (Some(0), &json!("verified")));
     std::fs::write(project.join("b"), "edited").unwrap();
     let (code, report) = check(&rig);
     assert_eq!((code, &report["result"]), (Some(1), &json!("differs")));

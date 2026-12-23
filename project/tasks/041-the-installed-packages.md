@@ -67,3 +67,7 @@ Done means: the acceptance the plan states, with the tests in `src/packages/test
 - Observation: the two tests of the `soft` disk that sample the free space of the whole machine fail in most full runs here,
   and so do those of 0.2.0: in four alternate rounds of the container tests alone 2 of 0.2.0's failed and 3 of these. With
   nothing else running the one of a gigabyte passed six times in six, the free space down by 207 to 259 MB.
+- Reviewed: b39b5d9 and 478dbb8, security. Fixed: by one rule, a file that is neither the commit's nor a package's under a
+  name or a link that was not thought of; a link that goes up again after a name; workspaces the lockfile does not have; the
+  cost of names in an archive, of links and of a lockfile; archives and settings npm reads otherwise; and what an entry of
+  another version says of packages.

@@ -448,7 +448,6 @@ fn a_workspace_is_verified_with_the_commit_it_is_in() {
     let npm = Npm::new(&rig);
     npm.install("node_modules/a", "a", "1.0.0", &[], true);
     npm.write_lock();
-    rig.write(&[("built/v/package.json", r#"{"name":"v"}"#)]);
     git(&rig.at("p"), &["add", "package-lock.json"]);
     git(&rig.at("p"), &["commit", "-qm", "lock"]);
     let link = |target: &str, name: &str| {
@@ -459,6 +458,9 @@ fn a_workspace_is_verified_with_the_commit_it_is_in() {
         (check(&rig, &run, "HEAD").unwrap().result, run)
     };
     link("../packages/w", "w");
+    npm.workspace("node_modules/w", "packages/w");
+    npm.write_lock();
+    git(&rig.at("p"), &["commit", "-qam", "workspace"]);
     let (verified, run) = result();
     assert_eq!(verified, Outcome::Verified);
     // Another target than the one the list of files has.
@@ -470,9 +472,15 @@ fn a_workspace_is_verified_with_the_commit_it_is_in() {
         Outcome::Unconfirmed
     );
     // Code the commit does not have, by the same way.
+    rig.write(&[("built/v/package.json", r#"{"name":"v"}"#)]);
     link("../built/v", "v");
     assert_eq!(result().0, Outcome::Unconfirmed);
     std::fs::remove_file(rig.at("p/node_modules/v")).unwrap();
+    std::fs::remove_dir_all(rig.at("p/built")).unwrap();
+    assert_eq!(result().0, Outcome::Verified);
+    rig.write(&[("packages/w/built/main.js", "x")]);
+    assert_eq!(result().0, Outcome::Unconfirmed);
+    std::fs::remove_dir_all(rig.at("p/packages/w/built")).unwrap();
     rig.write(&[("packages/w/index.js", "edited")]);
     assert_eq!(result().0, Outcome::Differs);
     rig.write(&[
@@ -505,5 +513,79 @@ fn the_verdict_and_the_files_do_not_change_each_other() {
             let report = check(&rig, run, "HEAD").unwrap();
             assert_eq!((report.result, report.verdict.as_str()), (result, verdict));
         }
+    }
+}
+
+/// Class: a run that is called verified with a file that is nobody's. Whatever it is called and wherever it is: the names
+/// Node, npm or the file system give a meaning to are not listed, since a list of them is never whole.
+#[test]
+fn a_file_that_is_neither_the_commits_nor_a_packages_keeps_a_run_from_being_verified() {
+    use crate::packages::tests::Npm;
+    let rig = Rig::new(&[(".gitignore", "node_modules\n"), ("src/x.js", "1")]);
+    let npm = Npm::new(&rig);
+    npm.install("node_modules/a", "a", "1.0.0", &[], true);
+    npm.write_lock();
+    git(&rig.at("p"), &["add", "package-lock.json"]);
+    git(&rig.at("p"), &["commit", "-qm", "lock"]);
+    rig.write(&[("node_modules/.package-lock.json", "{}")]);
+    std::fs::create_dir(rig.at("p/node_modules/.bin")).unwrap();
+    let bin = rig.at("p/node_modules/.bin/a");
+    std::os::unix::fs::symlink("../a/package.json", bin).unwrap();
+    let result = || {
+        let run = record(&rig, &[], false);
+        check(&rig, &run, "HEAD").unwrap()
+    };
+    let first = result();
+    assert_eq!(first.result, Outcome::Verified, "{first:?}");
+    let result = || result().result;
+    for path in [
+        "src/Node_Modules/react/index.js",
+        "src/node_module\u{17f}/react/index.js",
+        "src/evil.js",
+        "target/out",
+        ".env.local",
+        "node_modules/.bin/run",
+        "src/.package-lock.json",
+    ] {
+        rig.write(&[(path, "evil")]);
+        assert_eq!(result(), Outcome::Unconfirmed, "{path}");
+        let top = path.split('/').next().unwrap();
+        let gone = if ["src", "node_modules"].contains(&top) {
+            path
+        } else {
+            top
+        };
+        let gone = rig.at("p").join(gone);
+        if gone.is_dir() {
+            std::fs::remove_dir_all(gone).unwrap();
+        } else {
+            std::fs::remove_file(&gone).unwrap();
+            let above = gone.parent().unwrap();
+            if above.ends_with("react") {
+                std::fs::remove_dir_all(above.parent().unwrap()).unwrap();
+            }
+        }
+        assert_eq!(result(), Outcome::Verified, "{path} is gone");
+    }
+}
+
+/// Class: an entry of another version, read as if it said less than it does.
+#[test]
+fn what_is_said_of_packages_in_another_form_is_refused() {
+    use crate::packages::tests::Npm;
+    let rig = Rig::new(&[("a", "1")]);
+    let npm = Npm::new(&rig);
+    npm.install("node_modules/a", "a", "1.0.0", &[], true);
+    let run = record(&rig, &[], false);
+    let path = rig.at("data/journal/runs.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap();
+    for (from, to) in [
+        (r#""loose":"#, r#""unloose":"#),
+        (r#""intact":0"#, r#""intact":0,"npmrc":["later"]"#),
+    ] {
+        let other = text.replace(from, to);
+        assert_ne!(other, text);
+        std::fs::write(&path, other).unwrap();
+        assert!(check(&rig, &run, "HEAD").is_err(), "{to}");
     }
 }

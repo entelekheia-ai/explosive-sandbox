@@ -10,10 +10,10 @@ use serde::Serialize;
 
 use crate::compose::decode;
 use crate::journal;
-use crate::packages::led_to;
+use crate::packages::{is_tolerated, led_to};
 use crate::policy::Refusal;
 use crate::repo::{Mode, NoCommit, Repo, TreeEntry, hex};
-use crate::stage::tree::{Id, object};
+use crate::stage::tree::{Id, object, split};
 use crate::state::{FORMAT_VERSION, PackagesFound, StoredEntry};
 
 /// How long the reading of the repository may take.
@@ -34,10 +34,11 @@ pub(crate) enum Outcome {
     /// Something is not as the commit or the published package has it.
     #[default]
     Differs,
-    /// Nothing differs, and there was nothing to compare a part with: an installed package, what stands beside one, or a submodule.
+    /// Nothing differs, and there was nothing to compare a part with: a file that is neither the commit's nor a
+    /// published package's, an installed package, or a submodule.
     Unconfirmed,
-    /// Every file the commit tracks ran with its content, and every installed package is as published. There may be
-    /// files that are neither, in `untracked`.
+    /// Every file the run had is the commit's or a published package's, and every one the commit tracks was there. Only
+    /// what npm itself writes beside the packages is neither: its own list, and the links to their commands.
     Verified,
 }
 
@@ -165,7 +166,9 @@ pub(crate) fn verify(
         run_commit: content.commit.as_ref().map(|(c, _)| hex(c)),
         ..Default::default()
     };
+    let mut unknown = 0;
     let mut compare = Compare {
+        unknown: &mut unknown,
         repo: &repo,
         content: &content,
         report: &mut report,
@@ -180,7 +183,7 @@ pub(crate) fn verify(
         None => compare.folder(Some(target), base, b""),
     };
     done.map_err(|e| unread("a folder of the repository", e))?;
-    let packages = packages_of(&entry);
+    let packages = packages_of(&entry)?;
     // A folder can stand for packages in the list, and the counts are not under the identifier.
     let altered = packages.as_ref().map_or(0, |p| p.altered);
     let altered = altered.max(content.altered);
@@ -191,6 +194,7 @@ pub(crate) fn verify(
     let settings = packages.as_ref().map_or(0, |p| p.npmrc.len() as u64);
     let unconfirmed = unconfirmed.max(content.unconfirmed)
         + packages.as_ref().map_or(0, |p| p.loose)
+        + unknown
         + links
         + settings
         + report.submodules.count;
@@ -225,9 +229,16 @@ pub(crate) fn verify(
 }
 
 /// The counts of packages in `entry`; `None` when it has none.
-fn packages_of(entry: &StoredEntry) -> Option<PackagesFound> {
-    serde_json::from_value(entry.data.get("packages")?.clone()).ok()
+fn packages_of(entry: &StoredEntry) -> Result<Option<PackagesFound>, Refusal> {
+    let packages = entry.data.get("packages").cloned();
+    packages
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| Refusal::unkeyed(UNKNOWN_FORM.to_owned()))
 }
+
+/// Why an entry that says something this version does not know is not judged.
+const UNKNOWN_FORM: &str = "the list of the run's files is not one this version reads";
 
 fn unread(what: &str, why: NoCommit) -> Refusal {
     Refusal::unkeyed(match why {
@@ -249,7 +260,7 @@ fn content_of(entry: &StoredEntry) -> Result<Content, &'static str> {
             "the run was secure: only one hash over all its files was kept, and no list of them",
         );
     }
-    let broken = "the list of the run's files is not one this version reads";
+    let broken = UNKNOWN_FORM;
     let Some(members) = entry.sets.as_ref().and_then(|sets| sets.get("over")) else {
         return Err(
             "no list of files was kept for the run: it was refused before it had them, they were not read whole, or an earlier version recorded it",
@@ -335,6 +346,8 @@ struct Compare<'a> {
     repo: &'a Repo,
     content: &'a Content,
     report: &'a mut Report,
+    /// How many of the untracked are not known to be anyone's: neither a published package nor npm's own.
+    unknown: &'a mut u64,
     /// The entries of trees that may still be read.
     left: usize,
 }
@@ -390,6 +403,7 @@ impl Compare<'_> {
                             self.all_match(id)?;
                         }
                         Some(_) => self.report.folders.add(&path),
+                        // An intact one is known, and any other has been counted by its standing.
                         None => self.report.untracked.add(&path),
                     }
                     if apart {
@@ -407,7 +421,10 @@ impl Compare<'_> {
             }
             match (want, is) {
                 (None, None) => {}
-                (None, Some(_)) => self.report.untracked.add(&path),
+                (None, Some((mode, _))) => {
+                    self.report.untracked.add(&path);
+                    *self.unknown += u64::from(!self.is_npms(&path, mode));
+                }
                 (Some((Mode::Submodule, _)), _) => self.report.submodules.add(&path),
                 (Some((Mode::Dir, id)), None) => self.each(id, &inside, false)?,
                 (Some(_), None) => self.report.missing.add(&path),
@@ -435,6 +452,24 @@ impl Compare<'_> {
         Ok(entries)
     }
 
+    /// Whether what is at `path` is there by npm, or by a rule: its own list, a link beside the packages and the folder
+    /// of links to their commands, both judged when the run was recorded and counted as loose if they were not that, and a
+    /// file whose name is tolerated.
+    fn is_npms(&self, path: &[u8], mode: Mode) -> bool {
+        let Ok(path) = std::str::from_utf8(path) else {
+            return false;
+        };
+        let (folder, name) = split(path);
+        let in_modules = |path: &str| split(path).1 == "node_modules";
+        let is_file = matches!(mode, Mode::File { .. });
+        let scoped = split(folder).1.starts_with('@') && in_modules(split(folder).0);
+        let beside = in_modules(folder) || scoped;
+        let command = split(folder).1 == ".bin" && in_modules(split(folder).0);
+        is_file && (is_tolerated(path) || in_modules(folder) && name == ".package-lock.json")
+            || mode == Mode::Link && (beside || command)
+            || mode == Mode::Dir && in_modules(folder) && name == ".bin"
+    }
+
     /// How many of the links of `packages` are not known to lead to a folder the commit tracks: the target is not the
     /// one the list of files has, or it was recorded apart, or it is not in the tree `target`.
     fn links(&mut self, target: Id, packages: Option<&PackagesFound>) -> Result<u64, NoCommit> {
@@ -444,9 +479,10 @@ impl Compare<'_> {
         let mut known = 0;
         for link in packages.linked_list.iter().flatten() {
             let written = object("blob", link.target.as_bytes()).ok();
-            let is_it = written.is_some_and(|id| {
-                self.content.at.get(link.path.as_bytes()) == Some(&Had::At(Mode::Link, id))
-            });
+            // One with no member of its own is the commit's.
+            let at = self.content.at.get(link.path.as_bytes());
+            let is_it =
+                written.is_some_and(|id| at.is_none_or(|had| *had == Had::At(Mode::Link, id)));
             let Some(to) = led_to(&link.path, &link.target).filter(|_| is_it) else {
                 continue;
             };
