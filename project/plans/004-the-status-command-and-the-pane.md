@@ -260,7 +260,46 @@ Track 1 is the contract. Track 2 consumes it, and Track 3 consumes the tool Trac
 
 ## Outcomes & Retrospective
 
-*Not started.*
+Written before the closure: the desktop session of Track 3 is still to be seen, and the plan stays open until it is.
+
+Against the goals:
+
+1. **`explosive-sandbox status` prints one document** — met. What a run printed and changed is left out and its
+   sizes are given, by the maintainer's decision, and an entry is cut to 8 KiB. The goal had not foreseen either:
+   whole journal entries read every two seconds would have carried megabytes, and one project's untrusted output
+   into the Claude session of another.
+2. **`sandbox_status` answers with the same document and never waits on a run** — met: an integration test gets the
+   answer with four runs in flight. It can wait for the queue's lock, so it is refused after five seconds.
+3. **The schema is printed and a fixture validates** — met. `data` is raw JSON in it, so an entry of a later
+   version still validates.
+4. **One command opens the pane, it refreshes, and closing it stops the refresh** — met in the terminal: seen in
+   Claude Code 2.1.354, and by the maintainer on 2026-12-22, with a run that waited, ran and ended, and one ended
+   from outside as `interrupted`. The desktop app is the part still to be seen.
+
+Against the success criteria:
+
+- `cargo test`, `claude plugin test .` and `./scripts/check.sh` pass. Of the integration suite every target passes
+  except `tests/container_service.rs`, which was not run here because it stops every container of the machine. It
+  has to be run on what is released.
+- One full integration run failed `a_project_on_another_volume_is_refused_not_copied`: `hdiutil` did not create the
+  test's disk image. The test then passed three times alone and in the next full run. The cause was not found.
+- `queue-hold` with `status` was run as the criterion says. The holder is named `unreadable-spec`, since that
+  command has no spec.
+
+What turned out different:
+
+- The pane reads the binary first and the MCP tool second, the reverse of the first decision, because a call from
+  a mod also runs the person's tool hooks and one of them replaced the answer.
+- A commit of Track 2 went in with `tests/refusals.rs` failing: it still expected two tools. The output was filtered
+  and the commit did not depend on the exit code. It was corrected before Track 3 ended.
+- Two adversarial reviews of the pane and two of the document and its channels found no blocker. The second pass
+  found that the pause counted reads and not time, which the tests of the first had not caught.
+
+Left open: the deferred minors of the dossiers, which are no test of the `ui.close` event, files a first download cut
+at ten seconds may leave, a later version's text beside the verdict, and no limit on the number of waiters. Whether
+the pane should open by itself stays under Open questions.
+
+Demotion check: nothing in `AGENTS.md` or the rules became unnecessary.
 
 ---
 
