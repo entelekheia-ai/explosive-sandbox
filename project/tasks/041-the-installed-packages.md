@@ -60,3 +60,10 @@ Done means: the acceptance the plan states, with the tests in `src/packages/test
   altered; one more project has 20 altered, each by a `.DS_Store`.
 - Deferred minor: a `node_modules` that a package publishes among its own files, as `resolve` does in its tests, is not
   compared with the archive, and its loose files count as such.
+- Ruling: whether a stray file, a `.DS_Store` for one, makes a package altered is one list, `TOLERATED` in
+  `src/packages.rs`, empty for now — the maintainer was asked — cost if wrong: one name goes into it.
+- Observation: the settings recorded are those of the project's `.npmrc` files at the moment of the run; the user's own are
+  not looked at.
+- Observation: the two tests of the `soft` disk that sample the free space of the whole machine fail in most full runs here,
+  and so do those of 0.2.0: in four alternate rounds of the container tests alone 2 of 0.2.0's failed and 3 of these. With
+  nothing else running the one of a gigabyte passed six times in six, the free space down by 207 to 259 MB.

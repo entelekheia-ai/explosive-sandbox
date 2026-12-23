@@ -190,6 +190,10 @@ reason in `data`; a repository that is not read in five seconds means `over=unkn
 - **What stands beside the packages** and Node can load, a file or a link in a `node_modules`, a folder there whose name starts
   with a dot, or Yarn's `.pnp.cjs`, is counted as `loose`: `verify` takes it as unconfirmed. npm's own list and its links in
   `.bin` to a file of a package are left out.
+- **A workspace**, a link to a folder of the project whose manifest has the link's name, is counted as `linked` with its
+  target. `verify` takes it as confirmed when the list of files has that target and the commit has that folder.
+- **A `.npmrc`** of the project that sets a registry, a proxy or how certificates are checked is recorded by the setting's
+  name, never its value, and leaves the answer `unconfirmed`. Its absence proves nothing.
 - **Doubts** about who a package is are recorded whatever its files are: it is not in the lockfile, the lockfile has it from
   elsewhere than the registry, or its manifest declares another name or version.
 - **`data.files.tree`** is the hash of the project's folder. The root changes when npm's cache gets or loses an archive, or
@@ -431,6 +435,11 @@ composition.
 - Decision: the lists of what stands beside the packages, and a `secure` run without `data.files.tree`.
   Rationale: a link or a file beside intact packages was loaded in the place of one and the run was verified; and of a
   clean checkout the tree's hash is a name anyone can look up. Found by the final review.
+  Date / Author: 2026-12-23 / ruling of the run
+
+- Decision: workspaces apart from loose code, and the `.npmrc` settings by which npm can be led elsewhere.
+  Rationale: without the first no project with workspaces could be verified, and its code is the commit's; the second is a
+  cheap sign of the attack the final review reproduced. Asked by the coordination.
   Date / Author: 2026-12-23 / ruling of the run
 
 - Decision: `data.files.tree` beside the root.

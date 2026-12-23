@@ -74,7 +74,7 @@ impl<'a> Tree<'a> {
         Tree {
             entries,
             ids: &contents.ids,
-            packages: &contents.packages,
+            packages: &contents.packages.packages,
             names,
         }
     }

@@ -362,6 +362,12 @@ pub struct PackagesFound {
     /// `node_modules`, a folder there whose name starts with a dot, or Yarn's table of packages kept elsewhere. There is
     /// nothing to compare one with.
     pub loose: u64,
+    /// Links in a `node_modules` to a folder of the project that has the link's name, as npm makes of a workspace.
+    pub linked: u64,
+    /// Settings in a `.npmrc` of the project by which npm can have been given another archive than the registry's, by
+    /// name; absent when there is none. That there is none proves nothing: it can have been there when npm ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub npmrc: Vec<NpmSetting>,
     /// The altered ones, at most some 64 KiB with the next lists; absent when the entry has `omitted`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub altered_list: Option<Vec<PackageAltered>>,
@@ -371,9 +377,40 @@ pub struct PackagesFound {
     /// The paths of the loose ones; absent when the entry has `omitted`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loose_list: Option<Vec<String>>,
+    /// The linked ones; absent when the entry has `omitted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_list: Option<Vec<PackageLinked>>,
     /// Whether packages are counted and not in the lists; absent when none is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut: bool,
+}
+
+/// A link in a `node_modules` to a folder of the project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageLinked {
+    /// The link's path.
+    pub path: String,
+    /// Its target as it is written, from the folder the link is in.
+    pub target: String,
+}
+
+/// A setting of npm by which it can be given another archive than the public registry's.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum NpmSetting {
+    /// Another registry.
+    Registry,
+    /// A proxy, for either protocol.
+    Proxy,
+    /// Certificates are not checked.
+    StrictSsl,
+    /// Certificates are checked against others than the system's.
+    Ca,
+    /// A `.npmrc` that is no text of at most 1 MiB.
+    Unread,
 }
 
 /// An installed package that is not as it was published.
@@ -632,6 +669,7 @@ impl JournalEntry {
                 packages.altered_list = None;
                 packages.doubted_list = None;
                 packages.loose_list = None;
+                packages.linked_list = None;
                 packages.cut = false;
             }
         } else if let (Some(root), Some(members)) = (root, members) {

@@ -10,9 +10,10 @@ use serde::Serialize;
 
 use crate::compose::decode;
 use crate::journal;
+use crate::packages::led_to;
 use crate::policy::Refusal;
 use crate::repo::{Mode, NoCommit, Repo, TreeEntry, hex};
-use crate::stage::tree::Id;
+use crate::stage::tree::{Id, object};
 use crate::state::{FORMAT_VERSION, PackagesFound, StoredEntry};
 
 /// How long the reading of the repository may take.
@@ -184,13 +185,20 @@ pub(crate) fn verify(
     let altered = packages.as_ref().map_or(0, |p| p.altered);
     let altered = altered.max(content.altered);
     let unconfirmed = packages.as_ref().map_or(0, |p| p.unconfirmed);
+    let links = compare
+        .links(target, packages.as_ref())
+        .map_err(|e| unread("a folder of the repository", e))?;
+    let settings = packages.as_ref().map_or(0, |p| p.npmrc.len() as u64);
     let unconfirmed = unconfirmed.max(content.unconfirmed)
         + packages.as_ref().map_or(0, |p| p.loose)
+        + links
+        + settings
         + report.submodules.count;
     let packages = packages.map_or(String::new(), |p| {
         format!(
-            " of the installed packages {} are as published, {} are altered and {} could not be confirmed, {} are doubtful by their name or source, and {} paths beside them are no package;",
-            p.intact, p.altered, p.unconfirmed, p.doubted, p.loose
+            " of the installed packages {} are as published, {} are altered and {} could not be confirmed, {} are doubtful by their name or source, {} paths beside them are no package, and {} are links to the project's folders, {links} of them not known to be the commit's;{}",
+            p.intact, p.altered, p.unconfirmed, p.doubted, p.loose, p.linked,
+            if p.npmrc.is_empty() { "" } else { " a .npmrc of the project has settings by which npm can have been given other packages than the registry's;" }
         )
     });
     report.packages = entry.data.get("packages").cloned();
@@ -425,6 +433,43 @@ impl Compare<'_> {
             .checked_sub(entries.len())
             .ok_or(NoCommit::Unreadable)?;
         Ok(entries)
+    }
+
+    /// How many of the links of `packages` are not known to lead to a folder the commit tracks: the target is not the
+    /// one the list of files has, or it was recorded apart, or it is not in the tree `target`.
+    fn links(&mut self, target: Id, packages: Option<&PackagesFound>) -> Result<u64, NoCommit> {
+        let Some(packages) = packages else {
+            return Ok(0);
+        };
+        let mut known = 0;
+        for link in packages.linked_list.iter().flatten() {
+            let written = object("blob", link.target.as_bytes()).ok();
+            let is_it = written.is_some_and(|id| {
+                self.content.at.get(link.path.as_bytes()) == Some(&Had::At(Mode::Link, id))
+            });
+            let Some(to) = led_to(&link.path, &link.target).filter(|_| is_it) else {
+                continue;
+            };
+            let mut ends = to.match_indices('/').map(|(at, _)| at).chain([to.len()]);
+            let apart = ends.any(|end| self.content.at.contains_key(&to.as_bytes()[..end]));
+            if !apart && !to.is_empty() && self.is_folder(target, &to)? {
+                known += 1;
+            }
+        }
+        Ok(packages.linked.saturating_sub(known))
+    }
+
+    /// Whether `path` is a folder in the tree `tree`.
+    fn is_folder(&mut self, mut tree: Id, path: &str) -> Result<bool, NoCommit> {
+        for step in path.split('/') {
+            let entry = self.read(tree)?;
+            let below = entry.into_iter().find(|e| e.name == step.as_bytes());
+            let Some(below) = below.filter(|e| e.mode == Mode::Dir) else {
+                return Ok(false);
+            };
+            tree = below.id;
+        }
+        Ok(true)
     }
 
     /// The paths recorded apart that start with `prefix`.

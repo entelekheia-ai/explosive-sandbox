@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use crate::compose::{self, Members};
 use crate::dirs::{list_names, own};
 pub(crate) use crate::dirs::{names_in, open_dir};
-use crate::packages::{self, Installed, Standing};
+use crate::packages::{self, Standing};
 use crate::policy::Refusal;
 use crate::repo::{self, NoCommit, Repo, hex};
 use crate::state::{ChangeKind, FileChange, FilesChanged, FilesRead, PackagesFound, Provenance};
@@ -74,10 +74,8 @@ pub struct Stage {
 /// The hashes of what a stage held before its run.
 #[derive(Debug, Default)]
 pub(crate) struct Contents {
-    /// The installed packages, by folder, as they compare with what was published.
-    pub packages: BTreeMap<String, Installed>,
-    /// What stands beside them in a `node_modules`.
-    pub loose: Vec<String>,
+    /// The installed packages, as they compare with what was published, and what stands beside them.
+    pub packages: packages::Found,
     /// By path, of every file, symlink and folder that has one. The root's, under the empty path, does not
     /// cover the project's own `.git`.
     pub ids: HashMap<String, Id>,
@@ -138,18 +136,24 @@ impl Changes {
 }
 
 /// What the journal says of `packages`; `None` when there is none.
-fn packages_found(
-    packages: &BTreeMap<String, Installed>,
-    loose: &[String],
-) -> Option<PackagesFound> {
+fn packages_found(found: &packages::Found) -> Option<PackagesFound> {
+    let packages::Found {
+        packages,
+        loose,
+        linked,
+        npmrc,
+    } = found;
     let count = |standing| packages.values().filter(|p| p.standing == standing).count() as u64;
     let mut left = MAX_PACKAGES;
     let altered = packages.values().filter_map(|p| p.altered.clone());
     let (altered, cut) = packages::fit(altered.collect(), &mut left);
     let doubted = packages.values().filter_map(|p| p.doubted.clone());
     let (doubted, cut_too) = packages::fit(doubted.collect(), &mut left);
-    let (loose_list, cut_last) = packages::fit(loose.to_vec(), &mut left);
-    (!packages.is_empty() || !loose.is_empty()).then(|| PackagesFound {
+    // What `verify` needs to follow the links goes before what is only shown.
+    let (linked_list, cut_links) = packages::fit(linked.clone(), &mut left);
+    let (loose_list, cut_last) = packages::fit(loose.clone(), &mut left);
+    let any = !packages.is_empty() || !loose.is_empty() || !linked.is_empty();
+    any.then(|| PackagesFound {
         intact: count(Standing::Intact),
         altered: count(Standing::Altered),
         unconfirmed: count(Standing::Unconfirmed),
@@ -158,7 +162,10 @@ fn packages_found(
         altered_list: Some(altered),
         doubted_list: Some(doubted),
         loose_list: Some(loose_list),
-        cut: cut || cut_too || cut_last,
+        linked: linked.len() as u64,
+        linked_list: Some(linked_list),
+        npmrc: npmrc.clone(),
+        cut: cut || cut_too || cut_last || cut_links,
     })
 }
 
@@ -459,8 +466,7 @@ impl Stage {
             }
         }
         Contents {
-            packages: packages.packages,
-            loose: packages.loose,
+            packages,
             gap: gaps.project,
             files,
             bytes,
@@ -518,7 +524,7 @@ impl Stage {
                 incomplete: contents.gap.or(missed),
             },
             members: members.map(|m| m.list.clone()),
-            packages: packages_found(&contents.packages, &contents.loose),
+            packages: packages_found(&contents.packages),
             changed: self.changes.get().cloned(),
         })
     }

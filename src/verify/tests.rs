@@ -435,3 +435,56 @@ fn an_altered_package_never_verifies_and_one_not_confirmed_is_told() {
     let report = check(&rig, &run, "HEAD").unwrap();
     assert_eq!((report.folders.count, report.result), (0, Outcome::Differs));
 }
+
+/// Class: a link in `node_modules` taken for the project's own code, which it is not.
+#[test]
+fn a_workspace_is_verified_with_the_commit_it_is_in() {
+    use crate::packages::tests::Npm;
+    let rig = Rig::new(&[
+        (".gitignore", "node_modules\nbuilt\n"),
+        ("packages/w/package.json", r#"{"name":"w"}"#),
+        ("packages/w/index.js", "1"),
+    ]);
+    let npm = Npm::new(&rig);
+    npm.install("node_modules/a", "a", "1.0.0", &[], true);
+    npm.write_lock();
+    rig.write(&[("built/v/package.json", r#"{"name":"v"}"#)]);
+    git(&rig.at("p"), &["add", "package-lock.json"]);
+    git(&rig.at("p"), &["commit", "-qm", "lock"]);
+    let link = |target: &str, name: &str| {
+        std::os::unix::fs::symlink(target, rig.at("p/node_modules").join(name)).unwrap();
+    };
+    let result = || {
+        let run = record(&rig, &[], false);
+        (check(&rig, &run, "HEAD").unwrap().result, run)
+    };
+    link("../packages/w", "w");
+    let (verified, run) = result();
+    assert_eq!(verified, Outcome::Verified);
+    // Another target than the one the list of files has.
+    let path = rig.at("data/journal/runs.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("../packages/w", "../packages/w/")).unwrap();
+    assert_eq!(
+        check(&rig, &run, "HEAD").unwrap().result,
+        Outcome::Unconfirmed
+    );
+    // Code the commit does not have, by the same way.
+    link("../built/v", "v");
+    assert_eq!(result().0, Outcome::Unconfirmed);
+    std::fs::remove_file(rig.at("p/node_modules/v")).unwrap();
+    rig.write(&[("packages/w/index.js", "edited")]);
+    assert_eq!(result().0, Outcome::Differs);
+    rig.write(&[
+        ("packages/w/index.js", "1"),
+        (".npmrc", "strict-ssl=false\n"),
+    ]);
+    let (told, run) = result();
+    assert_eq!(told, Outcome::Unconfirmed);
+    assert!(
+        check(&rig, &run, "HEAD")
+            .unwrap()
+            .summary
+            .contains(".npmrc")
+    );
+}

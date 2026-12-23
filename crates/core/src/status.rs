@@ -206,6 +206,7 @@ pub(crate) fn ended(mut entry: StoredEntry, taken_at: &Timestamp) -> StatusEntry
         packages.remove("alteredList");
         packages.remove("doubtedList");
         packages.remove("looseList");
+        packages.remove("linkedList");
     }
     // What a later version adds to these may be a name too.
     let mut unknown = false;

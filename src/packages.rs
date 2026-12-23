@@ -21,7 +21,8 @@ use sha2::{Digest, Sha256, Sha512};
 
 use crate::stage::tree::{Blob, Entries, Id, Kind, in_git, object, split};
 use crate::state::{
-    Incomplete, PackageAltered, PackageDifference, PackageDoubt, PackageDoubted, PathDifference,
+    Incomplete, NpmSetting, PackageAltered, PackageDifference, PackageDoubt, PackageDoubted,
+    PackageLinked, PathDifference,
 };
 
 /// The lockfile. The nearest one above a package's outermost `node_modules` speaks for it.
@@ -47,6 +48,13 @@ const MAX_THREADS: usize = 8;
 /// The registry that `pkg:npm/` names.
 const REGISTRY: &str = "https://registry.npmjs.org";
 const MODULES: &str = "node_modules";
+/// The names of files that may be in a package, or beside one, without its being called altered or loose for it. None: a
+/// package with one file more is not the one that was published. This is the one place that says so.
+const TOLERATED: &[&str] = &[];
+
+fn is_tolerated(path: &str) -> bool {
+    TOLERATED.contains(&split(path).1)
+}
 
 /// The name and the version a package's manifest declares.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -119,6 +127,11 @@ pub(crate) struct Found {
     /// What Node can load as a package, or in the place of one, and is no package's folder: a file or a link in a
     /// `node_modules`, a folder whose name starts with a dot, or Yarn's table of packages kept elsewhere.
     pub loose: Vec<String>,
+    /// The links in a `node_modules` to a folder of the project whose manifest has the link's name, as npm makes of a
+    /// workspace.
+    pub linked: Vec<PackageLinked>,
+    /// The settings in the project's `.npmrc` files by which npm can have been given another archive than the registry's.
+    pub npmrc: Vec<NpmSetting>,
 }
 
 /// The stage the packages are in.
@@ -232,7 +245,8 @@ pub(crate) fn inspect(
             locks.insert(split(path).0.to_owned(), lock);
         }
     }
-    let loose = loose(stage, &contents);
+    let (loose, linked) = loose(stage, &contents);
+    let npmrc = npm_settings(stage);
     let (stage_of, folders) = (Shared::of(stage), contents.into_iter().collect::<Vec<_>>());
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let threads = threads.min(MAX_THREADS).min(folders.len());
@@ -283,32 +297,66 @@ pub(crate) fn inspect(
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
-        packages.map(|packages| Found { packages, loose })
+        packages.map(|packages| Found {
+            packages,
+            loose,
+            linked,
+            npmrc,
+        })
     })
 }
 
-/// What Node can load beside the packages of `stage`, whose folders are `packages`. npm's own list in a `node_modules` is
-/// not, nor are its links in `.bin` that lead to a file of a package.
-fn loose(stage: &Stage, packages: &BTreeMap<&str, Vec<(&str, &str)>>) -> Vec<String> {
+/// The path that `target`, the text of the link at `path`, leads to, followed step by step as text; `None` when it is
+/// absolute or leaves the project.
+pub(crate) fn led_to(path: &str, target: &str) -> Option<String> {
+    let mut at: Vec<&str> = split(path)
+        .0
+        .split('/')
+        .filter(|step| !step.is_empty())
+        .collect();
+    if target.starts_with('/') {
+        return None;
+    }
+    for step in target.split('/') {
+        match step {
+            "" | "." => {}
+            ".." => drop(at.pop()?),
+            step => at.push(step),
+        }
+    }
+    Some(at.join("/"))
+}
+
+/// What Node can load beside the packages of `stage`, whose folders are `packages`: the loose, and the links to the
+/// project's own folders. npm's own list in a `node_modules` is neither, nor are its links in `.bin` that lead to a file
+/// of a package. An entry of the stage is never reached through a link, so what a link leads to is looked up as it is.
+fn loose(
+    stage: &Stage,
+    packages: &BTreeMap<&str, Vec<(&str, &str)>>,
+) -> (Vec<String>, Vec<PackageLinked>) {
     let in_package = |path: &str| {
-        let (folder, _) = split(path);
-        let leads = || {
-            let mut at: Vec<&str> = folder.split('/').collect();
-            let target = (stage.target)(path)?;
-            for step in target.split('/') {
-                match step {
-                    "" if at.is_empty() || target.starts_with('/') => return None,
-                    "" | "." => {}
-                    ".." => drop(at.pop()?),
-                    step => at.push(step),
-                }
-            }
-            let to = at.join("/");
-            let is_file = matches!(stage.entries.get(&to)?.kind, Kind::File { .. });
-            (is_file && packages.contains_key(owner(&to)?)).then_some(())
-        };
-        leads().is_some()
+        let to = || led_to(path, &(stage.target)(path)?);
+        to().is_some_and(|to| {
+            let entry = stage.entries.get(&to);
+            entry.is_some_and(|e| matches!(e.kind, Kind::File { .. }))
+                && owner(&to).is_some_and(|folder| packages.contains_key(folder))
+        })
     };
+    let to_project = |path: &str| {
+        let target = (stage.target)(path)?;
+        let to = led_to(path, &target)?;
+        let is_own = stage.entries.get(&to)?.kind == Kind::Dir
+            && !in_git(&to)
+            && !is_nested(&to)
+            && !to.is_empty();
+        let text = (stage.text)(&format!("{to}/package.json"), MAX_MANIFEST)?;
+        let manifest: Manifest = serde_json::from_str(&text).ok()?;
+        (is_own && manifest.name.as_deref() == named_by(path)).then(|| PackageLinked {
+            path: path.to_owned(),
+            target,
+        })
+    };
+    let mut linked = Vec::new();
     let mut loose = Vec::new();
     for (path, entry) in stage.entries.iter().filter(|(path, _)| !in_git(path)) {
         let (folder, name) = split(path);
@@ -330,11 +378,46 @@ fn loose(stage: &Stage, packages: &BTreeMap<&str, Vec<(&str, &str)>>) -> Vec<Str
         } else {
             scoped && !packages.contains_key(path.as_str())
         };
-        if counts {
-            loose.push(path.clone());
+        if !counts || is_tolerated(path) {
+            continue;
+        }
+        let link = (entry.kind == Kind::Link && (modules || scoped)).then(|| to_project(path));
+        match link.flatten() {
+            Some(link) => linked.push(link),
+            None => loose.push(path.clone()),
         }
     }
-    loose
+    (loose, linked)
+}
+
+/// The settings of [`Found::npmrc`], by name alone: a value can hold a password.
+fn npm_settings(stage: &Stage) -> Vec<NpmSetting> {
+    let files = stage.entries.iter().filter(|(path, e)| {
+        split(path).1 == ".npmrc" && e.kind != Kind::Dir && !in_git(path) && !is_nested(path)
+    });
+    let mut found = HashSet::new();
+    for (path, _) in files.take(MAX_LOCKS) {
+        let Some(text) = (stage.text)(path, MAX_MANIFEST) else {
+            found.insert(NpmSetting::Unread);
+            continue;
+        };
+        for line in text.lines() {
+            let (key, value) = line.split_once('=').unwrap_or((line, "true"));
+            let plain = |text: &str| text.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+            let value = plain(value);
+            let setting = match plain(key).replace('_', "-").as_str() {
+                "registry" if value.trim_end_matches('/') != REGISTRY => NpmSetting::Registry,
+                "proxy" | "http-proxy" | "https-proxy" => NpmSetting::Proxy,
+                "strict-ssl" if value != "true" => NpmSetting::StrictSsl,
+                "ca" | "ca[]" | "cafile" => NpmSetting::Ca,
+                _ => continue,
+            };
+            found.insert(setting);
+        }
+    }
+    let mut found: Vec<_> = found.into_iter().collect();
+    found.sort_unstable();
+    found
 }
 
 /// The part of a [`Stage`] the threads share.
@@ -413,6 +496,9 @@ fn inspect_one(
         if kind == Kind::Dir && (filled.contains(path) || published.folders.contains(*rest)) {
             continue;
         }
+        if is_tolerated(rest) {
+            continue;
+        }
         let want = published.files.get(*rest);
         seen.insert(*rest);
         let same =
@@ -430,7 +516,7 @@ fn inspect_one(
         }
     }
     for (rest, (id, _)) in &published.files {
-        if !seen.contains(rest.as_str()) {
+        if !seen.contains(rest.as_str()) && !is_tolerated(rest) {
             let path = format!("{folder}/{rest}");
             let masked = |m: &String| {
                 path.strip_prefix(m.as_str())

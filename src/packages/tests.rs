@@ -641,3 +641,62 @@ fn only_names_and_versions_as_npm_writes_them_are_the_registrys() {
         assert!(!is_version(version), "{version}");
     }
 }
+
+/// A workspace as npm links it, and what only looks like one.
+#[test]
+fn a_link_to_a_folder_of_the_project_with_its_name_is_told_apart() {
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    rig.write(&[
+        ("packages/w/package.json", r#"{"name":"@s/w"}"#),
+        ("packages/evil/package.json", r#"{"name":"evil"}"#),
+        ("packages/bare/index.js", "x"),
+        ("node_modules/real/package.json", r#"{"name":"alias"}"#),
+        (".git/w/package.json", r#"{"name":"git"}"#),
+    ]);
+    std::fs::create_dir_all(rig.at("p/node_modules/@s")).unwrap();
+    std::fs::create_dir_all(rig.at("out")).unwrap();
+    std::fs::write(rig.at("out/package.json"), r#"{"name":"out"}"#).unwrap();
+    std::os::unix::fs::symlink("evil", rig.at("p/packages/through")).unwrap();
+    for (target, path) in [
+        ("../../packages/w", "@s/w"),
+        ("../packages/evil", "react"),
+        ("../packages/bare", "bare"),
+        ("../../out", "out"),
+        ("./real", "alias"),
+        ("../.git/w", "git"),
+        ("../packages/none", "none"),
+        ("../packages/through", "evil"),
+    ] {
+        std::os::unix::fs::symlink(target, rig.at("p/node_modules").join(path)).unwrap();
+    }
+    let found = npm.found();
+    let linked = found.linked_list.unwrap();
+    assert_eq!((found.linked, linked.len()), (1, 1));
+    let one = (linked[0].path.as_str(), linked[0].target.as_str());
+    assert_eq!(one, ("node_modules/@s/w", "../../packages/w"));
+    assert_eq!(found.loose, 7);
+}
+
+/// Class: a project that had npm given another archive than the registry's, as far as it still shows.
+#[test]
+fn the_settings_that_lead_npm_elsewhere_are_named_without_their_values() {
+    use NpmSetting::{Ca, Proxy, Registry, StrictSsl, Unread};
+    let of = |text: &str| {
+        let rig = Rig::bare();
+        let npm = Npm::new(&rig);
+        npm.install("node_modules/a", "a", "1.0.0", &index(), true);
+        rig.write(&[("sub/.npmrc", text)]);
+        let found = npm.found();
+        let json = serde_json::to_string(&found).unwrap();
+        assert!(!json.contains("SECRET"), "{json}");
+        found.npmrc
+    };
+    let harmless = "; registry=x\n//registry.npmjs.org/:_authToken=SECRET\nsave-exact=true\n\
+        registry=https://registry.npmjs.org/\nstrict-ssl=true\n@s:registry=https://SECRET\n";
+    assert_eq!(of(harmless), []);
+    assert_eq!(of("https-proxy = http://u:SECRET@h\r\n"), [Proxy]);
+    let all = "\"strict-ssl\" = false\nPROXY=SECRET\nregistry=https://SECRET\ncafile=/SECRET\nca[]=SECRET";
+    assert_eq!(of(all), [Registry, Proxy, StrictSsl, Ca]);
+    assert_eq!(of(&"x".repeat(MAX_MANIFEST as usize + 1)), [Unread]);
+}
