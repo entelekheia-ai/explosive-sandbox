@@ -508,6 +508,12 @@ numbers are the order of writing, not of work. Track 6 gives Track 3 its data. T
   the three drawn with the same data.
   Date / Author: 2026-12-23 / Danilo Borges
 
+- Decision: the app's bundle identifier is `ai.entelekheia.explosive-sandbox`. The launchers keep theirs, under
+  `local.explosive-sandbox` (ADR-0001), and the link keeps its scheme, `explosive-sandbox`.
+  Rationale: the maintainer's choice, made before the first release because macOS keeps an app's preferences and
+  its permission for notices under its identifier: a later change would lose both for every user.
+  Date / Author: 2026-12-23 / Danilo Borges, relayed by the coordinating session
+
 ## Outcomes & Retrospective
 
 *Not started.*

@@ -52,9 +52,8 @@ chosen one of the drawn directions.
 `apps/macos/` holds an Xcode project with one app target, and a local Swift package, `SandboxKit`, with everything
 that can be tested without a window. The app target is thin: scenes and views. `xcodebuild` builds it from the
 command line with no signing identity, ad hoc. macOS 13, universal. It is a menu-bar app (`LSUIElement`), with
-the URL scheme `explosive-sandbox` declared. The bundle identifier in the repository is a placeholder,
-`local.explosive-sandbox`, that an uncommitted `Local.xcconfig` overrides, with the team; no team or person is
-named. For Part A the menu holds plain text: the counts and the names, enough to prove the wiring.
+the URL scheme `explosive-sandbox` declared. The bundle identifier is `ai.entelekheia.explosive-sandbox`,
+which an uncommitted `Local.xcconfig` can override, with the team; no team or person is named. For Part A the menu holds plain text: the counts and the names, enough to prove the wiring.
 
 ### A2. Reading the state — P0
 
