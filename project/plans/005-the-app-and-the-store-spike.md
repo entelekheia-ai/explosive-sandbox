@@ -274,7 +274,7 @@ the only one.
 
 ## Tracks
 
-Tracks 1, 2, 3 and 6 are done, and 4 is what is left. Tracks 5 and 7 are cut: they moved to Plan-007. The numbers
+Tracks 1, 2, 3, 4 and 6 are done. Tracks 5 and 7 are cut: they moved to Plan-007. The numbers
 are the order of writing, not of work.
 
 - [x] **Track 1 — The spike.** A minimal app in `spikes/app-store/` answered what App Sandbox allows, and
@@ -303,7 +303,7 @@ are the order of writing, not of work.
       notification without output in it, a shorter one gives none, and starting the app gives none for old
       runs. `explosive-sandbox://run/<name>` opens that run from the plugin's pane; a malformed name
       and one followed by a query or a path change nothing, and an unknown one says that the run was not found.
-- [ ] **Track 4 — The policy and the container system in the app.** ([dossier](../tasks/029-the-policy-editor.md)) Adds the policy editor and the start of the
+- [x] **Track 4 — The policy and the container system in the app.** ([dossier](../tasks/029-the-policy-editor.md)) Adds the policy editor and the start of the
       container system. At the end, an edit of the policy that validates is saved and an invalid one is refused
       with the core's message, the file as it was; an edit made elsewhere meanwhile is not overwritten without
       asking; the editor keeps what it does not show, and needs no `queue.maxConcurrent` to be there; and with
