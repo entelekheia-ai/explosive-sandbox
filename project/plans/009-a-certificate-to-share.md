@@ -26,15 +26,16 @@ vibe-ops-template: plan@3
 
 ## Summary
 
-A project can show that it was tested in the sandbox. After a run, its user saves a short declaration in the tested
-repository, in `.explosive-sandbox/`: which commit was tested, when, under what isolation, and how it ended. How it was
+A project can show that it was tested in the sandbox. A run asked for with a certificate leaves, when it passes, a short
+declaration in the tested repository, in `.explosive-sandbox/journal/`: which commit was tested, when, under what isolation, and how it ended. How it was
 tested stays out: no command, no image, no output, no test script. The full record stays on the user's machine, and the
 declaration has its hash, so that the user can show the record later to someone they choose. For this the record first has to
 tell the project under test from the files that test it, which today it mixes.
 
 ## Goals
 
-1. One command, given by the user after a run, writes the declaration into the repository. No run ever writes there.
+1. One parameter of a run, the same over MCP and on the command line, leaves the declaration in the repository when the run
+   passes. What runs in the sandbox never writes there.
 2. The declaration says nothing that would help repeat the test: no command, image, output, path or name of a test file.
 3. A run with test files beside an unchanged project is `verified`, and its answer says that they were there.
 4. The full record behind a declaration, with the test files, outlives the journal's rotation, on the user's machine only.
@@ -46,7 +47,7 @@ tell the project under test from the files that test it, which today it mixes.
 ### In scope
 
 - Test files in a place of their own, told apart in the record and in the answer of `verify`.
-- `explosive-sandbox certificate save` and `certificate check`, the public form, and the private copy.
+- The `certificate` parameter of a run, `certificate check`, the public form, and the private copy.
 - A first real use, on ref-id.
 
 ### Out of scope
@@ -57,9 +58,16 @@ tell the project under test from the files that test it, which today it mixes.
 - **A signature of our own.** Who declares is known by the signed commit that adds the file. A key of the sandbox would prove
   that a certain program wrote it, and the user holds that program.
 - **Proof for a stranger that the test ran.** Nothing here gives it; see "What it proves".
-- **The app.** Its certificate screen is Plan-007's Track 6. A button that calls `certificate save` comes after it.
-- **Saving over MCP.** A declaration is the user's to make.
-- **Declarations for packages of cargo, SwiftPM and Python.** `verify` checks npm's alone, and the declaration says so.
+- **The app.** Its certificate screen is Plan-007's Track 6.
+- **A declaration of a run already made.** It is made again with the parameter. Doing it later would need the spec and the test
+  files a second time, and a comparison with what ran.
+- **A configuration file in the tested repository.** The project under test may be hostile, and would then decide what is written on
+  the host. When to ask, and with which sentence, is a line of the script that asks for the run.
+- **A gate that asks for a declaration,** in a commit hook or in CI. It reads the file and needs nothing from here. It waits for what
+  the trial shows of the form.
+- **A check of the dependencies of Rust, Swift and Python.** `verify` compares two things: the project's files with the commit, and
+  installed npm packages with npm's signatures. It knows no other registry, so a declaration says "npm packages" and never
+  "dependencies".
 
 ## Design
 
@@ -87,21 +95,40 @@ what it runs and sets, which is what a test is for.
 
 "Verified" gets a new meaning by this, so ADR-0005 states it, and ADR-0002's sentence is marked as superseded.
 
+### Asking for it
+
+MCP is the main way agents use the sandbox, so what a run can be asked is asked the same way there and on the command line:
+
+| | |
+|---|---|
+| MCP | `sandbox_run` with `"certificate": {"about": "Hostile input against the four implementations"}` |
+| Command line | `run --spec <file> --certificate "Hostile input against the four implementations"` |
+
+It asks for `verify` too, against the run's own commit. The declaration is written only when both hold: the command ended with 0,
+and the files are `verified`. Nobody has to be there to confirm, and a failure is never published by mistake, before its fix. In
+any other case nothing is written, and the answer says which of the two failed. On the command line that is an exit code of its own
+when the command itself ended with 0, so that a script can stop. Over MCP the answer has `certificate`, with the file's path or the
+reason there is none.
+
+It is refused before the run with `secure`, which keeps no record, and for a project that is in no commit.
+
+Under a policy that keeps `verify` offline, npm packages can be left without proof, and there is then no declaration. The reason
+names the policy's key.
+
 ### The declaration
 
-`certificate save --run <run> --repo <dir> --spec <file> --about "<sentence>"` writes one JSON file,
-`.explosive-sandbox/<date>-<commit, 12 digits>-<digest, 8 digits>.json`, at the root of the repository:
+It is one JSON file, `.explosive-sandbox/journal/<date>-<commit, 12 digits>-<digest, 8 digits>.json`, at the root of the
+repository:
 
 ```json
 {
   "formatVersion": 1,
   "commit": "2d00fbf…",
-  "folder": "",
   "testedAt": "2026-12-25",
   "about": "Hostile input against the four implementations",
   "ended": { "kind": "ok", "exitCode": 0 },
-  "filesMatchCommit": { "result": "verified", "signedNpmPackages": 117, "excepted": 1, "reasons": [] },
-  "testFiles": 1,
+  "filesMatchCommit": { "result": "verified", "signedNpmPackages": 117, "excepted": 1 },
+  "testFiles": 0,
   "enforced": { "memory": "hard", "network": "blocked", "filesystem": "hard", "disk": "soft" },
   "by": "explosive-sandbox 0.3.0",
   "record": "sha256:…",
@@ -109,46 +136,41 @@ what it runs and sets, which is what a test is for.
 }
 ```
 
-- `about` is the user's own sentence, with a bound and no control characters. With `folder`, it is the only free text.
-- `ended` is how the command ended. A command that prints failures and exits with 0 is `ok`; `save` reminds the user of that, and
-  `reading` tells the reader.
-- `filesMatchCommit` is the kept answer of `verify` against the run's own commit: the names of its reasons and how many there are
-  of each, and how many files were let through. Never a path. With no such answer, `save` asks for `verify` first. The field is not
-  called `verified`, since a reader would take that for the project.
+- `about` is a sentence of who asks, with a bound and no control characters.
+- `projectFolder` is there only when the project is a folder inside the repository, as a package of a monorepo, and says which. With
+  `about`, it is the only free text.
+- `ended` is how the command ended. A command that prints failures and exits with 0 is `ok`, and `reading` tells the reader.
+- `filesMatchCommit` is the answer of `verify`, with how many files were let through. Never a path. It is not called `verified`, since a
+  reader would take that for the project.
 - `enforced` is the verdict's, whole. On `macos-native` it says `best-effort` for the file system, and a reader has to see it.
 
-`save` shows the whole file and asks before it writes. It says so when the command did not end well, or the files do not match the
-commit: a failure published before its fix tells an attacker where to look. Without a terminal it refuses, unless `--yes` is given.
-It refuses a `secure` run, whose record was not kept, and a run with no commit.
+It is written on the host, after the run let go of its place, in a folder that may hold a hostile project. The folders are opened
+without following a link, the file is created new and never replaced, and nothing else in the repository is read but the objects
+`verify` already reads. `AGENTS.md` says that the original project is never writable. That stays true of what runs, and the line
+gains this one exception: a new file, in this folder alone, that whoever asked for the run asked for.
 
-It writes on the host, in a folder that may hold a hostile project. The folder is opened without following a link, the file is
-created new and never replaced, and nothing else in the repository is read but the objects `verify` already reads. `AGENTS.md`
-says that the original project is never writable; that stays true of every run, and the line gains this one exception, a new file
-that the user asks for outside any run.
+Whoever may ask for a run may ask for this, an agent included. What it can write is one small file of a fixed form in a project that
+the policy already allows. It shows in `git status`, and publishing it is a commit of the user's.
 
 The next run needs no exception for the folder. Once the declaration is committed, it is a file of the commit as any other.
-Saved and not yet committed, it is a new file, and a run made then is `unconfirmed`: the command says to run first and save
-after.
+Until then it is a new file, and a run made then is `unconfirmed`, so each declaration is committed before the next run.
 
 ### The full record
 
-`certificates/<digest>/` in the data directory holds the journal's line, the answer of `verify`, the whole spec, the test files,
-and a random number of 128 bits. `record` in the declaration is the SHA-256 of them all in a fixed order, each with its length. The
-random number is there because a command is short: without it, whoever suspects one could confirm it by the hash.
+`certificates/<digest>/` in the data directory holds the journal's line, the answer of `verify`, the spec with its test files, what
+the policy filled in (limits, network, masks), the image's name and digest, and a random number of 128 bits. Of the environment it
+has the names and not the values, which can be secrets. `record` in the declaration is the SHA-256 of them all in a fixed order,
+each with its length. The random number is there because a command is short: without it, whoever suspects one could confirm it by
+the hash.
 
-The journal does not have what a repetition needs: neither the environment, the working folder, the network asked for and the
-image, nor the limits and masks that the policy filled in. The entry gains the image's name and digest, the limits as they were
-applied, the masks, and one hash over the spec. The values of the environment are not written, since they can be secrets. At `save`
-the user gives the spec again, and it is refused when its hash, or that of a test file, is not the record's. So no run keeps the
-text of a test by default.
+It is written before the declaration, only for a run that gets one, and is not rotated. So the reference page no longer says that
+deleting `journal/` erases what is stored.
 
-This folder is not rotated, so the reference page no longer says that deleting `journal/` erases what is stored.
-
-`certificate check <file> --repo <dir>` says whether the declaration is well formed, whether the repository has its commit, and, on
-the machine that has the record, whether the record is still the one it names. Everything in the file can be someone else's: it is
-read with a bound and without following a link, the digest that names a folder must be 64 hexadecimal digits, and text is printed
-with its control characters escaped. Without the record, the answer is that nothing of the test could be checked, never that the
-declaration is good.
+`certificate check <file> --repo <dir>`, and a tool that does the same over MCP, says whether the declaration is well formed, whether
+the repository has its commit, and, on the machine that has the record, whether the record is still the one it names. Everything in
+the file can be someone else's: it is read with a bound and without following a link, the digest that names a folder must be 64
+hexadecimal digits, and text is printed with its control characters escaped. Without the record, the answer is that nothing of the
+test could be checked, never that the declaration is good.
 
 ### What it proves
 
@@ -192,19 +214,19 @@ since `by` names the version and the trial may change the form.
 The order is 1, 2, 3, 4. Track 1 writes in `src/stage.rs`, `src/compose.rs` and `src/verify.rs`, and is in before Plan-007's
 Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 waits for Track 3.
 
-- [ ] **Track 1 — Tested and tester.** The place, the refusals, the kind of member, the count in every form of the answer, and what
-      the entry gains for a repetition. At the end, a run of an unchanged project with one test file is `verified` and says so in its
-      first line, in the kept answer and in the status; a file under `Sources/` or at a new `build.rs` leaves it `unconfirmed`; one
-      under `.git` or `.GIT` is refused, as is a run with test files on a project that has the folder; and an untracked file
-      of the project is never covered by a test file beside it. It writes ADR-0005 and corrects `README.md` and
-      `docs/reference/verify.md`. A security review on the strongest model reads it before it merges.
-- [ ] **Track 2 — Save and check.** The two commands, the public form, the private copy, the reference page. At the end, a
-      declaration of a run made to have a distinct text in the command, the output, the image, the environment, each path and each
-      test file has none of them; a `.explosive-sandbox` that is a link, a file or a pipe is refused; a spec with another
-      environment, and a test file changed since the run, are refused; the record outlives the journal; one changed byte of it
-      fails `check`; and a forged declaration is never answered as good. It writes ADR-0006, on the public form and what it does
-      not prove, and corrects `AGENTS.md` and `docs/reference/journal.md`. A security review on the strongest model reads it before
-      it merges.
+- [ ] **Track 1 — Tested and tester.** The place, the refusals, the kind of member, and the count in every form of the answer. At the
+      end, a run of an unchanged project with one test file is `verified` and says so in its first line, in the kept answer and in the
+      status; a file under `Sources/` or at a new `build.rs` leaves it `unconfirmed`; one under `.git` or `.GIT` is refused, as is a
+      run with test files on a project that has the folder; and an untracked file of the project is never covered by a test file beside
+      it. It writes ADR-0005 and corrects `README.md` and `docs/reference/verify.md`. A security review on the strongest model reads it
+      before it merges.
+- [ ] **Track 2 — The declaration.** The parameter on both entrances, the public form, the private record, `certificate check`, the
+      reference page. At the end, one run over MCP leaves the declaration, and the same on the command line; a command that fails, files
+      that differ and packages without proof leave none, and say why; a declaration of a run made to have a distinct text in the command,
+      the output, the image, the environment, each path and each test file has none of them; a `.explosive-sandbox` or a `journal` in it
+      that is a link, a file or a pipe is refused; the record outlives the journal and one changed byte of it fails `check`; and a forged
+      declaration is never answered as good. It writes ADR-0006, on the public form and what it does not prove, and corrects `AGENTS.md`
+      and `docs/reference/journal.md`. A security review on the strongest model reads it before it merges.
 - [ ] **Track 3 — The trial on ref-id.** The image, a local build of this version, a planted finding that makes the round fail, the
       round, and a declaration on a branch. At the end, the form was corrected by what the use showed, and its text was read by the
       maintainer as a stranger would.
@@ -216,7 +238,7 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
 
 ## Success criteria
 
-- `certificate save` on a verified run writes one file, and `git status -uall` in the repository shows that file and no other.
+- A run with a certificate that passes writes one file, and `git status -uall` in the repository shows that file and no other.
 - `certificate check`, in a fresh clone that has the commit and on a machine without the record, finds the form and the commit right
   and says that it could not check the test.
 - `cargo test --workspace` and `cargo test --features integration` pass, and `./scripts/check.sh; echo $?` prints `0`.
@@ -236,7 +258,7 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
 
 - Decision: it is kept in the tested repository, in `.explosive-sandbox/`.
   Rationale: the maintainer's ruling: today the record is only in the local journal, and nobody else can see that a check was
-  made.
+  made. The declarations go in a folder of their own there, `journal/`.
   Date / Author: 2026-12-25 / Danilo Borges
 
 - Decision: the record tells the tested project from the files that test it.
@@ -246,6 +268,18 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
 - Decision: 0.3.0 is released after the test on ref-id.
   Rationale: once released, the form of the declaration and of the members has to go on being read.
   Date / Author: 2026-12-25 / Danilo Borges
+
+- Decision: a certificate is a parameter of a run, over MCP as on the command line, and with nobody to confirm it is written only
+  when the run passed and its files are the commit's.
+  Rationale: the maintainer's ruling: MCP is the main interface for agents, and what the sandbox can be asked is to be visible there.
+  The first design kept it from MCP and had a command to give after the run.
+  Date / Author: 2026-12-25 / Danilo Borges
+
+- Decision: there is no command to declare a run already made, and no configuration file in the tested repository.
+  Rationale: with the parameter, the spec and the test files are at hand as the run ends, and nothing has to be given twice and
+  compared. A file in the repository would let the project under test decide what is written on the host; the maintainer leaned to
+  tooling too.
+  Date / Author: 2026-12-25 / the coordinating session, revertible by the maintainer
 
 - Decision: no exception for `.explosive-sandbox/` in `verify`, and the digest of the test files is not published.
   Rationale: a committed declaration is a file of the commit, and an exception would be a place to hide a file. The hash of a known
