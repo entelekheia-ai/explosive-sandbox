@@ -87,7 +87,7 @@ final class PolicyLooseningTests: XCTestCase {
       "diskMiB": {"default": 1, "max": 10}, "queue": {"memoryBudgetMiB": 10, "maxConcurrent": 2},
       "backends": {"default": "a", "allowed": ["a", "b"]}, "images": {"default": "a", "allowed": ["a", "b"]},
       "networks": ["a", "b"], "projectPaths": ["/a", "/b"], "nativePaths": ["/a", "/b"], "masks": ["a", "b"],
-      "containerService": "refuse", "disk": "hard" }
+      "containerService": "refuse", "disk": "hard", "verifyNetwork": "never" }
     """
 
   /// Each key of the policy, made looser and then tighter. A key added to the policy later is one to add here.
@@ -114,6 +114,7 @@ final class PolicyLooseningTests: XCTestCase {
     check(["masks"], .array([.string("b")]), .unmasked(["a"]))
     check(["containerService"], .string("start"), .startsContainers)
     check(["disk"], .string("soft"), .softDisk)
+    for word in [JSON.string("ask"), .string("allow"), nil] { check(["verifyNetwork"], word, .asksRegistry) }
     check(["backends", "default"], .string("macos-native"), .usualBackend("macos-native"))
     XCTAssertEqual(seen, Set(keys.keys))
     XCTAssertEqual(PolicyLoosening.all(from: base, to: base), [])
@@ -183,7 +184,9 @@ final class PolicyLooseningTests: XCTestCase {
   /// The test above covers each key the core knows.
   func testTheKeysAreTheCores() throws {
     let data = try DataDirectory()
+    // The core writes this key only when it is not "allow".
     let text = try readPolicy(path: data.path + "/policy.json").text
+      .replacingOccurrences(of: "\"nativePaths\"", with: "\"verifyNetwork\": \"never\", \"nativePaths\"")
     guard case .object(let core) = JSON(text: try checkPolicy(text: text)), case .object(let here) = JSON(text: base)
     else { return XCTFail() }
     XCTAssertEqual(Set(core.keys), Set(here.keys))

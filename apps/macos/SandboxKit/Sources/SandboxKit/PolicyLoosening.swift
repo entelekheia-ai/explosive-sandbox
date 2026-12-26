@@ -11,6 +11,8 @@ public enum PolicyLoosening: Equatable, Sendable {
   /// Files that were left out of every run and no longer are.
   case unmasked([Exact])
   case startsContainers
+  /// A comparison with the published packages may ask npm's registry where it did not.
+  case asksRegistry
   /// The limit of the disk need no longer be a strict one.
   case softDisk
   /// A run that names no backend goes to this one, which isolates less.
@@ -45,6 +47,9 @@ public enum PolicyLoosening: Equatable, Sendable {
       all.append(.startsContainers)
     }
     if word(before, .disk) == "hard", word(after, .disk) != "hard" { all.append(.softDisk) }
+    // The core leaves this key out when it is "allow", and a file can leave it out as well.
+    func asks(_ policy: JSON) -> Int { ["never", "ask"].firstIndex(of: policy[["verifyNetwork"]]?.word ?? "allow") ?? 2 }
+    if asks(after) > asks(before) { all.append(.asksRegistry) }
     let native: Exact = "macos-native"
     if word(after, .backend) == native, word(before, .backend) != native { all.append(.usualBackend(native)) }
     // The core gives `macos-native` a project that is under one of both lists, and none under a strict disk.

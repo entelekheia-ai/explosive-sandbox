@@ -511,6 +511,7 @@ extension PolicyLoosening {
     case .added(_, let words): return "New folder for projects: \(list(words))"
     case .unmasked(let words): return "No longer left out: \(list(words))"
     case .startsContainers: return "A run may start the container system"
+    case .asksRegistry: return "Checking a run may ask npm's registry about its packages"
     case .softDisk: return "The limit of the disk may be a soft one"
     case .usualBackend(let word): return "Used when a run names no backend: \(word.shown), with weaker isolation"
     case .opensNative(let folders): return "macos-native can now work in: \(list(folders))"
