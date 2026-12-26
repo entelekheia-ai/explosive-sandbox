@@ -273,54 +273,54 @@ updates submodules and never runs a filter.
 Track 1 decides the numbers. Track 2 builds on them, the composition on Track 2, and Tracks 3 and 4 on the
 composition.
 
-- [x] **Track 1 — The measurement.** ([dossier](../tasks/035-the-provenance-measurement.md)) Times the hash walk over
+- [x] **Track 1 — The measurement.** (dossier (closed dossier — `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/035-the-provenance-measurement.md`)) Times the hash walk over
       clones of three projects, first and again, and the composition of the list, and records them. At the end, the
       budget and the rule for a file that changes around the clone are fixed from the numbers, and
       [ADR-0002](../adr/0002-the-commit-and-what-differs-from-it.md) states them.
-- [x] **Track 2 — The hashes of a stage.** ([dossier](../tasks/037-the-hashes-and-their-cache.md)) Extends the stage's walk with a hash of every file and
+- [x] **Track 2 — The hashes of a stage.** (dossier (closed dossier — `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/037-the-hashes-and-their-cache.md`)) Extends the stage's walk with a hash of every file and
       folder, within a budget. At the end, a file changed with the size and the date it had, through a mapping that is still
       there, has another hash; a run that changes nothing has nothing read after it; a symlink is hashed as its target's
       text and never followed; and an over-budget walk says so. A security review on the strongest model reads it before
       it merges.
-- [x] **Composition — The commit and what differs.** ([dossier](../tasks/038-the-commit-and-what-differs.md)) Reads `HEAD`'s commit in the original's repository and
+- [x] **Composition — The commit and what differs.** (dossier (closed dossier — `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/038-the-commit-and-what-differs.md`)) Reads `HEAD`'s commit in the original's repository and
       composes the members and the root. At the end, a clean checkout has one member for all it tracks; an edited, a
       deleted, a masked and an untracked file have one each; two repositories that differ only in configuration,
       `alternates` or hooks compose alike with nothing run; a repository that serves another tree under a commit's name
       gets no commit member; a submodule, a git worktree and a nested repository give what the design says; and no list
       passes its bound. A security review on the strongest model reads it before it merges.
-- [x] **Packages — The published, the altered and the unconfirmed.** ([dossier](../tasks/041-the-installed-packages.md)) At
+- [x] **Packages — The published, the altered and the unconfirmed.** (dossier (closed dossier — `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/041-the-installed-packages.md`)) At
       the end, only a package with every file of the published one, and no other, has the registry's name; one that differs
       says what it claims and what differs; one with nothing to compare with says so; a project cannot confirm its own
       package by what it writes; and `verify` tells the three apart in its answer. A security review on the
       strongest model reads it before it merges.
-- [x] **Signatures — npm's word on a package.** ([dossier](../tasks/042-the-signatures-of-npm.md)) `verify` proves a package by npm's
+- [x] **Signatures — npm's word on a package.** (dossier (closed dossier — `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/042-the-signatures-of-npm.md`)) `verify` proves a package by npm's
       signature. At the end, only the content of a signed archive counts as a package's; one that came changed from the
       cache differs and says so; whatever cannot be checked says why; hostile names reach no address; and nothing but
       `verify` uses the network. A security review on the strongest model reads it before it merges.
-- [x] **pnpm — Its packages, and the archives that are not at hand.** ([dossier](../tasks/043-pnpm-and-the-missing-archives.md)) At the end, a
+- [x] **pnpm — Its packages, and the archives that are not at hand.** (dossier (closed dossier — `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/043-pnpm-and-the-missing-archives.md`)) At the end, a
       project installed by pnpm can be `verified`; a link, a script or a file that pnpm did not write keeps it from that; the name of a
       package of another registry is told to no one; and an archive missing from the cache is fetched, checked and thrown away. A
       security review on the strongest model reads it before it merges.
-- [x] **Answers — What `verify` said is kept.** ([dossier](../tasks/044-the-answers-that-are-kept.md)) At the end, `run --verify` answers after the
+- [x] **Answers — What `verify` said is kept.** (dossier (closed dossier — `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/044-the-answers-that-are-kept.md`)) At the end, `run --verify` answers after the
       run without changing its verdict, exit code or line; every answer about a run is kept beside the journal, and `status` and the core give
       the last one; and a run with no commit or a `secure` one keeps why it has none, with no text of the project.
-- [x] **Track 3 — The certificate.** ([dossier](../tasks/039-the-certificate.md)) Adds `over=` and `sets.over` to the journal envelope, the change
+- [x] **Track 3 — The certificate.** (dossier (closed dossier — `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/039-the-certificate.md`)) Adds `over=` and `sets.over` to the journal envelope, the change
       record with deletions, and `hashMs` and `stageMs` to `data`. At the end, every journal line of a
       staged run passes `validate_envelope`, its root recomputes from its members, a deleted file appears
       in `data.changed`, and the queue entry's identifier covers the journal's.
-- [x] **Track 4 — Verify against a commit.** ([dossier](../tasks/040-verify-against-a-commit.md)) Adds the `verify` command. At the end, a run of a
+- [x] **Track 4 — Verify against a commit.** (dossier (closed dossier — `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/040-verify-against-a-commit.md`)) Adds the `verify` command. At the end, a run of a
       clean checkout verifies with every tracked file matched; one edited file before the run shows as
       differing; an ignored build directory shows as one folder that is not tracked; and a repository
       whose `.git/config` sets `core.fsmonitor` and a hook to a command that writes a marker file is
       verified without that file appearing. A security review on the strongest model reads it before it
       merges.
-- [x] **The runs with no project name.** ([dossier](../tasks/039-the-certificate.md)) Plan-003 names them, provisionally, `ref:folder:inline-files`,
+- [x] **The runs with no project name.** (dossier (closed dossier — `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/039-the-certificate.md`)) Plan-003 names them, provisionally, `ref:folder:inline-files`,
       `ref:folder:unnamed-project` and `ref:folder:unreadable-spec`, which can equal the name of a real
       folder, and keeps the case in `data.unnamed`. Replaces that form with one that says what was read:
       for inline files, their content through `over=sha256:` and its members. It lands with Track 3, which
       writes the members. At the end, two runs of different inline files have different `over=` roots, and
       no run without a project shares its identifier's locator with a real folder.
-- [x] **The container says which project it runs.** ([dossier](../tasks/036-the-container-labels.md)) `container run` gets two more labels, the project's name
+- [x] **The container says which project it runs.** (dossier (closed dossier — `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/036-the-container-labels.md`)) `container run` gets two more labels, the project's name
       and the memory ceiling, so a container manager can show them (coordinator ruling of 2026-12-22,
       revertible by the maintainer). The name is the project's own claim, so it is untrusted: the label
       takes the locator of the run's identifier, which the scheme's `folder` pattern has already checked,
@@ -664,3 +664,15 @@ commit in their certificate; [Plan-008](./008-the-git-formats-of-3-0.md) reads t
 ## Related
 
 - [Plan-003](./shipped/003-the-run-state-format.md) — the envelope this plan fills in.
+
+- Task dossiers closed and removed per the task lifecycle (`Planned → In Progress → Done → file removed, git history is the archive`):
+  - `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/035-the-provenance-measurement.md`
+  - `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/036-the-container-labels.md`
+  - `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/037-the-hashes-and-their-cache.md`
+  - `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/038-the-commit-and-what-differs.md`
+  - `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/039-the-certificate.md`
+  - `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/040-verify-against-a-commit.md`
+  - `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/041-the-installed-packages.md`
+  - `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/042-the-signatures-of-npm.md`
+  - `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/043-pnpm-and-the-missing-archives.md`
+  - `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/044-the-answers-that-are-kept.md`
