@@ -19,7 +19,7 @@ vibe-ops-template: plan@3
 | Status | Backlog |
 | Created | 2026-12-25 |
 | Author | Danilo Borges |
-| Depends on | [Plan-006](./shipped/006-run-provenance.md), [Plan-010](./010-an-engine-for-installed-packages.md) Track 1 |
+| Depends on | [Plan-006](./shipped/006-run-provenance.md), [Plan-010](./010-an-engine-for-installed-packages.md) Tracks 1 and 2 |
 | Related | [Plan-007](./007-the-app-is-the-package.md), [ADR-0002](../adr/0002-the-commit-and-what-differs-from-it.md) |
 
 ---
@@ -213,7 +213,7 @@ that finds something publishes nothing until the fix. What the reading of that r
 - **The policy.** The user adds the image and the folder, and higher ceilings: the defaults allow 2048 MiB, 300 s and only
   `alpine`.
 - **What it does not cover.** The compilers come in the image and are compared with nothing. The 25 crates that its Rust
-  implementation is built with are compared once Plan-010's Track 2 is in, if they are in the project's folder. Its Swift and Python implementations have no dependency at run time.
+  implementation is built with are compared once Plan-010's Track 3 is in, if they are vendored in the project's folder. Its Swift and Python implementations have no dependency at run time.
 - **The address.** `security-insights.yml` has a self assessment that says every change of input handling is tested before it merges.
   One declaration does not show that, so it is added beside the address there today, and does not replace it.
 
@@ -222,7 +222,7 @@ since `by` names the version and the trial may change the form.
 
 ## Tracks
 
-The order is 1, 2, 3, 4. Plan-010's Track 1 comes before Track 1, and its Track 2, on cargo, between Tracks 2 and 3. Track 1 writes in `src/stage.rs`, `src/compose.rs` and `src/verify.rs`, and is in before Plan-007's
+The order is 1, 2, 3, 4. Plan-010's Tracks 1 and 2 come before Track 1, and its Track 3, on cargo, between Tracks 2 and 3. Track 1 writes in `src/stage.rs`, `src/compose.rs` and `src/verify.rs`, and is in before Plan-007's
 Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 waits for Track 3.
 
 - [ ] **Track 1 — Tested and tester.** The place, the refusals, the kind of member, and the count in every form of the answer. At the
