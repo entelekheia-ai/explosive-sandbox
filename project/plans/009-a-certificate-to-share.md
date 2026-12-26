@@ -127,6 +127,7 @@ repository:
 
 ```json
 {
+  "$schema": "https://raw.githubusercontent.com/entelekheia-ai/explosive-sandbox/v0.3.0/docs/reference/certificate.schema.json",
   "formatVersion": 1,
   "commit": "2d00fbf…",
   "testedAt": "2026-12-25",
@@ -137,8 +138,7 @@ repository:
   "enforced": { "memory": "hard", "network": "blocked", "filesystem": "clone", "pids": "hard", "disk": "soft", "tree": "contained" },
   "by": "explosive-sandbox 0.3.0",
   "record": "sha256:…",
-  "reading": "No input of the round made a parser crash or hang. It says nothing of memory errors that do not crash.",
-  "notice": "Written by whoever ran the test; nothing signs it, and it does not show that the test ran. What each field does and does not say: https://github.com/entelekheia-ai/explosive-sandbox/blob/v0.3.0/docs/reference/certificate.md"
+  "reading": "No input of the round made a parser crash or hang. It says nothing of memory errors that do not crash."
 }
 ```
 
@@ -146,8 +146,8 @@ repository:
 - `reading` is of who asks too: what was concluded from this run. It is required, and bound as `about` is, with more room. With `certificate save` it is
   written after the result was read; as a parameter of a run it goes with the request, and is published only if the run passes. It is never
   taken from what the program printed, which can be hostile.
-- `notice` is the product's own and always the same: a sentence, and the address of the reference page of that version, which says what each field and each
-  step of the packages' scale does and does not say.
+- `$schema` is the address of the form at the tag of the version, for who gets the file alone: each field is described there. Nothing here ever opens the
+  address, and `check` takes the form from the program.
 - `projectFolder` is there only when the project is a folder inside the repository, as a package of a monorepo, and says which. `about`, `reading` and
   it are the only free texts, and the reference warns not to describe in them the method, nor a flaw that is not fixed.
 - `ended` is how the command ended. A command that prints failures and exits with 0 is `ok`, and the reference tells the reader so.
@@ -159,9 +159,13 @@ repository:
 It is written on the host, after the run let go of its place, in a folder that may hold a hostile project. The folders are opened
 without following a link, the file is created new and never replaced, and nothing else in the repository is read but the objects
 `verify` already reads. `AGENTS.md` says that the original project is never writable. That stays true of what runs, and the line
-gains this one exception: a new file, in this folder alone, that whoever asked for the run asked for.
+gains this one exception: two new files that whoever asked for the run asked for, the declaration and the page below.
 
-Whoever may ask for a run may ask for this, an agent included. What it can write is one small file of a fixed form in a project that
+The first declaration comes with `.explosive-sandbox/README.md`, written by the same rules, when the folder has none in any letter case. One that is there is
+never replaced nor added to, since it can be the project's. It says in short what the files of `journal/` are, who writes them, that nothing signs them, what
+they do not prove and what each step means, and has the address of the reference at the tag of the version. It names no run.
+
+Whoever may ask for a run may ask for this, an agent included. What it can write is one small file of a fixed form, and once a page that is always the same, in a project that
 the policy already allows. It shows in `git status`, and publishing it is a commit of the user's.
 
 The next run needs no exception for the folder. Once the declaration is committed, it is a file of the commit as any other.
@@ -196,7 +200,7 @@ test could be checked, never that the declaration is good.
 | someone the user shows the record to | that the record is the one declared then, and what was run | that the record is of a real run |
 | who repeats the test from the record | the outcome, by their own run | that the image and the machine are equivalent: an image built on one machine cannot be fetched by its digest |
 
-The file says in its own text that nothing signs it. The README and the reference say the same, and never "proof" or "certified
+The page beside the declarations says that nothing signs them. The README and the reference say the same, and never "proof" or "certified
 by".
 
 ### ref-id as the first use
@@ -243,7 +247,7 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
       gets one by its name, and is refused with a spec that is not its own; a declaration of a run made to have a distinct text in the command,
       the output, the image, the environment, each path and each test file has none of them; a `.explosive-sandbox` or a `journal` in it
       that is a link, a file or a pipe is refused; the record outlives the journal and one changed byte of it fails `check`; and a forged
-      declaration is never answered as good. It writes ADR-0006, on the public form and what it does not prove, and corrects `AGENTS.md`
+      declaration is never answered as good; the first declaration makes the folder's `README.md`, the second leaves it alone, and one of the project's stays as it is. It writes ADR-0006, on the public form and what it does not prove, and corrects `AGENTS.md`
       and `docs/reference/journal.md`. A security review on the strongest model reads it before it merges.
 - [ ] **Track 3 — The trial on ref-id.** The image, a local build of this version, a planted finding that makes the round fail, the
       round, and a declaration on a branch. At the end, the form was corrected by what the use showed, and its text was read by the
@@ -256,7 +260,8 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
 
 ## Success criteria
 
-- A run with a certificate that passes writes one file, and `git status -uall` in the repository shows that file and no other.
+- The first run with a certificate that passes writes the declaration and the folder's `README.md`, a later one the declaration alone, and
+  `git status -uall` in the repository shows those and no other.
 - `certificate check`, in a fresh clone that has the commit and on a machine without the record, finds the form and the commit right
   and says that it could not check the test.
 - `cargo test --workspace` and `cargo test --features integration` pass, and `./scripts/check.sh; echo $?` prints `0`.
@@ -336,11 +341,18 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
   memory exploits. The first design had one text for all.
   Date / Author: 2026-12-26 / Danilo Borges
 
-- Decision: `reading` is required and never comes from the program's output, and a fixed `notice`, short and with the reference's address, says what the file does
-  not prove.
-  Rationale: the code under test can be hostile, and a conclusion of the author's own does not tell a stranger that nothing signs the file. The notice is not called
-  `limits`, which in a spec is memory and time.
-  Date / Author: 2026-12-26 / the coordinating session, and the name by the session that runs the plan, revertible by the maintainer
+- Decision: `reading` is required and never comes from the program's output.
+  Rationale: the code under test can be hostile.
+  Date / Author: 2026-12-26 / the coordinating session, revertible by the maintainer
+
+- Decision: the declaration has no fixed notice; what it does not prove is said in a page of its folder.
+  Rationale: the maintainer's ruling: it need not be in the JSON, and can live in a README or an AGENTS.md there.
+  Date / Author: 2026-12-26 / Danilo Borges
+
+- Decision: that page is a `README.md` and no `AGENTS.md`, is made once and never changed, and the declaration has a `$schema`.
+  Rationale: a file of instructions made by us would enter the context of the project's agents by itself. An existing page can be the project's. A file sent alone
+  still leads to what its fields mean.
+  Date / Author: 2026-12-26 / the coordinating session, revertible by the maintainer
 
 ## Outcomes & Retrospective
 

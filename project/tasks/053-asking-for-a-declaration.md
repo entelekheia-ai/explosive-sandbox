@@ -30,7 +30,7 @@ After [052](./052-the-record-and-the-writing.md). Done means the acceptance of T
 the same on the command line; a command that fails, files that differ and packages without proof leave none, and say why; a run made before gets one by
 its name, and is refused with a spec that is not its own; a declaration of a run made to have a distinct text in the command, the output, the image,
 the environment, each path and each test file has none of them; a `.explosive-sandbox` or a `journal` in it that is a link, a file or a pipe is refused; the
-record outlives the journal and one changed byte of it fails `check`; and a forged declaration is never answered as good. ADR-0006 is written, and
+record outlives the journal and one changed byte of it fails `check`; and a forged declaration is never answered as good; the first declaration makes the folder's `README.md`, the second leaves it alone, and one of the project's stays as it is. ADR-0006 is written, and
 `AGENTS.md` and `docs/reference/journal.md` corrected. A security review as in Track 1.
 
 Gate, one build directory and `CARGO_INCREMENTAL=0`: `cargo test --workspace`; `cargo test --features integration` with its targets
@@ -69,7 +69,7 @@ needs, a kept answer is asked again.
 ### 4. ADR-0006 and the documents — P0
 
 ADR-0006 has the public form and what it does not prove. `AGENTS.md` keeps "the original project is never writable" for what runs, with the one
-exception. No text says "proof" or "certified by".
+exception, of two files: the declaration and the `README.md` of its folder. No text says "proof" or "certified by".
 
 A `reading` or an `about` that is missing, too long or has a control character is refused before the run. No option takes either from the output.
 

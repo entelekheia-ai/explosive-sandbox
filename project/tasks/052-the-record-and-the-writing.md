@@ -57,6 +57,9 @@ and the 128 random bits.
 `O_NOFOLLOW`, and removed if its writing fails, and the record with it. Nothing is written after a cancelled call. The repository is opened
 again each time, also with a kept answer, and must have the run's commit and the same folder in it.
 
+The folder's `README.md` is written after the declaration, by the same rules, when no name there is `readme.md` in any letter case, a link or a folder
+included. Its text is a constant with the version's address.
+
 ### 3. The check — P0
 
 **What:** the file is read with a bound and without following a link; the form, the commit and the record are answered apart.
@@ -67,7 +70,7 @@ the sentence that nothing of the test could be checked.
 ## Implementation order
 
 - [ ] The contract of 051 is committed
-- [ ] Red tests: a link, a file and a pipe in the place of each folder; an existing file; one changed byte in each part of the record; each field of a declaration
+- [ ] Red tests: the first declaration makes the `README.md`, the second leaves its bytes and its times, one of the project's, `readme.md` and a link stay as they are; a link, a file and a pipe in the place of each folder; an existing file; one changed byte in each part of the record; each field of a declaration
       changed with `record` kept; a digest that is a path; a file over the bound; control characters in each text
 - [ ] Items 1 to 3, by one implementer behind the gate
 
@@ -77,4 +80,6 @@ the sentence that nothing of the test could be checked.
   still name a good record — cost if wrong: none known; the record has one part more.
 - Ruling: the repository's root must be under the policy's `projectPaths`, and the refusal names that key — a project can be an admitted folder of a
   repository that is not admitted, and the file goes to the root — cost if wrong: the user adds the root to the policy to have a declaration.
+- Ruling: a `README.md` that cannot be written leaves the declaration in place, and the answer says so — the declaration is what was asked for — cost if
+  wrong: a folder with no page until the next one.
 - Ruling: the record holds what the run printed, as the journal's line does, and the reference says so.
