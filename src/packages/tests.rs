@@ -15,6 +15,11 @@ use crate::repo::{hex, id_of};
 use crate::stage::Stage as Held;
 use crate::stage::tree::object;
 
+mod battery;
+mod commits;
+mod crates;
+mod npms;
+
 type Says<T> = Box<dyn Fn() -> T + Send + Sync>;
 
 /// An adapter that says what a test has it say.
@@ -550,4 +555,39 @@ fn an_archive_is_compared_as_the_adapter_says_the_tool_leaves_it() {
     rig.write(&[("top/a/lib/left", "l"), ("top/a/sums", "evil")]);
     let differ = vec!["lib/left".to_owned(), "sums".to_owned()];
     assert_eq!(judge("kept/a", hash), (Compared::Altered, differ));
+}
+
+/// Class: a name as long as the project makes it. What a manifest declares is bounded, and what a reference is of is not: an adapter whose
+/// `is_package` forgets it puts all of it into the list of the run, which has a bound for all its members.
+#[test]
+#[ignore = "a defect of the engine: `compare::installed` does not bound the package of a reference by `MAX_CLAIM`"]
+fn the_engine_bounds_the_name_of_a_package() {
+    let rig = Rig::new(&[("x", "1")]);
+    let head = git(&rig.at("p"), &["rev-parse", "HEAD"]);
+    let name = id_of(&head).unwrap();
+    let kept = rig.at("p/.git/objects").join(&head[..2]).join(&head[2..]);
+    std::fs::create_dir_all(rig.at("cache")).unwrap();
+    std::fs::copy(kept, rig.at("cache/commit")).unwrap();
+    std::fs::remove_dir_all(rig.at("p/.git")).unwrap();
+    rig.write(&[("top/a/x", "1")]);
+    let made = Made {
+        reference: Box::new(move || {
+            Some(Reference::Commit {
+                package: Package {
+                    version: "1".repeat(10_000),
+                    ..package()
+                },
+                object: Place::Cache(0, "commit".to_owned()),
+                name,
+            })
+        }),
+        ..Made::new("made", &["top"], &["top/a"])
+    };
+    let one = found(&rig, vec![made]).remove(0).packages.remove("top/a");
+    let one = one.unwrap();
+    assert_eq!(one.standing.is(), Compared::Unconfirmed);
+    assert!(
+        one.package
+            .is_none_or(|p| p.version.len() <= compare::MAX_CLAIM)
+    );
 }

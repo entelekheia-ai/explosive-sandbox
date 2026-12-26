@@ -189,7 +189,7 @@ pub(crate) struct Signed { message: String, signatures: Vec<(String, String)> }
 - [x] P0 — item 1. Delegable: may touch `src/packages*`, `src/pnpm*`, `src/signed*`, `src/compose.rs`, `src/verify.rs`, `src/stage.rs`, `src/run.rs`,
       `src/testkit.rs`, the tests beside them and the `mod` lines of `src/main.rs`; may not change what a test expects
 - [x] P0 — item 2. Delegable: the same and `crates/core/src/state.rs`, `status.rs`, `run_data.rs`, `tests/`
-- [ ] P0 — item 3. Delegable to an agent that wrote neither: tests alone, and what they find comes back
+- [x] P0 — item 3. Delegable to an agent that wrote neither: tests alone, and what they find comes back
 - [ ] P0 — item 4. This session
 
 ## Surprises & Discoveries
@@ -269,6 +269,39 @@ pub(crate) struct Signed { message: String, signatures: Vec<(String, String)> }
 
 - Observation: after items 1 and 2 the twelve comparisons of the three real projects are the same as before, the whole report and the list of the run, but
   for the names of fields. With the network the time is that of the network: one binary took 7 to 27 s for the same run.
+
+### Item 3: rulings of the implementer (Claude, a ruling of the run, not a maintainer decision)
+
+- Ruling: the battery is `src/packages/tests/battery.rs`, and each manager is a module beside it (`npms.rs`, `crates.rs`, `commits.rs`) and one line in
+  `tools()`; it records a run and reads the status by itself — `verify::tests` cannot be seen from there without a change of `src/verify.rs` — some
+  twenty lines are there twice.
+- Ruling: every case has all the managers in the list, and says besides the answer how many packages were compared and how, the reasons with their
+  manager, and `vouched` — a clean run of `crates` and `commits` is `unconfirmed` today, so the answer alone would show nothing for them — Track 2
+  changes `Tool::is_vouched` and the answer of `Want::Clean`, and no case.
+- Ruling: a folder of packages that is a link, and the folder of one package that is a link, are answered by `other-files` with no manager — nothing there
+  is a package — none known.
+- Ruling: for a commit, the cases of an archive are cases of its object: another kind, another length than it has, no end, a tree that is not first and one
+  over 1 MiB — it has no entries, and its tree is only compared — a pack, which Track 4 may read, needs cases of its own.
+- Ruling: faults were planted in a copy of the sources outside the worktree, not in the tree as the brief says — two reviewers were reading the tree —
+  none known.
+- Observation: `compare::installed` bounds by `MAX_CLAIM` what a manifest declares and not the package of a `Reference` nor of `ask`
+  (`src/packages/compare.rs:75,92,107`). npm's `is_name` and `is_version` have the bound themselves. An adapter without it puts a version of 10,000 characters into the list of
+  the run. Evidence: `the_engine_bounds_the_name_of_a_package`, ignored.
+- Observation: an empty folder more in a package is `differs` when the archive was in the cache as the run started, and `verified` when it was not and the
+  registry signs the package: the hash of a member has no empty folder (`src/compose.rs`, `Tree::own`), and nothing says that one was there. It predates this
+  track. Evidence: `an_empty_folder_in_a_package_is_told_without_the_archive_too`, ignored.
+- Observation: a package that was published with another name in its manifest is `verified` when npm signs the archive, and the sentence counts it as one to
+  look at. The battery holds it so, since the files are the published ones.
+- Observation: of 38 faults planted one at a time in the engine, the archives, the commits, `compose`, `verify`, `signed` and the status, the new tests caught
+  35, and older tests two: a package taken from outside its manager's folders, and an unknown member of `packages` that the status shows. One changes
+  nothing: that a folder of packages is a folder (`src/packages.rs:514`), since nothing is below what is none.
+
+- Reviewed: 42df948..0e6b60b, with the security lens, on the strongest model, by two agents that wrote none of it: the engine, and the record. No
+  blocker. 20,000 made trees and 40,000 archives read alike by the old code and the new.
+- Ruling: an empty folder more in a package whose archive was not at hand is recorded, and leaves the run `unconfirmed` — the answer went by whether the
+  cache had the archive: `differs` with it and `verified` without — it is Track 2's, since it changes an answer; cost if wrong: one kind of member.
+- Deferred minor: an altered package in a folder that is one member is told by the counts of the record alone, which the identifier does not cover. It was so
+  before; `docs/reference/verify.md` says it.
 
 ## Closure
 

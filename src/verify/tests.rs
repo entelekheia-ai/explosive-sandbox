@@ -1316,3 +1316,129 @@ fn the_sentence_says_whose_the_packages_are_when_there_are_several_managers() {
         of npm, 2 of which the registry could not be reached. ";
     assert!(both.contains(want), "{both}");
 }
+
+/// The word on `a@1.0.0` of a registry that signed what `cache` has there.
+fn word_on_a(cache: &Path) -> String {
+    let a = package_of("a@1.0.0").unwrap();
+    let manager = managers(None, None);
+    let host = manager.get("npm").unwrap().adapter().host().unwrap();
+    let url = host.word_at(&a).url().unwrap();
+    match crate::signed::tests::honest(cache)(&[url]).remove(0) {
+        signed::Answer::Text(text) => text,
+        _ => panic!("it has the archive"),
+    }
+}
+
+/// Class: a package that a project had npm take from elsewhere. The lockfile, which the commit has, the cache and the installed files agree on one
+/// archive, and npm signed another under that name and version.
+#[test]
+fn a_package_that_npms_signature_contradicts_differs() {
+    use crate::packages::npm::tests::{Npm, archive, integrity};
+    use serde_json::json;
+    // The registry that signed the other archive has a cache of its own.
+    let elsewhere = Rig::bare();
+    let manifest = br#"{"name":"a","version":"1.0.0"}"#;
+    let file = tar::EntryType::Regular;
+    let published = archive(&[
+        ("package/package.json", file, 0o644, manifest),
+        ("package/index.js", file, 0o644, b"good"),
+    ]);
+    let url = crate::packages::npm::signatures::url_of(&package_of("a@1.0.0").unwrap());
+    Npm::new(&elsewhere).cache(&url, &published);
+    let word = word_on_a(&elsewhere.at("npm"));
+
+    let rig = Rig::new(&[("src/x", "1"), (".gitignore", "node_modules\n")]);
+    let npm = Npm::new(&rig);
+    let evil = [("index.js".to_owned(), "evil".to_owned())];
+    npm.install("node_modules/a", "a", "1.0.0", &evil, true);
+    npm.write_lock();
+    git(&rig.at("p"), &["add", "package-lock.json"]);
+    git(&rig.at("p"), &["commit", "-qm", "lock"]);
+    let run = record(&rig, &[], false);
+    let cache = rig.at("npm");
+    let ask = |text: Option<String>| {
+        let asked = std::cell::Cell::new(0);
+        let answer = |urls: &[crate::packages::address::Url]| -> Vec<signed::Answer> {
+            asked.set(asked.get() + urls.len());
+            let text = text.as_ref().unwrap();
+            let one = |_| signed::Answer::Text(text.clone());
+            urls.iter().map(one).collect()
+        };
+        let with = With {
+            managers: &managers(Some(&cache), None),
+            network: match text.is_some() {
+                true => Ok(signed::Network {
+                    ask: &answer,
+                    fetch: &|_| None,
+                }),
+                false => Err(Offline::Requested),
+            },
+            stop: &|| false,
+        };
+        let (report, kept) = verify(&rig.at("data"), &run, &rig.at("p"), None, with);
+        let report = serde_json::to_value(report.unwrap()).unwrap();
+        (report, kept.unwrap(), asked.get())
+    };
+    let differs = |report: &serde_json::Value, kept: &Verification| {
+        assert_eq!(report["result"], "differs", "{report}");
+        let why = json!([{"why": "packages-not-signed", "manager": "npm", "count": 1}]);
+        assert_eq!(report["reasons"], why);
+        assert_eq!(report["vouched"], json!({"npm": {"contradicted": 1}}));
+        let signatures = &report["signatures"]["npm"];
+        assert_eq!(
+            (&signatures["signed"], &signatures["otherInCache"]),
+            (&json!(0), &json!(1))
+        );
+        assert_eq!(signatures["other"]["paths"], json!(["node_modules/a"]));
+        assert_eq!(kept.result, VerifyResult::Differs);
+    };
+
+    // Whoever signed what the cache has would have it verified: nothing on this machine is against it.
+    let (report, ..) = ask(Some(word_on_a(&cache)));
+    assert_eq!(report["result"], "verified", "{report}");
+    assert_eq!(report["packages"]["npm"]["intact"], 1);
+
+    let (report, kept, asked) = ask(Some(word.clone()));
+    assert_eq!(asked, 1);
+    differs(&report, &kept);
+
+    // Nobody was asked, so nothing is known against it, and nothing for it.
+    let (report, kept, _) = ask(None);
+    assert_eq!(report["result"], "unconfirmed", "{report}");
+    assert_eq!(report["vouched"], json!({"npm": {"none": 1}}));
+    assert_eq!(report["signatures"]["npm"]["signed"], 0);
+    assert_eq!(
+        report["signatures"]["npm"]["unproven"],
+        json!({"offline": 1})
+    );
+    assert_eq!(report["offlineBecause"], "requested");
+    let summary = report["summary"].as_str().unwrap();
+    assert!(summary.starts_with("unconfirmed: "), "{summary}");
+    assert!(!summary.contains("npm's signature"), "{summary}");
+    assert_eq!(kept.result, VerifyResult::Unconfirmed);
+
+    // npm's own cache has the registry's word on it, with the signature.
+    let one: serde_json::Value = serde_json::from_str(&word).unwrap();
+    let all = json!({"name": "a", "versions": {"1.0.0": one}}).to_string();
+    let registry = crate::packages::npm::signatures::REGISTRY;
+    npm.cache(&format!("{registry}/a"), all.as_bytes());
+    let (report, kept, _) = ask(None);
+    differs(&report, &kept);
+    assert_eq!(integrity(&published), one["dist"]["integrity"]);
+}
+
+/// Class: one package answered in two ways, by what the user's cache happens to have. An empty folder more is a difference when the archive is at
+/// hand as the run starts, and is nowhere in the record when it is not.
+#[test]
+#[ignore = "a defect of the record: the hash of a package leaves out its empty folders, and nothing says that one was there"]
+fn an_empty_folder_in_a_package_is_told_without_the_archive_too() {
+    let (rig, ..) = with_a_signed_one();
+    std::fs::create_dir(rig.at("p/node_modules/a/empty")).unwrap();
+    let run = record(&rig, &[], false);
+    assert_eq!(check(&rig, &run, "HEAD").unwrap().result, Outcome::Differs);
+    std::fs::rename(rig.at("npm"), rig.at("away")).unwrap();
+    let run = record(&rig, &[], false);
+    std::fs::rename(rig.at("away"), rig.at("npm")).unwrap();
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert_ne!(report.result, Outcome::Verified, "{}", report.summary);
+}

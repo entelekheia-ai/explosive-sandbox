@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: Apache-2.0
+//! An adapter shaped as cargo's, and what `cargo vendor` does with a crate. It is made up: it has no host, and reads just the lines it needs.
+//! It checks nothing the engine is to check: a name goes into a path as it is.
+
+use std::path::PathBuf;
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::battery::{Body, Release, Tool, hostile_archives, packed};
+use super::*;
+
+const TOP: &str = "vendor";
+const LOCK: &str = "Cargo.lock";
+const SUMS: &str = ".cargo-checksum.json";
+
+pub(super) struct Crates;
+
+impl Adapter for Crates {
+    fn name(&self) -> &'static str {
+        "crates"
+    }
+    fn manifest(&self) -> &'static str {
+        "Cargo.toml"
+    }
+    fn caches(&self) -> Vec<Option<PathBuf>> {
+        Vec::new()
+    }
+    fn is_package(&self, package: &Package) -> bool {
+        super::battery::is_plain_name(package)
+    }
+    fn tops(&self, look: &Look) -> Vec<String> {
+        super::battery::folders_named(look, TOP)
+    }
+    fn project<'a>(&'a self, look: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete> {
+        Ok(Box::new(Vendored(look)))
+    }
+    fn wants(&self) -> Wants {
+        Wants {
+            sha256: true,
+            ..Wants::default()
+        }
+    }
+    /// Without git's own two files, wherever they are, and with the list of hashes that cargo adds.
+    fn layouts(&self, archive: &Archive) -> Vec<Layout> {
+        let mut files = archive.files().clone();
+        files.retain(|path, _| !is_left_out(path));
+        let sum = |file: &archive::File| hex_of(file.sha256().unwrap());
+        let each = files.iter().map(|(path, file)| (path.clone(), sum(file)));
+        let Hash::Sha256(whole) = archive.hash() else {
+            return Vec::new();
+        };
+        let sums = sums(each.collect(), &hex_of(whole));
+        files.insert(
+            SUMS.to_owned(),
+            archive::File::made(sums.as_bytes()).unwrap(),
+        );
+        vec![Layout(files)]
+    }
+}
+
+fn is_left_out(path: &str) -> bool {
+    matches!(split(path).1, ".gitignore" | ".gitattributes")
+}
+
+fn sums(files: BTreeMap<String, String>, whole: &str) -> String {
+    json!({"files": files, "package": whole}).to_string()
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The text of `key` in the lines of a table, up to the next one.
+fn value(table: &str, key: &str) -> Option<String> {
+    let lines = table
+        .lines()
+        .skip(1)
+        .take_while(|line| !line.starts_with('['));
+    let mut pairs = lines.filter_map(|line| line.split_once(" = "));
+    let (_, text) = pairs.find(|(name, _)| *name == key)?;
+    serde_json::from_str(text).ok()
+}
+
+struct Vendored<'a>(&'a Look<'a>);
+
+impl Vendored<'_> {
+    /// The packages of the lockfile beside the folder that `folder` is in, with their hashes.
+    fn locked(&self, folder: &str) -> Vec<(Package, String)> {
+        let above = split(split(folder).0).0;
+        let path = super::battery::join(above, LOCK);
+        let text = self.0.text(&path, 1 << 20).unwrap_or_default();
+        let tables = text.split("[[package]]").skip(1).map(|table| {
+            let name = value(table, "name")?;
+            let version = value(table, "version")?;
+            Some((Package { name, version }, value(table, "checksum")?))
+        });
+        tables.flatten().collect()
+    }
+}
+
+impl Project for Vendored<'_> {
+    fn packages(&self) -> Vec<String> {
+        super::battery::folders_in(self.0, TOP)
+    }
+    fn holds(&self, path: &str) -> bool {
+        split(path).1 == TOP
+    }
+    fn beside(
+        &self,
+        packages: &BTreeSet<String>,
+        _: &dyn Fn() -> bool,
+    ) -> Result<Beside, Incomplete> {
+        Ok(super::battery::all_loose(self.0, TOP, packages))
+    }
+    /// By what the manifest says when the lockfile has that, else by the folder's name.
+    fn claim(&self, folder: &str) -> Claim {
+        let text = self.0.text(&format!("{folder}/Cargo.toml"), 1 << 20);
+        let declared = text.and_then(|text| {
+            let name = value(&text, "name")?;
+            let version = value(&text, "version")?;
+            Some(Package { name, version })
+        });
+        let locked = self.locked(folder);
+        let is_named = |p: &Package| p.name == split(folder).1;
+        let own = locked
+            .iter()
+            .find(|(package, _)| Some(package) == declared.as_ref())
+            .or_else(|| locked.iter().find(|(package, _)| is_named(package)));
+        let mut doubts = Vec::new();
+        if own.is_none() {
+            doubts.push(PackageDoubt::NotInLockfile);
+        }
+        if !declared.as_ref().is_some_and(is_named) {
+            doubts.push(PackageDoubt::OtherName);
+        }
+        let reference = own.and_then(|(package, sum)| {
+            Some(Reference::Archive {
+                package: package.clone(),
+                at: Place::Cache(0, format!("{}-{}.crate", package.name, package.version)),
+                hash: Hash::Sha256(bytes_of(sum)?),
+                integrity: format!("sha256:{sum}"),
+            })
+        });
+        Claim {
+            lockfile: own.map(|(package, _)| package.clone()),
+            declared,
+            ask: Err(NotAsked::NoEvidence),
+            doubts,
+            reference,
+        }
+    }
+}
+
+fn bytes_of(hex: &str) -> Option<[u8; 32]> {
+    let digit = |n: usize| u8::from_str_radix(hex.get(2 * n..2 * n + 2)?, 16).ok();
+    let bytes: Option<Vec<u8>> = (0..32).map(digit).collect();
+    bytes?.try_into().ok()
+}
+
+impl Tool for Crates {
+    fn adapter(&self) -> &'static dyn Adapter {
+        &Crates
+    }
+    fn top(&self) -> &'static str {
+        TOP
+    }
+    fn lock(&self) -> &'static str {
+        LOCK
+    }
+    fn manifest(&self, package: &Package) -> String {
+        let (name, version) = (json!(package.name), json!(package.version));
+        format!("[package]\nname = {name}\nversion = {version}\n")
+    }
+    fn pack(&self, one: &Release) -> Vec<u8> {
+        packed("zebra-1.0.0", &one.files)
+    }
+    fn hash(&self, bytes: &[u8]) -> String {
+        hex_of(&Sha256::digest(bytes))
+    }
+    fn place(&self, package: &Package, _: &[u8]) -> String {
+        format!("{}-{}.crate", package.name, package.version)
+    }
+    fn made(&self, one: &Release, bytes: &[u8]) -> Vec<(String, Body)> {
+        let mut files = one.files.clone();
+        files.retain(|(path, body)| !is_left_out(path) && !matches!(body, Body::Link(_)));
+        let sum = |body: &Body| self.hash(body.text().as_bytes());
+        let each = files.iter().map(|(path, body)| (path.clone(), sum(body)));
+        let sums = sums(each.collect(), &self.hash(bytes));
+        files.push((SUMS.to_owned(), Body::File(sums)));
+        files
+    }
+    fn locked(&self, all: &[(&str, &Package, String)]) -> String {
+        let table = |(_, package, sum): &(&str, &Package, String)| {
+            let (name, version, sum): (Value, Value, Value) =
+                (json!(package.name), json!(package.version), json!(sum));
+            format!("\n[[package]]\nname = {name}\nversion = {version}\nchecksum = {sum}\n")
+        };
+        format!("version = 4\n{}", all.iter().map(table).collect::<String>())
+    }
+    fn hostile(&self, good: &Release) -> Vec<(&'static str, Vec<u8>)> {
+        hostile_archives("zebra-1.0.0", good)
+    }
+}
