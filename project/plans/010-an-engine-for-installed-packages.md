@@ -30,7 +30,7 @@ vibe-ops-template: plan@3
 `verify` says whether the packages a project had installed are the published ones, and it knows npm's alone. This plan turns that
 into an engine: one part that reads, compares and answers within bounds, the same for all, and a small adapter for each package
 manager that says where its packages are and what vouches for them. npm and pnpm move into it first, with nothing changed for who
-uses them. Rust's crates come next, then Python's wheels. The next one should cost an adapter and its tests, and no new answer.
+uses them. Rust's crates and Swift's packages come next, then Python's wheels. The next one should cost an adapter and its tests, and no new answer.
 
 ## Goals
 
@@ -38,7 +38,7 @@ uses them. Rust's crates come next, then Python's wheels. The next one should co
    declaration.
 2. No adapter can make a run `verified` by itself: it says what to compare and with what, and the engine compares.
 3. Moving npm and pnpm into the engine changes no answer, online or offline. What the scale changes comes after, as a step of its own.
-4. The crates of a Rust project are compared with the archives its `Cargo.lock` names, with no network.
+4. The packages of a Swift project are compared with the git commits its `Package.resolved` names, and the crates of a Rust project are compared with the archives its `Cargo.lock` names, with no network.
 5. Every count says from which package manager, and what vouched, on one scale. A package that anything contradicts is never `verified`.
 
 ## Scope
@@ -47,7 +47,8 @@ uses them. Rust's crates come next, then Python's wheels. The next one should co
 
 - The engine, with npm and pnpm on it, and the record and the answers by package manager.
 - An adapter for cargo, for crates vendored in the project.
-- Two steps of the scale, `signed` and `locked`. The names of the others are kept for later.
+- An adapter for SwiftPM, whose packages are folders of a git commit and not archives.
+- Three steps of the scale: `signed`, `git-commit` and `locked`. The name of the other is kept for later.
 - A measurement for Python, and an adapter if it shows that one is worth it.
 - One battery of hostile cases that every adapter passes.
 
@@ -55,11 +56,11 @@ uses them. Rust's crates come next, then Python's wheels. The next one should co
 
 - **Adapters loaded at run time,** from a file, a plugin or the tested project. The word `verified` would then rest on code nobody here
   read. An adapter is compiled in.
-- **SwiftPM and Go.** They pin a dependency by commit or by a hash of their own over a folder, and not by an archive. The engine leaves
-  room for that kind of reference, and does not build it before there is a case.
-- **`published` and `git-commit`.** The first sends names of packages to a new host, which needs a rule for what may be private and a
-  consent of its own. The second is not what cargo installs: `cargo vendor` writes another `Cargo.toml` for a crate from git, and
-  `Cargo.lock` does not say in which folder of the repository the crate is.
+- **Go.** It pins a module by a hash of its own over a folder. The engine has a place for folders, and Go would be its next user.
+- **Swift's binary targets and packages from a registry.** The first are archives named inside a dependency, and have no step.
+- **`published`.** It sends names of packages to a new host, which needs a rule for what may be private and a consent of its own.
+- **Crates from git.** `cargo vendor` writes another `Cargo.toml` for one, and `Cargo.lock` does not say in which folder of the repository
+  it is, so it is not the commit's folder. It has no step.
 - **A `CARGO_HOME` in the project.** Cargo leaves a database and indexes beside the crates, which nothing vouches for.
 - **What is in the image.** A compiler, or crates kept outside the project's folder, are not read by the sandbox.
 - **Whether a package is safe.** This says that it is the one named.
@@ -77,11 +78,17 @@ the hashes that the archive could give.
 |---|---|---|
 | Find | walks the stage once, with its bounds | which folders are packages or hold them, under which name and version |
 | Lockfile | hashes it, and compares it with the commit's | which one governs a folder, and the hash it has for a package |
-| Reference | opens, hashes and bounds | where the user's cache keeps the archive, and by which hash |
+| Reference | opens, hashes and bounds; for a commit, reads git objects and hashes each again | an archive, by its hash, or a commit, by its name; and where a copy is kept |
 | Unpack | reads a stream: size, count, depth and names bounded, nothing written | the kind of archive, the first folder that is dropped, the files the tool leaves out |
 | Compare | every file by hash, none missing and none more | what the tool adds to a package, exactly as it writes it |
 | Beside | takes what is recognised out of the files of the project, and counts it | what the tool writes around the packages: links, scripts, records |
 | Vouch | gives the step, and stops at a contradiction | who signs, with which keys, and what may be asked of which address |
+
+There are two kinds of reference, and the comparison is the same for both: the files a package should have, each with its hash.
+
+- **An archive**, for npm, cargo and Python. It is read, and every file in it hashed.
+- **A folder of a commit**, for Swift. The commit's name fixes its tree, and the tree is the hash the run already has for the folder. No file is
+  read again.
 
 An adapter is a Rust trait. It opens no file and no connection: it names what it needs, in the stage or in the user's cache, and the
 engine gives it the text within bounds. All it returns comes from a project that may be hostile, so the engine checks each path, name
@@ -90,8 +97,8 @@ layout, the registry and, in the code, the evidence of where a package came from
 
 Four things of npm have to fit and shape the trait: links to workspaces; the scripts of commands; `esbuild`, which puts a file of another
 package in its own; and settings that raise a doubt. Four of cargo do too: a folder that is not `node_modules`, an archive by SHA-256,
-one file added to each crate, and files left out. The adapter made up for the tests has those four, so that the trait is not npm's under
-another name.
+one file added to each crate, and files left out. The adapters made up for the tests have those four, and one of them a commit for
+reference, so that the trait is not npm's under another name.
 
 ### A scale of what vouches
 
@@ -101,7 +108,7 @@ Package managers differ in what they give to check a package by, so each package
 |---|---|---|---|
 | `signed` | the host published this under that name | a signature of the host, with a key held here | npm, pnpm |
 | `published` | the host says that this is what it has under that name | its answer over HTTPS, now | none |
-| `git-commit` | this is what a repository has at the commit that the lockfile names | the commit's tree, hashed again | none |
+| `git-commit` | this is what a repository has at the commit that the lockfile names | the commit's tree, hashed again | Swift |
 | `locked` | this is the archive that the project's commit asked for | a hash in a lockfile that is the commit's | npm, cargo; pnpm with the network |
 | none | nothing vouches for it | | |
 
@@ -115,7 +122,7 @@ path. It works for another commit too, and a run with no commit has no locked pa
 cargo that is the `Cargo.lock` beside the vendored folder; one inside a package never counts, since most crates carry their own.
 
 **The step and the lockfile are two facts.** A signed package that the commit's lockfile does not name is npm's and not what the commit asked
-for. It has its step, and the answer counts it apart.
+for. It has its step, and the answer counts it apart. `git-commit` and `locked` rest on the lockfile in the same way.
 
 A run is `verified` when every package has a step and none is contradicted. The first line and the fields give the count of each step for
 each package manager, so that nobody takes a locked package for a signed one: `verified, packages: 117 npm signed, 25 cargo locked`. One
@@ -150,6 +157,17 @@ made anew from the archive and compared, or counts as a difference. A crate from
 Cargo has to be told to use the folder. In a file of the project that is a `.cargo/config.toml`, which is the commit's or one more unknown
 file; given to cargo with `--config` it needs none.
 
+### Swift
+
+SwiftPM makes a clone of each dependency at the commit that `Package.resolved` names, in `.build/checkouts/`. Measured with Swift 6.4 on
+three public packages: the tree of the folder on disk, without its own `.git`, is the tree of the commit, for all three. `.build/repositories/`
+has the commit's object, which is hashed again and has to give the name that `Package.resolved` has, so nothing is asked of the network and
+nothing in that folder is believed.
+
+What is beside the packages is the harder part: the clones' own `.git`, the bare repositories, a state file and a link. Git and SwiftPM
+read settings from some of them. Each is recognised exactly or stays an unknown file, and the track begins by measuring which of them an
+offline build needs. A library often does not commit its `Package.resolved`, and its packages then have no step.
+
 ### Python
 
 A wheel is a zip with its hash in `uv.lock`, but an installed one is changed: scripts are made, some files are added and bytecode is
@@ -161,7 +179,8 @@ let through by its name.
 ## Tracks
 
 Tracks 1 and 2 come before Plan-009's Track 1, since all write in `src/compose.rs` and `src/verify.rs` and the release fixes the form.
-Track 3 comes after Plan-009's Track 2 and before its trial on ref-id, whose Rust implementation has 25 crates. Track 4 holds up nothing.
+Track 3 comes after Plan-009's Track 2 and before its trial on ref-id, whose Rust implementation has 25 crates. Tracks 4 and 5 hold up
+nothing. Track 4 needs a bare repository to be read in `src/repo.rs`, which Plan-008's Tracks 2 to 4 change, so the two are not in work at once.
 Plan-007's Track 3 mends a doubt in `src/packages.rs`, and Plan-008's Track 4 splits the type of a hash: both come after Track 2 and find
 the code in its new place.
 
@@ -181,7 +200,11 @@ the code in its new place.
       `--config`, is `verified` with the network off; one byte changed in a crate, a file more, a file less, another version under the same
       name, a changed `.cargo-checksum.json` and a `Cargo.lock` that is not the commit's are each told; and the battery passes. A security
       review on the strongest model reads it before it merges.
-- [ ] **Track 4 — Python.** The measurement, on five public projects, and a decision recorded here. Then the adapter, if it is worth it,
+- [ ] **Track 4 — Swift.** First what an offline build needs in `.build`. At the end, a clean clone of a public Swift project with its packages
+      resolved is `verified` with the network off; a file changed, added and removed in a package, another commit under the same version, a
+      clone whose `.git` has a setting of its own and a `Package.resolved` that is not the commit's are each told; and the battery passes. A
+      security review on the strongest model reads it before it merges.
+- [ ] **Track 5 — Python.** The measurement, on five public projects, and a decision recorded here. Then the adapter, if it is worth it,
       with the same acceptance as cargo's.
 - [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file itself is
       kept. Stays unchecked until the plan is actually closed; a track list that is otherwise complete but has
@@ -189,7 +212,7 @@ the code in its new place.
 
 ## Success criteria
 
-- `git log --stat` of Track 3 shows a new module, its tests, a line in the list and documents, and no change of `src/compose.rs`,
+- `git log --stat` of Tracks 3 and 4 shows a new module, its tests, a line in the list and documents, and no change of `src/compose.rs`,
   `src/verify.rs` or `crates/core/src/state.rs`.
 - `docs/reference/verify.md` has one section for each package manager and one table of what vouches.
 - `cargo test --workspace` and `cargo test --features integration` pass, and `./scripts/check.sh; echo $?` prints `0`.
@@ -200,7 +223,7 @@ the code in its new place.
 
 ## Decision Log
 
-- Decision: the check of dependencies is an engine with adapters. npm and pnpm, cargo and Python are the first.
+- Decision: the check of dependencies is an engine with adapters. npm and pnpm, cargo, Swift and Python are the first.
   Rationale: the maintainer's ruling: others should be easy to add.
   Date / Author: 2026-12-25 / Danilo Borges
 
@@ -214,9 +237,14 @@ the code in its new place.
   each would need its own bounds.
   Date / Author: 2026-12-25 / the coordinating session, revertible by the maintainer
 
-- Decision: of the scale, `signed` and `locked` are built now; `published` and `git-commit` are names kept for later.
+- Decision: Swift is one of the first adapters, and the engine has two kinds of reference, an archive and a folder of a commit.
+  Rationale: the maintainer's ruling. The coordinating session had left Swift out without trying it; a trial of 2026-12-26 found the folders of
+  three packages equal to their commits.
+  Date / Author: 2026-12-26 / Danilo Borges
+
+- Decision: `published` is a name kept for later, and crates from git have no step.
   Rationale: a review of 2026-12-26, which tried them with cargo. The first would send names to a new host under a consent given for npm,
-  and the second does not match what `cargo vendor` writes. Neither is needed by the first use.
+  and the second does not match what `cargo vendor` writes.
   Date / Author: 2026-12-26 / the coordinating session, revertible by the maintainer
 
 - Decision: a contradiction makes a run `differs` whatever else vouches, and `locked` is proved as the run starts.
