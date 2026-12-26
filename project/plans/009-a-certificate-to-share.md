@@ -232,7 +232,7 @@ since `by` names the version and the trial may change the form.
 The order is 1, 2, 3, 4. Plan-010's Tracks 1 and 2 come before Track 1, and its Track 3, on cargo, between Tracks 2 and 3. Track 1 writes in `src/stage.rs`, `src/compose.rs` and `src/verify.rs`, and is in before Plan-007's
 Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 waits for Track 3.
 
-- [ ] **Track 1 — Tested and tester.** ([050](../tasks/050-tested-and-tester.md)) The place, the refusals, the kind of member, and the count in every form of the answer. At the
+- [x] **Track 1 — Tested and tester.** ([050](../tasks/050-tested-and-tester.md)) The place, the refusals, the kind of member, and the count in every form of the answer. At the
       end, a run of an unchanged project with one test file is `verified` and says so in its first line, in the kept answer and in the
       status; a file under `Sources/` or at a new `build.rs` leaves it `unconfirmed`; one under `.git` or `.GIT` is refused, as is a
       run with test files on a project that has the folder; and an untracked file of the project is never covered by a test file beside

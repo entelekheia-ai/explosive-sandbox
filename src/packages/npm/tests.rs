@@ -11,6 +11,32 @@ use sha2::{Digest, Sha256, Sha512};
 
 use super::signatures::sharded;
 use super::*;
+
+/// Each folder is named from the script's own, which can be in `.explosive-sandbox` itself.
+#[test]
+fn a_folder_of_a_script_is_in_place_only_among_packages_that_are_compared() {
+    let bin = "node_modules/.bin/a";
+    for (script, folder, is) in [
+        (bin, "../node_modules", true),
+        (bin, "../.pnpm/a@1/node_modules", true),
+        (bin, "../../src", false),
+        (bin, "../../.explosive-sandbox/tests/node_modules", false),
+        (bin, "../../.Explosive-Sandbox/Tests/x/node_modules", false),
+        (
+            bin,
+            "../../.explosive-sandbox/te\u{fb06}s/node_modules",
+            false,
+        ),
+        (bin, "../../.explosive-sandbox/node_modules", true),
+        (
+            ".explosive-sandbox/node_modules/.bin/a",
+            "../../tests/node_modules",
+            false,
+        ),
+    ] {
+        assert_eq!(is_in_place(script, folder), is, "{script} {folder}");
+    }
+}
 use crate::compose::tests::Rig;
 use crate::packages::archive::{self, MAX_DEPTH, MAX_UNPACKED};
 use crate::packages::compare::{MAX_DIFFERENCES, Published, original};

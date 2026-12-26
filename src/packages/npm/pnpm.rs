@@ -9,6 +9,8 @@ use std::path::PathBuf;
 
 use sha2::{Digest, Sha256};
 
+use crate::spec::passes_tests;
+
 use super::signatures::REGISTRY;
 use super::{MAX_ENTRIES, Package, folded};
 use shape::Value;
@@ -329,6 +331,10 @@ fn script_of<'a>(text: &'a str, is_known: &dyn Fn(&str) -> bool) -> Option<Scrip
                 return None;
             }
             continue;
+        }
+        // Among the test files nothing is compared.
+        if passes_tests(folder) {
+            return None;
         }
         // All in the `node_modules` of one project, wherever it was.
         let (above, _) = folder.split_once("/node_modules/.pnpm/")?;

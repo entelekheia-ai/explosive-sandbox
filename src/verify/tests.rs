@@ -2766,7 +2766,9 @@ fn a_test_file_where_the_commit_tracks_something_differs() {
     let (report, _) = answered(&rig, &run);
     assert_eq!(report.result, Outcome::Differs, "{report:?}");
     assert_eq!(report.differing.paths, [TEST_FILE.0]);
-    assert_eq!(report.test_files.count, 0);
+    assert_eq!(report.test_files.count, 1);
+    let says = "differs, with 1 test file beside the project: 1 tracked file differs";
+    assert!(report.summary.starts_with(says), "{}", report.summary);
 
     // Tracked only by a later commit than the run's.
     let rig = Rig::new(FILES);

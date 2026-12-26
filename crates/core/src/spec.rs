@@ -191,6 +191,27 @@ pub fn is_test(path: &str) -> bool {
         .is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'))
 }
 
+/// Whether [`TESTS`] is on the way of `path`, from any root, in any spelling a disk that ignores case takes for it.
+pub fn passes_tests(path: &str) -> bool {
+    let steps: Vec<_> = path
+        .split('/')
+        .filter(|s| !matches!(*s, "" | "."))
+        .collect();
+    let place: Vec<_> = TESTS.split('/').map(folded).collect();
+    let mut each = steps.windows(place.len());
+    each.any(|steps| {
+        steps
+            .iter()
+            .zip(&place)
+            .all(|(step, name)| folded(step) == *name)
+    })
+}
+
+/// Whether `path` is or is in a `.git`, in any spelling a disk that ignores case takes for it.
+fn is_in_git(path: &str) -> bool {
+    path.split('/').any(|step| folded(step) == ".git")
+}
+
 /// `name` as a disk that ignores case has it: a Mac's opens `package-lock.json` for one with a Kelvin sign or a long s in it too.
 pub fn folded(name: &str) -> String {
     name.to_uppercase().to_lowercase()
@@ -222,7 +243,7 @@ fn check_files_key(key: &str) -> Result<(), Refusal> {
 /// another spelling than that one.
 fn check_key_reaches(key: &str) -> Result<(), Refusal> {
     // What `verify` leaves out of its answer: nothing of a spec may be written there.
-    if key.split('/').any(|step| folded(step) == ".git") {
+    if is_in_git(key) {
         return Err(Refusal::unkeyed(format!(
             "files key `{key}` writes into a `.git` folder, which no answer about the run covers"
         )));
@@ -250,7 +271,7 @@ impl RunSpec {
     /// nor `files` is given; also when a `files` key is empty or not in normal form (`.`, `./a`,
     /// `a/`, `a//b`), a `files` key is a path prefix of another, any argv element, `files` key or
     /// content, `cwd`, `project` or env name/value holds a NUL, or an env name is empty or has `=`.
-    /// A `files` key is refused too when a component is `.git` in any letter case, or when it starts with
+    /// A `files` key and `cwd` are refused too when a component is `.git` in any letter case, and a key when it starts with
     /// [`TESTS`], or with its first folder, spelled as a disk that ignores case also takes it.
     pub fn check(&self) -> Result<(), Refusal> {
         if self.argv.is_empty() {
@@ -281,6 +302,12 @@ impl RunSpec {
         }
         if let Some(cwd) = &self.cwd {
             check_relative("cwd", cwd)?;
+            // It is made when it is not there, and what is in a `.git` is left out of what `verify` answers.
+            if is_in_git(cwd) {
+                return Err(Refusal::unkeyed(format!(
+                    "cwd `{cwd}` is in a `.git` folder, which no answer about the run covers"
+                )));
+            }
         }
         for a in &self.argv {
             check_no_nul("argv element", a)?;
@@ -387,6 +414,22 @@ mod tests {
         }
         for k in [".gitignore", ".github/x", "a.git", "git/x", ".git-x/y"] {
             assert!(!key_is_refused(k), "{k}");
+        }
+    }
+
+    /// A folder that the stage makes for `cwd` in a `.git` is in no answer either, and can be a state to git.
+    #[test]
+    fn a_cwd_in_git_in_any_case_is_refused() {
+        for (cwd, is) in [
+            (".git", true),
+            (".GIT/rebase-merge", true),
+            ("a/.git/x", true),
+            (".github", false),
+            ("a", false),
+        ] {
+            let mut s = base();
+            s.cwd = Some(cwd.into());
+            assert_eq!(s.check().is_err(), is, "{cwd}");
         }
     }
 

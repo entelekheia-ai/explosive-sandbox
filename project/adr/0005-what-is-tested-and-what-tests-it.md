@@ -57,8 +57,8 @@ We will tell a test file from the project by its place alone, and there is one p
 
 - `verified` read alone says less than before: the files beside the project are in the count, and not in the word.
 - A test can change how the project behaves, by what it runs, sets and writes. That is what a test is for, and no answer says that it did not.
-- A tool that goes through hidden folders by itself can pick up a file there, and a link that the project tracks can lead to the place. The commit has both, for
-  who reads it.
+- A tool that goes through hidden folders by itself can pick up a file there, and a link of the project, or a workspace of its lockfile, can lead to the place. The
+  commit has what makes it so, for who reads it.
 - A project that has its own `.explosive-sandbox/tests` cannot be tested with test files until it moves them.
 - `files.tree` in the journal covers the test files: the same project with other tests has another.
 

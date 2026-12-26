@@ -21,6 +21,7 @@ use super::{
     Adapter, Beside, Claim, Host, Layout, Lock as Named, Look, NotAsked, Package, Place, Project,
     Reference, Swap, above, folded, led_to,
 };
+use crate::spec::passes_tests;
 use crate::stage::tree::{Kind, split};
 use crate::state::{Incomplete, PackageDoubt, PackageLinked};
 use pnpm::Registries;
@@ -890,11 +891,7 @@ fn beside(
                 Kind::Link => look.target(path).and_then(|target| led_to(path, &target)),
                 Kind::File { exec: true } => look.text(path, MAX_SCRIPT).and_then(|text| {
                     let script = pnpm::script(&text)?;
-                    // Node looks in no folder but those the packages are in.
-                    let in_place = |folder: &String| {
-                        let to = led_to(path, folder);
-                        to.is_some_and(|to| split(&to).1 == MODULES)
-                    };
+                    let in_place = |folder: &String| is_in_place(path, folder);
                     let target = script.folders.iter().all(in_place).then_some(script.target);
                     followed(look, led_to(path, target?)?)
                 }),
@@ -1261,6 +1258,13 @@ fn is_own_list(path: &str, kind: Kind) -> bool {
 fn plain(path: &str) -> String {
     let steps = path.split('/').filter(|step| !matches!(*step, "" | "."));
     steps.collect::<Vec<_>>().join("/")
+}
+
+/// Whether `folder`, from the script at `path`, is one the packages are in: Node then loads nothing by the script that is not compared. The
+/// test files are left out of what is looked at, and what is among them is not known.
+fn is_in_place(path: &str, folder: &str) -> bool {
+    let to = led_to(path, folder);
+    to.is_some_and(|to| split(&to).1 == MODULES && !passes_tests(&to))
 }
 
 #[cfg(test)]

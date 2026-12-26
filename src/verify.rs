@@ -107,7 +107,8 @@ pub(crate) struct Report {
     pub excepted: Paths,
     /// There when it ran, and not tracked by the commit. A folder stands for all in it.
     pub untracked: Paths,
-    /// The test files of the spec that ran beside the project: they are in no reason and not in [`Report::untracked`].
+    /// The test files of the spec that ran beside the project: they are not in [`Report::untracked`], and in a reason only where
+    /// the commit asked for tracks something at their path.
     /// Left out when there are none.
     #[serde(skip_serializing_if = "Paths::is_empty")]
     pub test_files: Paths,
@@ -1424,9 +1425,9 @@ impl Compare<'_> {
                 Had::At(mode, id) => Some((mode, id)),
                 Had::Absent => None,
                 Had::Test => {
-                    match want {
-                        None => self.report.test_files.add(&path),
-                        Some(_) => self.report.differing.add(&path),
+                    self.report.test_files.add(&path);
+                    if want.is_some() {
+                        self.report.differing.add(&path);
                     }
                     continue;
                 }

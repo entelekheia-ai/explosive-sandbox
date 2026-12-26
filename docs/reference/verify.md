@@ -64,7 +64,7 @@ verified, with 1 test file beside the project: every file of the project is the 
 | A file from `files` | |
 |---|---|
 | under `.explosive-sandbox/tests/` | a test file; the run is refused when the project has anything at that place, in any letter case |
-| under a `.git`, in any letter case | refused |
+| under a `.git`, in any letter case | refused, as is a `cwd` there |
 | anywhere else | a file of the project: `differs` over a tracked one, `unconfirmed` where the commit has none |
 
 A run with so many files that [whole folders stand for them](#large-projects) is `unconfirmed` with test files as without. With `--commit`, a path that the
@@ -137,7 +137,8 @@ registry, and compares its files with those the run had.
 - An `esbuild` from npm whose package for the machine comes from another registry is `differs`: nobody can say whose the program in it is.
 - Packages of yarn and bun have a step only where a `package-lock.json` or a `pnpm-lock.yaml` names them.
 
-Names and versions are what the packages declare. A workspace is as good as its folder in the commit.
+Names and versions are what the packages declare. A workspace is as good as its folder in the commit, and as
+the [test files](#test-files) in it when that folder is `.explosive-sandbox`.
 
 ## What is asked of the network
 

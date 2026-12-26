@@ -530,6 +530,27 @@ fn the_packages_are_known_where_pnpm_keeps_them_and_the_links_to_them_have_one_m
     assert_eq!(state().1, 0);
 }
 
+/// Class: a script that makes a package's command look among the test files, which no answer compares.
+#[test]
+fn a_script_that_looks_among_the_test_files_is_a_file_like_any_other() {
+    let good = by_ten("../a/cmd.js");
+    let whole = "/root/node_modules/.pnpm/";
+    for place in [
+        "/root/.explosive-sandbox/tests/node_modules/.pnpm/",
+        "/root/.explosive-sandbox/tests/deep/node_modules/.pnpm/",
+        "/root/.Explosive-Sandbox/te\u{17f}ts/node_modules/.pnpm/",
+        "/root/.explosive-sandbox//./tests/node_modules/.pnpm/",
+        "/root/node_modules/.pnpm/.explosive-sandbox/tests/",
+    ] {
+        assert_eq!(runs(&good.replace(whole, place)), None, "{place}");
+    }
+    let beside = good.replace(
+        whole,
+        "/root/.explosive-sandbox/tests-2/node_modules/.pnpm/",
+    );
+    assert_eq!(runs(&beside), Some("../a/cmd.js"));
+}
+
 /// The later forms, whose folders are from the script's own: known by what is left of them too.
 #[test]
 fn the_folders_of_a_later_script_are_given_to_be_judged() {
