@@ -135,3 +135,5 @@ The three texts of `src/main.rs` that Plan-010 left wrong go in with this: `run 
 - Reviewed: 154dcdf..808a3b0, the fixes alone, with the security lens, on the strongest model. No BLOCKER; two SHOULD-FIX and one note mended.
 - Observation: the acceptance was observed through the built command on `apple-container`: `exit 3` gave no declaration and exit 4; the same project with a test file gave one with exit 0, and `git status -uall` had it and
   `.explosive-sandbox/README.md` alone; `check` gave 0 there and 3 with another data directory. The rest of it is in `tests/certificate.rs`, over both entrances.
+- Observation: in the whole binary suite, `container_a_gigabyte_into_work…` and `container_a_deleted_but_open_file…` fail now and then with "free space fell": they wait for each other and not for the other
+  container tests, which write 100 to 300 MiB each at the same time. Run one at a time, every acceptance test of both backends passes. They predate this track.
