@@ -163,6 +163,16 @@ its pane. The module registers `sandbox_run`, `sandbox_validate` and `sandbox_st
 and serves each from `tool.run`, which fires after the permission check, by starting the app's executable with
 `$.process.spawn`. The plugin declares no MCP server.
 
+**Which executable.** The module starts one path and no other: `../../../../MacOS/explosive-sandbox` from its
+own folder in the bundle. It takes none from `PATH`, a setting or the environment. Tried with a marketplace
+inside a bundle, the module's root is the folder in the bundle, not Claude Code's copy, and the path starts. The
+module checks no signature: it is in the same bundle as the executable, so who can replace one can replace the
+other. The signature is checked where the bundle comes in: by macOS at the first start, by Sparkle at an update,
+and by Connect, which refuses a bundle that `codesign --verify --deep --strict` does not accept or that another
+team signed. That takes the place of the shim's check at each download. When the app was moved or removed the
+start fails, and the tool's error says to open the app, which repairs the path. When it was updated, the new
+executable is the one that runs.
+
 The names, descriptions and schemas come from the executable (`explosive-sandbox tools`), which the MCP server
 uses too. So the app defines what the plugin offers, and an open session that holds an older definition still
 calls the new executable. For that the command line keeps accepting what the previous release's plugin passes.
@@ -174,7 +184,10 @@ who asked for neither.
 
 **The pane** starts the binary every two seconds while it is open, and falls back on the MCP server. Now the
 module looks at the size and date of the files under `queue/` and `journal/` with `$.fs.stat`, which starts no
-process, and asks the executable for the status only when one changed. The fallback goes.
+process, and asks the executable for the status when one changed. That does not show a run whose process was
+killed: only the lock on its slot goes, and no file changes. So while the last answer had a run in it, at work
+or waiting, the module also asks every ten seconds. The folders to look at come in the answer of
+`explosive-sandbox tools`, so the data directory keeps its one resolver. The fallback goes.
 
 A throwaway module proved what the design rests on: calls of 75, 345 and 660 s ended well, the last being about
 the longest legitimate one, five minutes in the queue and five of command with its preparation; a subagent sees
@@ -268,12 +281,16 @@ flowchart TD
     J --> F["Release the slot, answer, exit"]
 ```
 
+- The handlers are in place before the entry is written in the queue, since the entry says that its owner takes
+  the signal.
 - A handler only sets a flag; `watch` and `wait_watching`, which look at the run on every turn, act on it.
   Before the command, the flag is the `cancelled` that `drive` already asks.
 - The end of the parent is watched with `kqueue`, as `launcher/launcher.c` does, and only when the caller asks
   for it with a flag: a run started in a terminal and left alone keeps going.
 - Ctrl-C in a terminal also reaches the `container exec` that the run waits for. The flag wins over the status
   that child returns, so the run is `interrupted` and not a failure of its command.
+- `/reload-plugins`, and turning the plugin off, unload the module, which ends its processes. The runs of that
+  session end as `interrupted`, with their line in the journal. An update of the app reloads nothing.
 - `run --entry mcp` lets the journal say that a tool asked; today the command always writes `cli`.
 - The mutex around `hdiutil` becomes a file lock, since the runs it separates are now in different processes.
 - The bound of four pending runs per session stays, in the hooks module and in the MCP server.
@@ -304,8 +321,10 @@ process of the run. There is no file to plant and nothing to poll. The app uses 
   renamed into `work/trash/`, the slot is released, the line is written, the verdict printed. Then a process
   with low priority, in a session of its own and with no output open, so that nobody waits for it, deletes what
   is in the trash, one at a time under a lock. The next run and the app start another when something was left.
-  It deletes with the stage's own helpers, which follow no link. The slot is free sooner too: today it is held
-  through the deletion.
+  The trash has a limit, since runs side by side make copies faster than one process deletes them: with four
+  stages in it, a run deletes its own before it releases its slot, as today, and answers after. It deletes with
+  the stage's own helpers, which follow no link. The slot is free sooner too: today it is held through the
+  deletion.
 - **One probe.** `container system status` and the image list are asked before the queue, and again only when
   the run had to wait. `image ls -q` takes 0.02 s where `image ls` takes 0.12.
 - **The disk is walked when something was written.** The kernel counts what the virtual machine's process wrote
@@ -327,12 +346,21 @@ process of the run. There is no file to plant and nothing to poll. The app uses 
 
 The default is one slot and the machine is never asked. The rule becomes:
 
-1. The first run enters unless macOS reports critical memory pressure.
-2. Another enters when pressure is normal, and the memory available covers the ceilings of the runs at work and
-   its own, with 128 MB more for each, and a tenth of the machine left over.
+1. The first run enters unless macOS reports critical memory pressure, level 4.
+2. Another enters when the memory available covers the ceilings of the runs at work and its own, with 128 MB
+   more for each, and a fifth of the machine is left over.
 3. Never more than four, or than the processors allow, and never past `queue.memoryBudgetMiB`, which now counts
    the 128 MB each virtual machine is given beyond its ceiling. A run alone whose ceiling fits the budget still
    enters, so that no policy written before stops working.
+
+The level of warning, 2, does not hold a run back. The first form of this rule asked for normal pressure, and on
+the Mac measured that never came: the level was 2 at every reading on two days, with 32 to 44% of the memory
+available and some 6 GB in swap. The queue would have stayed at one. The fifth is a first value: a day of both
+numbers, one reading a minute, is being taken, and Track 4 sets the margin from it before it builds the rule.
+
+**Native runs go one at a time**, by a lock of the user that a run takes today after its slot. Three of them
+would hold the slots that container runs could use. The lock is now taken before the slot, by every run in that
+order, and a run that waits for it holds none.
 
 `queue.maxConcurrent` in the policy becomes optional: absent means this rule, a number is a limit below it. A
 new policy omits it. An existing one keeps its number, since the policy is the user's, and the app offers
@@ -377,12 +405,19 @@ The app never configures itself unasked. "Connect to Claude Code" lists the step
    `entelekheia-explosive-sandbox`. It cannot be `entelekheia`, the public one: a second marketplace of a name
    replaces the first, and in a test another plugin of that one stopped loading. For the same reason it is not a
    name for several apps.
-3. `claude plugin install`, passing on the options of the old plugin, and `uninstall` of
-   `explosive-sandbox@entelekheia`: with two plugins of one name only one's hooks load.
-4. `setup`, and the link `~/.local/bin/explosive-sandbox` to the command, with the line to add when that folder
+3. Read the old plugin's options with `claude plugin configure --json`, from 0.2.0 or from the notice; `claude
+   plugin install` with them; read them back; and only then `uninstall` `explosive-sandbox@entelekheia`, which
+   deletes its values. Where the options cannot be read, or come back different, Connect stops and says so, and
+   removes nothing: a lost `secure` would write what was asked to be kept out. The old one has to go, since with
+   two plugins of one name only one's hooks load.
+4. Look for rules that name the old tools, `mcp__plugin_explosive-sandbox_explosive-sandbox__*`, among those of
+   `allow`, `ask` and `deny` and in the matchers of hooks, in the settings of the user. Connect lists them with
+   the new name beside each and changes none. A `deny` that names the old tool stops nothing any more, so it
+   comes first. Projects' own settings are not searched, and the release's notes say so.
+5. `setup`, and the link `~/.local/bin/explosive-sandbox` to the command, with the line to add when that folder
    is not in the path. `setup` here starts nothing and downloads nothing. A stopped container system has the
    Start button beside it, and a missing image the command that pulls it, as in the policy editor.
-5. Say that sessions already open keep the old version until they are opened again.
+6. Say that sessions already open keep the old version until they are opened again.
 
 Every step goes through the `claude` command, found in its known places or chosen by the user, and its JSON
 answer; the app edits no file of Claude Code. With no `claude` at hand it shows the two commands to paste in a
@@ -398,8 +433,9 @@ For other harnesses the app shows what to register, `explosive-sandbox mcp`, wit
 - **The data** stay where they are, in the same format: policy, journal, launchers.
 - **The public marketplace** `entelekheia` goes on, with its other plugins. This repository's root, which its
   entry reads from the default branch, becomes a plugin 0.3.0 with no tool, which says that the product is now
-  an app and where to get it. The app's plugin lives in a folder of its own. So the change reaches the default
-  branch with the release that has the app, and never before it.
+  an app and where to get it. Its manifest keeps both options of 0.2.0: Claude Code shows a value only while the
+  installed manifest declares it. The app's plugin lives in a folder of its own. So the change reaches the
+  default branch with the release that has the app, and never before it.
 - **The network of `verify`**: in Plan-006 an absent key means `allow`, because nothing asks by itself yet. Here
   absent means `ask`, so nothing is written to change it. A key already written keeps its value.
 - **`container_service`** is taken to the policy by Connect, before the old plugin is removed, and only when it
@@ -457,12 +493,21 @@ WHAT RAN        commit 2d00fbf and 3 files that differ
 The release builds the app for Apple silicon, signs from the inside out (launchers with their own entitlements,
 Sparkle, the app), notarises it, staples the ticket and publishes one disk image. The app updates itself with
 Sparkle 2, which reads a feed attached to the latest GitHub release, so there is no server. The feed is signed
-with a key of its own, which joins the secrets of the release environment; losing it means every user downloads
-the next version by hand.
+with a key of its own, which joins the secrets of the release environment; if it is lost, an update signed with
+the same Developer ID can bring a new one, which Sparkle calls key rotation; both cannot change at once.
 
-The launchers follow Plan-005: signed in advance with an exception relative to the home directory, copied by
-`setup` for the default data directory, and signed on the machine only for a custom one, where one signed in
-advance is refused.
+The launchers are signed in advance with an exception relative to the home directory, as Plan-005 has them. For
+the default data directory they run from the bundle, where they are always of the app's version, and `setup`
+copies nothing: a copy would stay old after an update, since nothing runs `setup` then and `check_launcher`
+looks at the signature and not at the version. For a custom data directory `setup` signs on the machine, as
+today, and writes the hash of the bundle's launcher beside each; a native run compares it, and refuses naming
+`setup` when it is of another version. Track 7 first proves that a launcher inside a bundle isolates as the
+copied one does. If it does not, a copy is compared with the bundle's at each native run, and made again under
+the native lock.
+
+**The app updates only while it is open.** Runs work with it closed, so a version can stay for long. The status
+says the version and the date it was built, and the pane and the command say so when it is older than ninety
+days. Nothing asks the network for that.
 
 An update replaces the bundle. Runs at work keep the executable they started with, and the next run is of the
 new version. The plugin's own text and hooks change at the next session. One version is written in `Cargo.toml`,
@@ -486,10 +531,10 @@ starts from there.
 
 ## Tracks
 
-The order is 1, 2, 3, 4, 5, 6, 7, one at a time. Tracks 2, 3 and 4 write in `src/backend/` and the queue. Track
-5 shows what Track 4 adds to the status. Tracks 5 and 6 both write in the app's run view and settings. Only the
-second half of Track 6, finding out what the app's memory holds, can run beside Tracks 3 and 4, since it changes
-nothing.
+The order is 1, 2, 3, 4, 5, 6, 7, one at a time. Track 1 is in before Plan-008 opens its Track 2. Tracks 2, 3
+and 4 write in `src/backend/` and the queue. Track 5 shows what Track 4 adds to the status. Tracks 5 and 6 both
+write in the app's run view and settings. Only the second half of Track 6, finding out what the app's memory
+holds, can run beside Tracks 3 and 4, since it changes nothing.
 
 Until Track 7 the plugin at the repository's root, which is its manifest, `hooks/`, `commands/` and `bin/`, is
 not touched: the public marketplace serves it from the default branch. Track 2 makes the app's plugin in a
@@ -512,26 +557,32 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
       suspended; with `secure` on, no text of a run is in the queue or the journal; each choice of "Asking the
       person" does what its table says, in a session, in `claude -p`, over MCP and on the command line; no
       answer but the one that names the kernel downloads it; a model that sends the approval as an argument gets
-      none, in Claude Code and over MCP; and with a session and its pane open and no run, no process of the
-      product exists. It writes ADR-0003: no process at rest, and one for each run. A security review on the
-      strongest model reads it before it merges.
-- [ ] **Track 3 — What a run costs.** The trash, the single probe, the journal read from its end. The disk watch
-      is fixed before this plan starts, by the rule under "The cost of a run". At the end, on a project of some
-      17,000 files, a run answers in half the time of before, measured on the same machine; an idle run uses at
-      most 5% of a core, with that fix in; a deletion that was killed is finished by the next run; and a link
-      planted in a stage is not followed by the deletion. A security review on the strongest model reads it
-      before it merges.
+      none, in Claude Code and over MCP; `/reload-plugins` during a run ends it as `interrupted`; a run killed
+      outright leaves the pane within ten seconds; and with a session and its pane open and no run, no process
+      of the product exists. It writes ADR-0003: no process at rest, one for each run, which executable the
+      module starts and what vouches for it. A security review on the strongest model reads it before it merges.
+- [ ] **Track 3 — What a run costs.** The trash and its limit, the single probe, the journal read from its end,
+      and the doubt that is missing on a link to another version. The disk watch is fixed before this plan
+      starts, by the rule under "The cost of a run". At the end, on a project of some 17,000 files, a run
+      answers in half the time of before, measured on the same machine; an idle run uses at most 5% of a core,
+      with that fix in; a deletion that was killed is finished by the next run; four runs in a loop for ten
+      minutes never leave more than four stages in the trash; a link to another version than the lockfile's
+      leaves a doubt in the record; and a link planted in a stage is not followed by the deletion. A security
+      review on the strongest model reads it before it merges.
 - [ ] **Track 4 — Admission and usage.** The rule, the optional `maxConcurrent`, the published sample, the
-      status document. At the end, with room, four runs work at once and a fifth waits; under simulated pressure
-      a second waits and says so; an existing policy with `maxConcurrent: 1` still means one; and the usage
-      shown is within 10% of what macOS reports for the virtual machines.
+      status document. It starts with the day's numbers of memory. At the end, with room, four container runs
+      work at once and a fifth waits; native runs waiting for each other hold no slot, and a container run
+      enters beside them; with too little memory for it a second waits and says so, and at the level of warning
+      with enough it enters; an existing policy with `maxConcurrent: 1` still means one; and the usage shown is
+      within 10% of what macOS reports for the virtual machines.
 - [ ] **Track 5 — The app, setup and Claude Code.** The usage panel, stopping, the two permissions in the
-      settings, setup, Connect, the repair of the path, the migration. At the end, an account with 0.2.0
-      connects with one click and keeps its policy, history and options, while a session of 0.2.0 left open
-      still runs; changing a setting that one cannot read warns first; the other plugins of the public
-      marketplace still load; after an interactive session `codesign --verify --deep --strict` accepts the
-      bundle; a moved app is repaired from the app; the Start button works under "never"; and a permission
-      changed to "always allow" is listed and confirmed.
+      settings, setup, Connect, the repair of the path, the migration. At the end, an account with 0.2.0, and
+      one that already has the notice of 0.3.0, connects with one click and keeps its policy, history and
+      options; options that cannot be read stop it with nothing removed; a `deny` of the old name is shown; a
+      session of 0.2.0 left open still runs; changing a setting that one cannot read warns first; the other
+      plugins of the public marketplace still load; after an interactive session `codesign --verify --deep
+      --strict` accepts the bundle; a moved app is repaired from the app; the Start button works under "never";
+      and a permission changed to "always allow" is listed and confirmed.
 - [ ] **Track 6 — The certificate, and the app's memory.** The screen, the button, and what the 46 MB are. At
       the end, a run verified from the terminal shows its answer in the app without a click; a run of each kind
       reads as the design says; "verified" is on screen only after `verify` answered it; nothing is asked of the
@@ -540,31 +591,35 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
       in the public marketplace, the removal of the shim, `README.md` with the app's picture, and `AGENTS.md`.
       At the end, a notarised build runs on a clean account a command of each backend without `codesign` having
       been called there to sign; a custom data directory still gets launchers signed on the machine; it updates
-      itself to a second build while a run works, which ends well; the notice loads from the public marketplace;
-      and `README.md` shows the released app in light and in dark, with invented projects only. A security
-      review on the strongest model reads it before it merges.
+      itself to a second build while a run works, which ends well, and the next native run uses the second
+      build's launcher; the notice loads from the public marketplace; and `README.md` shows the released app in
+      light and in dark, with invented projects only. A security review on the strongest model reads it before
+      it merges.
 - [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file itself is
       kept. Stays unchecked until the plan is actually closed; a track list that is otherwise complete but has
       this box open is not finished.
 
 ## Carried from the plans before
 
-Debts and conditions found while Plans 005 and 006 ran, each with the track that meets its place in the code. A track either
-settles its items or says why not.
+Debts and conditions found while Plans 005 and 006 ran, each with the track that meets its place in the code. A
+track either settles its items or says why not.
 
-- **Track 2.** Asking for a slot, and reading the queue, wait for `queue.lock` with no limit (`crates/core/src/queue.rs`): a
-  process suspended while it holds that lock stops every run. A run's start is written only when the queue is free within
-  250 ms and is not tried again, so a run at work can stay "preparing". A `container` killed at its deadline can leave a
-  process it started (`ContainerProgram.ask`).
-- **Track 3.** Reading the journal takes a line whole, whatever its length (`crates/core/src/journal.rs`). The
-  debt in `src/repo.rs`, on pack entries that yield nothing, goes to Plan-008, which changes that file while this plan runs.
-- **Track 5.** A process killed between a new policy file and its rename leaves `.policy.json.<pid>.<nanos>`, which nothing
-  removes.
-- **Track 6.** A member can hold characters that reverse the direction of text, so the certificate's screen shows them as the
-  app's other text does. A link to another signed version than the lockfile's is `verified` with no doubt recorded.
-- **Track 7.** No workflow builds the XCFramework or runs the Swift tests. The app names only UniFFI, which is under MPL-2.0,
-  and the other crates in the library ask for notices of their own. The built app holds paths of the machine that built it,
-  from Rust and from Swift. Its version is 0.0.0.
+- **Track 2.** Asking for a slot, and reading the queue, wait for `queue.lock` with no limit
+  (`crates/core/src/queue.rs`): a process suspended while it holds that lock stops every run. A run's start is
+  written only when the queue is free within 250 ms and is not tried again, so a run at work can stay
+  "preparing". A `container` killed at its deadline can leave a process it started (`ContainerProgram.ask`).
+- **Track 3.** A link to another signed version than the lockfile's is `verified` with no doubt recorded: the
+  doubts are of package folders alone (`doubt`, `src/packages.rs`). It is mended here, before Track 6 shows a
+  certificate. Reading the journal takes a line whole, whatever its length (`crates/core/src/journal.rs`). The
+  debt in `src/repo.rs`, on pack entries that yield nothing, goes to Plan-008, which changes that file while
+  this plan runs.
+- **Track 5.** A process killed between a new policy file and its rename leaves `.policy.json.<pid>.<nanos>`,
+  which nothing removes.
+- **Track 6.** A member can hold characters that reverse the direction of text, so the certificate's screen
+  shows them as the app's other text does.
+- **Track 7.** No workflow builds the XCFramework or runs the Swift tests. The app names only UniFFI, which is
+  under MPL-2.0, and the other crates in the library ask for notices of their own. The built app holds paths of
+  the machine that built it, from Rust and from Swift. Its version is 0.0.0.
 
 ## Success criteria
 
@@ -698,11 +753,28 @@ settles its items or says why not.
   question, the two permissions and the setup here is this session's reading of them.
   Date / Author: 2026-12-25 / Danilo Borges, relayed by the coordinating session
 
+- Decision: an adversarial review of this plan, asked by the maintainer, found no blocker, eight major points
+  and four minor ones. All were checked and all are taken into the text: the options that the notice would hide,
+  the pane that would keep a killed run, the admission that a level of warning would hold at one, old launchers
+  after an update, rules that name the old tools, which executable the module trusts, a trash with no limit, the
+  order with Plan-008, native runs that hold slots, the doubt missing on a link, the app that updates only while
+  open, and Sparkle's key.
+  Rationale: checked against the code, the command line of Claude Code in a configuration apart, and Sparkle's
+  documentation. The doubt on a link was read in the code and not reproduced.
+  Date / Author: 2026-12-25 / the session writing this plan
+
 ## Outcomes & Retrospective
 
 *Not started.*
 
 ---
+
+## Open questions
+
+1. **Runs at once while macOS warns of memory pressure.** The maintainer chose a second run only when macOS
+   shows no pressure, and was told that under a warning it stays at one. The numbers since then say that the
+   warning is the usual state of the Mac measured. The text has the rule by available memory, as a proposal; it
+   is not decided.
 
 ## Related
 
