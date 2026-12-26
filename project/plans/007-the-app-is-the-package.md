@@ -614,7 +614,9 @@ track either settles its items or says why not.
   debt in `src/repo.rs`, on pack entries that yield nothing, goes to Plan-008, which changes that file while
   this plan runs.
 - **Track 5.** A process killed between a new policy file and its rename leaves `.policy.json.<pid>.<nanos>`,
-  which nothing removes.
+  which nothing removes. Edits of the policy that were not saved are lost when the app quits, with
+  no question. No test holds that a folder chosen in the panel joins the list as it is by then, or that Save is off
+  while a text is typed and not added.
 - **Track 6.** A member can hold characters that reverse the direction of text, so the certificate's screen
   shows them as the app's other text does.
 - **Track 7.** No workflow builds the XCFramework or runs the Swift tests. The app names only UniFFI, which is
