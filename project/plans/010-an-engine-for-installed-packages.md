@@ -328,19 +328,15 @@ the code in its new place.
   no use for it. Swift and Python find it made.
   Date / Author: 2026-12-26 / the session that runs the plan and the coordinating session, revertible by the maintainer
 
-## Open questions
+- Decision: `locked` stays as it is built: a lockfile of the commit has this archive's hash for this package in this folder, and not that an installation would give the same today.
+  Rationale: the maintainer's ruling, asked with the case of an old lockfile left in the commit, which still names its packages for its own folder. The other way was no step by a
+  lockfile, and `unconfirmed` with the network off for each project with packages.
+  Date / Author: 2026-12-26 / Danilo Borges
 
-Both wait for the maintainer, and are to be answered before 0.3.0. Neither changes the form of the record.
-
-- **A project whose `.npmrc` sets another registry, with the network on.** Its names can be private, so npm is not asked, and a hostile project can use that to keep
-  npm from being asked.
-  1. `verified` when the commit's lockfile names every package, and the first line says that the registry was not asked and why. A signature in npm's cache that is against a package makes the run
-     `differs`. *Recommended, and what is built*: projects behind a mirror keep their answer.
-  2. `unconfirmed`: stricter, and such a project never gets to `verified` with packages installed.
-- **What `locked` says.** A lockfile of the commit has this archive's hash for this package in this folder; not that an installation would give the same today. An old
-  lockfile left in the commit still names its packages for its own folder.
-  1. Keep it so, and say it. *Recommended, and what is built.*
-  2. No step by a lockfile: with the network off, a project with packages is `unconfirmed`, as before.
+- Decision: a project whose `.npmrc` sets another registry can be `verified` with the network on, by the commit's lockfile, and the first line says that the registry was not asked and why.
+  Rationale: the maintainer's ruling. The names can be private, so npm is not asked, and projects behind a mirror keep their answer. A signature in npm's cache that is against a package still makes the
+  run `differs`. The other way was `unconfirmed`.
+  Date / Author: 2026-12-26 / Danilo Borges
 
 ## Outcomes & Retrospective
 
