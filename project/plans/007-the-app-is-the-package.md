@@ -133,7 +133,7 @@ Explosive Sandbox.app/Contents/
   MacOS/Explosive Sandbox         the only product executable, Apple silicon
   MacOS/explosive-sandbox         a relative symlink to it
   Helpers/launchers/              the three native launchers, signed by the release
-  Resources/marketplace/          a Claude Code marketplace with the one plugin
+  Resources/marketplace/<plugin>/ the one plugin, in a Claude Code marketplace of its own
   Frameworks/Sparkle.framework    without its XPC services, which only a sandboxed app needs
 ```
 
@@ -163,7 +163,7 @@ its pane. The module registers `sandbox_run`, `sandbox_validate` and `sandbox_st
 and serves each from `tool.run`, which fires after the permission check, by starting the app's executable with
 `$.process.spawn`. The plugin declares no MCP server.
 
-**Which executable.** The module starts one path and no other: `../../../../MacOS/explosive-sandbox` from its
+**Which executable.** The module starts one path and no other: `../../../MacOS/explosive-sandbox` from its
 own folder in the bundle. It takes none from `PATH`, a setting or the environment. Tried with a marketplace
 inside a bundle, the module's root is the folder in the bundle, not Claude Code's copy, and the path starts. The
 module checks no signature: it is in the same bundle as the executable, so who can replace one can replace the
