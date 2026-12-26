@@ -203,3 +203,7 @@ cut and the run's own, `truncated`. Lenient as `Entry` is: a wrong type makes a 
   1 GiB of memory. No workload can write there, and it was so before this task.
 - Measured, after the review's fixes: 360 tests in the workspace, 11 in Swift; the integration targets but
   `container_service` passed, except the two that sample the whole disk, which passed twice each alone.
+
+## Closure
+
+- [x] Run `/vibe-ops:close-task` — do not just delete this file.

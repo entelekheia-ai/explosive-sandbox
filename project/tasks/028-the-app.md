@@ -324,3 +324,7 @@ the app is in `/Applications`, found as Orchard is found. The address is made on
   when its data was left out, so the core's `RunData` says which it is. These fixes were not reviewed again.
 - Deferred minor: a slot's start is written only when the queue is free within 250 ms, and not tried again, so a run
   at work can stay `preparing`. The fix belongs to the core's queue.
+
+## Closure
+
+- [x] Run `/vibe-ops:close-task` — do not just delete this file.

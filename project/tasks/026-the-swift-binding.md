@@ -177,3 +177,7 @@ test` under Commands.
 - Observation: the container tests of the final tree passed but for
   `container_a_deleted_but_open_file_still_counts_against_the_disk_limit`, which samples the whole disk (the
   idle run had lost 218 MiB too). Alone it passed.
+
+## Closure
+
+- [x] Run `/vibe-ops:close-task` — do not just delete this file.

@@ -89,3 +89,7 @@ the version test, the tier table of Plan-005.
 - Observation: the integration suite without `container_service` passed but for
   `container_a_gigabyte_into_work_under_128_mib_is_disk_limit_and_bounded_on_the_host`, which samples the
   free space of the whole disk (849 MiB fell). Alone it passed, as `AGENTS.md` says to check.
+
+## Closure
+
+- [x] Run `/vibe-ops:close-task` — do not just delete this file.

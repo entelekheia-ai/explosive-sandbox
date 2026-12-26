@@ -115,3 +115,7 @@ machine: only with the maintainer's word.
 - Observation: with `container` 1.8.0 stopped, `container system status` prints that the service is not running and
   not registered, and exits with 1. The app's code read it as stopped, started the system in 0.4 s, and
   `container system status` then said `running`. Run on 2026-12-23 through `ContainerSystem` itself, not by a click.
+
+## Closure
+
+- [x] Run `/vibe-ops:close-task` — do not just delete this file.
