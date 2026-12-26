@@ -584,6 +584,70 @@ fn a_crate_is_as_a_version_of_cargo_leaves_it() {
     );
 }
 
+/// Class: a file taken out of a crate, changed or added, with the list made anew to match, so that cargo would build it. Of what can be taken out alone there
+/// are the two files that an old cargo left out itself.
+#[test]
+fn with_a_list_to_match_only_what_an_old_cargo_left_out_can_be_missing() {
+    let manifest = "[package]\nname = \"a\"\nversion = \"1.0.0\"\nreadme = \"README.md\"\nlicense-file = \"LEGAL\"\n";
+    let both = [
+        ("Cargo.toml", manifest),
+        ("Cargo.lock", "l"),
+        ("README.md", "r"),
+        ("LEGAL", "l"),
+        (".cargo_vcs_info.json", "{}"),
+        ("src/lib.rs", "1"),
+        ("build.rs", "b"),
+        (".cargo/config.toml", "c"),
+        ("in/x", "k"),
+    ];
+    let only_latest = [
+        ("Cargo.toml.orig", "o"),
+        ("a.rej", "j"),
+        ("sub/Cargo.toml", "s"),
+        ("sub/src/lib.rs", "s"),
+        ("target/x", "t"),
+    ];
+    let only_old = [("in/.gitattributes", "g")];
+    let bytes = crate_of(&[&both[..], &only_latest, &only_old, &[(".gitignore", "g")]].concat());
+    let sum = sha256(&bytes);
+    let judge = |files: &[(&str, &str)]| {
+        let world = World::new();
+        let path = format!("registry/cache/{INDEX_FOLDER}/a-1.0.0.crate");
+        world.keep(&path, &bytes);
+        world.write(LOCK, &entry("a", "1.0.0", &sum));
+        let mut sums = BTreeMap::new();
+        for (path, text) in files {
+            world.write(&format!("vendor/a/{path}"), text);
+            sums.insert(*path, hex_of(&sha256(text.as_bytes())));
+        }
+        let list = serde_json::json!({"files": sums, "package": hex_of(&sum)});
+        world.write(&format!("vendor/a/{SUMS}"), &list.to_string());
+        world.one().standing.is()
+    };
+    let old: &[&str] = &["Cargo.lock", ".cargo_vcs_info.json"];
+    for (whole, can_miss) in [
+        ([&both[..], &only_latest].concat(), &[][..]),
+        ([&both[..], &only_old].concat(), old),
+    ] {
+        assert_eq!(judge(&whole), Compared::Intact);
+        for n in 0..whole.len() {
+            let path = whole[n].0;
+            let mut less = whole.clone();
+            less.remove(n);
+            let want = match can_miss.contains(&path) {
+                true => Compared::Intact,
+                false => Compared::Altered,
+            };
+            assert_eq!(judge(&less), want, "without {path}");
+            let mut other = whole.clone();
+            other[n].1 = "evil";
+            assert_eq!(judge(&other), Compared::Altered, "another {path}");
+        }
+        let more = [&whole[..], &[("more", "1")]].concat();
+        assert_eq!(judge(&more), Compared::Altered, "one more");
+    }
+}
+
 /// The list to the byte, as cargo 1.96.1 wrote it for these names.
 #[test]
 fn the_list_of_a_crate_is_as_cargo_writes_it() {
@@ -643,6 +707,9 @@ fn only_what_cargo_asked_crates_io_for_may_be_asked_about() {
     assert_eq!(ask(&world), (false, false));
     for folder in [
         "github.com-1ecc6299db9ec823",
+        // As cargo 1.96.1 has it for `sparse+http://index.crates.io/`.
+        "index.crates.io-deac96403afad92b",
+        "index.crates.io-0000000000000000",
         "mirror.example-1949cf8c6b5b557f",
         "index.crates.io.mirror.example-1949cf8c6b5b557f",
         "x-index.crates.io-1949cf8c6b5b557f",
@@ -671,6 +738,11 @@ fn only_what_cargo_asked_crates_io_for_may_be_asked_about() {
     own(&[("1.0.0", line("a", "1.0.0", &[0; 32], false))]);
     assert_eq!(ask(&world), (true, false), "another hash");
     world.keep(&index(INDEX_FOLDER), &good);
+    assert_eq!(ask(&world), (true, true));
+    // An older cargo, which has a folder of its own.
+    let older = "index.crates.io-6f17d22bba15001f";
+    std::fs::remove_dir_all(world.rig.at("home/registry/index")).unwrap();
+    world.keep(&index(older), &good);
     assert_eq!(ask(&world), (true, true));
 
     // Nor may one that the lockfile has from elsewhere.
@@ -811,27 +883,77 @@ fn the_word_of_crates_io_is_the_one_line_of_this_name_and_version() {
 
 /// Class: a crate compared with an archive of another registry, or with none where there is one.
 #[test]
-fn the_archive_is_the_first_that_a_registry_has() {
+fn the_archive_is_the_one_with_the_hash_of_the_lockfile() {
     let a = package("a", "1.0.0");
     let path = |folder: &str| format!("registry/cache/{folder}/a-1.0.0.crate");
+    let from = "k.example-0123456789abcdef";
     let world = World::new();
-    let sum = world.vendor("vendor/a", "z.example-0123456789abcdef", &a, "1");
+    let sum = world.vendor("vendor/a", from, &a, "1");
     world.write(LOCK, &entry("a", "1.0.0", &sum));
     assert_eq!(says(&world.one()), INTACT, "of any registry");
     world.keep(&path("no-registry"), b"x");
     assert_eq!(says(&world.one()), INTACT, "beside a folder that is none");
-    // It is hashed, so what another registry has under the name proves nothing.
-    world.keep(&path("b.example-0123456789abcdef"), b"x");
+    // Before it in the order, and behind it.
+    for other in [
+        "b.example-0123456789abcdef",
+        "z.example-0123456789abcdef",
+        INDEX_FOLDER,
+    ] {
+        world.keep(&path(other), b"x");
+        assert_eq!(says(&world.one()), INTACT, "beside that of {other}");
+    }
+    world.write("vendor/a/src/lib.rs", "2");
+    assert_eq!(says(&world.one()).0, Compared::Altered);
+    world.write("vendor/a/src/lib.rs", "1");
+    // None has the hash.
+    world.keep(&path(from), b"x");
     assert_eq!(says(&world.one()).0, Compared::Unconfirmed);
-    let bytes = std::fs::read(
-        world
-            .rig
-            .at("home")
-            .join(path("z.example-0123456789abcdef")),
-    )
-    .unwrap();
-    world.keep(&path(INDEX_FOLDER), &bytes);
-    assert_eq!(says(&world.one()), INTACT, "that of crates.io comes first");
+
+    // One of a private registry, that crates.io has the name and the version of.
+    let (world, sum) = World::good();
+    let bytes = std::fs::read(world.rig.at("home").join(path(INDEX_FOLDER))).unwrap();
+    world.keep(&path(from), &bytes);
+    world.keep(&path(INDEX_FOLDER), b"x");
+    let source = "registry+https://k.example/index";
+    world.write(LOCK, &entry_from("a", "1.0.0", source, &sum));
+    assert_eq!(says(&world.one()), INTACT);
+}
+
+/// Class: an archive hashed again for every folder that has its crate, and each time a candidate is looked at.
+#[test]
+fn a_candidate_is_hashed_once_for_a_project() {
+    let world = World::new();
+    let a = package("a", "1.0.0");
+    let sum = world.vendor("vendor/a", INDEX_FOLDER, &a, "1");
+    world.write(LOCK, &entry("a", "1.0.0", &sum));
+    let caches = [Some(world.rig.at("home"))];
+    let files = Files(&caches);
+    let other = "registry/cache/b.example-0123456789abcdef/a-1.0.0.crate";
+    world.keep(other, b"x");
+    let hashed = std::cell::RefCell::new(Vec::new());
+    let hash = |path: &str| {
+        hashed.borrow_mut().push(path.to_owned());
+        hash_of(&files, path, &|| false)
+    };
+    let own = format!("registry/cache/{INDEX_FOLDER}/a-1.0.0.crate");
+    let place = |path: &str| Some(Place::Cache(HOME, path.to_owned()));
+    assert_eq!(archive_of(&files, &a, sum, &hash), place(&own));
+    assert_eq!(*hashed.borrow(), [&own[..]], "none behind the right one");
+    assert_eq!(archive_of(&files, &a, sha256(b"x"), &hash), place(other));
+    assert_eq!(archive_of(&files, &a, [0; 32], &hash), None);
+    // Of one alone nothing is hashed here: who opens it does.
+    std::fs::remove_file(world.rig.at("home").join(other)).unwrap();
+    hashed.borrow_mut().clear();
+    assert_eq!(archive_of(&files, &a, [0; 32], &hash), place(&own));
+    assert!(hashed.borrow().is_empty());
+    assert_eq!(hash_of(&files, &own, &|| true), None, "no time");
+
+    // What was found out once stays, though the file is another since.
+    let known = Hashes::default();
+    let of = || known.of(&files, &own, &|| false);
+    assert_eq!(of(), Some(sum));
+    world.keep(&own, b"other");
+    assert_eq!(of(), Some(sum));
 }
 
 /// Class: a lockfile that cargo does not go by. The one of an outer workspace governs the folders of its members.
@@ -930,6 +1052,80 @@ fn a_crate_is_the_one_it_declares_or_the_one_its_folder_is_named_for() {
     }
 }
 
+/// A crate that neither its manifest nor its folder names is the entry with the hash that its own list has, of which cargo says the same. It is only what it
+/// is compared with.
+#[test]
+fn a_crate_that_nothing_else_names_is_the_one_whose_hash_its_list_has() {
+    let make = |folder: &str, list: &dyn Fn(&str) -> String, more: &str| {
+        let world = World::new();
+        let at = format!("vendor/{folder}");
+        let sum = world.vendor(&at, INDEX_FOLDER, &package("a", "1.0.0"), "1");
+        world.write(LOCK, &format!("{more}{}", entry("a", "1.0.0", &sum)));
+        world.write(&format!("{at}/Cargo.toml"), "name = 'a'");
+        let list = list(&hex_of(&sum));
+        world.write(&format!("{at}/{SUMS}"), &list);
+        let one = world.one();
+        (
+            one.standing.is(),
+            one.altered.map(|altered| altered.published),
+        )
+    };
+    let good = |sum: &str| format!(r#"{{"files":{{}},"package":"{sum}"}}"#);
+    let told = (Compared::Altered, Some("a@1.0.0".to_owned()));
+    let untold = (Compared::Unconfirmed, None);
+    assert_eq!(make("x", &good, ""), told);
+    // The folder names one that there is no archive of, or that has none.
+    let b = |rest: &str| format!("[[package]]\nname = \"b\"\nversion = \"1.0.0\"\n{rest}\n");
+    assert_eq!(make("b", &good, &b("")), told);
+    assert_eq!(make("b", &good, &entry("b", "1.0.0", &[0; 32])), told);
+    // Cargo takes none of these for the hash of the lockfile.
+    type List = fn(&str) -> String;
+    let bad: [(&str, List); 6] = [
+        ("another hash", |_| {
+            format!(r#"{{"files":{{}},"package":"{}"}}"#, "0".repeat(64))
+        }),
+        ("in capitals", |sum| {
+            format!(r#"{{"files":{{}},"package":"{}"}}"#, sum.to_uppercase())
+        }),
+        ("twice", |sum| {
+            format!(r#"{{"package":"{sum}","files":{{}},"package":"{sum}"}}"#)
+        }),
+        ("null", |_| r#"{"files":{},"package":null}"#.to_owned()),
+        ("none", |_| r#"{"files":{}}"#.to_owned()),
+        ("no list", |sum| sum.to_owned()),
+    ];
+    for (what, list) in bad {
+        assert_eq!(make("x", &list, ""), untold, "{what}");
+    }
+}
+
+/// Class: a crate that is none, since its two files have names in another case. Cargo opens them where the disk ignores it.
+#[test]
+fn cargos_files_are_found_in_any_case_and_are_a_difference_in_another() {
+    for (list, manifest) in [
+        (".Cargo-Checksum.json", MANIFEST),
+        (".CARGO-CHECKSUM.JSON", "cargo.toml"),
+        (SUMS, "CARGO.TOML"),
+        // Two letters that a disk takes for a `k` and an `s`.
+        (".cargo-chec\u{212a}\u{17f}um.json", MANIFEST),
+    ] {
+        let (world, _) = World::good();
+        for (from, to) in [(SUMS, list), (MANIFEST, manifest)] {
+            let at = |name: &str| world.rig.at("p/vendor/a").join(name);
+            std::fs::rename(at(from), at("renamed")).unwrap();
+            std::fs::rename(at("renamed"), at(to)).unwrap();
+        }
+        let one = world.one();
+        assert_eq!(one.standing.is(), Compared::Altered, "{list}, {manifest}");
+        // What it declares is read all the same.
+        let altered = one.altered.unwrap();
+        assert_eq!(altered.claims.as_deref(), Some("a@1.0.0"), "{manifest}");
+        let renamed = [(SUMS, list), (MANIFEST, manifest)];
+        let renamed = renamed.iter().filter(|(own, is)| own != is).count();
+        assert_eq!(altered.count, 2 * renamed as u64, "{list}, {manifest}");
+    }
+}
+
 /// Class: a name that is another path, or another address, to who reads it.
 #[test]
 fn a_name_and_a_version_are_those_crates_io_takes() {
@@ -972,18 +1168,24 @@ fn a_name_and_a_version_are_those_crates_io_takes() {
 
 #[test]
 fn a_folder_of_cargos_home_is_a_registrys_by_its_name() {
-    assert_eq!(host_of(INDEX_FOLDER), Some(INDEX));
-    assert_eq!(host_of("-0123456789abcdef"), None);
-    assert_ne!(host_of("Index.crates.io-1949cf8c6b5b557f"), Some(INDEX));
+    assert!(is_registry(INDEX_FOLDER));
+    for none in [
+        "",
+        "-0123456789abcdef",
+        "x-0123456789abcde",
+        "x-0123456789ABCDEF",
+    ] {
+        assert!(!is_registry(none), "{none}");
+    }
     let rig = Rig::bare();
     let caches = [Some(rig.at("home"))];
-    assert!(registries(&Files(&caches), "cache").is_empty(), "no home");
+    assert!(registries(&Files(&caches)).is_empty(), "no home");
     for n in 0..MAX_REGISTRIES + 4 {
         let folder = format!("home/registry/cache/x{n:02}.example-0123456789abcdef");
         std::fs::create_dir_all(rig.at(&folder)).unwrap();
     }
     std::fs::create_dir_all(rig.at("home/registry/cache").join(INDEX_FOLDER)).unwrap();
-    let all = registries(&Files(&caches), "cache");
+    let all = registries(&Files(&caches));
     assert_eq!(all.len(), MAX_REGISTRIES);
     assert_eq!(all[..2], [INDEX_FOLDER, "x00.example-0123456789abcdef"]);
 }
@@ -1046,7 +1248,11 @@ fn no_list_beside_or_in_a_crate_hides_it() {
 fn the_archive_of_a_package_is_found_by_its_name_and_version() {
     let world = World::new();
     let caches = [Some(world.rig.at("home"))];
-    let of = |name: &str, version: &str| archive_of(&Files(&caches), &package(name, version));
+    let of = |name: &str, version: &str| {
+        let one = package(name, version);
+        let hash = |path: &str| hash_of(&Files(&caches), path, &|| false);
+        archive_of(&Files(&caches), &one, sha256(b"y"), &hash)
+    };
     let at = |folder: &str, file: &str| format!("registry/cache/{folder}/{file}.crate");
     assert_eq!(of("a", "1.0.0"), None, "no home");
     let mirror = "b.example-0123456789abcdef";
@@ -1066,5 +1272,16 @@ fn the_archive_of_a_package_is_found_by_its_name_and_version() {
     ] {
         assert_eq!(of(name, version), None, "{name} {version}");
     }
-    assert_eq!(archive_of(&Files(&[None]), &package("a", "1.0.0")), None);
+    assert!(places_of(&Files(&[None]), &package("a", "1.0.0")).is_empty());
+
+    // As crates.io's word is held against it: the hash of what is there, whatever it is, crates.io's before the others.
+    let as_is = |name: &str| CratesIo.cached_as(&Files(&caches), &package(name, "1.0.0"));
+    assert_eq!(as_is("a"), Some(Hash::Sha256(sha256(b"y"))));
+    assert_eq!(as_is("b"), None);
+    let sha512 = Hash::Sha512([0; 64]);
+    let one = package("a", "1.0.0");
+    assert_eq!(
+        CratesIo.cached_archive(&Files(&caches), &one, &sha512),
+        None
+    );
 }

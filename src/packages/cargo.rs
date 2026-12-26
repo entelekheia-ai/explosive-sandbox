@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Cargo's crates, as `cargo vendor` leaves them in a folder of the project.
 //!
-//! The archive is the `.crate` of that name and version in cargo's own cache on this machine, from whichever registry, and its hash is the one that
-//! `Cargo.lock` has. What cargo writes beside the files of a crate is made anew from the archive: nothing in the one that is there is believed.
+//! The archive is the `.crate` of that name and version in cargo's own cache on this machine that has the hash of `Cargo.lock`, from whichever
+//! registry. What cargo writes beside the files of a crate is made anew from the archive: nothing in the one that is there is believed.
 //! Cargo's cached index of crates.io says besides which names it asked that host for before.
 
 mod index;
 mod written;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::archive::{Archive, File, MAX_ARCHIVE, Wants};
 use super::cache::Files;
@@ -22,7 +26,7 @@ use super::{
 };
 use crate::stage::tree::{Kind, split};
 use crate::state::{Incomplete, PackageDoubt};
-use index::{CratesIo, INDEX, path_of, sum_in};
+use index::{CratesIo, OWN_FOLDERS, path_of, sum_in};
 use written::{Lock, Locked, Manifest, Source};
 
 const LOCK: &str = "Cargo.lock";
@@ -35,9 +39,11 @@ const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 const MAX_LOCK: u64 = 32 << 20;
 const MAX_MANIFEST: u64 = 1 << 20;
 const MAX_INDEX: u64 = 64 << 20;
+/// The most bytes read of cargo's list in a crate, which has a line for each of its files.
+const MAX_LIST: u64 = 32 << 20;
 /// The most lockfiles read, those nearest the root.
 const MAX_LOCKS: usize = 64;
-/// The most registries of each kind that are looked in, and the most entries that are looked at to find them.
+/// The most registries that are looked in, and the most entries that are looked at to find them.
 const MAX_REGISTRIES: usize = 16;
 const MAX_LISTED: usize = 1024;
 /// The place of cargo's home in [`Adapter::caches`].
@@ -90,14 +96,20 @@ impl Adapter for Cargo {
         let Hash::Sha256(whole) = archive.hash() else {
             return Box::new(std::iter::empty());
         };
+        let files: Vec<_> = archive.files().iter().collect();
+        let paths: Vec<&str> = files.iter().map(|(path, _)| &path[..]).collect();
         let mut met = HashSet::new();
-        let mut layouts = Vec::new();
-        for kept in vendored(archive) {
-            if met.insert(kept.keys().copied().collect::<Vec<_>>()) {
-                layouts.extend(with_sums(&kept, whole));
-            }
-        }
-        Box::new(layouts.into_iter())
+        let mut ways = vendored(archive, &paths);
+        ways.retain(|way| met.insert(way.clone()));
+        let made = move |way: Way| {
+            let files = files.iter().zip(way);
+            let kept = files.filter_map(|((path, file), is_kept)| is_kept.then_some((path, file)));
+            with_sums(
+                &kept.map(|(path, file)| (&path[..], *file)).collect(),
+                whole,
+            )
+        };
+        Box::new(ways.into_iter().filter_map(made))
     }
 
     fn lockfile(&self, name: &str) -> Option<&'static str> {
@@ -111,8 +123,10 @@ impl Adapter for Cargo {
 }
 
 type Kept<'a> = BTreeMap<&'a str, &'a File>;
+/// Of each file of an archive, in their order, whether it is left. An archive can have so many files that a map for each way takes too much room.
+type Way = Vec<bool>;
 
-/// The files of `archive` that `cargo vendor` leaves in the folder of a crate, for each way it can. `.cargo-ok` is cargo's own, and never unpacked.
+/// Which of `paths`, those of the files of `archive`, `cargo vendor` leaves in the folder of a crate, for each way it can. `.cargo-ok` is cargo's own, and never unpacked.
 ///
 /// - Since 1.94: without `.gitignore` and `.gitattributes` at any depth, and without what is in a `.git`.
 /// - 1.89 to 1.93: without these three at the root alone.
@@ -123,17 +137,20 @@ type Kept<'a> = BTreeMap<&'a str, &'a File>;
 /// - 1.37 to 1.53: also without whatever has a name that starts with a dot. Since 1.42 only where the manifest has no `include`.
 ///
 /// Which targets a crate has and what an `include` matches is not read: each way is one.
-fn vendored(archive: &Archive) -> Vec<Kept<'_>> {
-    let files = archive.files().iter();
-    let mut all: Kept = files.map(|(path, file)| (&path[..], file)).collect();
-    all.retain(|path, _| split(path).1 != ".cargo-ok");
+fn vendored(archive: &Archive, paths: &[&str]) -> Vec<Way> {
+    let but = |way: &Way, out: &dyn Fn(&str) -> bool| -> Way {
+        let each = way.iter().zip(paths);
+        each.map(|(is_kept, path)| *is_kept && !out(path)).collect()
+    };
+    let all = but(&vec![true; paths.len()], &|path| {
+        split(path).1 == ".cargo-ok"
+    });
     let is_gits = |name: &str| matches!(name, ".gitignore" | ".gitattributes" | ".git");
     let is_in_git = |path: &str| path.split('/').any(|step| step == ".git");
     let latest = but(&all, &|path| is_gits(split(path).1) || is_in_git(path));
     let at_root = but(&all, &is_gits);
-    let inner = at_root
-        .keys()
-        .filter_map(|path| path.strip_suffix(MANIFEST));
+    let inner = { paths.iter().zip(&at_root) }.filter(|(_, is_kept)| **is_kept);
+    let inner = inner.filter_map(|(path, _)| path.strip_suffix(MANIFEST));
     let inner: HashSet<&str> = inner.filter_map(|path| path.strip_suffix('/')).collect();
     let listed = but(&at_root, &|path| {
         path.ends_with(".orig")
@@ -165,58 +182,114 @@ fn vendored(archive: &Archive) -> Vec<Kept<'_>> {
     each
 }
 
-/// Those of `files` that are not `out`.
-fn but<'a>(files: &Kept<'a>, out: &dyn Fn(&str) -> bool) -> Kept<'a> {
-    let kept = files.iter().filter(|(path, _)| !out(path));
-    kept.map(|(path, file)| (*path, *file)).collect()
-}
-
 /// `kept` with cargo's list of their hashes, for an archive with the hash `whole`. `None` when cargo has two of them under one name: it writes a
 /// slash for each backslash.
 fn with_sums(kept: &Kept, whole: &[u8; 32]) -> Option<Layout> {
     /// In the order that cargo's own JSON has: by name, in one line, with no blank.
     #[derive(Serialize)]
-    struct Sums {
-        files: BTreeMap<String, String>,
-        package: String,
+    struct Sums<'a> {
+        files: BTreeMap<Cow<'a, str>, Hex<'a>>,
+        package: Hex<'a>,
+    }
+    struct Hex<'a>(&'a [u8; 32]);
+    impl Serialize for Hex<'_> {
+        fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+            to.serialize_str(&hex_of(self.0))
+        }
     }
     let mut sums = Sums {
         files: BTreeMap::new(),
-        package: hex_of(whole),
+        package: Hex(whole),
     };
     for (path, file) in kept {
-        let name = path.replace('\\', "/");
-        let before = sums.files.insert(name, hex_of(file.sha256()?));
+        let name = match path.contains('\\') {
+            true => Cow::from(path.replace('\\', "/")),
+            false => Cow::from(*path),
+        };
+        let before = sums.files.insert(name, Hex(file.sha256()?));
         before.is_none().then_some(())?;
     }
+    // Each can be as large as the files' names together, so none stays longer than it has to.
+    let text = serde_json::to_string(&sums).ok()?;
+    drop(sums);
+    let made = File::made(text.as_bytes())?;
+    drop(text);
     let files = kept.iter();
     let mut files: BTreeMap<_, _> = files
         .map(|(path, file)| ((*path).to_owned(), (*file).clone()))
         .collect();
-    let sums = serde_json::to_string(&sums).ok()?;
-    files.insert(SUMS.to_owned(), File::made(sums.as_bytes())?);
+    files.insert(SUMS.to_owned(), made);
     Some(Layout(files))
 }
 
 /// The folders of crates. One can be in another: anybody can write a list beside the folder that holds the crates, and no crate is to be passed over for
 /// that.
 fn tops<'a>(look: &Look<'a>) -> BTreeSet<&'a str> {
-    let lists = look.entries().filter(|(path, _)| split(path).1 == SUMS);
+    let lists = look
+        .entries()
+        .filter(|(path, _)| Own::of(split(path).1) == Some(Own::List));
     let all = lists.map(|(path, _)| split(split(path).0).0);
     all.filter(|top| !top.is_empty()).collect()
 }
+
+/// The two files that make a folder a crate, in any case: where a disk ignores it cargo opens them so. As cargo leaves a crate they have their own names, so
+/// one in another case is a difference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Own {
+    List,
+    Manifest,
+}
+
+impl Own {
+    fn of(name: &str) -> Option<Own> {
+        // Asked of every entry of a project.
+        let is = |want: &str| folded(name) == folded(want);
+        match name.bytes().next()? {
+            b'.' if is(SUMS) => Some(Own::List),
+            b'c' | b'C' if is(MANIFEST) => Some(Own::Manifest),
+            _ => None,
+        }
+    }
+}
+
+/// The paths of these files in a crate. Of two that differ by case alone, that with cargo's own name.
+#[derive(Debug, Default)]
+struct Crate<'a> {
+    list: Option<&'a str>,
+    manifest: Option<&'a str>,
+}
+
+/// The hash of each archive that was looked at to choose one, by its path in cargo's home: none is hashed twice for that.
+#[derive(Default)]
+struct Hashes(Mutex<HashMap<String, Option<[u8; 32]>>>);
+
+impl Hashes {
+    /// The hash of the file at `path`. What is found when it is `late` is thrown away with all the rest.
+    fn of(&self, caches: &Files, path: &str, late: &dyn Fn() -> bool) -> Option<[u8; 32]> {
+        let mut all = self.0.lock().expect("no thread panics with it");
+        if let Some(known) = all.get(path) {
+            return *known;
+        }
+        let hash = hash_of(caches, path, late);
+        all.insert(path.to_owned(), hash);
+        hash
+    }
+}
+
+type BySum<'a> = HashMap<(&'a str, [u8; 32]), Option<Package>>;
 
 /// What is known of the crates of a project.
 struct Tree<'a> {
     look: &'a Look<'a>,
     tops: BTreeSet<&'a str>,
-    crates: BTreeSet<&'a str>,
+    crates: BTreeMap<&'a str, Crate<'a>>,
     /// The lockfiles above the folders of crates, by their folder; `None` for one that is not read as cargo writes one, or is not alone.
     locks: BTreeMap<&'a str, Option<Lock>>,
     /// The name of the package whose manifest is beside a lockfile, by their folder.
     beside: BTreeMap<&'a str, String>,
-    /// The folders in cargo's home that have crates.io's index.
-    indexes: Vec<String>,
+    hashes: Hashes,
+    /// The entry of the lockfile in a folder that has a hash, as [`Tree::by_sum`] gave it.
+    by_sum: Mutex<BySum<'a>>,
 }
 
 impl<'a> Tree<'a> {
@@ -245,16 +318,14 @@ impl<'a> Tree<'a> {
                 beside.insert(at, name.to_owned());
             }
         }
-        let files = look.files();
-        let mut indexes = registries(&files, "index");
-        indexes.retain(|name| host_of(name) == Some(INDEX));
         let mut tree = Tree {
             look,
             tops,
-            crates: BTreeSet::new(),
+            crates: BTreeMap::new(),
             locks,
             beside,
-            indexes,
+            hashes: Hashes::default(),
+            by_sum: Mutex::default(),
         };
         tree.crates = tree.crates();
         match look.is_late() {
@@ -270,34 +341,109 @@ impl<'a> Tree<'a> {
         Some((at, lock.as_ref()))
     }
 
-    fn declared(&self, folder: &str) -> Option<Package> {
-        declared(&self.look.text(&join(folder, MANIFEST), MAX_MANIFEST)?)
+    /// What its manifest says that the crate is.
+    fn declared(&self, one: &Crate) -> Option<Package> {
+        declared(&self.look.text(one.manifest?, MAX_MANIFEST)?)
     }
 
     /// The crates: each folder right in one of [`Tree::tops`] that has cargo's list or a manifest, since a crate without its list is still one. Of one in another, the
-    /// outer one is the crate when there is an archive to compare it with, and else only what holds the inner one.
-    fn crates(&self) -> BTreeSet<&'a str> {
-        let entries = self.look.entries().map(|(path, _)| split(path));
-        let folders = entries.filter(|(folder, name)| {
-            matches!(*name, SUMS | MANIFEST) && self.tops.contains(split(folder).0)
-        });
-        let folders: BTreeSet<&str> = folders.map(|(folder, _)| folder).collect();
-        let hold: HashSet<&str> = folders.iter().flat_map(|one| above(one)).collect();
-        let is_one = |folder: &&str| !hold.contains(folder) || self.is_compared(folder);
-        folders.iter().copied().filter(is_one).collect()
+    /// outer one is the crate when there is the archive to compare it with, and else only what holds the inner one.
+    fn crates(&self) -> BTreeMap<&'a str, Crate<'a>> {
+        let mut crates: BTreeMap<&str, Crate> = BTreeMap::new();
+        for (path, _) in self.look.entries() {
+            let (folder, name) = split(path);
+            let Some(own) = Own::of(name).filter(|_| self.tops.contains(split(folder).0)) else {
+                continue;
+            };
+            let one = crates.entry(folder).or_default();
+            let place = match own {
+                Own::List => &mut one.list,
+                Own::Manifest => &mut one.manifest,
+            };
+            if place.is_none() || matches!(name, SUMS | MANIFEST) {
+                *place = Some(path);
+            }
+        }
+        let hold: HashSet<&str> = crates.keys().flat_map(|one| above(one)).collect();
+        crates.retain(|folder, one| !hold.contains(folder) || self.is_compared(folder, one));
+        crates
     }
 
-    /// Whether the lockfile has the crate at `folder`, by its manifest or its name, and a cache its archive.
-    fn is_compared(&self, folder: &str) -> bool {
-        let archive = || {
-            // What is found out of time is thrown away.
-            (!self.look.is_late()).then_some(())?;
-            let (_, lock) = self.lock_of(folder)?;
-            let package = taken_for(lock?, self.declared(folder).as_ref(), split(folder).1)?;
-            lock?.get(&package)?.sum?;
-            archive_of(&self.look.files(), &package)
+    /// Whether the lockfile has the crate at `folder`, and a cache the archive with the hash that it has there.
+    fn is_compared(&self, folder: &str, one: &Crate) -> bool {
+        let is = || {
+            let (at, lock) = self.lock_of(folder)?;
+            let package = self.taken_for(at, lock?, folder, one, self.declared(one).as_ref())?;
+            Some(self.is_here(lock?, &package))
         };
-        archive().is_some()
+        is().unwrap_or(false)
+    }
+
+    /// Whether a cache has the archive of `package` with the hash that `lock` has for it.
+    fn is_here(&self, lock: &Lock, package: &Package) -> bool {
+        let sum = lock.get(package).and_then(|locked| locked.sum);
+        sum.is_some_and(|sum| {
+            let mut all = places_of(&self.look.files(), package).into_iter();
+            all.any(|path| self.hash_of(&path) == Some(sum))
+        })
+    }
+
+    /// The hash of the archive at `path` in cargo's home.
+    fn hash_of(&self, path: &str) -> Option<[u8; 32]> {
+        let late = || self.look.is_late();
+        self.hashes.of(&self.look.files(), path, &late)
+    }
+
+    /// The package of `lock`, which is in `at`, that the crate at `folder` is taken for: the one its manifest declares, else the one its folder is named for, else
+    /// the one that has the hash of cargo's list in it. The project names the folder, and writes the list, so an entry that there is an archive of comes before one
+    /// that there is none of. That only chooses what the crate is compared with. Cargo itself goes by the manifest, and builds no crate whose list has
+    /// another hash than the lockfile.
+    fn taken_for(
+        &self,
+        at: &'a str,
+        lock: &Lock,
+        folder: &str,
+        one: &Crate,
+        declared: Option<&Package>,
+    ) -> Option<Package> {
+        if let Some(own) = declared.filter(|package| lock.has(package)) {
+            return Some(own.clone());
+        }
+        let named = lock.named(split(folder).1);
+        if { named.as_ref() }.is_some_and(|named| self.is_here(lock, named)) {
+            return named;
+        }
+        let listed = self.listed(one).and_then(|sum| self.by_sum(at, lock, sum));
+        let is_here = |listed: &Package| self.is_here(lock, listed);
+        let has_sum = |named: &Package| lock.get(named).is_some_and(|locked| locked.sum.is_some());
+        match (named, listed) {
+            (Some(named), Some(listed)) if has_sum(&named) && !is_here(&listed) => Some(named),
+            (named, listed) => listed.or(named),
+        }
+    }
+
+    /// The entry of `lock`, which is in `at`, with the hash `sum`: the first that there is an archive of, else the first.
+    fn by_sum(&self, at: &'a str, lock: &Lock, sum: [u8; 32]) -> Option<Package> {
+        let mut known = self.by_sum.lock().expect("no thread panics with it");
+        let of = || {
+            let all = lock.with_sum(&sum);
+            // What is found out of time is thrown away.
+            let mut timely = all.iter().take_while(|_| !self.look.is_late());
+            let here = timely.find(|one| self.is_here(lock, one));
+            here.or(all.first()).cloned()
+        };
+        known.entry((at, sum)).or_insert_with(of).clone()
+    }
+
+    /// The hash that cargo's list in the crate has for its archive.
+    fn listed(&self, one: &Crate) -> Option<[u8; 32]> {
+        #[derive(Deserialize)]
+        struct Listed {
+            package: Option<String>,
+        }
+        let text = self.look.text(one.list?, MAX_LIST)?;
+        let listed: Listed = serde_json::from_str(&text).ok()?;
+        bytes_of(&listed.package?)
     }
 
     /// Whether no lockfile above the one in `at` says that this one does not govern its folder, or that `package` is another archive than `sum`.
@@ -323,23 +469,23 @@ impl<'a> Tree<'a> {
         let Some(path) = path_of(&package.name) else {
             return Vec::new();
         };
-        let of = |registry: &String| {
+        let of = |registry: &&str| {
             let path = format!("registry/index/{registry}/.cache/{path}");
             sum_in(&self.look.files().read(HOME, &path, MAX_INDEX)?, package)
         };
-        self.indexes.iter().filter_map(of).collect()
+        OWN_FOLDERS.iter().filter_map(of).collect()
     }
 }
 
 impl Project for Tree<'_> {
     fn packages(&self) -> Vec<String> {
-        { self.crates.iter() }
+        { self.crates.keys() }
             .map(|one| (*one).to_owned())
             .collect()
     }
 
     fn holds(&self, path: &str) -> bool {
-        self.tops.contains(path) && !above(path).any(|up| self.crates.contains(up))
+        self.tops.contains(path) && !above(path).any(|up| self.crates.contains_key(up))
     }
 
     /// Nothing is cargo's own work there. What is there and is no crate is a file like any other, and counted as loose.
@@ -362,13 +508,18 @@ impl Project for Tree<'_> {
         })
     }
 
-    /// The crate is the one its manifest declares when the lockfile has that, else the one that the name of its folder says.
+    /// Which crate it is taken for says [`Tree::taken_for`].
     fn claim(&self, folder: &str) -> Claim {
-        let declared = self.declared(folder);
+        // One that is no crate has neither.
+        let none = Crate::default();
+        let one = self.crates.get(folder).unwrap_or(&none);
+        let declared = self.declared(one);
         let name = split(folder).1;
         let (at, lock) = self.lock_of(folder).unzip();
         let lock = lock.flatten();
-        let package = lock.and_then(|lock| taken_for(lock, declared.as_ref(), name));
+        let package = at.zip(lock);
+        let package =
+            package.and_then(|(at, lock)| self.taken_for(at, lock, folder, one, declared.as_ref()));
         let locked = lock.and_then(|lock| lock.get(package.as_ref()?));
         let doubts = doubts(
             name,
@@ -392,7 +543,7 @@ impl Project for Tree<'_> {
         let reference = named.filter(|_| good.is_some()).and_then(|(package, sum)| {
             Some(Reference::Archive {
                 package: package.clone(),
-                at: archive_of(&self.look.files(), package)?,
+                at: archive_of(&self.look.files(), package, sum, &|path| self.hash_of(path))?,
                 hash: Hash::Sha256(sum),
                 integrity: format!("sha256:{}", hex_of(&sum)),
             })
@@ -417,12 +568,6 @@ impl Project for Tree<'_> {
             lock,
         }
     }
-}
-
-/// The package of `lock` that the crate in the folder `name` is taken for.
-fn taken_for(lock: &Lock, declared: Option<&Package>, name: &str) -> Option<Package> {
-    let own = declared.filter(|package| lock.has(package)).cloned();
-    own.or_else(|| lock.named(name))
 }
 
 /// What the manifest `text` says the crate is.
@@ -475,35 +620,66 @@ fn home() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-/// Where cargo's cache has the archive of `package`: the first of the registries that has one, crates.io's before the others. That it is the right one is
-/// not checked. `None` when there is none, and for what is no name or no version of a crate.
-fn archive_of(caches: &Files, package: &Package) -> Option<Place> {
-    CARGO.is_package(package).then_some(())?;
-    let Package { name, version } = package;
-    let registries = registries(caches, "cache").into_iter();
-    let mut places =
-        registries.map(|registry| format!("registry/cache/{registry}/{name}-{version}.crate"));
-    let is_there = |path: &String| caches.reader(HOME, path, MAX_ARCHIVE).is_some();
-    Some(Place::Cache(HOME, places.find(is_there)?))
+/// Where cargo's cache has the archive of `package` with the hash `sum`, from whichever registry. Of one alone the hash is not looked at: who opens it does.
+/// `hash_of` gives that of a file in cargo's home. `None` when there is none, and for what is no name or no version of a crate.
+fn archive_of(
+    caches: &Files,
+    package: &Package,
+    sum: [u8; 32],
+    hash_of: &dyn Fn(&str) -> Option<[u8; 32]>,
+) -> Option<Place> {
+    let mut places = places_of(caches, package);
+    let nth = match places.len() {
+        1 => 0,
+        _ => { places.iter() }.position(|path| hash_of(path) == Some(sum))?,
+    };
+    Some(Place::Cache(HOME, places.swap_remove(nth)))
 }
 
-/// The names of the folders that cargo keeps for its registries in `kind`, a folder of `registry` in its home: crates.io's first, then by name.
-fn registries(files: &Files, kind: &str) -> Vec<String> {
+/// The paths in cargo's home that can have the archive of `package`, one for each registry that has a file of that name, crates.io's first. None for what is no
+/// name or no version of a crate.
+fn places_of(caches: &Files, package: &Package) -> Vec<String> {
+    if !CARGO.is_package(package) {
+        return Vec::new();
+    }
+    let Package { name, version } = package;
+    let registries = registries(caches).into_iter();
+    let places =
+        registries.map(|registry| format!("registry/cache/{registry}/{name}-{version}.crate"));
+    let is_there = |path: &String| caches.reader(HOME, path, MAX_ARCHIVE).is_some();
+    places.filter(is_there).collect()
+}
+
+/// The hash of the file at `path` in cargo's home; `None` when there is none of a size that is read, and when it is `late`.
+fn hash_of(caches: &Files, path: &str, late: &dyn Fn() -> bool) -> Option<[u8; 32]> {
+    let mut file = caches.reader(HOME, path, MAX_ARCHIVE)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0; 128 * 1024];
+    loop {
+        match file.read(&mut buf).ok()? {
+            0 => return Some(hasher.finalize().into()),
+            _ if late() => return None,
+            n => hasher.update(&buf[..n]),
+        }
+    }
+}
+
+/// The names of the folders that cargo keeps for the archives of its registries: crates.io's first, then by name.
+fn registries(files: &Files) -> Vec<String> {
     let home = files.0.get(HOME).and_then(Option::as_ref);
-    let all = home.and_then(|home| std::fs::read_dir(home.join("registry").join(kind)).ok());
+    let all = home.and_then(|home| std::fs::read_dir(home.join("registry/cache")).ok());
     let all = all.into_iter().flatten().take(MAX_LISTED).flatten();
     let names = all.filter_map(|entry| entry.file_name().into_string().ok());
-    let mut names: Vec<String> = names.filter(|name| host_of(name).is_some()).collect();
-    names.sort_by_cached_key(|name| (host_of(name) != Some(INDEX), name.clone()));
+    let mut names: Vec<String> = names.filter(|name| is_registry(name)).collect();
+    names.sort_by_cached_key(|name| (!OWN_FOLDERS.contains(&&name[..]), name.clone()));
     names.truncate(MAX_REGISTRIES);
     names
 }
 
-/// The host of the registry whose folder has the name `folder`: all but a dash and 16 hex digits at its end.
-fn host_of(folder: &str) -> Option<&str> {
-    let (host, hash) = folder.rsplit_once('-')?;
-    let is_hash = hash.len() == 16 && hash.bytes().all(is_hex);
-    (is_hash && !host.is_empty()).then_some(host)
+/// Whether a folder of cargo's home with the name `folder` is a registry's: the host, a dash and 16 hex digits.
+fn is_registry(folder: &str) -> bool {
+    let (host, hash) = folder.rsplit_once('-').unwrap_or_default();
+    !host.is_empty() && hash.len() == 16 && hash.bytes().all(is_hex)
 }
 
 /// The folders above `path`, from the inside out, and last the root.

@@ -3,14 +3,23 @@
 
 use serde::Deserialize;
 
-use super::{archive_of, bytes_of, hex_of};
+use super::{archive_of, bytes_of, hash_of, hex_of, places_of};
 use crate::packages::address::Address;
 use crate::packages::cache::Files;
 use crate::packages::{Hash, Host, Package, Place, Word};
 
 /// The host of the index, and that of the archives.
-pub(super) const INDEX: &str = "index.crates.io";
+const INDEX: &str = "index.crates.io";
 const ARCHIVES: &str = "static.crates.io";
+/// The folders that cargo has for `sparse+https://index.crates.io/`, on a Mac with 64 bits. The digits are a hash of the whole address, so of these alone it is
+/// known that cargo asked this host, over HTTPS. Another registry can have a folder with the host's name and other digits, as
+/// `sparse+http://index.crates.io/` has. A version that names it in another way gives no evidence until it is here.
+pub(super) const OWN_FOLDERS: [&str; 2] = [
+    // Since 1.85.
+    "index.crates.io-1949cf8c6b5b557f",
+    // From 1.68, the first that asks it, to 1.84.
+    "index.crates.io-6f17d22bba15001f",
+];
 /// How a file of cargo's cached index starts: the form of the file, which is 3, and that of the lines in it, which is 2.
 const FORM: &[u8] = &[3, 2, 0, 0, 0];
 
@@ -65,12 +74,18 @@ impl Host for CratesIo {
     }
 
     /// Cargo keeps an archive by its name, and not by its hash: the one there can be another.
-    fn cached_archive(&self, caches: &Files, package: &Package, _: &Hash) -> Option<Place> {
-        archive_of(caches, package)
+    fn cached_archive(&self, caches: &Files, package: &Package, hash: &Hash) -> Option<Place> {
+        let Hash::Sha256(sum) = hash else {
+            return None;
+        };
+        let hash_of = |path: &str| hash_of(caches, path, &|| false);
+        archive_of(caches, package, *sum, &hash_of)
     }
 
-    fn cached_as(&self, _: &Files, _: &Package) -> Option<Hash> {
-        None
+    /// Of the first registry that has one, crates.io's before the others.
+    fn cached_as(&self, caches: &Files, package: &Package) -> Option<Hash> {
+        let first = places_of(caches, package).into_iter().next()?;
+        Some(Hash::Sha256(hash_of(caches, &first, &|| false)?))
     }
 }
 

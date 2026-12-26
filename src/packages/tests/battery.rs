@@ -10,25 +10,29 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::cargos::Cargos;
+use super::cargos::{CARGOS, INDEXED};
 use super::commits::Commits;
 use super::crates::{CRATES, HOSTED, TOP};
 use super::npms::Npms;
 use super::*;
 use crate::context::RunContext;
+use crate::packages::address::Url;
 use crate::policy::{Policy, Refusal};
+use crate::signed::Answer;
 use crate::state::{Entry, JournalEntry, PackagesFound, Provenance};
 use crate::verdict::{Verdict, VerdictKind};
 use crate::verify::{Offline, With, verify};
 
+mod crates_io;
 mod locks;
 mod overlap;
+mod vendored;
 
 /// The package managers that the cases run over, one line for each.
 fn tools() -> Vec<&'static dyn Tool> {
     vec![
         &Npms, //
-        &CRATES, &Commits, &Cargos,
+        &CRATES, &Commits, &CARGOS,
     ]
 }
 
@@ -65,8 +69,8 @@ pub(super) trait Tool: Sync {
         unreachable!("no lockfile of it gives a step")
     }
 
-    /// The answer to the case `what`, where the way of this tool makes it another.
-    fn answer(&self, _what: &str) -> Option<Want> {
+    /// The answer to the case `what`, with the network and without it, where the way of this tool makes it another.
+    fn answer(&self, _what: &str, _offline: bool) -> Option<Want> {
         None
     }
 
@@ -97,6 +101,9 @@ pub(super) struct Release {
     pub package: Package,
     pub files: Vec<(String, Body)>,
 }
+
+/// How the addresses of crates.io's index start.
+const CRATES_IO: &str = "https://index.crates.io/";
 
 /// Words that no status may show: each is in the name of a package, a folder or a file.
 const NAMES: [&str; 7] = [
@@ -177,7 +184,7 @@ pub(super) fn join(folder: &str, name: &str) -> String {
 }
 
 /// Writes the file `path` below `folder` of the rig. A name that no file can have is not written: nothing finds it either.
-fn put(rig: &Rig, folder: &str, path: &str, bytes: &[u8]) {
+pub(super) fn put(rig: &Rig, folder: &str, path: &str, bytes: &[u8]) {
     let path = rig.at(folder).join(path);
     let _ = std::fs::create_dir_all(path.parent().unwrap());
     let _ = std::fs::write(path, bytes);
@@ -338,7 +345,7 @@ impl World {
         );
     }
 
-    /// Records a run and asks about it, with a registry of npm's that signs what the cache has.
+    /// Records a run and asks about it, with a registry of npm's that signs what the cache has, and a crates.io that says what cargo's has.
     fn run(&self, masks: &[&str], offline: bool) -> Told {
         let id = self.start(masks, "");
         match offline {
@@ -365,14 +372,38 @@ impl World {
         record(&self.rig, stage.provenance().unwrap())
     }
 
-    /// Asks about the run `id` of the folder `project`, with a registry of npm's that signs what the cache at `npm` has.
+    /// Asks about the run `id` of the folder `project`, with a registry of npm's that signs what the cache at `npm` has, and a crates.io that says what
+    /// cargo's index has.
     fn ask_signer(&self, npm: &Path, id: &str, project: &str, rev: Option<&str>) -> Told {
-        let honest = crate::signed::tests::honest(npm);
+        let npms = crate::signed::tests::honest(npm);
+        let index = |url: &Url| match self.indexed(url) {
+            Some(text) => Answer::Text(text),
+            None => Answer::None,
+        };
+        let honest = |urls: &[Url]| -> Vec<Answer> {
+            match urls[0].as_str().starts_with(CRATES_IO) {
+                true => urls.iter().map(index).collect(),
+                false => npms(urls),
+            }
+        };
         let network = crate::signed::Network {
             ask: &honest,
             fetch: &|_| None,
         };
         self.ask(id, project, rev, Some(network))
+    }
+
+    /// The lines that cargo's index of crates.io has for the crate at `url`.
+    fn indexed(&self, url: &Url) -> Option<String> {
+        let path = url.as_str().strip_prefix(CRATES_IO)?;
+        let path = self
+            .rig
+            .at(INDEXED.name())
+            .join(super::cargos::INDEX)
+            .join(path);
+        let file = String::from_utf8(std::fs::read(path).ok()?).ok()?;
+        let lines = file.split('\0').filter(|line| line.starts_with('{'));
+        Some(lines.collect::<Vec<_>>().join("\n"))
     }
 
     /// Asks about it over `network`, by the commit `rev` or by its own.
@@ -432,6 +463,8 @@ pub(super) enum Want {
     Clean(u64),
     /// `differs`: compared, and one is not what was published.
     Altered,
+    /// `differs`: there was nothing to compare it with, and it is not what its host has.
+    Contradicted,
     /// `unconfirmed`: there was nothing to compare this many with, and nothing vouches for them.
     Unproven(u64),
     /// `unconfirmed`, by this many paths that are of no manager.
@@ -464,6 +497,12 @@ impl Told {
                 [0, 1, 0],
                 "differs",
                 json!([{"why": "packages-altered", "manager": name, "count": 1}]),
+                json!({name: {"contradicted": 1}}),
+            ),
+            Want::Contradicted => (
+                [0, 0, 1],
+                "differs",
+                json!([{"why": "packages-not-signed", "manager": name, "count": 1}]),
                 json!({name: {"contradicted": 1}}),
             ),
             Want::Unproven(n) => (
@@ -796,7 +835,10 @@ fn hostile_names() -> Vec<Package> {
 /// Runs every case over `tool`, with all the managers looked for each time, and asks about each run with the network and without it: a case is
 /// answered alike, but for what vouches for a clean one.
 fn battery(tool: &'static dyn Tool) {
-    let all = tools();
+    // In the place of the one with its name.
+    let mut all = tools();
+    all.retain(|one| one.name() != tool.name());
+    all.push(tool);
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..4 {
@@ -806,7 +848,6 @@ fn battery(tool: &'static dyn Tool) {
                 {
                     let (world, at) = clean(tool, &all);
                     spoil(&world, tool, &at);
-                    let want = tool.answer(what).unwrap_or(*want);
                     // Or no answer would say anything of `locked`.
                     let changed = git(
                         &world.rig.at("p"),
@@ -816,6 +857,7 @@ fn battery(tool: &'static dyn Tool) {
                     let masked = format!("{at}/lib/okapi");
                     let masks = if *masks { &[&masked[..]][..] } else { &[] };
                     for offline in [false, true] {
+                        let want = tool.answer(what, offline).unwrap_or(*want);
                         world.run(masks, offline).check(what, tool, want);
                     }
                 }
@@ -842,7 +884,13 @@ fn npm_passes_the_battery() {
 
 #[test]
 fn cargo_passes_the_battery() {
-    battery(&Cargos);
+    battery(&CARGOS);
+}
+
+/// With crates that cargo asked crates.io for, so that it may be asked about them.
+#[test]
+fn cargo_passes_the_battery_with_crates_that_crates_io_can_be_asked_about() {
+    battery(&INDEXED);
 }
 
 #[test]
@@ -966,12 +1014,12 @@ fn an_altered_crate_is_told_whatever_lists_the_commit_has() {
         "rust/vendor/zebra/lib/x/.cargo-checksum.json",
     ] {
         // The made-up `crates` has every `vendor` for its own.
-        let world = World::new(&[&Npms, &Cargos]);
-        let good = release(&Cargos, named("zebra", "1.0.0"), "1");
-        let hash = world.publish(&Cargos, &good.package, &Cargos.pack(&good));
+        let world = World::new(&[&Npms, &CARGOS]);
+        let good = release(&CARGOS, named("zebra", "1.0.0"), "1");
+        let hash = world.publish(&CARGOS, &good.package, &CARGOS.pack(&good));
         let at = "rust/vendor/zebra";
-        world.lock(&Cargos, Cargos.lock(), &[(at, &good.package, hash)]);
-        world.install(&Cargos, at, &good);
+        world.lock(&CARGOS, CARGOS.lock(), &[(at, &good.package, hash)]);
+        world.install(&CARGOS, at, &good);
         world.write(&format!("{at}/lib/okapi"), &Body::File("2".into()));
         world.write(planted, &Body::File("{}".into()));
         world.track(".");

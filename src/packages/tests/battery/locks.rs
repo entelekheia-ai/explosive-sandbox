@@ -536,7 +536,7 @@ fn no_lockfile_of_npms_gives_a_step_but_the_commits() {
 
 #[test]
 fn no_lockfile_of_cargos_gives_a_step_but_the_commits() {
-    group(&Cargos);
+    group(&CARGOS);
 }
 
 #[test]

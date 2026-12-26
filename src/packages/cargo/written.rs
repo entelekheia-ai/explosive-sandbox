@@ -34,6 +34,8 @@ pub(super) struct Lock {
     crates: BTreeMap<(String, String), Option<Locked>>,
     /// The names of those that are the project's own.
     locals: HashSet<String>,
+    /// Those of `crates` whose archive has a hash, by that. A project can have as many that are looked for so as it has entries.
+    by_sum: HashMap<[u8; 32], Vec<Package>>,
 }
 
 impl Lock {
@@ -136,6 +138,15 @@ impl Lock {
             let entry = lock.crates.entry((name.to_owned(), version.to_owned()));
             entry.and_modify(|one| *one = None).or_insert(one);
         }
+        for ((name, version), one) in &lock.crates {
+            let Some(sum) = one.as_ref().and_then(|one| one.sum) else {
+                continue;
+            };
+            lock.by_sum.entry(sum).or_default().push(Package {
+                name: name.clone(),
+                version: version.clone(),
+            });
+        }
         Some(lock)
     }
 
@@ -149,6 +160,11 @@ impl Lock {
     pub(super) fn has(&self, package: &Package) -> bool {
         let key = (package.name.clone(), package.version.clone());
         self.crates.contains_key(&key)
+    }
+
+    /// The entries whose archive has the hash `sum`, by name and version.
+    pub(super) fn with_sum(&self, sum: &[u8; 32]) -> &[Package] {
+        self.by_sum.get(sum).map_or(&[], Vec::as_slice)
     }
 
     /// Whether a package of the project's own has this name.

@@ -170,8 +170,49 @@ With the adapter: all 25 as published, named by the lockfile, and such that may 
 - Ruling: the others are mended: an outer crate counts by its archive's hash; the archive is the one with the lockfile's hash, from whichever registry; a crate that neither its manifest nor its folder names
   is taken for the lockfile's entry with the hash that its own list has, which cargo holds against the lockfile; names in any letter case; only the index of `sparse+https://index.crates.io/` is evidence; the
   layouts of an archive are made one at a time.
-- Ruling: a package with nothing to compare it with gives way to every package of another manager in it, or at its folder, that was compared or may be asked about, altered or not — one planted file kept npm
-  from being asked about a package it had signed otherwise — it widens the ruling on item 1.
+- Ruling (the coordinator, after the mending; it takes the place of the first one, by which every such package gave way): a package with nothing to compare it with, and that nobody can be asked about, gives way to every package of another
+  manager in it that was compared or may be asked about, altered or not; **one that its own host may be asked about gives way only to an altered one** — one planted file kept npm from being asked about a package it had signed otherwise,
+  and one planted package kept crates.io from being asked about an altered crate — what npm signed otherwise is not told where a claim that can be asked about is around it; that claim is then held against its own host, and the run
+  `differs` by it, or is not `verified` — it widens the ruling on item 1.
+
+### What the reviews found, mended: rulings of the implementer (Claude, a ruling of the run, not a maintainer decision)
+
+- Observation: before it, 690 tests passed.
+- Observation: the folder that cargo has for `sparse+https://index.crates.io/` is `index.crates.io-6f17d22bba15001f` from 1.68 to 1.84, and `index.crates.io-1949cf8c6b5b557f` since 1.85. Run: `cargo fetch` with a home of its own, by
+  1.68.2, 1.69.0, 1.70.0, 1.74.1, 1.80.1, 1.83.0, 1.84.1, 1.85.1, 1.86.0, 1.88.0, 1.90.0 and 1.93.0 of `aarch64-apple-darwin`, and by 1.80.1 and 1.93.0 of `x86_64-apple-darwin`. Read: `util/hasher.rs` and `util/hex.rs` are the same in the tags
+  0.69.0 to 0.85.0 that were looked at (nine), which hash by `SipHasher`, and in 0.86.0 to 0.97.0 (seven), by `rustc_stable_hash`. 1.68 and 1.69 ask the sparse index only when they are told to.
+- Observation: cargo 1.96.1 builds no crate whose list has another `package` than the checksum in `Cargo.lock`. Run offline, with a home of its own and a crate made for it, with `--locked` and without: another hash, the right one in capitals and a
+  text that is none end with "checksum for `mine v1.0.0` changed between lock files"; `null` and no `package` with "could not be calculated, but a checksum is listed". With the right one it built an altered crate in the folder `zz`.
+- Observation: memory before, by the review's probe with 95,000 files, in a release build: 801 MB for one folder of the crate, 1,504 for two, 2,608 for four, 4,764 for eight.
+- Ruling: `Adapter::layouts` gives an iterator, and `Published` keeps the archive and makes each layout as it is looked at; `installed` stops at the first that fits — a path of the archive that is not plain still leaves no reference, and a layout
+  with one of its own is passed over, where before it left none — an adapter that says such a path beside good layouts is compared by the good ones. npm's has none: it only renames.
+- Ruling: of two packages at one folder that were not compared, the one whose host may be asked stands, and else the first in the list — each would give way to the other, and the folder be nobody's — none known.
+- Ruling: one sentence for all that a host with no keys can answer without a word, "of which the registry names no archive", and `no-version` stays its word in the report — a refusal, nothing, no such version and two lines are not told apart by what
+  is read — a reader cannot tell a refusal from a version that is not there.
+- Ruling: `no-room` is a reason of its own, for each address of which nothing was read once the 256 MiB are used, "with no answer of the registry read, since those about others took all the room there is" — of those that one `curl` was given it is not
+  known which it asked for, so the sentence says neither — none. It takes the place of `too-large` for these, npm's too.
+- Observation: memory after, by the same probe: 392 MB for one folder, 770 for two, 1,276 for four, 1,666 for eight, and 5.4 to 7.7 s where it was 8.1 to 13.5. A crate with none of the files that versions of cargo differ about: 118 MB, before 214.
+- Ruling: cargo's layouts are one flag for each file until each is made, where they were a map for each — with the maps the 22 ways took most of the room by themselves — none.
+- Ruling: an archive is chosen by its hash where more than one registry has a file of the name; of one alone the engine looks at the hash as it opens it — each crate would be read twice — none. What was hashed is kept for one reading of a project, of which a
+  run with folders of two managers has two; what crates.io's word is held against is hashed again — `cache.rs` was not to be changed, and a cache for the whole process would outlive a run in the MCP server — some archives are hashed twice.
+- Ruling: `cached_as` gives the hash of the first archive there is, crates.io's folders before the others — it can say one, and the engine reads that one again — where crates.io's folder has a third archive, and the crate is as one of another registry, what
+  crates.io says against it is untold when its own archive cannot be had.
+- Ruling: which entry a crate is taken for goes by the manifest, then the name of the folder, then the hash of its list, and of the last two an entry whose archive is here comes before one without — a folder named for a crate of the lockfile that has no archive
+  here, or for one of the project's own, hid the altered crate as an unnamed one did, tried — none: it only chooses what is compared.
+- Ruling: of entries with one hash the one that there is an archive of is taken — one more entry before the right one hid it, tried — none.
+- Ruling: a list of over 32 MiB names no entry, as a lockfile of that size — a crate that nothing else names then has no step, and is files of the commit if it is in it — nobody was found with one.
+- Ruling: the battery has `Want::Contradicted`, and `Tool::answer` is told whether the network is there — a crate as the archive in the cache, which is not the lockfile's, is contradicted by crates.io and unproven without it — none.
+- Observation: `The three limits` are in `battery/vendored.rs`, each with its answer: `verified: every file is the commit's.`, and `differs` once a file of the crate is not the commit's.
+- **Observation, closed by the ruling above as it is now, of the ruling that a claim gives way: it does so for a planted package too.** An altered crate that is not in the commit, that crates.io may be asked about and that has no archive here, `differs` online (`packages-not-signed`). With a good package of
+  npm's planted in it, `third_party/zebra/node_modules/quagga`, and named in a lockfile, it is `unconfirmed` (`other-files`), and crates.io is not asked about it. Tried with the real adapter. Never `verified`: with all of it in the commit it was that before too.
+- Observation, by reading: an outer crate whose archive has the lockfile's hash and cannot be read within the bounds (`archive.rs`) still counts, and hides one in it. No archive of crates.io's is known to be such.
+- Ruling: the entries of a lockfile are held by their hash too — a project with as many unnamed crates as entries would have each looked for through all, by reading — none. 20,000 such crates take 3.3 s in a release build, twice as long as 10,000; the review's
+  probes of cost gave 40,000 crates in 5.2 s and 2,000 crates 58 folders deep in 10.7 s.
+- Ruling (the implementer): `altered` is by the files alone, so `esbuild` with a file that can be another package's does not take the place of a claim that can be asked about — what it is, is for npm to say, and a run without npm's word would lose
+  both — none: that claim is told by its own host. At one folder the package that was compared still stands before the claim, as the ruling on two at one folder has it.
+- Observation: 1,200 made-up runs of overlapping trees (600 trees, each with a host for npm alone and with one for both; seeds 1, 77, 4242 and 31337): each file has one member, 1,968 altered packages, 284 of them in a compared package of the other manager,
+  and none untold. 148 claims that can be asked about stood.
+- Observation: each new test was seen to fail, on the code before it or against one fault planted in a copy.
 
 ## Closure
 

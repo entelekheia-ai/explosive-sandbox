@@ -96,7 +96,8 @@ has withdrawn is still what it published: it keeps its step, and the `summary` a
 **`locked`** is proved as the run starts: every file of the package is that of the archive with the lockfile's hash, which has to be in
 the cache of its package manager on this machine. `verify` then looks whether that lockfile is, to the last byte, the one the commit has. A run with no
 commit has none locked. The lockfile stands in only for a registry that nobody asked or that did not answer: when one was
-asked and has no such version, refuses, gives an answer too large to be read (16 MiB, and 256 MiB for all), has no signature though it signs, or gives a signature that does not hold or is by a key this version does
+asked and names no archive for that version (`no-version`: it has none, or refuses), gives an answer over 16 MiB (`too-large`), comes after others that took the 256 MiB there are for all
+answers (`no-room`), has no signature though it signs, or gives a signature that does not hold or is by a key this version does
 not know, it does not make up for that. Nor does it when npm's cache has such a signature.
 
 The lockfile is the nearest one above the outermost folder that holds the package: a `node_modules`, or the folder of vendored crates. It names nothing when
@@ -166,6 +167,10 @@ A folder that holds one with a `.cargo-checksum.json` is one of crates, whatever
 versions 1.37 to 1.96 of cargo write is known.
 
 - A crate from git, from a path or with no `checksum` in the lockfile has no step.
+- The archive is the one with the lockfile's hash, from whichever registry cargo keeps it.
+- A crate as an archive that crates.io does not have under that name and version `differs`, whatever the lockfile says.
+- What is not told: crates that lie right in the project's root; those below a nearer `Cargo.lock` that names nothing, though cargo goes by one further up; and those of a `Cargo.lock` in a form
+  that cargo does not write, as with CRLF at the ends of its lines. Without another reason such a run is `unconfirmed`, and `verified` where the commit has the very files.
 - With the network a crate of crates.io is `published`, and without it `locked`. One from another registry is `locked`, and nobody is asked about it.
 - The compiler and what is in the image are not looked at.
 
@@ -187,7 +192,7 @@ An archive is read and thrown away: nothing is installed, kept or run. A registr
   settings, was masked or cannot be read; and also then when npm's cache has the archive as that registry's;
 - by pnpm, when `node_modules/.modules.yaml` names the public registry for it, which versions to 11.22 write at each
   install, or when pnpm's cache on this machine has the public registry's own word on the same archive;
-- by cargo, when `Cargo.lock` has it from crates.io **and** cargo's own index of `index.crates.io` on this machine has that name and version, so that cargo asked for it before. A mirror has an index of its own, which is no
+- by cargo, when `Cargo.lock` has it from crates.io **and** cargo's own index of `sparse+https://index.crates.io/` on this machine, as cargo 1.68 and later keep it, has that name and version: cargo asked for it before. A mirror has an index of its own, which is no
   evidence.
 
 Any other could be private, and is told to no one. Two cases escape: a private package installed by pnpm to 11.22 before its
