@@ -181,7 +181,8 @@ public struct PolicyQuestion: Equatable, Sendable {
 
   private enum Written: Sendable {
     case asks(PolicyQuestion)
-    case saved(PolicyState)
+    /// Written; what is in the file now, or why that cannot be read.
+    case saved(Result<PolicyState, any Error>)
   }
 
   private func write(_ draft: PolicyDraft, over expected: Exact, allowing allowed: [PolicyLoosening]) async {
@@ -197,12 +198,12 @@ public struct PolicyQuestion: Equatable, Sendable {
       let more = try Self.loosened(from: there.text, by: draft, core)
       guard more.isEmpty || more == allowed else { return .asks(PolicyQuestion(kind: .loosens(more), about: there)) }
       try core.write(draft.text)
-      return .saved(try Self.open(core))
+      return .saved(Result { try Self.open(core) })
     }
     isSaving = false
     switch answer {
     case .success(.asks(let asked)): question = asked
-    case .success(.saved(let saved)): show(.success(saved))
+    case .success(.saved(let saved)): show(saved)
     case .failure(let error):
       keepEditing()
       refusal = Self.words(error).reason

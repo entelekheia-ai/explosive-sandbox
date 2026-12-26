@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import AppKit
 import SandboxKit
 import SwiftUI
 
@@ -55,7 +56,7 @@ public struct PolicyView: View {
   private let status: Status
   private let actions: Actions
   /// What was typed for a list and not added to it.
-  @State private var pending: [PolicyList: String]
+  @State private var pending: [PolicyList: Exact]
   /// The list whose field is being typed in.
   @FocusState private var focused: PolicyList?
   /// Whether the menu under the field of the images is open, for as long as that field has the keyboard.
@@ -65,7 +66,7 @@ public struct PolicyView: View {
     self.init(state: state, status: status, actions: actions, pending: [:])
   }
 
-  init(state: PolicyState, status: Status, actions: Actions, pending: [PolicyList: String]) {
+  init(state: PolicyState, status: Status, actions: Actions, pending: [PolicyList: Exact]) {
     self.state = state
     self.status = status
     self.actions = actions
@@ -204,7 +205,7 @@ public struct PolicyView: View {
     .onChange(of: focused) { isSuggesting = $0 == .images }
   }
 
-  private var isPending: Bool { pending.values.contains { !$0.trimmed.isEmpty } }
+  private var isPending: Bool { pending.values.contains { !$0.text.trimmed.isEmpty } }
 
   // Each works on the list as it is when it runs, which need not be the one that was drawn.
   private func add(_ word: Exact, to list: PolicyList) {
@@ -222,12 +223,17 @@ public struct PolicyView: View {
     _ draft: PolicyDraft, _ list: PolicyList, prompt: String, @ViewBuilder header: () -> some View,
     @ViewBuilder footer: () -> some View
   ) -> some View {
-    let typed = Binding(get: { pending[list] ?? "" }, set: { text in
-        // The field also sets what it holds when it only gets the keyboard.
-        guard text != pending[list] ?? "" else { return }
-        pending[list] = text
-        if list == .images { isSuggesting = true }
-      })
+    // The field also gives what it holds when it only gets the keyboard.
+    let keep = { (text: Exact) in
+      guard text != pending[list] ?? "" else { return }
+      pending[list] = text
+      if list == .images { isSuggesting = true }
+    }
+    // SwiftUI takes the forms of a letter for one: it is silent when one replaces another, and gives the old one back
+    // on Return. So what it gives counts only when it is another text to it too, and the editor below has the last word.
+    let typed = Binding(
+      get: { pending[list]?.text ?? "" },
+      set: { if $0 != pending[list]?.text ?? "" { keep(Exact($0)) } })
     let submit = {
       guard !typed.wrappedValue.trimmed.isEmpty else { return }
       add(Exact(typed.wrappedValue.trimmed), to: list)
@@ -239,6 +245,11 @@ public struct PolicyView: View {
       HStack {
         TextField(text: typed, prompt: Text(verbatim: prompt)) { Text(verbatim: "Another") }
           .labelsHidden().textFieldStyle(.roundedBorder).focused($focused, equals: list).onSubmit(submit)
+          .onReceive(NotificationCenter.default.publisher(for: NSText.didChangeNotification)) { note in
+            guard focused == list, let editor = note.object as? NSTextView, editor.isFieldEditor, !editor.hasMarkedText()
+            else { return }
+            keep(Exact(editor.string))
+          }
           .background {
             if list == .images {
               SuggestionMenu(
@@ -277,7 +288,8 @@ public struct PolicyView: View {
 
   /// The command is given only for a name that a shell reads as one word, since it is there to be pasted.
   static func missingNote(_ image: Exact) -> String {
-    let isPlain = image.text.range(of: #"\A[A-Za-z0-9][A-Za-z0-9._/:@-]*\z"#, options: .regularExpression) != nil
+    if image.text.contains("@") { return "A run cannot find an image by its digest. Name it by its tag." }
+    let isPlain = image.text.range(of: #"\A[A-Za-z0-9][A-Za-z0-9._/:-]*\z"#, options: .regularExpression) != nil
     return isPlain
       ? "Not on this Mac. To download it: container image pull \(image.text)" : "Not on this Mac."
   }
@@ -381,7 +393,19 @@ extension String {
 extension Exact {
   /// All of it on one line, with each character that would not be seen written out.
   var shown: String {
-    Shown.visible(text).replacingOccurrences(of: "\n", with: "⟨U+000A⟩").replacingOccurrences(of: "\t", with: "⟨U+0009⟩")
+    // The spaces that look like the common one, and that one where nothing after it shows that it is there.
+    let scalars = Array(Shown.visible(text).unicodeScalars)
+    var shown = ""
+    for (at, scalar) in scalars.enumerated() {
+      let isAtAnEnd = at == 0 || at == scalars.count - 1
+      if scalar.properties.isWhitespace, scalar != " " || isAtAnEnd {
+        let hex = String(scalar.value, radix: 16, uppercase: true)
+        shown += "⟨U+\(String(repeating: "0", count: max(0, 4 - hex.count)))\(hex)⟩"
+      } else {
+        shown.unicodeScalars.append(scalar)
+      }
+    }
+    return shown
   }
 }
 

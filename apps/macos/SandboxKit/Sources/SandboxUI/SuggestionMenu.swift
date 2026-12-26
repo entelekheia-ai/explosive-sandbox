@@ -28,6 +28,7 @@ final class SuggestionAnchor: NSView {
   private var pick = SuggestionPick()
   private(set) var panel: NSPanel?
   private var monitor: Any?
+  var isListening: Bool { monitor != nil || leaving != nil }
   private var leaving: NSObjectProtocol?
 
   func show(_ menu: SuggestionMenu) {
@@ -117,7 +118,10 @@ final class SuggestionAnchor: NSView {
       if event.type == .scrollWheel { menu.isOpen = false } else { menu.isOpen = isOnField }
       return false
     }
-    guard event.window === window else { return false }
+    // The keys of an input method that is still composing are its own, and those with a modifier are the field's.
+    let isComposing = (window.firstResponder as? NSTextInputClient)?.hasMarkedText() == true
+    let modifiers = event.modifierFlags.intersection([.shift, .control, .option, .command])
+    guard event.window === window, !isComposing, modifiers.isEmpty else { return false }
     let down = 125, up = 126, escape = 53, enter = [36, 76]
     let key = Int(event.keyCode)
     guard panel != nil else {

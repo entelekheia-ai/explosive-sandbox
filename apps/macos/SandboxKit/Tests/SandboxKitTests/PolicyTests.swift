@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import Combine
 import ExplosiveSandboxCore
 import XCTest
 
@@ -143,6 +144,28 @@ final class PolicyLooseningTests: XCTestCase {
     XCTAssertNil(opened(open, open))
   }
 
+  /// The core compares where the folders are, and not how they are written.
+  func testWhatOpensMacosNativeIsFoundThroughALinkAndAnotherSpelling() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+    try FileManager.default.createDirectory(atPath: root + "/work/caf\u{E9}", withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: root) }
+    try FileManager.default.createSymbolicLink(atPath: root + "/link", withDestinationPath: root + "/work")
+    func policy(_ projects: [String], _ native: String) -> JSON {
+      .object([
+        "backends": .object(["allowed": .array([.string("macos-native")])]), "disk": .string("soft"),
+        "projectPaths": .array(projects.map { .string(Exact($0)) }), "nativePaths": .array([.string(Exact(native))]),
+      ])
+    }
+    let real = try XCTUnwrap(realpath(root + "/work", nil).map { String(cString: $0) })
+    for native in ["/link", "/WORK", "/work/../work"] {
+      let more = PolicyLoosening.all(from: policy([], root + native), to: policy([root + "/work"], root + native))
+      XCTAssertTrue(more.contains(.opensNative([Exact(real)])), "\(native): \(more)")
+    }
+    let more = PolicyLoosening.all(
+      from: policy([], root + "/work/cafe\u{301}"), to: policy([root + "/work/caf\u{E9}"], root + "/work/cafe\u{301}"))
+    XCTAssertTrue(more.contains { if case .opensNative = $0 { return true } else { return false } }, "\(more)")
+  }
+
   /// To the core these are two names of a file, and to Swift one text.
   func testAWordInAnotherFormIsAnotherWord() throws {
     let (composed, decomposed) = ("caf\u{E9}", "cafe\u{301}")
@@ -261,6 +284,76 @@ final class PolicyLooseningTests: XCTestCase {
     await model.refresh()
     guard case .invalid(let reason) = model.state else { return XCTFail("\(model.state)") }
     XCTAssertTrue(reason.contains("verifyNetwork"), reason)
+  }
+
+  func testAnAnswerAboutAnEarlierEditIsNotShown() async throws {
+    let gate = DispatchSemaphore(value: 0)
+    let text = try String(contentsOf: file, encoding: .utf8)
+    let checks = Locked(0)
+    let model = PolicyModel(
+      .init(
+        read: { PolicyText(text: text, refusal: nil) },
+        check: {
+          // The first is of the file as it is opened.
+          let count = checks.with { $0 += 1; return $0 }
+          if count == 2 { throw CoreError.Refused(key: "policy", reason: "about the first edit") }
+          if count == 3 { gate.wait() }
+          return $0
+        }, write: { _ in }))
+    await model.refresh()
+    var shown: [String?] = []
+    let watching = model.$refusal.sink { shown.append($0) }
+    model.edit { $0.type("1", for: .most(.memory)) }
+    model.edit { $0.type("1024", for: .most(.memory)) }
+    await within(2, for: "the second check") { checks.now == 3 }
+    try? await Task.sleep(nanoseconds: 50_000_000)
+    gate.signal()
+    await within(2, for: "the answer") { model.canSave }
+    XCTAssertEqual(shown.compactMap { $0 }, [])
+    watching.cancel()
+  }
+
+  func testAFileReadBeforeASaveIsNotShownDuringIt() async throws {
+    let gate = DispatchSemaphore(value: 0)
+    let text = try String(contentsOf: file, encoding: .utf8)
+    let reads = Locked(0)
+    let model = PolicyModel(
+      .init(
+        read: {
+          if reads.with({ $0 += 1; return $0 }) == 2 { gate.wait() }
+          return PolicyText(text: text, refusal: nil)
+        }, check: { $0 }, write: { _ in }))
+    await model.refresh()
+    model.edit { $0.type("1024", for: .most(.memory)) }
+    await within(2, for: "the check") { model.canSave }
+    var during: [PolicyState] = []
+    let watching = model.$state.dropFirst().sink { if model.isSaving { during.append($0) } }
+    let reopened = Task { await model.reopen() }
+    await within(2, for: "the read") { reads.now == 2 }
+    let saved = Task { await model.save() }
+    await within(2, for: "the save") { model.isSaving }
+    gate.signal()
+    await reopened.value
+    await saved.value
+    XCTAssertEqual(during, [])
+    watching.cancel()
+  }
+
+  func testASaveThatCannotBeReadBackIsNotCalledAFailedOne() async throws {
+    let text = try String(contentsOf: file, encoding: .utf8)
+    let isWritten = Locked(false)
+    let model = PolicyModel(
+      .init(
+        read: {
+          if isWritten.now { throw CoreError.Refused(key: "policy", reason: "gone since") }
+          return PolicyText(text: text, refusal: nil)
+        }, check: { $0 }, write: { _ in isWritten.with { $0 = true } }))
+    await model.refresh()
+    model.edit { $0.type("1024", for: .most(.memory)) }
+    await within(2, for: "the check") { model.canSave }
+    await model.save()
+    XCTAssertNil(model.refusal)
+    XCTAssertEqual(model.state, .refused(key: "policy", reason: "gone since"))
   }
 
   func testNothingElseHappensDuringASaveOrAQuestion() async throws {

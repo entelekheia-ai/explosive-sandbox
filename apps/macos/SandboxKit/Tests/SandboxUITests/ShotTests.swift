@@ -198,6 +198,7 @@ func history(
     XCTAssertEqual(PolicyView.suggestions(nil, allowed: [], typed: ""), [])
     XCTAssertEqual(
       PolicyView.missingNote("node:22"), "Not on this Mac. To download it: container image pull node:22")
+    XCTAssertFalse(PolicyView.missingNote("node@sha256:abc").contains("pull"))
     for hostile: Exact in ["a; rm -rf x", "$(x)", "-x", "a\nb", "a\n", "é"] {
       XCTAssertEqual(PolicyView.missingNote(hostile), "Not on this Mac.")
     }
@@ -209,6 +210,7 @@ func history(
     XCTAssertEqual(
       PolicyLoosening.added(.projectPaths, ["/a  b\u{200B}\u{202E}\n"]).words,
       "New folder for projects: /a  b⟨U+200B⟩⟨U+202E⟩⟨U+000A⟩")
+    XCTAssertEqual((" a\u{A0}b c " as Exact).shown, "⟨U+0020⟩a⟨U+00A0⟩b c⟨U+0020⟩")
     try shoot("policy-loosens", PolicyQuestionView(question: .init(kind: .loosens(more), about: ""), actions: actions))
     try shoot("policy-changed", PolicyQuestionView(question: .init(kind: .changedElsewhere, about: ""), actions: actions))
   }

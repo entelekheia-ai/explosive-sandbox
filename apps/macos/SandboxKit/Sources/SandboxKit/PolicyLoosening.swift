@@ -18,7 +18,8 @@ public enum PolicyLoosening: Equatable, Sendable {
   /// Folders whose projects `macos-native` could not run and now can, whichever keys that took.
   case opensNative([Exact])
 
-  /// All that `after` allows more than `before`, both with every key.
+  /// All that `after` allows more than `before`, both with every key. It asks the disk where the folders are, and
+  /// blocks for that long.
   static func all(from before: JSON, to after: JSON) -> [PolicyLoosening] {
     func words(_ policy: JSON, _ list: PolicyList) -> [Exact] { policy[list.path]?.words ?? [] }
     func word(_ policy: JSON, _ choice: PolicyChoice) -> Exact? { policy[choice.path]?.word }
@@ -49,8 +50,9 @@ public enum PolicyLoosening: Equatable, Sendable {
     // The core gives `macos-native` a project that is under one of both lists, and none under a strict disk.
     func reach(_ policy: JSON) -> [Exact] {
       guard words(policy, .backends).contains(native), word(policy, .disk) != "hard" else { return [] }
-      return words(policy, .nativePaths).flatMap { native in
-        words(policy, .projectPaths).compactMap { project in
+      let projects = words(policy, .projectPaths).map(\.resolved)
+      return words(policy, .nativePaths).map(\.resolved).flatMap { native in
+        projects.compactMap { project in
           native.isIn(project) ? native : project.isIn(native) ? project : nil
         }
       }
@@ -63,6 +65,14 @@ public enum PolicyLoosening: Equatable, Sendable {
 }
 
 extension Exact {
+  /// The folder this path leads to, as the core compares it: with no link in it, and each name as the disk has it.
+  /// One that does not exist stays as it is, since it can come to exist.
+  fileprivate var resolved: Exact {
+    guard let real = realpath(text, nil) else { return self }
+    defer { free(real) }
+    return Exact(String(cString: real))
+  }
+
   /// Whether this path is `folder` or in it, by their names alone.
   fileprivate func isIn(_ folder: Exact) -> Bool {
     func parts(_ path: Exact) -> [Substring.UTF8View] { path.text.utf8.split(separator: UInt8(ascii: "/")).map { Substring($0).utf8 } }
