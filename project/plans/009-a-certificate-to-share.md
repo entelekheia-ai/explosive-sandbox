@@ -48,10 +48,12 @@ tell the project under test from the files that test it, which today it mixes.
 - Test files in a place of their own, told apart in the record and in the answer of `verify`.
 - `explosive-sandbox certificate save` and `certificate check`, the public form, and the private copy.
 - A first real use, on ref-id.
-- A folder of test files, given by the spec, for a test whose scripts are in no public repository.
 
 ### Out of scope
 
+- **A folder of test files.** `files` holds texts in a JSON, which suits a few scripts. A test with many, in no public repository,
+  would need a folder of the host cloned into the same place as the test files. Nobody has one yet, and the place and the kind of
+  member are ready for it.
 - **A signature of our own.** Who declares is known by the signed commit that adds the file. A key of the sandbox would prove
   that a certain program wrote it, and the user holds that program.
 - **Proof for a stranger that the test ran.** Nothing here gives it; see "What it proves".
@@ -159,17 +161,11 @@ declaration is good.
 The file says in its own text that nothing signs it. The README and the reference say the same, and never "proof" or "certified
 by".
 
-### A folder of test files
-
-`files` holds texts in a JSON, which suits a few scripts. For more, the spec gains `tests`, a folder of the host that is cloned
-into `.explosive-sandbox/tests/` of the clone. It needs no second mount and no other kind of member. The policy's `projectPaths` and
-`masks` apply to it as to the project.
-
 ### ref-id as the first use
 
-ref-id keeps its hostile-input batteries in its public repository, in `.agents/skills/verify-hostile-input/`. Its maintainer is
-having it reviewed whether they should stay public. If they leave, they come from the folder of test files. Either way one script
-calls them in order. What the reading of that repository and a few runs of it showed:
+ref-id keeps its hostile-input batteries in its public repository, in `.agents/skills/verify-hostile-input/`, and they
+stay there: its maintainer decided that their code is public, and that the logs of a round are not. So they are part of the tested
+commit, and the one test file is a script that calls them in order. What the reading of that repository and a few runs of it showed:
 
 - **The commit.** All four implementations build on Linux since ref-id's pull request 71. The round is wanted before its pull
   request 69 is merged, so it tests a commit of that branch, which has to reach `main` as it is, by a merge commit: squashed, the
@@ -191,8 +187,8 @@ since `by` names the version and the trial may change the form.
 
 ## Tracks
 
-The order is 1, 2, 3, 4, 5. Track 1 writes in `src/stage.rs`, `src/compose.rs` and `src/verify.rs`, and is in before Plan-007's
-Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 waits for Track 4.
+The order is 1, 2, 3, 4. Track 1 writes in `src/stage.rs`, `src/compose.rs` and `src/verify.rs`, and is in before Plan-007's
+Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 waits for Track 3.
 
 - [ ] **Track 1 — Tested and tester.** The place, the refusals, the kind of member, the count in every form of the answer, and what
       the entry gains for a repetition. At the end, a run of an unchanged project with one test file is `verified` and says so in its
@@ -207,12 +203,10 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
       fails `check`; and a forged declaration is never answered as good. It writes ADR-0006, on the public form and what it does
       not prove, and corrects `AGENTS.md` and `docs/reference/journal.md`. A security review on the strongest model reads it before
       it merges.
-- [ ] **Track 3 — A folder of test files.** `tests` in the spec, on both backends. At the end, a run reads a binary file from it,
-      cannot reach the original folder, and is `verified`.
-- [ ] **Track 4 — The trial on ref-id.** The image, a local build of this version, a planted finding that makes the round fail, the
+- [ ] **Track 3 — The trial on ref-id.** The image, a local build of this version, a planted finding that makes the round fail, the
       round, and a declaration on a branch. At the end, the form was corrected by what the use showed, and its text was read by the
       maintainer as a stranger would.
-- [ ] **Track 5 — The published declaration.** After 0.3.0 is released, the round again and the declaration in ref-id's `main`, by
+- [ ] **Track 4 — The published declaration.** After 0.3.0 is released, the round again and the declaration in ref-id's `main`, by
       its maintainer.
 - [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file itself is
       kept. Stays unchecked until the plan is actually closed; a track list that is otherwise complete but has
@@ -256,11 +250,14 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
   script would tell that it was used.
   Date / Author: 2026-12-25 / the coordinating session, revertible by the maintainer
 
-- Decision: test files have one place of their own, and a folder of them comes before the trial.
+- Decision: test files have one place of their own.
   Rationale: the first design took any file the commit does not have for a test file. A review of 2026-12-25 showed, on ref-id, that
   such a file can be compiled into the tested library with the answer still `verified`, and that one written under `.git` was in no
-  answer at all. The review advised against the folder, which had no user; ref-id's own review of what to keep public may give it one,
-  and with a place of its own it costs little.
+  answer at all.
+  Date / Author: 2026-12-25 / the coordinating session, revertible by the maintainer
+
+- Decision: a folder of test files is out of this plan.
+  Rationale: ref-id's maintainer decided that its batteries stay public, in the repository, so nobody needs it yet.
   Date / Author: 2026-12-25 / the coordinating session, revertible by the maintainer
 
 - Decision: the trial's declaration is not published; the one that is comes from the released 0.3.0.
