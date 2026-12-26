@@ -93,9 +93,9 @@ and 0600. `Policy` gets one public function that says whether a path is under `p
 ## Implementation order
 
 - [x] The contract of 051 is committed
-- [ ] Red tests: the first declaration makes the `README.md`, the second leaves its bytes and its times, one of the project's, `readme.md` and a link stay as they are; a link, a file and a pipe in the place of each folder; an existing file; one changed byte in each part of the record; each field of a declaration
+- [x] Red tests: the first declaration makes the `README.md`, the second leaves its bytes and its times, one of the project's, `readme.md` and a link stay as they are; a link, a file and a pipe in the place of each folder; an existing file; one changed byte in each part of the record; each field of a declaration
       changed with `record` kept; a digest that is a path; a file over the bound; control characters in each text
-- [ ] Items 1 to 3, by one implementer behind the gate
+- [x] Items 1 to 3, by one implementer behind the gate
 
 ## Surprises & Discoveries
 
@@ -106,3 +106,11 @@ and 0600. `Policy` gets one public function that says whether a path is under `p
 - Ruling: a `README.md` that cannot be written leaves the declaration in place, and the answer says so — the declaration is what was asked for — cost if
   wrong: a folder with no page until the next one.
 - Ruling: the record holds what the run printed, as the journal's line does, and the reference says so.
+- Ruling: a part of the record that is missing, a link or over its bound is a record that was changed, exit 1; a data directory that is not the user's alone is as none, exit 3 — cost if
+  wrong: another number.
+- Ruling: a declaration that `check` could not read back is refused before anything is written — cost if wrong: none known.
+- Ruling: a refusal by `verify` repeats its sentence, which can have names of the project, as `verify` itself shows them to who asked — cost if wrong: a name of the project in an
+  answer.
+- Ruling: `.explosive-sandbox` and `journal` can stay, empty, when the file then cannot be written — cost if wrong: an empty folder, which git does not see.
+- Deferred minor: a program killed as it makes a record leaves a `.new-…` folder in `certificates/`, which nothing removes.
+- Deferred minor: `src/certificate.rs` has its own few lines that open and make by descriptor, since those of `src/stage.rs` are private to it.

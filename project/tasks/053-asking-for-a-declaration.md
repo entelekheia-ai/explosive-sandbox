@@ -73,6 +73,22 @@ exception, of two files: the declaration and the `README.md` of its folder. No t
 
 A `reading` or an `about` that is missing, too long or has a control character is refused before the run. No option takes either from the output.
 
+## Design
+
+1. **Asking.** `certificate` in `RunArgs` of `src/mcp.rs`, beside `verify`, with the form of `Request`. On the command line, `run --certificate <about> --reading <text>`, each requiring the other;
+   `--certificate` asks for `verify` too, and `--offline` goes with either.
+2. **Before the run,** `certificate::before`. A refusal there is the run's verdict, `refused`, recorded as any other. `secure` counts from the flag, the variable, the plugin's setting and the spec.
+3. **After it,** the journal's line, then `verify` when the verdict is one that `passed` lets through, then `declare` with the spec from memory. A cancelled call stops between each.
+4. **The answer.** The command line prints the verdict, the answer of `verify` when there is one, and `{"certificate": {"file": "<path>"}}` or `{"certificate": {"none": "<why>"}}`, each on a line of its own. Over MCP the same
+   object is the member `certificate` beside `verification`. When the page could not be written, `page` in it says why.
+5. **The commands:** `certificate save --run <run> --repo <dir> --about <text> --reading <text> [--spec <file|->] [--offline] [--policy <file>]` and `certificate check <file> --repo <dir>`.
+6. **The tools:** `sandbox_verify` `{run, repo, commit?}`; `sandbox_certificate_save` `{run, repo, about, reading, spec?}`, with `spec` as an object; `sandbox_certificate_check` `{file, repo}`, where `file` is the name of a file in
+   the repository's `.explosive-sandbox/journal/` and no path. Each refuses a `repo` that `projectPaths` does not admit. `sandbox_verify` is read-only and goes to the network; `check` is read-only and does not.
+   Each takes a place of its own kind, so that several cannot use up the threads that `sandbox_validate` needs.
+7. **Exit codes:** `run --certificate` 0 with a declaration and 4 without; `save` 0 and 4; `check` 0, 1, 2 and 3 as [052](./052-the-record-and-the-writing.md) has them.
+
+The three texts of `src/main.rs` that Plan-010 left wrong go in with this: `run --verify`, `verify`, and `verify --offline` name the lockfile's hashes beside npm's signatures.
+
 ## Implementation order
 
 - [ ] Red tests, the distinct texts first: the project at the root of its repository for "no path", and a folder in one apart, since `projectFolder` is
@@ -86,3 +102,5 @@ A `reading` or an `about` that is missing, too long or has a control character i
 
 - Ruling: `run --certificate` and `certificate save` exit with 4 when there is no declaration — 1 is a failure to print, 2 a usage error and no answer, 3
   `unconfirmed` — cost if wrong: a number in the reference changes before 0.3.0.
+- Ruling: over MCP `check` takes a file's name in the one folder, and not a path — a model chooses it, and a path would tell which files of the user's exist — cost if wrong: a
+  declaration from elsewhere is checked on the command line.

@@ -10,7 +10,7 @@ use crate::context::RunContext;
 use crate::data;
 use crate::policy::{Policy, Refusal, ResolvedRun};
 use crate::queue::{Queue, QueueError};
-use crate::state::{Provenance, QueueEntry};
+use crate::state::{Filled, Provenance, QueueEntry};
 use crate::verdict::Verdict;
 
 /// How a run ended.
@@ -93,8 +93,17 @@ where
             Err(r) => refused(r),
         }
     };
+    let filled = Filled {
+        network: run.network,
+        limits: run.limits.clone(),
+        masks: policy.masks.clone(),
+    };
+    let provenance = backend.provenance(&stage).map(|p| Provenance {
+        filled: Some(filled),
+        ..p
+    });
     Ended {
-        provenance: backend.provenance(&stage),
+        provenance,
         ..ended
     }
 }
@@ -163,6 +172,63 @@ mod tests {
                 disk: crate::spec::DiskMode::Soft,
             },
         }
+    }
+
+    /// A backend that runs and says that it has something to record.
+    struct Recorded;
+
+    impl Backend for Recorded {
+        type Stage = ();
+
+        fn id(&self) -> BackendId {
+            BackendId::AppleContainer
+        }
+        fn probe(&self) -> Result<(), Refusal> {
+            Ok(())
+        }
+        fn enforced(&self, r: &ResolvedRun) -> Enforced {
+            Unprobed.enforced(r)
+        }
+        fn run(&self, _: &ResolvedRun, _: &(), _: &dyn Fn()) -> Result<RunReport, Refusal> {
+            Err(Refusal::unkeyed("no"))
+        }
+        fn provenance(&self, _: &()) -> Option<Provenance> {
+            Some(Provenance {
+                stage_ms: 1,
+                members: None,
+                files: Default::default(),
+                packages: None,
+                changed: None,
+                container_signed_by_apple: None,
+                image: None,
+                filled: None,
+                spec_hash: None,
+            })
+        }
+    }
+
+    /// The journal says what the policy chose for the run, whatever the backend.
+    #[test]
+    fn what_the_policy_filled_in_is_in_the_provenance() {
+        let t = tempfile::tempdir().unwrap();
+        let policy = Policy {
+            masks: vec!["*.pem".into()],
+            ..Policy::default()
+        };
+        let ended = drive(
+            &Recorded,
+            &policy,
+            &resolved(),
+            &context(),
+            t.path(),
+            Duration::from_secs(5),
+            &|| false,
+            |_| Ok((Box::new(()), 0)),
+        );
+        let filled = ended.provenance.unwrap().filled.expect("filled");
+        assert_eq!(filled.network, NetworkProfile::Offline);
+        assert_eq!(filled.limits, resolved().limits);
+        assert_eq!(filled.masks, ["*.pem"]);
     }
 
     #[test]

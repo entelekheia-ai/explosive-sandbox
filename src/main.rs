@@ -2,6 +2,7 @@
 //! explosive-sandbox: run a command in a disposable, memory-capped sandbox and get a typed verdict.
 
 mod backend;
+mod certificate;
 #[cfg(test)]
 mod command_on_disk_tests;
 mod compose;

@@ -434,6 +434,26 @@ pub(crate) fn verify(
     (answer, kept)
 }
 
+/// The full name of the commit the run of `entry` started from. Refuses when the repository that holds `project` does not
+/// have that commit, or `project` is not the folder of it that the run was of; and a run no commit is known of. No text of
+/// the run or of the repository is in the reason.
+pub(crate) fn has_run_commit(entry: &StoredEntry, project: &Path) -> Result<String, Refusal> {
+    let refuse = |why: &str| Refusal::unkeyed(why.to_owned());
+    // Only the commit is wanted, which no package manager is needed to read.
+    let managers = Managers::new([]);
+    let content = content_of(entry, &managers).map_err(refuse)?;
+    let Some((commit, inside)) = content.commit else {
+        return Err(refuse("the run started from no commit"));
+    };
+    let repo = Repo::of(project, BUDGET).map_err(|_| refuse("the project is in no repository"))?;
+    if inside != repo.inside().as_bytes() {
+        return Err(refuse("the run was of another folder of its repository"));
+    }
+    repo.tree_of(commit)
+        .map_err(|_| refuse("the repository does not have the commit the run started from"))?;
+    Ok(hex(&commit))
+}
+
 /// What is kept of `answer` about the run of `entry`.
 fn kept(
     entry: &StoredEntry,

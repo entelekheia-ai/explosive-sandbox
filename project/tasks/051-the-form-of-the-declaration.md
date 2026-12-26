@@ -74,7 +74,7 @@ three out of a secure entry. `status::ended` removes the three, and `clipped` do
       manager and step, of `signed`, `published`, `git-commit` and `locked`
 - [x] A package whose version its host has withdrawn: no answer of `verify` counts them today, so the form has no field for it
 - [x] The form as types, committed as the contract of 052 and 053, in the main loop: `crates/core/src/certificate.rs`
-- [ ] Item 2, by one implementer behind the gate
+- [x] Item 2, by one implementer behind the gate
 
 ## Surprises & Discoveries
 
@@ -94,3 +94,6 @@ three out of a secure entry. `status::ended` removes the three, and `clipped` do
   cost if wrong: an emoji made of several characters is refused.
 - Ruling: a version that adds a field to the spec gives another hash for the same text, and `save --spec` then refuses the spec of a run of before — cost if wrong: that record has no
   spec.
+- Ruling: a question for the image's digest has 3 s, and is asked twice — cost if wrong: a `container` that does not answer adds up to 6 s to a run.
+- Observation: `container_whose_stop_fails_is_ended_by_the_host` failed under load: `container` lists a container for a moment after its VM was killed. The test asks again for
+  up to 10 s; what it tests was right.

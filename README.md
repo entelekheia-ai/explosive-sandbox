@@ -110,28 +110,32 @@ target/release/explosive-sandbox --data "$HOME/sandbox-data" setup --launchers t
 ```text
 explosive-sandbox [--data <dir>] <command>
 
-  schema <run-spec|verdict|policy|queue-entry|journal-entry|status>
+  schema <run-spec|verdict|policy|queue-entry|journal-entry|status|declaration>
                                      print a document's JSON Schema
   validate --spec <file|->           check a run spec against the policy without running it
-  run --spec <file|-> [--secure] [--verify [--offline]]
+  run --spec <file|-> [--secure] [--verify [--offline]] [--certificate <text> --reading <text>]
                                      run a spec and print the verdict as JSON
   status [--recent <n>]              print the queue and the last ended runs as JSON
   verify --run <run> --repo <dir> [--commit <rev>] [--offline]
                                      compare the files a run started from with a git commit
+  certificate save --run <run> --repo <dir> --about <text> --reading <text> [--spec <file|->]
+                                     leave a declaration of a run already made in its repository
+  certificate check <file> --repo <dir>
+                                     tell whether a declaration is the one of a record
   setup [--launchers <dir>] [--pull] [--adopt-policy-from <dir>]
                                      prepare this machine
   mcp [--secure]                     serve the sandbox tools over MCP on stdin/stdout
 ```
 
 `explosive-sandbox schema run-spec` prints the shape of a spec. `run` exits 0 whatever the verdict says;
-read the verdict, not the exit code. A request can only tighten the policy: a looser one comes back as
+read the verdict, not the exit code. Only with `--certificate` it exits 4 when there is no declaration. A request can only tighten the policy: a looser one comes back as
 `refused`, naming the policy key.
 
 ### Running a project
 
 Out of the box only code passed inline, in the spec's `files`, runs. To run a project, list its folder under
 `projectPaths` in `policy.json`, in the [data directory](https://github.com/entelekheia-ai/explosive-sandbox/blob/main/docs/reference/data-directory.md), and name it as `project` in the spec.
-The run works on a copy; the original is never written.
+The run works on a copy, and never writes to the original.
 
 To test the project with a script of your own, put the script in the spec's `files` under `.explosive-sandbox/tests/`. `verify` tells the
 files there from the project's, and says how many there were:
@@ -188,6 +192,18 @@ from npm's cache. `--offline` keeps it on this machine, and `"verifyNetwork": "n
 lockfile that it is the one the project asked for. Neither says that it is safe.
 
 [Verifying a run](https://github.com/entelekheia-ai/explosive-sandbox/blob/main/docs/reference/verify.md) has the rules: what is compared, what is asked of the network and what is let through.
+
+### Showing that a project was tested
+
+A run can leave a short public file in the project's repository: which commit was tested, when, and under what isolation.
+
+```sh
+explosive-sandbox run --spec spec.json --certificate "Hostile input" --reading "No input made the parser crash"
+```
+
+It is written to `.explosive-sandbox/journal/` only when the command ended with 0 and the files are the commit's, and it says nothing of how the test was
+made. The full record stays on your machine. Nothing signs the file: a reader has to believe you that the test ran.
+[Declarations](https://github.com/entelekheia-ai/explosive-sandbox/blob/main/docs/reference/certificate.md) has the rules.
 
 ### What stays on your disk
 

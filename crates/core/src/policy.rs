@@ -337,6 +337,12 @@ fn check_bound<T: PartialOrd + Default + Display>(name: &str, b: &Bound<T>) -> R
 }
 
 impl Policy {
+    /// Whether `real`, a canonical path, is under one of [`project_paths`](Policy::project_paths), compared by path
+    /// component after the links of each entry are resolved. An entry that does not exist holds nothing.
+    pub fn admits_project(&self, real: &Path) -> bool {
+        under_any(real, &self.project_paths)
+    }
+
     /// Reads and validates the policy file at `path`.
     ///
     /// Refuses with key `setup` when the file does not exist (`setup` has not run), with key
@@ -666,7 +672,7 @@ fn canonical_project(project: &Path) -> Result<PathBuf, Refusal> {
 /// sides and by path component. Returns the canonical path it checked.
 fn check_project_admitted(project: &Path, policy: &Policy) -> Result<PathBuf, Refusal> {
     let real = canonical_project(project)?;
-    if under_any(&real, &policy.project_paths) {
+    if policy.admits_project(&real) {
         return Ok(real);
     }
     Err(Refusal::keyed(

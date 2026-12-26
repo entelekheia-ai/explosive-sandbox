@@ -54,6 +54,9 @@ fn record_with(
         packages,
         changed: None,
         container_signed_by_apple: None,
+        image: None,
+        filled: None,
+        spec_hash: None,
     });
     let dir = rig.at("data/journal");
     let mut builder = std::fs::DirBuilder::new();
