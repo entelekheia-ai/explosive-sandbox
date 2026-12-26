@@ -140,21 +140,24 @@ pub struct Policy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ContainerService {
-    /// A stopped system is a refusal naming `containerService`.
+    /// A stopped system is a refusal naming `containerService`, and whoever can ask the user may start it and run again.
     #[default]
     Refuse,
     /// A stopped system is started with `container system start --disable-kernel-install`.
     Start,
+    /// A stopped system is a refusal, and nobody is asked. Versions before the app refuse a policy that says so.
+    Never,
 }
 
 /// Whether a comparison may use the network. One that may not is made all the same, with what npm's cache has.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum VerifyNetwork {
-    /// One asked for on the command line may, since the command is the user's own. One asked for over MCP may not: nothing asks the user yet.
+    /// One asked for on the command line may, since the command is the user's own. One a tool asked for may once the user said yes to
+    /// it, which only what starts the run for the tool can say.
+    #[default]
     Ask,
     /// It may.
-    #[default]
     Allow,
     /// It may not, whoever asks.
     Never,
@@ -170,8 +173,8 @@ impl VerifyNetwork {
 pub const CONTAINER_SERVICE_ENV: &str = "EXPLOSIVE_SANDBOX_CONTAINER_SERVICE";
 
 impl ContainerService {
-    /// The value a run uses: `Start` only when the policy and `env` both say `start`. `env` of `None`
-    /// or an empty string is absent, so the policy alone decides.
+    /// The value a run uses: `Start` only when the policy and `env` both say `start`, and `Never` when the policy says so. `env` of
+    /// `None` or an empty string is absent, so the policy alone decides.
     ///
     /// Refuses, naming `EXPLOSIVE_SANDBOX_CONTAINER_SERVICE`, a present value other than `refuse` or
     /// `start`, even when the policy already says `refuse`.
@@ -186,10 +189,10 @@ impl ContainerService {
                 )));
             }
         };
-        Ok(if policy == Self::Start && from_env == Self::Start {
-            Self::Start
-        } else {
-            Self::Refuse
+        Ok(match (policy, from_env) {
+            (Self::Never, _) => Self::Never,
+            (Self::Start, Self::Start) => Self::Start,
+            _ => Self::Refuse,
         })
     }
 
@@ -271,7 +274,7 @@ impl Default for Policy {
                 max_concurrent: 1,
             },
             container_service: ContainerService::Refuse,
-            verify_network: VerifyNetwork::Allow,
+            verify_network: VerifyNetwork::Ask,
             disk: DiskMode::Soft,
         }
     }
@@ -338,6 +341,17 @@ fn check_bound<T: PartialOrd + Default + Display>(name: &str, b: &Bound<T>) -> R
 }
 
 impl Policy {
+    /// The keys that leave something to the user's word, for one who can ask for it: what a run would be refused, or do without,
+    /// unless the user says yes.
+    pub fn asks(&self) -> Vec<&'static str> {
+        let service = ContainerService::effective(self) == Ok(ContainerService::Refuse);
+        let network = self.verify_network == VerifyNetwork::Ask;
+        [("containerService", service), ("verifyNetwork", network)]
+            .into_iter()
+            .filter_map(|(key, is_open)| is_open.then_some(key))
+            .collect()
+    }
+
     /// Reads and validates the policy file at `path`.
     ///
     /// Refuses with key `setup` when the file does not exist (`setup` has not run), with key
@@ -742,7 +756,7 @@ fn check_native_project(spec: &RunSpec, policy: &Policy) -> Result<PathBuf, Refu
 mod tests {
     #[test]
     fn container_service_resolves_to_the_stricter_source() {
-        use ContainerService::{Refuse, Start};
+        use ContainerService::{Never, Refuse, Start};
         for (policy, env, want) in [
             (Refuse, None, Refuse),
             (Refuse, Some(""), Refuse),
@@ -752,6 +766,9 @@ mod tests {
             (Start, Some(""), Start),
             (Start, Some("refuse"), Refuse),
             (Start, Some("start"), Start),
+            (Never, None, Never),
+            (Never, Some("start"), Never),
+            (Never, Some("refuse"), Never),
         ] {
             assert_eq!(
                 ContainerService::resolve(policy, env),
@@ -759,7 +776,7 @@ mod tests {
                 "{policy:?} {env:?}"
             );
         }
-        for policy in [Refuse, Start] {
+        for policy in [Refuse, Start, Never] {
             let r = ContainerService::resolve(policy, Some("Start")).unwrap_err();
             assert!(r.reason.contains(CONTAINER_SERVICE_ENV), "{r:?}");
         }
@@ -1375,6 +1392,29 @@ mod tests {
         v.as_object_mut().unwrap().remove("masks");
         let p = load_str(&v.to_string()).unwrap();
         assert!(p.project_paths.is_empty() && p.masks.is_empty());
+    }
+
+    #[test]
+    fn what_waits_for_the_users_word_is_what_the_policy_leaves_open() {
+        let asks = |service, network| {
+            let policy = Policy {
+                container_service: service,
+                verify_network: network,
+                ..Policy::default()
+            };
+            policy.asks()
+        };
+        use ContainerService as Service;
+        assert_eq!(
+            Policy::default().asks(),
+            ["containerService", "verifyNetwork"]
+        );
+        assert_eq!(asks(Service::Start, VerifyNetwork::Ask), ["verifyNetwork"]);
+        assert_eq!(
+            asks(Service::Refuse, VerifyNetwork::Never),
+            ["containerService"]
+        );
+        assert_eq!(asks(Service::Never, VerifyNetwork::Allow), [""; 0]);
     }
 
     /// Two versions share one policy file, and the older refuses a key it does not know: `setup` writes none that is new.

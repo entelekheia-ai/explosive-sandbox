@@ -28,6 +28,9 @@ pub struct RunContext {
     /// Whether no text of the run is kept: its queue entry has no command, and its journal line has sizes in
     /// place of text.
     pub secure: bool,
+    /// When this process started, given by one that takes a signal as a request to end this run and owns no other; `None` from
+    /// [`mint`](Self::mint).
+    pub owner_start: Option<String>,
 }
 
 impl RunContext {
@@ -59,6 +62,7 @@ impl RunContext {
             entry,
             unnamed,
             secure: secure || spec.is_some_and(|s| s.secure),
+            owner_start: None,
         }
     }
 
@@ -141,6 +145,7 @@ fn unnamed_parts(case: Unnamed) -> (BuildParts, Option<Unnamed>) {
 }
 
 /// A moment in UTC, to the nanosecond.
+#[derive(Debug, Clone, Copy)]
 pub struct Timestamp {
     nanos: u64,
 }

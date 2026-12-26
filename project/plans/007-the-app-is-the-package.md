@@ -194,9 +194,9 @@ or waiting, the module also asks every ten seconds. The folders to look at come 
 A throwaway module proved what the design rests on: calls of 75, 345 and 660 s ended well, the last being about
 the longest legitimate one, five minutes in the queue and five of command with its preparation; a subagent sees
 the tool; when a `claude -p` was interrupted its child got `SIGTERM`, had the ten seconds it took to clean, and
-was not killed; the child of a Claude Code that is itself killed goes on. Escape in an interactive session, with
-other sessions at work, was not tried and is the first check of Track 2. `$.process.run` does not serve: it ends
-at ten minutes. The answer of a registered tool must be text, so the verdict goes as its JSON.
+was not killed; the child of a Claude Code that is itself killed goes on. Escape in an interactive session ended
+its run in 0.4 s, and killing Claude Code in 0.7 s, while other runs went on (Track 2). `$.process.run` does not
+serve: it ends at ten minutes. The answer of a registered tool must be text, so the verdict goes as its JSON.
 
 The tools' names change to `mcp__explosive-sandbox__sandbox_run` and the like, so a permission given to the old
 name must be given again. The module does not load where an organisation allows only its own, in the desktop
@@ -287,12 +287,12 @@ flowchart TD
   the signal.
 - A handler only sets a flag; `watch` and `wait_watching`, which look at the run on every turn, act on it.
   Before the command, the flag is the `cancelled` that `drive` already asks.
-- The end of the parent is watched with `kqueue`, as `launcher/launcher.c` does, and only when the caller asks
-  for it with a flag: a run started in a terminal and left alone keeps going.
-- Ctrl-C in a terminal also reaches the `container exec` that the run waits for. The flag wins over the status
-  that child returns, so the run is `interrupted` and not a failure of its command.
-- `/reload-plugins`, and turning the plugin off, unload the module, which ends its processes. The runs of that
-  session end as `interrupted`, with their line in the journal. An update of the app reloads nothing.
+- The end of the parent is seen by asking for the parent's pid on every turn, and only when the caller asks for
+  it with a flag: a run started in a terminal and left alone keeps going.
+- `container` runs in a process group of its own, so Ctrl-C in a terminal reaches the run alone, which still has
+  its container to end.
+- Unloading the module ends its processes, and their runs as `interrupted`. `/reload-plugins` does not do that
+  to a run at work: Claude Code queues it until the turn ends. An update of the app reloads nothing.
 - `run --entry mcp` lets the journal say that a tool asked; today the command always writes `cli`.
 - The mutex around `hdiutil` becomes a file lock, since the runs it separates are now in different processes.
 - The bound of four pending runs per session stays, in the hooks module and in the MCP server.
@@ -568,10 +568,10 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
       suspended; with `secure` on, no text of a run is in the queue or the journal; each choice of "Asking the
       person" does what its table says, in a session, in `claude -p`, over MCP and on the command line; no
       answer but the one that names the kernel downloads it; a model that sends the approval as an argument gets
-      none, in Claude Code and over MCP; `/reload-plugins` during a run ends it as `interrupted`; a run killed
-      outright leaves the pane within ten seconds; and with a session and its pane open and no run, no process
-      of the product exists. It writes ADR-0003: no process at rest, one for each run, which executable the
-      module starts and what vouches for it. A security review on the strongest model reads it before it merges.
+      none, in Claude Code and over MCP;  a run killed outright leaves the pane within ten seconds; and with a
+      session and its pane open and no run, no process of the product exists. It writes ADR-0003: no process at
+      rest, one for each run, which executable the module starts and what vouches for it. A security review on
+      the strongest model reads it before it merges.
 - [ ] **Track 3 — What a run costs.** The trash and its limit, the single probe, the journal read from its end,
       and the doubt that is missing on a link to another version. The disk watch is fixed before this plan
       starts, by the rule under "The cost of a run". At the end, on a project of some 17,000 files, a run
@@ -618,16 +618,17 @@ track either settles its items or says why not.
 - **Track 2.** Asking for a slot, and reading the queue, wait for `queue.lock` with no limit
   (`crates/core/src/queue.rs`): a process suspended while it holds that lock stops every run. A run's start is
   written only when the queue is free within 250 ms and is not tried again, so a run at work can stay
-  "preparing". A `container` killed at its deadline can leave a process it started (`ContainerProgram.ask`).
+  "preparing".
 - **Track 3.** A link to another signed version than the lockfile's is `verified` with no doubt recorded: the
   doubts are of package folders alone (`doubt`, `src/packages.rs`). It is mended here, before Track 6 shows a
   certificate. Reading the journal takes a line whole, whatever its length (`crates/core/src/journal.rs`). The
   debt in `src/repo.rs`, on pack entries that yield nothing, goes to Plan-008, which changes that file while
   this plan runs.
-- **Track 5.** A process killed between a new policy file and its rename leaves `.policy.json.<pid>.<nanos>`,
-  which nothing removes. Edits of the policy that were not saved are lost when the app quits, with no question.
-  No test holds that a folder chosen in the panel joins the list as it is by then, or that Save is off while a
-  text is typed and not added.
+- **Track 5.** A `container` killed at its deadline can leave a process it started (`ContainerProgram.ask`). A
+  process killed between a new policy file and its rename leaves `.policy.json.<pid>.<nanos>`, which nothing
+  removes. Edits of the policy that were not saved are lost when the app quits, with no question. No test holds
+  that a folder chosen in the panel joins the list as it is by then, or that Save is off while a text is typed
+  and not added.
 - **Track 6.** A member can hold characters that reverse the direction of text, so the certificate's screen
   shows them as the app's other text does.
 - **Track 7.** No workflow builds the XCFramework or runs the Swift tests. The app names only UniFFI, which is
@@ -771,6 +772,18 @@ track either settles its items or says why not.
   Rationale: the maintainer's ruling, asked again after the review said that a warning would hold the queue at
   one.
   Date / Author: 2026-12-26 / Danilo Borges
+
+- Decision: the wait for the queue's lock has a limit and keeps its order: a thread takes the system's own wait,
+  and is given up on in time.
+  Rationale: trying again and again has a limit too, but whoever reads the status in a loop then keeps every run
+  out; the queue's own test showed it.
+  Date / Author: 2026-12-26 / the session running this plan
+
+- Decision: the end of the parent is asked for on every turn, in place of `kqueue`, and `container` gets a
+  process group of its own.
+  Rationale: the loops that act on a stop turn every 10 to 50 ms already, and a client ended by the same Ctrl-C
+  as its run was a race for each call.
+  Date / Author: 2026-12-26 / the session running this plan
 
 - Decision: an adversarial review of this plan, asked by the maintainer, found no blocker, eight major points
   and four minor ones. All were checked and all are taken into the text: the options that the notice would hide,

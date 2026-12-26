@@ -6,11 +6,13 @@ mod compose;
 mod mcp;
 mod packages;
 mod pnpm;
+mod process;
 mod repo;
 mod run;
 mod setup;
 mod signed;
 mod stage;
+mod stop;
 #[cfg(all(test, feature = "integration"))]
 mod testkit;
 mod verify;
@@ -90,6 +92,22 @@ enum Command {
         /// With `--verify`, ask no registry.
         #[arg(long, requires = "verify")]
         offline: bool,
+        /// The entrance recorded for the run; a tool that starts this command for a model says `mcp`.
+        #[arg(long, value_enum, default_value_t = Entrance::Cli, hide = true)]
+        entry: Entrance,
+        /// End the run when the process that started this one ends.
+        #[arg(long)]
+        with_parent: bool,
+        /// With `--entry mcp`, the user was asked and said yes to `--verify` using the network. It is the word of what starts this
+        /// command, and counts only while the policy's `verifyNetwork` is `ask`.
+        #[arg(long, requires = "verify", hide = true)]
+        network_approved: bool,
+    },
+    /// Stop one run, waiting or at work, and wait until it has ended: its verdict is then `interrupted`, or `refused` when its
+    /// command had not started. The exit code is 2 when it was not stopped, and why is printed.
+    Stop {
+        /// The run's local name, as `status` shows it.
+        run: String,
     },
     /// Print the queue and the last ended runs as JSON; the exit code is 2 when they cannot be read.
     Status {
@@ -117,6 +135,10 @@ enum Command {
         #[arg(long)]
         offline: bool,
     },
+    /// Print what the tools are, for a plugin that registers them, and the folders whose files change when the queue or the
+    /// journal does.
+    #[command(hide = true)]
+    Tools,
     /// Serve the `sandbox_run`, `sandbox_validate` and `sandbox_status` tools over MCP on standard input
     /// and output.
     Mcp {
@@ -143,6 +165,22 @@ enum Command {
         #[arg(long)]
         hold_ms: u64,
     },
+}
+
+/// The names `--entry` takes.
+#[derive(Clone, Copy, ValueEnum)]
+enum Entrance {
+    Cli,
+    Mcp,
+}
+
+impl From<Entrance> for Entry {
+    fn from(name: Entrance) -> Entry {
+        match name {
+            Entrance::Cli => Entry::Cli,
+            Entrance::Mcp => Entry::Mcp,
+        }
+    }
 }
 
 /// The names `schema` takes.
@@ -231,14 +269,22 @@ pub fn command() -> u8 {
             if print_line(&text) { 0 } else { 1 }
         }
         Command::Validate { spec, policy } => {
+            let mut asks = Vec::new();
             let result = read_spec(&spec).and_then(|t| {
                 let policy_path = match policy {
                     Some(p) => p,
                     None => default_policy_path()?,
                 };
-                validate_text(&t, &policy_path).map(|(_, resolved)| resolved)
+                validate_text(&t, &policy_path).map(|(policy, resolved)| {
+                    asks = policy.asks();
+                    resolved
+                })
             });
-            let (out, ok) = validate_output(result);
+            let (mut out, ok) = validate_output(result);
+            if ok {
+                // For what starts runs for a model and can ask the user: a tool's answer has no use for it.
+                out["asks"] = asks.into();
+            }
             let code = if ok { 0 } else { 1 };
             if print_line(&out.to_string()) {
                 code
@@ -269,6 +315,9 @@ pub fn command() -> u8 {
             secure,
             verify,
             offline,
+            entry,
+            with_parent,
+            network_approved,
         } => {
             let text = read_spec(&spec);
             let parsed: Option<RunSpec> = text
@@ -281,14 +330,22 @@ pub fn command() -> u8 {
                     && text
                         .as_ref()
                         .is_ok_and(|t| journal::unreadable_asks_for_secure(t));
-            let context = RunContext::mint(Entry::Cli, parsed.as_ref(), secure);
+            let mut context = RunContext::mint(entry.into(), parsed.as_ref(), secure);
+            // This process owns this run alone, so a signal to it is a request about this run.
+            process::take_requests(with_parent);
+            context.owner_start = process::start_of(std::process::id());
             let asked_policy = policy.clone();
             let ended = match text.and_then(|text| {
                 let policy_path = match policy {
                     Some(p) => p,
                     None => default_policy_path()?,
                 };
-                Ok(run::run_text(&text, &policy_path, &context))
+                Ok(run::run_text(
+                    &text,
+                    &policy_path,
+                    &context,
+                    &process::asked,
+                ))
             }) {
                 Ok(ended) => ended,
                 Err(refusal) => Verdict::refused(refusal, None, None).into(),
@@ -303,11 +360,37 @@ pub fn command() -> u8 {
                 let project = parsed.as_ref().and_then(|spec| spec.project.as_deref());
                 // One with no project has no commit either, which the answer says.
                 let project = project.unwrap_or(std::path::Path::new("/"));
-                let (answer, _) =
-                    verified(&context.local_name, project, None, offline, asked_policy);
+                let asker = match entry {
+                    Entrance::Cli => verify::Asker::User,
+                    // Then it is the user who asks.
+                    Entrance::Mcp if network_approved => verify::Asker::User,
+                    Entrance::Mcp => verify::Asker::Client,
+                };
+                let offline = kept_offline(offline, asked_policy, asker);
+                let asked = || process::asked().is_some();
+                let (report, kept) =
+                    verify::of_user(&context.local_name, project, None, offline, &asked);
+                let answer = match (entry, kept) {
+                    // The short form: the lists of a report can have thousands of paths, and a tool's answer goes into a conversation.
+                    (Entrance::Mcp, Some(kept)) => serde_json::to_value(kept).unwrap_or_default(),
+                    _ => reported(report).0,
+                };
                 print_line(&answer.to_string());
             }
             if printed { 0 } else { 1 }
+        }
+        Command::Stop { run } => {
+            let stopped =
+                data::data_dir().and_then(|data| stop::stop(&data::canonical(&data), &run));
+            let (out, code) = match stopped {
+                Ok(()) => (serde_json::json!({ "ok": true, "run": run }), 0),
+                Err(refusal) => (status::refused(&refusal), 2),
+            };
+            if print_line(&out.to_string()) {
+                code
+            } else {
+                1
+            }
         }
         Command::Status { recent } => {
             let (out, ok) = status::output(Some(recent));
@@ -323,21 +406,31 @@ pub fn command() -> u8 {
             commit,
             offline,
         } => {
-            let (out, code) = verified(&run, &repo, commit.as_deref(), offline, None);
+            let (out, code) = verified(&run, &repo, commit.as_deref(), offline);
             if print_line(&out.to_string()) {
                 code
             } else {
                 1
             }
         }
+        Command::Tools => {
+            let watch = data::data_dir().map(|data| {
+                let data = data::canonical(&data);
+                [data::queue_dir(&data), data::journal_dir(&data)]
+            });
+            let out =
+                serde_json::json!({ "tools": mcp::tools(), "watch": watch.unwrap_or_default() });
+            if print_line(&out.to_string()) { 0 } else { 1 }
+        }
         Command::Mcp { secure } => {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
+            // One thread: it reads the client and waits. What blocks has threads of its own, made when there is something to do.
+            let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("a tokio runtime starts");
             let result = runtime.block_on(mcp::serve(secure || journal::secure_from_env()));
-            // A run blocked in a queue or a sandbox is not told to stop; dropping the runtime would
-            // wait for it, so a client that left would keep the server alive for as long as it takes.
+            // Dropping the runtime would wait for the runs in progress, so a client that left would keep the server alive for as
+            // long as they take. Their processes see that this one is gone, and end them.
             runtime.shutdown_timeout(MCP_SHUTDOWN);
             match result {
                 Ok(()) => 0,
@@ -374,21 +467,36 @@ pub fn command() -> u8 {
     }
 }
 
-/// Compares the run `name` and gives the answer to print, and its exit code. The policy at `policy` can keep it offline.
+/// Compares the run `name` and gives the answer to print, and its exit code. The user's policy can keep it offline.
 fn verified(
     name: &str,
     repo: &std::path::Path,
     commit: Option<&str>,
     offline: bool,
-    policy: Option<PathBuf>,
 ) -> (serde_json::Value, u8) {
+    let offline = kept_offline(offline, None, verify::Asker::User);
+    reported(verify::of_user(name, repo, commit, offline, &|| false).0)
+}
+
+/// Why a comparison asks no registry, if it does not: `offline` was asked for, or the policy at `policy`, the user's when `None`, says
+/// so to `asker`.
+fn kept_offline(
+    offline: bool,
+    policy: Option<PathBuf>,
+    asker: verify::Asker,
+) -> Option<verify::Offline> {
+    if offline {
+        return Some(verify::Offline::Requested);
+    }
     let policy = policy.map_or_else(default_policy_path, Ok);
-    let kept_offline = |path: PathBuf| verify::kept_offline(&path, verify::Asker::User);
-    let offline = match offline {
-        true => Some(verify::Offline::Requested),
-        false => policy.map_or(Some(verify::Offline::Policy), kept_offline),
-    };
-    match verify::of_user(name, repo, commit, offline, &|| false).0 {
+    policy.map_or(Some(verify::Offline::Policy), |path| {
+        verify::kept_offline(&path, asker)
+    })
+}
+
+/// A comparison's answer to print, and its exit code.
+fn reported(report: Result<verify::Report, Refusal>) -> (serde_json::Value, u8) {
+    match report {
         Ok(report) => (
             serde_json::to_value(&report).expect("a report is always JSON"),
             match report.result {

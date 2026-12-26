@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The MCP server: `sandbox_run`, `sandbox_validate` and `sandbox_status` over stdio, built on the same
-//! functions the CLI calls, so a request gives the same answer whichever way it arrives.
+//! The MCP server: `sandbox_run`, `sandbox_validate` and `sandbox_status` over stdio. A run is a process of its own, the command
+//! line's `run`; the other two call the functions the command line calls. So a request gives the same answer whichever way it arrives.
 
+use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -19,15 +22,16 @@ use crate::spec::RunSpec;
 use crate::state::Entry;
 use crate::status;
 use crate::verdict::Verdict;
-use crate::verify::{self, Asker, Offline};
 
 /// The most `sandbox_run` calls in flight, waiting or running. Each holds a blocking thread while it
 /// waits for a queue slot, so an unbounded burst would use up the pool `sandbox_validate` needs; the
 /// ones past the cap are refused without waiting for a slot, only for the journal, for a bounded time.
 const MAX_PENDING_RUNS: usize = 4;
 
-/// How long `sandbox_status` has to answer. Reading the queue waits for its lock with no limit of its own,
-/// and a process stopped while it holds that lock would keep the caller, who asks again and again, waiting.
+/// How often a run's process is looked at, and whether its caller still wants it.
+const TURN: Duration = Duration::from_millis(20);
+
+/// How long `sandbox_status` has to answer.
 const STATUS_WAIT: Duration = Duration::from_secs(5);
 
 /// The input of `sandbox_status`.
@@ -78,6 +82,80 @@ impl schemars::JsonSchema for RunArgs {
             properties.insert("verify".to_owned(), verify);
         }
         schema
+    }
+}
+
+/// One call of `sandbox_run`, on its way to a process of its own.
+struct RunRequest {
+    /// The spec.
+    text: String,
+    secure: bool,
+    verify: bool,
+}
+
+impl RunRequest {
+    /// Starts `run` for this request and gives what the tool answers: the verdict, with the comparison beside it when one was
+    /// asked for. The process ends its run when `cancelled()` is true or when this one is gone, so nothing that happens to it or
+    /// to the server touches another run.
+    ///
+    /// Errors when the process cannot be started, or ends without a verdict, as one that was killed does.
+    fn carry_out(&self, cancelled: &dyn Fn() -> bool) -> Result<serde_json::Value, String> {
+        let program = std::env::current_exe().map_err(|e| format!("where this program is: {e}"))?;
+        let mut command = Command::new(program);
+        // The name that makes the app's executable the command line.
+        command.arg0("explosive-sandbox").args([
+            "run",
+            "--spec",
+            "-",
+            "--entry",
+            "mcp",
+            "--with-parent",
+        ]);
+        for (flag, is_asked) in [("--secure", self.secure), ("--verify", self.verify)] {
+            command.args(is_asked.then_some(flag));
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("the run's process cannot be started: {e}"))?;
+        // A process that ended before it read all of it says why itself.
+        let _ = child
+            .stdin
+            .take()
+            .map(|mut stdin| stdin.write_all(self.text.as_bytes()));
+        let mut stdout = child.stdout.take().expect("piped");
+        let answer = std::thread::spawn(move || {
+            let mut answer = String::new();
+            stdout.read_to_string(&mut answer).map(|_| answer)
+        });
+        let mut was_told = false;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(e) => return Err(format!("waiting for the run's process: {e}")),
+            }
+            if !was_told && cancelled() {
+                was_told = true;
+                // SAFETY: no memory is involved. The child was not reaped yet, so the pid is its own.
+                unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+            }
+            std::thread::sleep(TURN);
+        };
+        let answer = answer.join().ok().and_then(Result::ok).unwrap_or_default();
+        let mut lines = answer
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>);
+        let Some(Ok(mut verdict)) = lines.next() else {
+            return Err(format!(
+                "the run's process ended without a verdict ({status}); the status shows whether the run is recorded"
+            ));
+        };
+        if let Some(Ok(answer)) = lines.next() {
+            verdict["verification"] = answer;
+        }
+        Ok(verdict)
     }
 }
 
@@ -184,45 +262,19 @@ impl Sandbox {
             .await?;
             return structured(verdict);
         };
-        // The token is cancelled when the client sends `notifications/cancelled`; the run polls it.
+        let request = RunRequest {
+            text,
+            secure,
+            verify,
+        };
         let cancel = context.ct;
-        let verdict = blocking(move || {
+        blocking(move || {
             let _place = place;
-            let context = RunContext::mint(Entry::Mcp, Some(&spec), secure);
-            let ended = match crate::data::policy_path_from_env() {
-                Ok(policy) => {
-                    crate::run::run_text_unless(&text, &policy, &context, &|| cancel.is_cancelled())
-                }
-                Err(refusal) => Verdict::refused(refusal, None, None).into(),
-            };
-            journal::record_ended(&context, Some(&spec), &ended.verdict, ended.provenance);
-            // The run has let go of its slot, and its line is written.
-            let answer = (verify && !cancel.is_cancelled()).then(|| {
-                let policy = crate::data::policy_path_from_env();
-                let offline = policy.map_or(Some(Offline::Policy), |path| {
-                    verify::kept_offline(&path, Asker::Client)
-                });
-                // One with no project has no commit either, which the answer says.
-                let project = spec.project.as_deref().unwrap_or(std::path::Path::new("/"));
-                verify::of_user(&context.local_name, project, None, offline, &|| {
-                    cancel.is_cancelled()
-                })
-            });
-            (ended.verdict, answer)
+            request.carry_out(&|| cancel.is_cancelled())
         })
-        .await?;
-        let (verdict, answer) = verdict;
-        let mut result = structured(verdict)?;
-        if let (Some((report, kept)), Some(content)) = (answer, &mut result.structured_content) {
-            // The short form: the lists of a report can have thousands of paths.
-            content["verification"] = match (kept, report) {
-                (Some(kept), _) => serde_json::to_value(kept).unwrap_or_default(),
-                (None, Err(refusal)) => status::refused(&refusal),
-                (None, Ok(_)) => serde_json::Value::Null,
-            };
-            result = CallToolResult::structured(content.take());
-        }
-        Ok(result)
+        .await?
+        .map(CallToolResult::structured)
+        .map_err(|why| ErrorData::internal_error(why, None))
     }
 
     /// Checks a run spec against the user's policy without running it.
@@ -281,6 +333,11 @@ impl ServerHandler for Sandbox {
             "Runs untrusted code in a disposable sandbox. Call sandbox_validate to see what a spec resolves to, sandbox_run to run it, sandbox_status to see the queue and the last runs.",
         )
     }
+}
+
+/// What the server offers, for a caller that has tools of its own to register: each tool's `name`, `description` and `inputSchema`.
+pub fn tools() -> serde_json::Value {
+    serde_json::to_value(Sandbox::tool_router().list_all()).unwrap_or_default()
 }
 
 /// Serves the three tools on standard input and output until the client closes them.

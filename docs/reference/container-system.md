@@ -10,7 +10,8 @@ container system start
 Or let a run do it: set `"containerService": "start"` in `policy.json` (the default is `"refuse"`, and
 a stopped system then comes back as `refused`, naming `containerService`). A run then starts a stopped
 system with `container system start --disable-kernel-install` and never downloads the kernel: on a
-machine without one the run is `refused`, naming `setup`. The plugin mirrors the key as its
+machine without one the run is `refused`, naming `setup`. With `"never"` a stopped system is `refused` too,
+and Claude Code does not ask to start it. The plugin mirrors the key as its
 `container_service` setting (`refuse` or `start`, default `refuse`), passed to the server as
 `EXPLOSIVE_SANDBOX_CONTAINER_SERVICE`; the stricter of the two wins, so `start` needs both, and any other
 value in the variable is refused naming it.

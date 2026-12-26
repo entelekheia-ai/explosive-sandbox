@@ -10,3 +10,4 @@ no opinions. Mirror the code; when they diverge, the code wins.
 - [Disk ceiling](disk-ceiling.md): `soft` and `hard`, what each costs and which backend has it.
 - [Journal](journal.md): what a run leaves on your disk, when it goes, and how to keep its text out.
 - [Queue and last runs](queue-and-status.md): what `status` and the pane show.
+- [Stopping a run](stopping-a-run.md): the ways a run ends before its time, `stop`, and what the verdict then says.

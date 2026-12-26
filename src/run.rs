@@ -5,6 +5,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::backend::Stop;
 use crate::backend::container::{self, ContainerBackend};
 use crate::backend::native::NativeBackend;
 use crate::context::{RunContext, owner_alive};
@@ -36,19 +37,16 @@ fn queue_wait(timeout_ms: u64) -> Duration {
 /// queue wait is bounded by the run's timeout (at least 60 s) and past it the run is refused naming the
 /// queue. A data directory, `policy.json` or `launchers/` that another user owns or that group or
 /// others can write to is refused naming the path. `context` names the run in the queue and names its stage.
-pub fn run_text(text: &str, policy_path: &Path, context: &RunContext) -> Ended {
-    run_text_unless(text, policy_path, context, &|| false)
-}
-
-/// [`run_text`] that gives up when `cancelled()` is true: while waiting in the queue, before the
-/// stage and before the run. A cancelled run is a `refused` verdict that no one reads, and it never
-/// takes a slot it was still waiting for.
-pub fn run_text_unless(
+///
+/// It ends when `stop()` says that someone wants it to: as a `refused` verdict while its command has not run, and it then never takes a
+/// slot it was still waiting for; as an `interrupted` one after.
+pub fn run_text(
     text: &str,
     policy_path: &Path,
     context: &RunContext,
-    cancelled: &dyn Fn() -> bool,
+    stop: &dyn Fn() -> Option<Stop>,
 ) -> Ended {
+    let cancelled: &dyn Fn() -> bool = &|| stop().is_some();
     // Before the policy is parsed: a file another user can write is not read at all.
     if let Ok(d) = data::data_dir()
         && let Err(refusal) = data::check_private(&data::canonical(&d))
@@ -67,31 +65,22 @@ pub fn run_text_unless(
     match run.backend {
         BackendId::MacosNative => {
             let backend = NativeBackend::new(data.clone());
-            drive(
-                &backend,
-                &policy,
-                &run,
-                context,
-                &data,
-                wait,
-                cancelled,
-                |id| {
-                    let started = Instant::now();
-                    // The per-user native lock gets the same wait as the queue, and the same cancellation.
-                    let stage = backend.stage_until(
-                        id,
-                        run.project.as_deref(),
-                        &run.files,
-                        run.cwd.as_deref(),
-                        &policy.masks,
-                        Some(started + wait),
-                        cancelled,
-                    )?;
-                    let waited = started.elapsed().saturating_sub(stage.built());
-                    hash_stage(&stage, &run, context, cancelled);
-                    Ok((stage, millis(waited)))
-                },
-            )
+            drive(&backend, &policy, &run, context, &data, wait, stop, |id| {
+                let started = Instant::now();
+                // The per-user native lock gets the same wait as the queue, and the same cancellation.
+                let stage = backend.stage_until(
+                    id,
+                    run.project.as_deref(),
+                    &run.files,
+                    run.cwd.as_deref(),
+                    &policy.masks,
+                    Some(started + wait),
+                    cancelled,
+                )?;
+                let waited = started.elapsed().saturating_sub(stage.built());
+                hash_stage(&stage, &run, context, cancelled);
+                Ok((stage, millis(waited)))
+            })
         }
         BackendId::AppleContainer => {
             let image = run
@@ -103,21 +92,12 @@ pub fn run_text_unless(
             let backend = ContainerBackend::new(image)
                 .with_service(service)
                 .with_project_of(context);
-            drive(
-                &backend,
-                &policy,
-                &run,
-                context,
-                &data,
-                wait,
-                cancelled,
-                |id| {
-                    let stage =
-                        container_stage(&data, id, &run, &policy, &container::stop_run_container)?;
-                    hash_stage(&stage, &run, context, cancelled);
-                    Ok((Box::new(stage), 0))
-                },
-            )
+            drive(&backend, &policy, &run, context, &data, wait, stop, |id| {
+                let stage =
+                    container_stage(&data, id, &run, &policy, &container::stop_run_container)?;
+                hash_stage(&stage, &run, context, cancelled);
+                Ok((Box::new(stage), 0))
+            })
         }
     }
 }
@@ -335,6 +315,7 @@ mod tests {
             r#"{"argv":["true"],"files":{"a":"b"}}"#,
             &t.path().join("policy.json"),
             &context(),
+            &|| None,
         )
         .verdict;
         assert_eq!(v.verdict, VerdictKind::Refused);

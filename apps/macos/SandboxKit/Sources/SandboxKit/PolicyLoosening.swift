@@ -47,8 +47,8 @@ public enum PolicyLoosening: Equatable, Sendable {
       all.append(.startsContainers)
     }
     if word(before, .disk) == "hard", word(after, .disk) != "hard" { all.append(.softDisk) }
-    // The core leaves this key out when it is "allow", and a file can leave it out as well.
-    func asks(_ policy: JSON) -> Int { ["never", "ask"].firstIndex(of: policy[["verifyNetwork"]]?.word ?? "allow") ?? 2 }
+    // The core leaves this key out when it is "ask", and a file can leave it out as well.
+    func asks(_ policy: JSON) -> Int { ["never", "ask"].firstIndex(of: policy[["verifyNetwork"]]?.word ?? "ask") ?? 2 }
     if asks(after) > asks(before) { all.append(.asksRegistry) }
     let native: Exact = "macos-native"
     if word(after, .backend) == native, word(before, .backend) != native { all.append(.usualBackend(native)) }

@@ -977,7 +977,7 @@ fn the_policy_keeps_the_network_out_and_says_so() {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         [Asker::Client, Asker::User].map(|asker| kept_offline(&path, asker))
     };
-    assert_eq!(with(None), [None; 2]);
+    assert_eq!(with(None), [Some(Offline::NotApproved), None], "as `ask`");
     assert_eq!(with(Some("allow")), [None; 2]);
     assert_eq!(with(Some("ask")), [Some(Offline::NotApproved), None]);
     assert_eq!(with(Some("never")), [Some(Offline::Policy); 2]);

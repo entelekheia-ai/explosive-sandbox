@@ -83,8 +83,9 @@ proof until the next install that asks the registry.
 
 No proxy is used. `--offline` asks nothing, and leaves without proof what npm's cache does not prove.
 
-The policy has the last word on it, `verifyNetwork`: `allow`, the default; `never`, which keeps every comparison
-offline; and `ask`, for which one asked for over MCP is offline, and a command of yours is not. The answer says that
+The policy has the last word on it, `verifyNetwork`: `ask`, the default, for which a command of yours may use the network,
+one asked for in Claude Code may once you say yes, and one asked for over MCP is offline; `allow`; and `never`, which keeps
+every comparison offline. The answer says that
 it was offline, and why. Versions up to 0.2.0 refuse every run of a policy with this key: restart the sessions that
 still use one before you write it.
 

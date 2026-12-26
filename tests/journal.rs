@@ -402,9 +402,9 @@ fn a_write_that_fails_leaves_the_journal_as_it_was() {
     assert_eq!(journal_text(&rig.data), before);
 }
 
-/// A client that never reads standard error must keep getting answers.
+/// A client that never reads standard error must keep getting answers. Each run is a process, which says it once.
 #[test]
-fn a_server_reports_a_journal_it_cannot_write_once() {
+fn a_journal_that_cannot_be_written_is_reported_once_by_each_run_of_a_server() {
     let rig = Rig::new();
     std::fs::create_dir_all(&rig.data).unwrap();
     std::fs::write(rig.data.join("journal"), "a file, not a directory").unwrap();
@@ -417,7 +417,7 @@ fn a_server_reports_a_journal_it_cannot_write_once() {
     }
     client.finish();
     let text = std::fs::read_to_string(&log).unwrap();
-    assert_eq!(text.matches("not recorded").count(), 1, "{text}");
+    assert_eq!(text.matches("not recorded").count(), 5, "{text}");
 }
 
 /// The runs that reach a backend, so their verdict has an `enforced`.

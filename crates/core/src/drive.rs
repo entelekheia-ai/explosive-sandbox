@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //! One run from its queue slot to its verdict, over any backend.
 
+use std::cell::Cell;
 use std::ops::Deref;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::backend::{Backend, RunReport};
-use crate::context::RunContext;
+use crate::backend::{Backend, Caller, RunReport, Stop};
+use crate::context::{RunContext, Timestamp};
 use crate::data;
 use crate::policy::{Policy, Refusal, ResolvedRun};
-use crate::queue::{Queue, QueueError};
+use crate::queue::{Queue, QueueError, Slot};
 use crate::state::{Provenance, QueueEntry};
 use crate::verdict::Verdict;
 
@@ -31,7 +32,8 @@ impl From<Verdict> for Ended {
 }
 
 /// Probes, queues, stages and runs; a failure before the run starts is a refused verdict. `make_stage` returns the stage
-/// and the milliseconds it spent waiting for a lock, which count as queue time.
+/// and the milliseconds it spent waiting for a lock, which count as queue time. `stop` says who wants the run to end; one that
+/// ends before its command is refused, whatever else went wrong by then.
 #[allow(clippy::too_many_arguments)]
 pub fn drive<B, S>(
     backend: &B,
@@ -40,7 +42,7 @@ pub fn drive<B, S>(
     context: &RunContext,
     data: &Path,
     wait: Duration,
-    cancelled: &dyn Fn() -> bool,
+    stop: &dyn Fn() -> Option<Stop>,
     make_stage: impl FnOnce(&str) -> Result<(S, u64), Refusal>,
 ) -> Ended
 where
@@ -61,7 +63,8 @@ where
     );
     let entry = QueueEntry::of_run(context, run);
     let deadline = Instant::now() + wait;
-    let (slot, queue_ms) = match queue.acquire_unless(&entry, Some(deadline), cancelled) {
+    let (slot, queue_ms) = match queue.acquire_unless(&entry, Some(deadline), &|| stop().is_some())
+    {
         Ok(got) => got,
         Err(QueueError::TimedOut) => {
             return refused(Refusal::unkeyed(format!(
@@ -69,19 +72,24 @@ where
                 wait.as_secs_f64()
             )));
         }
-        Err(e) => return refused(Refusal::unkeyed(e.to_string())),
+        Err(e) => return refused(stop().map_or(Refusal::unkeyed(e.to_string()), Stop::refusal)),
     };
-    if cancelled() {
-        return refused(Refusal::unkeyed("cancelled before the stage"));
+    if let Some(who) = stop() {
+        return refused(who.refusal());
     }
     let (stage, lock_ms) = match make_stage(&context.local_name) {
         Ok(got) => got,
-        Err(r) => return refused(r),
+        Err(r) => return refused(stop().map_or(r, Stop::refusal)),
     };
-    let ended = if cancelled() {
-        refused(Refusal::unkeyed("cancelled before the run"))
+    let ended = if let Some(who) = stop() {
+        refused(who.refusal())
     } else {
-        match backend.run(run, &stage, &|| slot.started()) {
+        let holder = Holder {
+            slot: &slot,
+            at: Cell::new(None),
+            stop,
+        };
+        match backend.run(run, &stage, &holder) {
             Ok(mut report) => {
                 report.outcome.queued_ms = queue_ms.saturating_add(lock_ms);
                 let RunReport {
@@ -90,12 +98,33 @@ where
                 } = report;
                 Verdict::finished(&observations, backend.id(), enforced, outcome).into()
             }
-            Err(r) => refused(r),
+            Err(r) => refused(stop().map_or(r, Stop::refusal)),
         }
     };
     Ended {
         provenance: backend.provenance(&stage),
         ..ended
+    }
+}
+
+/// The run in its slot, as its backend sees its caller.
+struct Holder<'a> {
+    slot: &'a Slot,
+    /// When the command started, from the first time that is said.
+    at: Cell<Option<Timestamp>>,
+    stop: &'a dyn Fn() -> Option<Stop>,
+}
+
+impl Caller for Holder<'_> {
+    fn started(&self) -> bool {
+        let first = self.at.get().is_none();
+        let at = self.at.get().unwrap_or_else(Timestamp::now);
+        self.at.set(Some(at));
+        self.slot.started(at, first)
+    }
+
+    fn stop(&self) -> Option<Stop> {
+        (self.stop)()
     }
 }
 
@@ -138,7 +167,7 @@ mod tests {
                 tree: TreeEnforcement::Contained,
             }
         }
-        fn run(&self, _: &ResolvedRun, _: &(), _: &dyn Fn()) -> Result<RunReport, Refusal> {
+        fn run(&self, _: &ResolvedRun, _: &(), _: &dyn Caller) -> Result<RunReport, Refusal> {
             panic!("a backend whose probe failed was run");
         }
     }
@@ -175,7 +204,7 @@ mod tests {
             &context(),
             t.path(),
             Duration::from_secs(1),
-            &|| false,
+            &|| None,
             |_| -> Result<(Box<()>, u64), Refusal> { panic!("a stage was built") },
         )
         .verdict;
@@ -201,7 +230,7 @@ mod tests {
         fn enforced(&self, r: &ResolvedRun) -> Enforced {
             Unprobed.enforced(r)
         }
-        fn run(&self, _: &ResolvedRun, _: &(), _: &dyn Fn()) -> Result<RunReport, Refusal> {
+        fn run(&self, _: &ResolvedRun, _: &(), _: &dyn Caller) -> Result<RunReport, Refusal> {
             panic!("a run that never got a slot was run");
         }
     }
@@ -235,7 +264,7 @@ mod tests {
             &context,
             t.path(),
             Duration::from_secs(1),
-            &|| false,
+            &|| None,
             |id| -> Result<(Box<()>, u64), Refusal> {
                 got.replace(id.to_owned());
                 Err(Refusal::unkeyed("enough"))
@@ -272,9 +301,9 @@ mod tests {
         fn enforced(&self, r: &ResolvedRun) -> Enforced {
             Unprobed.enforced(r)
         }
-        fn run(&self, _: &ResolvedRun, _: &(), started: &dyn Fn()) -> Result<RunReport, Refusal> {
+        fn run(&self, _: &ResolvedRun, _: &(), caller: &dyn Caller) -> Result<RunReport, Refusal> {
             self.look();
-            started();
+            assert!(caller.started());
             self.look();
             Ok(RunReport {
                 observations: crate::verdict::Observations {
@@ -301,7 +330,7 @@ mod tests {
             &context(),
             t.path(),
             Duration::from_secs(1),
-            &|| false,
+            &|| None,
             |_| {
                 backend.look();
                 Ok((Box::new(()), 0))
@@ -350,13 +379,16 @@ mod tests {
                 &self,
                 _: &ResolvedRun,
                 _: &(),
-                started: &dyn Fn(),
+                caller: &dyn Caller,
             ) -> Result<RunReport, Refusal> {
                 self.0.lock().unwrap();
                 let at = Instant::now();
-                started();
+                assert!(!caller.started());
                 let took = at.elapsed();
                 assert!(took >= Duration::from_millis(250), "{took:?}");
+                let at = Instant::now();
+                assert!(!caller.started(), "asked again, and still not free");
+                assert!(at.elapsed() < Duration::from_millis(100), "it waits once");
                 assert!(took < Duration::from_millis(900), "{took:?}");
                 Ok(RunReport {
                     observations: crate::verdict::Observations {
@@ -380,7 +412,7 @@ mod tests {
             &context(),
             t.path(),
             Duration::from_secs(1),
-            &|| false,
+            &|| None,
             |_| Ok((Box::new(()), 0)),
         )
         .verdict;
@@ -421,7 +453,7 @@ mod tests {
             &context(),
             t.path(),
             Duration::from_millis(300),
-            &|| false,
+            &|| None,
             no_stage,
         )
         .verdict;
@@ -444,7 +476,7 @@ mod tests {
                     &context(),
                     t.path(),
                     Duration::from_secs(60),
-                    &|| flag.load(Ordering::Relaxed),
+                    &|| flag.load(Ordering::Relaxed).then_some(Stop::User),
                     no_stage,
                 )
                 .verdict
@@ -458,7 +490,7 @@ mod tests {
             (v, slot)
         });
         assert_eq!(v.verdict, VerdictKind::Refused);
-        assert!(v.refusal.unwrap().reason.contains("cancelled"));
+        assert!(v.refusal.unwrap().reason.contains("the user stopped it"));
         let queue = data::queue_dir(t.path());
         let slot: crate::state::StoredEntry = serde_json::from_str(&slot).unwrap();
         assert_eq!(
@@ -469,6 +501,56 @@ mod tests {
         assert!(
             waiting.is_empty(),
             "the cancelled run left {waiting:?} behind"
+        );
+    }
+
+    /// The start is written once the mutex is free, with the moment it was at.
+    #[test]
+    fn a_start_that_could_not_be_written_is_written_on_a_later_turn() {
+        let t = tempfile::tempdir().unwrap();
+        let queue = data::queue_dir(t.path());
+        let slot = hold_only_slot(t.path());
+        let holder = Holder {
+            slot: &slot,
+            at: Cell::new(None),
+            stop: &|| None,
+        };
+        let mutex = std::fs::File::open(queue.join("queue.lock")).unwrap();
+        mutex.lock().unwrap();
+        assert!(!holder.started());
+        let at = holder.at.get().unwrap().rfc3339();
+        mutex.unlock().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(holder.started());
+        let slot = std::fs::read_to_string(queue.join("slot-0")).unwrap();
+        assert!(slot.contains(&format!("\"startedAt\":\"{at}\"")), "{slot}");
+    }
+
+    /// Whatever failed because the run was being stopped, the refusal says who stopped it.
+    #[test]
+    fn a_run_stopped_while_it_is_prepared_says_who_stopped_it() {
+        let t = tempfile::tempdir().unwrap();
+        let flag = Cell::new(None);
+        let v = drive(
+            &Probed,
+            &Policy::default(),
+            &resolved(),
+            &context(),
+            t.path(),
+            Duration::from_secs(1),
+            &|| flag.get(),
+            |_| -> Result<(Box<()>, u64), Refusal> {
+                flag.set(Some(Stop::CallerGone));
+                Err(Refusal::unkeyed("the clone failed"))
+            },
+        )
+        .verdict;
+        assert_eq!(v.verdict, VerdictKind::Refused);
+        assert_eq!(v.enforced.unwrap().memory, Strength::Hard);
+        let reason = v.refusal.unwrap().reason;
+        assert!(
+            reason.contains("the process that started it ended"),
+            "{reason}"
         );
     }
 }

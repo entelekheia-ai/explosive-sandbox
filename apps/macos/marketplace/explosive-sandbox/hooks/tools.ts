@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// The sandbox's three tools. Each call starts the app's program, which ends with it: a run is a process of its own, and an interrupted
+// call sends that process, and no other, a signal to end its run. What needs a person's word is asked here.
+import type { EngineInterface, On } from 'claude-code'
+import { GONE, offer, program, read } from './program'
+
+export const RUN = 'mcp__explosive-sandbox__sandbox_run'
+export const VALIDATE = 'mcp__explosive-sandbox__sandbox_validate'
+export const STATUS = 'mcp__explosive-sandbox__sandbox_status'
+
+/** The most runs of a session at once, waiting or at work: each is a process, and an unbounded burst is nobody's intent. */
+export const MAX_PENDING = 4
+
+/** What the engine puts beside the model's arguments. */
+const RESERVED = ['tool', 'tool_use_id', 'agentId', 'requestMeta']
+
+/** The model's arguments alone. */
+export function argumentsOf(e: object): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(e).filter(([key]) => !RESERVED.includes(key)))
+}
+
+/** The keys of the policy that wait for a person's word, as `validate` names them. */
+type Need = 'verifyNetwork' | 'containerService'
+
+export const ALLOW = 'Allow this time'
+export const OFFLINE = 'Stay offline'
+export const START = 'Start it'
+export const START_WITH_KERNEL = 'Start it and download the kernel'
+export const NOT_NOW = 'Not now'
+
+export const NETWORK_QUESTION =
+  "This run asks to check its npm packages with npm. That sends their names and versions to registry.npmjs.org, and downloads from there " +
+  'the archives that are missing here. Allow it?'
+export const START_QUESTION = "Apple's container system is stopped, so the sandbox refused the run. Start it and run again?"
+export const KERNEL_QUESTION =
+  "Apple's container system has no Linux kernel yet, so no container can run. Start it and download the kernel, about 680 MB?"
+
+/** Asks the person and says whether they chose `yes`. Whatever is not that answer is a no: another one, a dismissal, nobody there. */
+async function agrees($: EngineInterface, question: string, yes: string, no: string): Promise<boolean> {
+  try {
+    return (await $.ui.ask(question, [yes, no])) === yes
+  } catch {
+    return false
+  }
+}
+
+/** What the policy leaves to the person for `spec`. When it cannot be told, everything is: asking once too often costs a click. */
+async function needs($: EngineInterface, spec: string): Promise<Need[]> {
+  const said = await read($, ['validate', '--spec', '-'], spec)
+  if (said?.ok === false) return []
+  return Array.isArray(said?.asks) ? said.asks : ['verifyNetwork', 'containerService']
+}
+
+type Asked = { isSecure: boolean; verify: boolean; isApproved: boolean }
+
+/** The arguments of one run. The approval is this module's own answer, and is never read from what the model sent. */
+export function runArguments({ isSecure, verify, isApproved }: Asked): string[] {
+  return [
+    ...['run', '--spec', '-', '--entry', 'mcp', '--with-parent'],
+    ...(isSecure ? ['--secure'] : []),
+    ...(verify ? ['--verify'] : []),
+    ...(verify && isApproved ? ['--network-approved'] : []),
+  ]
+}
+
+/** The verdict the program printed, with the comparison beside it; nothing when it printed none. */
+export function understand(printed: string): Record<string, any> | undefined {
+  try {
+    const [verdict, verification] = printed.trim().split('\n').map(line => JSON.parse(line))
+    if (typeof verdict?.verdict !== 'string') return undefined
+    return verification === undefined ? verdict : { ...verdict, verification }
+  } catch {
+    return undefined
+  }
+}
+
+/** Starts one run and waits for it, however long it takes. Leaving the loop, as an interrupted call does, ends the process with a signal. */
+async function run($: EngineInterface, spec: string, asked: Asked): Promise<Record<string, any> | { problem: string }> {
+  let printed = ''
+  let said = ''
+  try {
+    const child = $.process.spawn({ argv: [program($), ...runArguments(asked)], input: spec })
+    for await (const { stream, text } of child) {
+      if (stream === 'stdout') printed += text
+      else said = (said + text).slice(-2000)
+    }
+  } catch {
+    if (!printed) return { problem: GONE }
+  }
+  return (
+    understand(printed) ?? {
+      problem: `The run's process ended without a verdict; sandbox_status shows whether the run is recorded.${said && ` It said: ${said.trim()}`}`,
+    }
+  )
+}
+
+/** Which start would let the run that `verdict` refuses go on, if one would. */
+export function startFor(verdict: Record<string, any>): 'system' | 'kernel' | undefined {
+  if (verdict.verdict !== 'refused') return undefined
+  if (verdict.refusal?.key === 'containerService') return 'system'
+  const reason = verdict.refusal?.reason
+  return verdict.refusal?.key === 'setup' && typeof reason === 'string' && /default kernel/.test(reason) ? 'kernel' : undefined
+}
+
+export const startArguments = (what: 'system' | 'kernel') => [
+  ...['container', 'system', 'start'],
+  what === 'kernel' ? '--enable-kernel-install' : '--disable-kernel-install',
+]
+
+/** Asks to start the container system, and starts it on a yes. */
+async function starts($: EngineInterface, what: 'system' | 'kernel'): Promise<boolean> {
+  const [question, yes] = what === 'kernel' ? [KERNEL_QUESTION, START_WITH_KERNEL] : [START_QUESTION, START]
+  if (!(await agrees($, question, yes, NOT_NOW))) return false
+  let why = ''
+  try {
+    const started = await $.process.run(startArguments(what), { timeoutMs: 600_000 })
+    if (started.exitCode === 0) return true
+    why = (started.stderr || started.stdout).trim().slice(0, 200)
+  } catch (e) {
+    why = String(e).slice(0, 200)
+  }
+  $.ui.toast(`The container system did not start${why ? `: ${why}` : ''}`)
+  return false
+}
+
+/** At the start of a session: the tools as the app's program describes them. Without the program there are none, and that is said. */
+export async function startTools($: EngineInterface): Promise<void> {
+  const offered = await offer($)
+  if (!offered) $.ui.toast(GONE)
+  for (const { name, description, inputSchema } of offered?.tools ?? []) {
+    const isReadOnly = name === 'sandbox_run' ? {} : { isReadOnly: true as const }
+    await $.tool.register({ name, description: description ?? '', inputSchema, isConcurrencySafe: true, ...isReadOnly })
+  }
+}
+
+export function registerTools(on: On, options: { isSecure: boolean }): void {
+  let pending = 0
+
+  on('tool.run', { tool: RUN }, async ($, e) => {
+    if (pending >= MAX_PENDING) return { deny: `${MAX_PENDING} runs of this session are already waiting or at work; wait for one to end.` }
+    pending += 1
+    try {
+      const { verify, ...rest } = argumentsOf(e)
+      if (verify !== undefined && typeof verify !== 'boolean') return { deny: 'verify is not true or false' }
+      const spec = JSON.stringify(rest)
+      const asked = { isSecure: options.isSecure, verify: verify === true, isApproved: false }
+      // Before the run, which then holds no slot while the person thinks.
+      if (asked.verify && (await needs($, spec)).includes('verifyNetwork')) {
+        asked.isApproved = await agrees($, NETWORK_QUESTION, ALLOW, OFFLINE)
+      }
+      let verdict = await run($, spec, asked)
+      // Twice at most: a stopped system can also turn out to have no kernel.
+      for (let turn = 0; turn < 2 && !('problem' in verdict); turn += 1) {
+        const what = startFor(verdict)
+        if (!what || !(await needs($, spec)).includes('containerService') || !(await starts($, what))) break
+        verdict = await run($, spec, asked)
+      }
+      return 'problem' in verdict ? { deny: verdict.problem } : { result: JSON.stringify(verdict) }
+    } finally {
+      pending -= 1
+    }
+  })
+
+  on('tool.run', { tool: VALIDATE }, async ($, e) => {
+    const said = await read($, ['validate', '--spec', '-'], JSON.stringify(argumentsOf(e)))
+    return said ? { result: JSON.stringify(said) } : { deny: GONE }
+  })
+
+  on('tool.run', { tool: STATUS }, async ($, e) => {
+    const { recent } = argumentsOf(e)
+    if (recent !== undefined && !(Number.isInteger(recent) && Number(recent) >= 0)) return { deny: 'recent is not a number of runs' }
+    const said = await read($, ['status', ...(recent === undefined ? [] : ['--recent', String(recent)])])
+    return said ? { result: JSON.stringify(said) } : { deny: GONE }
+  })
+}

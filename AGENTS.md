@@ -16,6 +16,8 @@ shaped for Linux and Windows later.
 | One run by its name, with its command and what it printed, which the status leaves out | `crates/core/src/run_data.rs` |
 | What is portable and what is macOS's | `crates/core` builds with no Darwin-only API and names no backend; stages, launchers, `container`, `setup`, the CLI and the MCP server are in `src/` |
 | The product's one executable: the command line is the library's `command()` in `src/lib.rs`, and the app's executable is it too when started as `explosive-sandbox` | `src/lib.rs`, `crates/ffi/src/command.rs`, `Main` in `apps/macos/App/ExplosiveSandboxApp.swift`; what else is in the bundle, `scripts/fill-bundle.sh` |
+| How a run is asked to end, and by whom; the proof that a pid is a run's | `Stop` and `Caller` in `crates/core/src/backend.rs`, `src/process.rs`, `src/stop.rs`, `signal_owner` in `crates/core/src/queue.rs`; why each run is a process is [ADR-0003](project/adr/0003-a-process-for-each-run-and-none-at-rest.md) |
+| The Claude Code plugin that the app carries: its tools and what it asks the person | `apps/macos/marketplace/explosive-sandbox/hooks/`; the tools' names, descriptions and schemas come from `src/mcp.rs`, printed by `explosive-sandbox tools` |
 | What the macOS app calls of the core, and the shape it gets it in | `crates/ffi/src/`, the one crate that knows UniFFI; the Swift source and the XCFramework under `crates/ffi/swift/generated/` are built from it, never edited or committed |
 | What the macOS app knows and decides: reading the state, untrusted text, its link, the notice, Orchard | the library `SandboxKit` of the Swift package `apps/macos/SandboxKit`; its library `SandboxUI` draws, and the app target in `apps/macos/App` only wires |
 | Decisions | [`project/adr/`](project/adr/) |
@@ -67,8 +69,10 @@ shaped for Linux and Windows later.
   check `container list` and ask the user before running it, or name the other targets
   (`--lib`, `--test <name>`) to leave it out. The tests that say "free space fell" sample
   the whole disk, so they fail when anything else writes: run one alone before believing it.
-- `claude plugin test .` — the tests of the hooks module under `hooks/` (the mod that offers to start
-  the container system, and the `/sandbox-status` pane); `cargo test` does not run them.
+- `claude plugin test apps/macos/marketplace/explosive-sandbox` — the tests of the hooks module of the app's plugin: its tools, its
+  questions and the `/sandbox-status` pane. The plugin at the repository's root, under `hooks/`, is the one released before the app. It is
+  left as it is, and tested from a copy, since the command also takes every test below the folder:
+  `t=$(mktemp -d) && git archive HEAD .claude-plugin hooks | tar -xC "$t" && claude plugin test "$t"`.
 - `scripts/package-plugin.sh [out-dir]` builds the release tree (real binary under `bin/`), not the
   plugin tree the repository holds; `.github/workflows/release.yml` runs it on a `v*` tag.
 - `scripts/build-xcframework.sh`, then `swift test --package-path crates/ffi/swift` — the binding as Swift
