@@ -40,12 +40,13 @@ We will give each package one step of one scale, the highest that was proved, an
 | `signed` | its host published this under that name, by a signature checked with a key held here |
 | `published` | its host says, asked now over HTTPS, that this is what it has under that name |
 | `git-commit` | this is what a repository has at the commit that the lockfile names |
-| `locked` | this is the archive that the project's commit asked for, by the hash in its lockfile |
+| `locked` | a lockfile of the project's commit, which governs the package's folder, has the hash of this archive for this package |
 
 - Any step leaves a run `verified`. The first line says which, and how many of each.
 - **A contradiction wins over every step.** A package that was altered, or whose host signed something else, makes the run `differs`.
 - A host that was asked and has no word on a package, or one that cannot be judged here, leaves it without a step: the run is `unconfirmed`. The lockfile stands in
   only for a host that nobody asked, or that did not answer.
+- `locked` is decided from lockfiles alone, read as their package manager reads them. It says nothing of what an installation would give today.
 - `locked` is proved as the run starts, when the lockfile and the archive are at hand, and is written in the list that the run's identifier covers. A comparison
   then asks one thing: whether the run had, at the lockfile's path, the file that the commit has there.
 - Whether the commit's lockfile names a package is a fact beside its step. A signed package that it does not name is counted apart.
@@ -58,19 +59,23 @@ We will give each package one step of one scale, the highest that was proved, an
 - **Option B — `verified` for a signature, another word for a lockfile** — one word for one strength; rejected because the difference is of each package and not of
   the run, and a reader of one word would still have to ask what it rests on.
 - **Option C (chosen) — one word for the run, and a scale for each package** — the word says that nothing is without a voucher, and the counts beside it say which.
+- **`locked` only where the package manager would obey the lockfile** — a stronger claim; rejected because settings, hooks, manifests and versions decide that, and to
+  follow them the engine would have to be each package manager. Two reviews kept finding one more.
 - **The highest step proved, whatever the others said** — simpler; rejected because a lockfile would then save a package that npm's signature denies: the project
   writes the lockfile.
 
 ## Consequences
 
 - A clean checkout with its packages installed is `verified` with the network off, when their archives are in the cache.
-- `verified` says less than before when read alone: a package that is `locked` is what the project asked for, and nobody outside the project vouched for it. A malicious
+- `verified` says less than before when read alone: a package that is `locked` is one that the project's commit names, and nobody outside the project vouched for it. A malicious
   package that the commit names is `locked`. So the counts are in the first line, in what is kept, and in the status.
+- Who can change the folder and not the commit can put another archive in a package's place when a stale lockfile of the commit names that archive for that folder,
+  although an installation would not. A signature, when it is asked for, still says whose the archive is.
 - An altered package from another registry, or any with a hash in the lockfile and its archive in the cache, is `differs` now, where nothing was known of it before.
 - With the network off a contradiction by npm cannot be seen, and the first line says that no signature was asked.
 - npm may begin to sign with a key this program does not have. Its packages are then `unconfirmed` when npm is asked, until a release has the key.
-- A package from another registry is `locked` with the network on too, since nobody may be asked about it: a project can so keep npm from being asked, and the
-  first line says that no host was.
+- A package from another registry is `locked` with the network on too, since nobody may be asked about it: a project can so keep npm from being asked. The
+  first line says that no host was, and a signature that npm's cache has already still counts against the package.
 - `esbuild` with another package's file in it has no step with the network off.
 - A new package manager brings what it has for each step, and no new word.
 

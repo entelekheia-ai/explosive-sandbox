@@ -254,6 +254,18 @@ the network had found. So, among the answers about the run's own commit: the new
   it, so by its shape hardly one would be read — a project that names one in a comment has no step.
 - Observation: pnpm's hooks (`.pnpmfile.cjs`) can change its settings as it runs. They are code, and nothing here reads them.
 - Measured: with these two corrections the members of the three projects are still the same to the last character, with the network off.
+- Reviewed: 2a61158..8cd811a, with the security lens, on the strongest model, by a third agent. Not ready: eight findings, six of them that the tool would install
+  something else than what the lockfile names.
+- Ruling: **the rule that a lockfile vouches only when the tool obeys it is withdrawn.** The claim is the plan's: *`locked`: a lockfile of the commit that governs this
+  folder has this archive's hash for this package.* It says nothing of what an installation would give today — to hold the other, the engine would have to be
+  npm and pnpm, with their settings, hooks, manifests and versions, and the list does not close; and who writes the commit gains nothing by it, since they can name any
+  archive in the lockfile that is obeyed — cost if wrong: a package can be put in the place of another by who changes the folder and not the commit, when a stale lockfile
+  of the commit names that archive for that very folder. ADR-0007 and `docs/reference/verify.md` say so.
+- Ruling: `locked` is decided from lockfiles alone, and never from settings, hooks or manifests — a list known not to be whole would read as whole — the readers of
+  settings that were added for it go out again; cost if wrong: as above.
+- Ruling: of the second review, what is mended: an entry whose address is git's or a folder's names no archive; a pnpm lockfile that has no importer for the folder, or no
+  `snapshots` entry for the package, does not name it, as the lockfile itself shows; a signed word speaks against every folder whose entry has the same public address, name
+  and version, and lends no step; and the depth of a line is bounded. The others are limits.
 
 ## Closure
 

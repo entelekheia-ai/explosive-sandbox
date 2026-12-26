@@ -108,7 +108,7 @@ Package managers differ in what they give to check a package by, so each package
 | `signed` | the host published this under that name, by a signature | npm's keys | crates.io has none | git hosts have none | PyPI's signed statements, for the files that have one |
 | `published` | the host says, now and over HTTPS, that this is what it has under that name | the same answer has the signature | the index of crates.io | the version's tag at the repository's address | PyPI's index |
 | `git-commit` | this is what a repository has at the commit that the lockfile names | not what they install | not what `cargo vendor` writes | the commit's tree | not what they install |
-| `locked` | this is the archive that the project's commit asked for | yes; pnpm with the network | yes | it has no archive | yes |
+| `locked` | a lockfile of the project's commit has this archive's hash for this package, at this folder | yes; pnpm when npm's cache has the archive | yes | it has no archive | yes |
 | none | nothing vouches for it | | | | |
 
 **A contradiction wins over every step.** A project's `.npmrc` can have sent npm to another archive, whose hash the lockfile then has. The
@@ -146,7 +146,7 @@ with none leaves the run `unconfirmed`.
 A package that was altered is `differs` also when the altered one is in the commit, as today for npm. A dependency changed and committed is what
 a reader of the answer should see, and the reason says that the commit has it.
 
-pnpm keeps files and not archives, so with the network off its packages have no step, as today.
+pnpm keeps files and not archives, so with the network off its packages have a step only where npm's cache has the archive.
 
 ### The record and the answers
 
@@ -309,6 +309,13 @@ the code in its new place.
 
 - Decision: among the kept answers about a run's own commit, one that `differs` stands before a later one that is `verified`.
   Rationale: with `locked` a comparison with the network off can be `verified` where one that asked had found a contradiction.
+  Date / Author: 2026-12-26 / the session that runs the plan, revertible by the maintainer
+
+- Decision: `locked` says that a lockfile of the commit which governs the folder has this archive's hash for this package. It does not say that an installation would
+  give the same today, and it is decided from lockfiles alone.
+  Rationale: two reviews found ever more ways by which npm and pnpm pass over a lockfile that is there: settings, hooks, manifests, versions. To follow them is to be the package
+  manager, and who writes the commit gains nothing by them. What is left is a stale lockfile of the commit, by which another archive can stand in the folder it
+  names; ADR-0007 states it.
   Date / Author: 2026-12-26 / the session that runs the plan, revertible by the maintainer
 
 ## Outcomes & Retrospective
