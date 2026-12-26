@@ -322,12 +322,13 @@ fn a_folder_that_is_not_the_adapters_is_no_package() {
         ..Made::new("one", &tops, &all)
     };
     let both = found(&rig, vec![nested, Made::new("two", &["other"], &all)]);
-    assert_eq!(names(&both[0]), ["top/a", "top/a/in/b"]);
-    assert_eq!(names(&both[1]), ["other/e", "other/top/f"]);
+    // A folder of one can be in a folder of the other, and what both take for a package there is the first's.
+    assert_eq!(names(&both[0]), ["other/top/f", "top/a", "top/a/in/b"]);
+    assert_eq!(names(&both[1]), ["other/e"]);
     let held: BTreeSet<_> = both[0].holds.iter().map(String::as_str).collect();
     assert_eq!(
         held,
-        BTreeSet::from(["top", "top/a/in", "top/a/own", "top/a/own/c"])
+        BTreeSet::from(["other/top", "top", "top/a/in", "top/a/own", "top/a/own/c"])
     );
 }
 
@@ -378,7 +379,8 @@ fn what_is_beside_the_packages_is_so_only_where_they_are() {
         all[0].placed,
         HashSet::from(["top/list", "top/link"].map(str::to_owned))
     );
-    assert_eq!(all[0].loose, ["src/x"]);
+    // Only the packages of the other manager are hidden, and it has none here.
+    assert_eq!(all[0].loose, ["src/x", "other/list"]);
     let linked: Vec<_> = all[0].linked.iter().map(|link| &link.path[..]).collect();
     assert_eq!(linked, ["top/link"]);
 }

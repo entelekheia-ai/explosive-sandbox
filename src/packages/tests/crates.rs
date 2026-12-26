@@ -20,24 +20,48 @@ const SUMS: &str = ".cargo-checksum.json";
 pub(super) struct Crates {
     is_hosted: bool,
     may_ask: bool,
+    /// Whether a folder of crates is known by what is in it, as cargo's adapter has it, and not by its name.
+    is_marked: bool,
 }
 
 pub(super) static CRATES: Crates = Crates {
     is_hosted: false,
     may_ask: false,
+    is_marked: false,
 };
 pub(super) static HOSTED: Crates = Crates {
     is_hosted: true,
     may_ask: false,
+    is_marked: false,
 };
 pub(super) static OPEN: Crates = Crates {
     is_hosted: false,
     may_ask: true,
+    is_marked: false,
 };
 pub(super) static OPEN_HOSTED: Crates = Crates {
     is_hosted: true,
     may_ask: true,
+    is_marked: false,
 };
+
+/// Its folders are those that have, right in them, a folder with [`SUMS`], and in these a crate is a folder with that file or a manifest. So the
+/// project makes any folder one, by one file.
+pub(super) static MARKED: Crates = Crates {
+    is_hosted: false,
+    may_ask: false,
+    is_marked: true,
+};
+
+/// The folders of crates by what is in them.
+fn marked(look: &Look) -> BTreeSet<String> {
+    let sums = look.entries().filter(|(path, _)| split(path).1 == SUMS);
+    let above = sums.map(|(path, _)| split(split(path).0).0);
+    above
+        .filter(|above| !above.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
 
 /// A public host, which has a word on every crate and signs none.
 struct Public;
@@ -64,7 +88,7 @@ impl Host for Public {
     fn cached_word(&self, _: &Files, _: &Package) -> Option<Word> {
         None
     }
-    fn cached_archive(&self, _: &Hash) -> Option<Place> {
+    fn cached_archive(&self, _: &Files, _: &Package, _: &Hash) -> Option<Place> {
         None
     }
     fn cached_as(&self, _: &Files, _: &Package) -> Option<Hash> {
@@ -86,10 +110,17 @@ impl Adapter for Crates {
         super::battery::is_plain_name(package)
     }
     fn tops(&self, look: &Look) -> Vec<String> {
-        super::battery::folders_named(look, TOP)
+        match self.is_marked {
+            true => marked(look).into_iter().collect(),
+            false => super::battery::folders_named(look, TOP),
+        }
     }
     fn project<'a>(&'a self, look: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete> {
-        Ok(Box::new(Vendored(look, self.may_ask)))
+        Ok(Box::new(Vendored(
+            look,
+            self.may_ask,
+            self.is_marked.then(|| marked(look)),
+        )))
     }
     fn wants(&self) -> Wants {
         Wants {
@@ -152,8 +183,8 @@ fn value(table: &str, key: &str) -> Option<String> {
     serde_json::from_str(text).ok()
 }
 
-/// The project, and whether a host may be asked about what its lockfile has.
-struct Vendored<'a>(&'a Look<'a>, bool);
+/// The project, whether a host may be asked about what its lockfile has, and the folders of crates when they are not known by name.
+struct Vendored<'a>(&'a Look<'a>, bool, Option<BTreeSet<String>>);
 
 impl Vendored<'_> {
     /// The packages of the lockfile beside the folder that `folder` is in, with their hashes.
@@ -172,10 +203,20 @@ impl Vendored<'_> {
 
 impl Project for Vendored<'_> {
     fn packages(&self) -> Vec<String> {
-        super::battery::folders_in(self.0, TOP)
+        let Some(marked) = &self.2 else {
+            return super::battery::folders_in(self.0, TOP);
+        };
+        let own = self.0.entries().filter(|(path, _)| {
+            let is = |name| self.0.kind(&format!("{path}/{name}")).is_some();
+            marked.contains(split(path).0) && (is(SUMS) || is("Cargo.toml"))
+        });
+        own.map(|(path, _)| path.to_owned()).collect()
     }
     fn holds(&self, path: &str) -> bool {
-        split(path).1 == TOP
+        match &self.2 {
+            Some(marked) => marked.contains(path),
+            None => split(path).1 == TOP,
+        }
     }
     fn named<'b>(&self, folder: &'b str) -> Option<&'b str> {
         Some(split(folder).1)
@@ -185,7 +226,16 @@ impl Project for Vendored<'_> {
         packages: &BTreeSet<String>,
         _: &dyn Fn() -> bool,
     ) -> Result<Beside, Incomplete> {
-        Ok(super::battery::all_loose(self.0, TOP, packages))
+        let Some(marked) = &self.2 else {
+            return Ok(super::battery::all_loose(self.0, TOP, packages));
+        };
+        let loose = self.0.entries().map(|(path, _)| path);
+        let loose =
+            loose.filter(|path| marked.contains(split(path).0) && !packages.contains(*path));
+        Ok(Beside {
+            loose: loose.map(str::to_owned).collect(),
+            ..Beside::default()
+        })
     }
     /// By what the manifest says when the lockfile has that, else by the folder's name.
     fn claim(&self, folder: &str) -> Claim {
@@ -248,6 +298,9 @@ fn bytes_of(hex: &str) -> Option<[u8; 32]> {
 
 impl Tool for Crates {
     fn adapter(&self) -> &'static dyn Adapter {
+        if self.is_marked {
+            return &MARKED;
+        }
         match (self.is_hosted, self.may_ask) {
             (false, false) => &CRATES,
             (true, false) => &HOSTED,

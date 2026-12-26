@@ -21,6 +21,7 @@ use crate::verdict::{Verdict, VerdictKind};
 use crate::verify::{Offline, With, verify};
 
 mod locks;
+mod overlap;
 
 /// The package managers that the cases run over, one line for each.
 fn tools() -> Vec<&'static dyn Tool> {

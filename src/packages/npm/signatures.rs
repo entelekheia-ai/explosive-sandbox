@@ -71,7 +71,7 @@ impl Host for Registry {
         Some(in_cache(caches, package)?.word(package))
     }
 
-    fn cached_archive(&self, hash: &Hash) -> Option<Place> {
+    fn cached_archive(&self, _: &Files, _: &Package, hash: &Hash) -> Option<Place> {
         Some(Place::Cache(NPM_CACHE, content(hash)?))
     }
 

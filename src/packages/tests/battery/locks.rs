@@ -701,7 +701,7 @@ fn a_package_with_no_host_is_locked_and_one_its_host_has_no_word_on_is_not() {
         assert_eq!(told.report["result"], "unconfirmed", "{}", told.report);
         assert_eq!(told.report["vouched"], json!({"crates": {"none": 1}}));
         let unproven = &told.report["signatures"]["crates"]["unproven"];
-        assert_eq!(unproven, &json!({"no-signature": 1}));
+        assert_eq!(unproven, &json!({"no-version": 1}));
         assert_eq!(
             first(&told),
             "unconfirmed: nothing differs, and 1 crates package has no proof of being the published one."

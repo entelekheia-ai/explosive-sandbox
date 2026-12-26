@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Whether a package's host vouches for the content it had when it was installed: a host can sign the name, the version and the hash of the archive of
 //! each. The signature is taken from the user's cache, else asked of the host, and the archive from the cache, else from the host. Neither is
-//! trusted: what counts is a signature by a key held here, and the archive it is over. Which host that is, and how its answers
-//! are read, an adapter says; it gives no [`Proof`], whose field is private to this module.
+//! trusted: what counts is a signature by a key held here, and the archive it is over. Of a host that signs nothing what counts is the hash it
+//! says, asked now over HTTPS, and never what a cache has of it. Which host that is, and how its answers
+//! are read, an adapter says; it gives no [`Proof`], whose fields are private to this module.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -30,13 +31,21 @@ const ASKING: Duration = Duration::from_secs(60);
 const READING: Duration = Duration::from_secs(60);
 /// How much longer the reading may take when archives are fetched.
 const FETCHING: Duration = Duration::from_secs(240);
-/// The most bytes of a host's word on one version.
-const MAX_RECORD: u64 = 1 << 20;
+/// The most bytes of one answer. The largest index of a crate had 4.5 MB in 2026.
+const MAX_RECORD: u64 = 16 << 20;
+/// The most bytes of all the answers of one [`ask_hosts`], which are held until the last has come: some 3,000 of the size that the index of a crate
+/// mostly has. What is over it is not read, no more is asked for, and what was not read is
+/// [`Answer::TooLarge`].
+/// While they are told apart they are there twice, and what is asked once more has a bound of its own, with the first answers still there. So a hostile
+/// host can take up 768 MiB, and no more.
+const MAX_HELD: u64 = 256 << 20;
 const MAX_THREADS: usize = 8;
 /// The most signatures looked at for one version: a host gives one for each of its keys.
 const MAX_SIGNATURES: usize = 8;
 const MAX_AT_ONCE: usize = 32;
 const CURL: &str = "/usr/bin/curl";
+/// How `curl` ends when an answer is over `--max-filesize`.
+const TOO_LARGE: &str = "63";
 
 /// What is known of the content of a package, for who reads it. Only a [`Proof`] says it of one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,21 +55,33 @@ pub(crate) enum Proved {
     /// It is that, but for the one file it is known to take from another package as it is installed, which is signed too: that one's
     /// place among those asked about.
     SignedWith(usize),
-    /// It is that of another archive, which the cache has in the place of the signed one.
+    /// Its host signs nothing. It is that of the archive the host said, asked now, that it has for this name and version.
+    Published,
+    /// It is that, but for the one file, as in [`Proved::SignedWith`].
+    PublishedWith(usize),
+    /// It is that of another archive, which the cache has in the place of the one its host signed, or has.
     OtherInCache,
-    /// It is not that of the signed archive.
+    /// It is not that of the archive its host signed, or has.
     Other,
     Unproven(Unproven),
 }
 
 /// What was found out of a package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Proof(Proved);
+pub(crate) struct Proof {
+    is: Proved,
+    is_withdrawn: bool,
+}
 
 impl Proof {
     /// What it says.
     pub(crate) fn is(self) -> Proved {
-        self.0
+        self.is
+    }
+
+    /// Whether the host, asked now, said that it has withdrawn the version. It is told of any answer, and changes none.
+    pub(crate) fn is_withdrawn(self) -> bool {
+        self.is_withdrawn
     }
 }
 
@@ -72,30 +93,36 @@ pub(crate) enum Unproven {
     NoHost,
     /// Its host may not be asked about it, or it has no name that can be.
     Unasked,
-    /// The registry was not to be asked, and the cache has no signature. One that it has and that does not hold is told as that, here and for the
+    /// The registry was not to be asked, and the cache has no signature that could stand in for its answer. One that it has and that does not hold is told as that, here and for the
     /// others that nobody answered about.
     Offline,
     /// The registry gave no answer.
     Unreachable,
     /// It has no such version, or no signature for it, or refuses to say.
     NoSignature,
+    /// Its host signs nothing, and has no such version, or refuses to say.
+    NoVersion,
     /// Signed with a key this version does not have.
     UnknownKey,
     /// The signature is not over this name, version and hash.
     BadSignature,
-    /// A signed hash is known, and the cache does not have the archive, nor was it fetched.
+    /// The hash that its host signed, or has, is known, and the cache does not have the archive, nor was it fetched. So is one of a kind that is not
+    /// read here, by a host that signs nothing.
     NoArchive,
+    /// Its host answered, and with more than is read ([`Answer::TooLarge`]). A project can choose how much is said of its packages, so this is not as no
+    /// answer.
+    TooLarge,
     /// There was no time left to ask, or there were too many packages.
     OutOfTime,
-    /// There was no time left to read what is at hand: the cache, which can have a signature, or the archive that is signed.
+    /// There was no time left to read what is at hand: the cache, which can have a signature, the answer of the host, or the archive it names.
     NotRead,
-    /// It is not as the signed archive, by the one file it can take from another package, and of that one nothing is known.
+    /// It is not as the archive of its host, by the one file it can take from another package, and of that one nothing is known.
     NoGiver,
 }
 
 impl Unproven {
     /// Whether the lockfile can still vouch for a package its host said this of: only when nobody was asked, or nobody answered. A host that has
-    /// no word on it, or one that cannot be judged here, was asked; and where a signed hash is known, the package was not found to be that one.
+    /// no word on it, or one that cannot be judged here, was asked; and where the hash of its archive is known, the package was not found to be that one.
     pub(crate) fn leaves_lockfile(self) -> bool {
         match self {
             Unproven::NoHost
@@ -104,19 +131,22 @@ impl Unproven {
             | Unproven::OutOfTime
             | Unproven::Unreachable => true,
             Unproven::NoSignature
+            | Unproven::NoVersion
             | Unproven::UnknownKey
             | Unproven::BadSignature
             | Unproven::NoArchive
+            | Unproven::TooLarge
             | Unproven::NotRead
             | Unproven::NoGiver => false,
         }
     }
 
-    /// For a sentence, after how many, of a package of `manager`.
-    pub(crate) fn says(self, manager: &str) -> String {
+    /// For a sentence, after how many, of a package of `manager`. `is_unsigned` is of a host that signs nothing.
+    pub(crate) fn says(self, manager: &str, is_unsigned: bool) -> String {
         match self {
             Unproven::NoHost => "which no host can be asked about",
             Unproven::Unasked => "as its archive has it, which no host may be asked about",
+            Unproven::Offline if is_unsigned => "which the registry was not asked about",
             Unproven::Offline => {
                 return format!(
                     "with no signature in {manager}'s cache, and the registry was not asked"
@@ -124,9 +154,12 @@ impl Unproven {
             }
             Unproven::Unreachable => "of which the registry could not be reached",
             Unproven::NoSignature => "the registry has no signature for",
+            Unproven::NoVersion => "the registry has no such version of",
             Unproven::UnknownKey => "signed with a key this version does not know",
             Unproven::BadSignature => "with a signature that does not hold",
+            Unproven::NoArchive if is_unsigned => "whose published archive could not be had",
             Unproven::NoArchive => "whose signed archive could not be had",
+            Unproven::TooLarge => "of which the registry's answer is too large to be read",
             Unproven::OutOfTime => "not asked about in the time there is",
             Unproven::NotRead => "not looked at in the time there is",
             Unproven::NoGiver => {
@@ -143,6 +176,10 @@ pub(crate) type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
 /// The answer of a host about a version.
 pub(crate) enum Answer {
     Text(String),
+    /// What came of one that broke off.
+    Cut(String),
+    /// One that was not read: it is over the bound, or there was no room left for it beside the others.
+    TooLarge,
     /// It has none, or refuses to say.
     None,
     Unreachable,
@@ -210,10 +247,25 @@ fn signed_hash(host: &dyn Host, package: &Package, word: &Word) -> Result<Hash, 
     Err(why)
 }
 
+/// Whether `host` signs what it has: only then a word of it counts by its signature, wherever it is from.
+fn signs(host: &dyn Host) -> bool {
+    !host.keys().is_empty()
+}
+
+/// The hash that the archive of `package` has by what `host` says now. Of a host that signs nothing its word is enough.
+fn hash_now(host: &dyn Host, package: &Package, word: Option<&Word>) -> Result<Hash, Unproven> {
+    match word {
+        Some(word) if signs(host) => signed_hash(host, package, word),
+        Some(word) => word.reference.clone().map_err(|_| Unproven::NoArchive),
+        None if signs(host) => Err(Unproven::NoSignature),
+        None => Err(Unproven::NoVersion),
+    }
+}
+
 /// What is known of each of `packages`. Without a `network` no host is asked. One is
-/// asked only about the packages of its own manager, for the signatures that hold by one of its keys and the archives that the cache does not
-/// have, and nothing it gives is kept or run. Nothing at all is asked about one that says so ([`Asked::may_ask`]); what is known of the same package from
-/// another folder is held against it when its address is its host's too ([`Asked::at_host`]).
+/// asked only about the packages of its own manager, for the signatures that hold by one of its keys, or for what it has when it signs nothing, and
+/// for the archives that the cache does not have. An address is asked once, however many of the packages it is about, and nothing it
+/// gives is kept or run. Nothing at all is asked about one that says so ([`Asked::may_ask`]); what is known of the same package from another folder is held against it when its address is its host's too ([`Asked::at_host`]).
 pub(crate) fn prove(
     packages: &[Asked],
     managers: &Managers,
@@ -230,6 +282,10 @@ pub(crate) fn prove(
         let Ok((manager, host)) = host_of(managers, one) else {
             return (true, None);
         };
+        // Whatever a cache has of it, nothing says that it is the host's.
+        if !signs(host) {
+            return (true, None);
+        }
         if Instant::now() >= end || stop() {
             return (false, None);
         }
@@ -266,6 +322,9 @@ pub(crate) fn prove(
     }
     // The first manager can take all the time there is to ask, and ask again. What is left then is not asked about.
     let asking = Instant::now() + 2 * ASKING;
+    // The last that is asked has come by then. One answer can be read for each of many versions.
+    let reading = asking + 2 * ASKING;
+    let mut withdrawn = BTreeSet::new();
     for open in open.chunk_by(|(a, ..), (b, ..)| a.manager == b.manager) {
         let Some(network) = network.filter(|_| !stop()) else {
             break;
@@ -277,29 +336,59 @@ pub(crate) fn prove(
             hashes.extend(late);
             continue;
         }
-        let urls: Vec<_> = open.iter().map(|(.., url)| url.clone()).collect();
-        let mut answers = (network.ask)(&urls);
+        // Each address once, with the packages it is about.
+        let mut urls: Vec<Url> = Vec::new();
+        let mut about: Vec<Vec<(&Asked, &dyn Host)>> = Vec::new();
+        let mut places = HashMap::new();
+        for (one, host, url) in open {
+            let place = *places.entry(url.as_str()).or_insert(urls.len());
+            if place == urls.len() {
+                urls.push(url.clone());
+                about.push(Vec::new());
+            }
+            about[place].push((*one, *host));
+        }
+        let is_signed = open.iter().any(|(_, host, _)| signs(*host));
+        let ask = |urls: &[Url]| -> Vec<Answer> {
+            let answers = (network.ask)(urls).into_iter();
+            // What came of an answer cannot show what is not in it, where no signature is over what is.
+            let whole = answers.map(|answer| match answer {
+                Answer::Cut(_) if !is_signed => Answer::Unreachable,
+                answer => answer,
+            });
+            whole.collect()
+        };
+        let mut answers = ask(&urls);
         // Once more for the few whose connection broke; when it is most of them, there is no network.
         let is_lost = |answer: &Answer| matches!(answer, Answer::Unreachable);
         let lost: Vec<_> = (0..answers.len())
             .filter(|n| is_lost(&answers[*n]))
             .collect();
-        if !lost.is_empty() && lost.len() <= open.len() / 4 {
+        if !lost.is_empty() && lost.len() <= urls.len() / 4 {
             let again: Vec<_> = lost.iter().map(|n| urls[*n].clone()).collect();
-            for (n, answer) in lost.into_iter().zip((network.ask)(&again)) {
+            for (n, answer) in lost.into_iter().zip(ask(&again)) {
                 answers[n] = answer;
             }
         }
-        for ((one, host, _), answer) in open.iter().zip(answers) {
-            let hash = match answer {
-                Answer::Text(text) => match host.word(&one.package, &text) {
-                    Some(word) => signed_hash(*host, &one.package, &word),
-                    None => Err(Unproven::NoSignature),
-                },
-                Answer::None => Err(Unproven::NoSignature),
-                Answer::Unreachable => Err(Unproven::Unreachable),
-            };
-            hashes.insert(one.key(), hash);
+        for (about, answer) in about.into_iter().zip(answers) {
+            for (one, host) in about {
+                let hash = match &answer {
+                    Answer::Unreachable => Err(Unproven::Unreachable),
+                    Answer::TooLarge => Err(Unproven::TooLarge),
+                    Answer::None => hash_now(host, &one.package, None),
+                    Answer::Text(_) | Answer::Cut(_) if Instant::now() >= reading || stop() => {
+                        Err(Unproven::NotRead)
+                    }
+                    Answer::Text(text) | Answer::Cut(text) => {
+                        let word = host.word(&one.package, text);
+                        if word.as_ref().is_some_and(|word| word.withdrawn) {
+                            withdrawn.insert(one.key());
+                        }
+                        hash_now(host, &one.package, word.as_ref())
+                    }
+                };
+                hashes.insert(one.key(), hash);
+            }
         }
     }
     // A signature against a package can be in a cache that nobody looked at, so nothing else stands in for the host's word then.
@@ -314,29 +403,36 @@ pub(crate) fn prove(
     let late = || Instant::now() >= end || stop();
     let fetch = network.map(|network| network.fetch);
     // The content of an archive, once for each: the same package is often installed in many places.
-    let cached = |manager: &Manager, host: &dyn Host, hash: &Hash| {
-        let file = manager.cached(&host.cached_archive(hash)?, MAX_ARCHIVE)?;
+    let cached = |manager: &Manager, host: &dyn Host, package: &Package, hash: &Hash| {
+        let at = host.cached_archive(&manager.files(), package, hash)?;
+        let file = manager.cached(&at, MAX_ARCHIVE)?;
         Published::read(manager.adapter(), file, hash, &late)
     };
     let archives = each(&names, |one| {
-        let signed = hashes.get(&one.key()).copied();
-        let signed = signed.unwrap_or(Err(Unproven::Unreachable))?;
+        // The hash that is signed, or that a host with no keys has.
+        let wanted = hashes.get(&one.key()).copied();
+        let wanted = wanted.unwrap_or(Err(Unproven::Unreachable))?;
         if late() {
             return Err(Unproven::NotRead);
         }
         let (manager, host) = host_of(managers, one)?;
         // The one the cache was given under the address of this version, when it is another.
         let given = host.cached_as(&manager.files(), &one.package);
-        let other = given.filter(|given| *given != signed);
-        let other =
-            other.and_then(|other| Some(cached(manager, host, &other)?.contents().to_vec()));
+        let other = given.filter(|given| *given != wanted);
+        let other = other.and_then(|other| {
+            Some(
+                cached(manager, host, &one.package, &other)?
+                    .contents()
+                    .to_vec(),
+            )
+        });
         let fetched = || {
             let fetch = fetch.filter(|_| one.may_ask && !late())?;
             let archive = fetch(&host.archive_at(&one.package).url()?)?;
-            Published::read(manager.adapter(), archive, &signed, &late)
+            Published::read(manager.adapter(), archive, &wanted, &late)
         };
         // Once more, since a connection can break.
-        let found = cached(manager, host, &signed)
+        let found = cached(manager, host, &one.package, &wanted)
             .or_else(fetched)
             .or_else(fetched);
         // Kept only of the few that take a file of another, and of these.
@@ -353,7 +449,7 @@ pub(crate) fn prove(
     });
     let archives: BTreeMap<_, _> = names.iter().map(|one| one.key()).zip(archives).collect();
     let own = |n: usize| &archives[&packages[n].key()];
-    // What was found out with leave, for another folder, of a package whose signed archive is not known here.
+    // What was found out with leave, for another folder, of a package whose archive is not known here.
     let lent = |n: usize| {
         let one = &packages[n];
         let is_known = own(n).as_ref().is_ok_and(|one| one.contents.is_some());
@@ -362,6 +458,7 @@ pub(crate) fn prove(
         is_open.then(of_other).flatten().filter(|of| of.is_ok())
     };
     let of = |n: usize| lent(n).unwrap_or_else(|| own(n));
+    let is_signed = |n: usize| host_of(managers, &packages[n]).is_ok_and(|(_, host)| signs(host));
     let judge = |n: usize, known: &Result<Known, Unproven>| {
         let is_it = |ids: &Option<Vec<Id>>| {
             ids.as_ref()
@@ -369,7 +466,10 @@ pub(crate) fn prove(
         };
         match known {
             Err(why) => Proved::Unproven(*why),
-            Ok(one) if is_it(&one.contents) => Proved::Signed,
+            Ok(one) if is_it(&one.contents) => match is_signed(n) {
+                true => Proved::Signed,
+                false => Proved::Published,
+            },
             Ok(one) if is_it(&one.other) => Proved::OtherInCache,
             Ok(one) if one.contents.is_some() => Proved::Other,
             Ok(_) if late() => Proved::Unproven(Unproven::NotRead),
@@ -395,8 +495,9 @@ pub(crate) fn prove(
         };
         let all = swapped.entry(one.key()).or_insert_with(|| {
             let mut met = HashSet::new();
-            let signed = |m: &usize| gives(m) && proofs[*m] == Proved::Signed;
-            let givers = (0..packages.len()).filter(signed);
+            let is_whole =
+                |m: &usize| gives(m) && matches!(proofs[*m], Proved::Signed | Proved::Published);
+            let givers = (0..packages.len()).filter(is_whole);
             let givers = givers.filter(|m| met.insert(&packages[*m].package.name));
             let with = |m: usize| {
                 let whole = of(n).as_ref().ok()?.whole.as_ref()?;
@@ -409,17 +510,19 @@ pub(crate) fn prove(
             // One the host does not have gives nothing: any name can be put there.
             Proved::Unproven(
                 Unproven::NoSignature
+                | Unproven::NoVersion
                 | Unproven::BadSignature
                 | Unproven::Unasked
                 | Unproven::NoHost,
             ) => None,
-            // What is signed of this one is known, whatever is not known of the other.
+            // What its host has of this one is known, whatever is not known of the other.
             Proved::Unproven(why) if why.leaves_lockfile() => Some(Unproven::NoGiver),
             Proved::Unproven(why) => Some(why),
             _ => None,
         };
         proofs[n] = match all.iter().find(|(_, ids)| ids.contains(&one.id)) {
-            Some((m, _)) => Proved::SignedWith(*m),
+            Some((m, _)) if is_signed(n) => Proved::SignedWith(*m),
+            Some((m, _)) => Proved::PublishedWith(*m),
             // Of one that could have given it nothing is known, and so nothing of this.
             None => (0..packages.len())
                 .filter(gives)
@@ -429,7 +532,10 @@ pub(crate) fn prove(
     }
     // It speaks against this one, and lends it no step: nobody was asked about this folder.
     for (n, proof) in proofs.iter_mut().enumerate() {
-        let is_good = matches!(proof, Proved::Signed | Proved::SignedWith(_));
+        let is_good = matches!(
+            proof,
+            Proved::Signed | Proved::SignedWith(_) | Proved::Published | Proved::PublishedWith(_)
+        );
         if is_good && lent(n).is_some() {
             *proof = judge(n, own(n));
         }
@@ -441,13 +547,24 @@ pub(crate) fn prove(
         against.collect()
     };
     let proofs = packages.iter().zip(proofs);
-    let proof = |(one, proof): (&Asked, Proved)| match proof {
+    let or_cached = |(one, proof): (&Asked, Proved)| match proof {
         Proved::Unproven(why) if why.leaves_lockfile() => {
-            Proof(Proved::Unproven(*cached.get(&one.key()).unwrap_or(&why)))
+            Proved::Unproven(*cached.get(&one.key()).unwrap_or(&why))
         }
-        proof => Proof(proof),
+        proof => proof,
     };
-    proofs.map(proof).collect()
+    let proofs = proofs.map(or_cached);
+    let proof = |(n, is): (usize, Proved)| {
+        let is_against = matches!(is, Proved::Other | Proved::OtherInCache);
+        // Where it was asked for another folder, it is told with what speaks against this one.
+        let of_other =
+            || is_against && lent(n).is_some() && withdrawn.contains(&packages[n].key_as(true));
+        Proof {
+            is,
+            is_withdrawn: withdrawn.contains(&packages[n].key()) || of_other(),
+        }
+    };
+    proofs.enumerate().map(proof).collect()
 }
 
 /// The manager of `one` and who can be asked about it. Fails when nobody can, or when it has no name that can be asked about.
@@ -466,7 +583,7 @@ fn host_of<'a>(
 
 /// What is known of the archive of one version.
 struct Known {
-    /// The hashes the content of the signed one can have; `None` when it could not be had.
+    /// The hashes the content of the one its host has can have; `None` when it could not be had.
     contents: Option<Vec<Id>>,
     /// Those of the one the cache has in its place.
     other: Option<Vec<Id>>,
@@ -506,28 +623,29 @@ pub(crate) fn ask_hosts(urls: &[Url], stop: Stop) -> Vec<Answer> {
     let end = Instant::now() + ASKING;
     let size = urls.len().div_ceil(MAX_THREADS).max(1);
     let parts: Vec<_> = urls.chunks(size).collect();
-    each(&parts, |part| ask_some(part, end, stop))
+    let room = Room::new(MAX_HELD);
+    each(&parts, |part| ask_some(part, end, stop, &room))
         .into_iter()
         .flatten()
         .collect()
 }
 
 /// Asks for each of `urls` in turn, a few with each `curl`, until `end`. One that outlives this process ends at its first
-/// address without an answer.
-fn ask_some(urls: &[Url], end: Instant, stop: Stop) -> Vec<Answer> {
+/// address without an answer. The bytes of all answers are taken off `room`, and nothing more is asked when there was not enough.
+fn ask_some(urls: &[Url], end: Instant, stop: Stop, room: &Room) -> Vec<Answer> {
     let mut answers = Vec::with_capacity(urls.len());
-    while answers.len() < urls.len() && Instant::now() < end && !stop() {
+    while answers.len() < urls.len() && !room.is_over() && Instant::now() < end && !stop() {
         let next = &urls[answers.len()..];
         let next = &next[..next.len().min(MAX_AT_ONCE)];
-        let got = run_curl(&config(next), next.len(), end, stop).unwrap_or_default();
+        let got = run_curl(&config(next), end, stop, room).unwrap_or_default();
         // The one it stopped at is passed over.
         let none = got.is_empty();
         answers.extend(got.into_iter().take(next.len()));
         if none {
-            answers.push(Answer::Unreachable);
+            answers.push(room.no_answer());
         }
     }
-    answers.resize_with(urls.len(), || Answer::Unreachable);
+    answers.resize_with(urls.len(), || room.no_answer());
     answers
 }
 
@@ -585,17 +703,83 @@ fn curl(args: &[&str], config: &str) -> Option<Child> {
     Some(child)
 }
 
-fn run_curl(config: &str, count: usize, end: Instant, stop: Stop) -> Option<Vec<Answer>> {
-    // After each answer a line with its status, 000 for none. An answer must have no line of three digits alone, which would be read as one:
-    // npm's is JSON in one line.
+/// The bytes that may still be read of answers.
+struct Room {
+    left: AtomicU64,
+    /// Whether there was none left for one that came: nothing more is read or asked then.
+    is_over: AtomicBool,
+}
+
+impl Room {
+    fn new(most: u64) -> Room {
+        Room {
+            left: AtomicU64::new(most),
+            is_over: AtomicBool::new(false),
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        self.is_over.load(Ordering::Relaxed)
+    }
+
+    /// What is said of an address of which nothing was read.
+    fn no_answer(&self) -> Answer {
+        match self.is_over() {
+            true => Answer::TooLarge,
+            false => Answer::Unreachable,
+        }
+    }
+}
+
+/// All that `out` gives, while there is `room`, which others read by too.
+fn read_some(mut out: impl Read, room: &Room) -> Vec<u8> {
+    let left = &room.left;
+    const STEP: u64 = 64 << 10;
+    let mut text = Vec::new();
+    loop {
+        let take = |left: u64| Some(left.saturating_sub(STEP));
+        let had = left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, take);
+        let most = had.unwrap_or_default().min(STEP);
+        if most == 0 {
+            // Others can give some back, and what was not read here stays unread.
+            room.is_over.store(true, Ordering::Relaxed);
+            return text;
+        }
+        let before = text.len();
+        let _ = out.by_ref().take(most).read_to_end(&mut text);
+        let got = (text.len() - before) as u64;
+        left.fetch_add(most - got, Ordering::Relaxed);
+        if got < most {
+            return text;
+        }
+    }
+}
+
+/// What the lines begin with that one run of `curl` writes between answers: another each time, since no host may know it. `None` when the system
+/// gives no random bytes, and then nothing is asked.
+fn mark() -> Option<String> {
+    let mut random = [0; 16];
+    let mut from = std::fs::File::open("/dev/urandom").ok()?;
+    from.read_exact(&mut random).ok()?;
+    Some(random.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// What `curl` is told to write after each answer: a line with its status, 000 for none, and with what became of the transfer, 0 when it is whole.
+fn between(mark: &str) -> String {
+    format!("\n{mark} %{{http_code}} %{{exitcode}}\n")
+}
+
+fn run_curl(config: &str, end: Instant, stop: Stop, room: &Room) -> Option<Vec<Answer>> {
+    let mark = mark()?;
     let most = MAX_RECORD.to_string();
+    let between = between(&mark);
     let args = [
         "--max-time",
         "20",
         "--max-filesize",
         &most,
         "--write-out",
-        "\n%{http_code}\n",
+        &between,
     ];
     let mut child = curl(&args, config)?;
     let out = child.stdout.take()?;
@@ -609,33 +793,53 @@ fn run_curl(config: &str, count: usize, end: Instant, stop: Stop) -> Option<Vec<
             let _ = child.kill();
             let _ = child.wait();
         });
-        let most = MAX_RECORD * count as u64;
-        let _ = out.take(most).read_to_end(&mut text);
+        text = read_some(out, room);
         ended.store(true, Ordering::Relaxed);
     });
-    Some(answers(&String::from_utf8_lossy(&text)))
+    Some(answers(&text, &mark))
 }
 
-/// The answers in what `curl` wrote, in the order asked.
-fn answers(text: &str) -> Vec<Answer> {
-    let mut body = String::new();
+/// The answers in what `curl` wrote, in the order asked. Only a whole line that starts with `mark` ends one.
+fn answers(text: &[u8], mark: &str) -> Vec<Answer> {
+    let (mut start, mut at) = (0, 0);
     let mut out = Vec::new();
-    for line in text.lines() {
-        if line.len() != 3 || !line.bytes().all(|b| b.is_ascii_digit()) {
-            body.push_str(line);
-            body.push('\n');
+    for line in text.split_inclusive(|b| *b == b'\n') {
+        let before = at;
+        at += line.len();
+        let Some(said) = line
+            .strip_prefix(mark.as_bytes())
+            .and_then(|line| line.strip_suffix(b"\n"))
+        else {
             continue;
-        }
-        let body = std::mem::take(&mut body);
-        out.push(match line {
-            "200" => Answer::Text(body),
+        };
+        let body = &text[start..before];
+        start = at;
+        let said = String::from_utf8_lossy(said);
+        let (status, exit) = said.trim().split_once(' ').unwrap_or_default();
+        out.push(match status {
+            // By `curl` itself, or by one that does not look at what comes. The end of the line before the mark is not the host's.
+            "200" if exit == TOO_LARGE || body.len() as u64 > MAX_RECORD + 1 => Answer::TooLarge,
+            "200" if exit == "0" => Answer::Text(plain_text(body)),
+            "200" => Answer::Cut(plain_text(body)),
             // Private and withdrawn versions are said not to be there. A refusal is an answer too, but for the two that ask to come again.
             "408" | "429" => Answer::Unreachable,
-            _ if line.starts_with('4') => Answer::None,
+            _ if status.starts_with('4') => Answer::None,
             _ => Answer::Unreachable,
         });
     }
     out
+}
+
+/// `bytes` as a text that is no longer than they are: what is no UTF-8 is a question mark.
+fn plain_text(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            text.push('?');
+        }
+    }
+    text
 }
 
 #[cfg(test)]

@@ -2588,7 +2588,10 @@ fn an_esbuild_that_is_not_the_signed_one_is_not_locked_for_want_of_who_gave_its_
     let word: serde_json::Value = serde_json::from_str(&word).unwrap();
     let hash =
         crate::packages::npm::signatures::sha512_of(word["dist"]["integrity"].as_str().unwrap());
-    let Some(crate::packages::Place::Cache(_, at)) = host.cached_archive(&hash.unwrap()) else {
+    let made = managers(None, None);
+    let files = made.get("npm").unwrap().files();
+    let at = host.cached_archive(&files, &esbuild, &hash.unwrap());
+    let Some(crate::packages::Place::Cache(_, at)) = at else {
         panic!("it has the archive")
     };
     let published = std::fs::read(elsewhere.at("npm").join(at)).unwrap();
@@ -2934,4 +2937,368 @@ fn one_hash_over_the_test_files_is_never_the_tracked_one() {
     rig.commit();
     let report = check(&rig, &run, "HEAD").unwrap();
     assert_eq!(report.result, Outcome::Differs, "{}", report.summary);
+}
+
+/// A project with `vendor/<name>` for each of some packages of a manager whose host signs nothing, and one of npm's when it is asked for.
+struct Unsigned {
+    rig: Rig,
+    plain: crate::signed::tests::Plain,
+    managers: Managers,
+    base: Vec<String>,
+}
+
+type Fetch<'a> =
+    &'a (dyn Fn(&crate::packages::address::Url) -> Option<Box<dyn std::io::Read>> + Sync);
+
+const NO_FETCH: Fetch = &|url| panic!("fetched {}", url.as_str());
+
+impl Unsigned {
+    fn new(with_npm: bool, host: crate::signed::tests::Index) -> Unsigned {
+        let (rig, base, _) = with_a_signed_one();
+        let base = match with_npm {
+            true => base,
+            false => base[..1].to_vec(),
+        };
+        rig.write(&[("Made.lock", "1")]);
+        git(&rig.at("p"), &["add", "Made.lock"]);
+        git(&rig.at("p"), &["commit", "-qm", "made"]);
+        let head = git(&rig.at("p"), &["rev-parse", "HEAD"]);
+        let old = base[0].split("git:").nth(1).unwrap()[..40].to_owned();
+        let base = base.iter().map(|one| one.replace(&old, &head)).collect();
+        let plain = crate::signed::tests::Plain::new(host);
+        let own = plain.managers.get("plain").unwrap();
+        let npm = managers(None, None);
+        let npm = npm.get("npm").unwrap().adapter();
+        let managers = Managers::new([
+            (npm, vec![Some(rig.at("npm")), None]),
+            (own.adapter(), vec![Some(plain.cache())]),
+        ]);
+        Unsigned {
+            rig,
+            plain,
+            managers,
+            base,
+        }
+    }
+
+    /// The member of a package that is as its archive, which `lock` says the lockfile of.
+    fn member(&self, name: &str, archive: &[u8], lock: &str) -> String {
+        let id = hex(&self.plain.id(archive));
+        format!(
+            "ref:pkg:plain/{name}@1.0.0;state=swh:1:dir:{id};corpus=vendor/{name}/Made.toml{lock}"
+        )
+    }
+
+    /// Records a run with these members more.
+    fn run(&self, members: &[String]) -> String {
+        record_members(&self.rig, [&self.base[..], members].concat(), false)
+    }
+
+    /// The report of `run`. Every package of the unsigned host is answered about with `answer`, and npm's registry is honest.
+    fn ask(&self, run: &str, answer: Option<&str>, fetch: Fetch) -> serde_json::Value {
+        let cache = self.rig.at("npm");
+        let npm = crate::signed::tests::honest(&cache);
+        let ask = |urls: &[crate::packages::address::Url]| -> Vec<signed::Answer> {
+            match urls[0].as_str().starts_with("https://index.example/") {
+                true if answer == Some(TOO_LARGE) => {
+                    urls.iter().map(|_| signed::Answer::TooLarge).collect()
+                }
+                true => crate::signed::tests::says(answer.unwrap())(urls),
+                false => npm(urls),
+            }
+        };
+        let network = signed::Network { ask: &ask, fetch };
+        let with = With {
+            managers: &self.managers,
+            network: answer.map(|_| network).ok_or(Offline::Requested),
+            stop: &|| false,
+        };
+        let (report, kept) = verify(&self.rig.at("data"), run, &self.rig.at("p"), None, with);
+        let report = serde_json::to_value(report.unwrap()).unwrap();
+        let kept = serde_json::to_value(kept.unwrap()).unwrap();
+        for field in ["result", "vouched", "outsideLockfile", "summary", "reasons"] {
+            assert_eq!(kept[field], report[field]);
+        }
+        report
+    }
+}
+
+const LOCK: &str = ";lock=Made.lock";
+/// Stands for an answer that is not read.
+const TOO_LARGE: &str = "too large";
+const OF_THESE: &str = "every file is the commit's or of one of these packages. ";
+
+fn sentence(report: &serde_json::Value) -> &str {
+    report["summary"].as_str().unwrap()
+}
+
+/// The step of a host that signs nothing, in all that is said of a run. Nothing says that somebody signed.
+#[test]
+fn a_package_that_its_host_says_it_has_is_published_in_every_answer() {
+    use crate::signed::tests::{Index, file, gives, line, sha256};
+    use serde_json::json;
+    let good = file("good");
+    let world = Unsigned::new(false, Index::default());
+    let own = line("1.0.0", &sha256(&good));
+    let run = world.run(&["a", "ab"].map(|name| world.member(name, &good, LOCK)));
+    // The lockfile's archive is in the cache, and its hash is the one the host says.
+    world.plain.keep(&good);
+    let report = world.ask(&run, Some(&own), NO_FETCH);
+    assert_eq!(report["result"], "verified", "{report}");
+    assert_eq!(report["reasons"], json!([]));
+    assert_eq!(report["vouched"], json!({"plain": {"published": 2}}));
+    assert_eq!(report["outsideLockfile"], json!({}));
+    let of = &report["signatures"]["plain"];
+    assert_eq!((&of["signed"], &of["published"]), (&json!(0), &json!(2)));
+    assert_eq!(of.get("withdrawn"), None);
+    let says = sentence(&report);
+    let first = format!("verified, packages: 2 plain published: {OF_THESE}");
+    assert!(says.starts_with(&first), "{says}");
+    let count = " plain packages that are what plain's registry has: 2. ";
+    assert!(says.contains(count), "{says}");
+    assert!(!says.contains("sign"), "{says}");
+
+    // One that the commit's lockfile does not name has its step, and is counted apart.
+    let run = world.run(&[world.member("a", &good, "")]);
+    let report = world.ask(&run, Some(&own), &gives(&good));
+    assert_eq!(report["vouched"], json!({"plain": {"published": 1}}));
+    assert_eq!(report["outsideLockfile"], json!({"plain": 1}));
+    assert_eq!(report["result"], "verified");
+}
+
+/// Class: a package that its host has another archive for, saved by the lockfile that the project wrote.
+#[test]
+fn a_package_that_is_not_what_its_host_has_differs() {
+    use crate::signed::tests::{Index, file, gives, line, sha256};
+    use serde_json::json;
+    let (good, evil) = (file("good"), file("evil"));
+    let own = line("1.0.0", &sha256(&good));
+    for given in [None, Some(sha256(&evil))] {
+        let is_in_cache = given.is_some();
+        let world = Unsigned::new(
+            false,
+            Index {
+                given,
+                ..Index::default()
+            },
+        );
+        world.plain.keep(&evil);
+        for (names, first) in [
+            (
+                &["a"][..],
+                "differs: 1 plain package is not the one its registry has. ",
+            ),
+            (
+                &["a", "ab"],
+                "differs: 2 plain packages are not the ones their registry has. ",
+            ),
+        ] {
+            let members = names.iter().map(|name| world.member(name, &evil, LOCK));
+            let run = world.run(&members.collect::<Vec<_>>());
+            let report = world.ask(&run, Some(&own), &gives(&good));
+            let count = names.len();
+            assert_eq!(report["result"], "differs", "{report}");
+            let why = json!([{"why": "packages-not-signed", "manager": "plain", "count": count}]);
+            assert_eq!(report["reasons"], why);
+            let contradicted = json!({"plain": {"contradicted": count}});
+            assert_eq!(report["vouched"], contradicted);
+            let says = sentence(&report);
+            assert!(says.starts_with(first), "{says}");
+            assert!(!says.contains("sign"), "{says}");
+            let in_cache = format!(" Not as published already in plain's cache: {count}. ");
+            assert_eq!(says.contains(&in_cache), is_in_cache, "{says}");
+        }
+    }
+}
+
+/// Each thing that a host with no keys can say, or not say, of a package that the commit's lockfile names, and the sentence of each.
+#[test]
+fn what_a_host_with_no_keys_says_leaves_the_lockfile_or_not() {
+    use crate::signed::tests::{Index, file, line, sha256};
+    use serde_json::json;
+    let good = file("good");
+    let world = Unsigned::new(false, Index::default());
+    let run = world.run(&[world.member("a", &good, LOCK)]);
+    let own = line("1.0.0", &sha256(&good));
+    for (answer, why, says) in [
+        ("", "no-version", "1 the registry has no such version of"),
+        (
+            &format!("{own}{own}"),
+            "no-version",
+            "1 the registry has no such version of",
+        ),
+        (
+            TOO_LARGE,
+            "too-large",
+            "1 of which the registry's answer is too large to be read",
+        ),
+        (
+            &own,
+            "no-archive",
+            "1 whose published archive could not be had",
+        ),
+    ] {
+        let report = world.ask(&run, Some(answer), &|_| None);
+        assert_eq!(report["result"], "unconfirmed", "{report}");
+        assert_eq!(report["vouched"], json!({"plain": {"none": 1}}));
+        assert_eq!(report["signatures"]["plain"]["unproven"], json!({why: 1}));
+        let text = sentence(&report);
+        let first = "unconfirmed: nothing differs, and 1 plain package has no proof of being the published one. ";
+        assert!(text.starts_with(first), "{text}");
+        let without = format!(" Without proof: {says}. ");
+        assert!(text.contains(&without), "{text}");
+        assert!(!text.contains("sign"), "{text}");
+    }
+    // Nobody was asked: the lockfile stands, when there is one.
+    let report = world.ask(&run, None, NO_FETCH);
+    assert_eq!(report["vouched"], json!({"plain": {"locked": 1}}));
+    let text = sentence(&report);
+    let first = format!("verified, packages: 1 plain locked, their host not asked: {OF_THESE}");
+    assert!(text.starts_with(&first), "{text}");
+    let run = world.run(&[world.member("a", &good, "")]);
+    let report = world.ask(&run, None, NO_FETCH);
+    assert_eq!(report["vouched"], json!({"plain": {"none": 1}}));
+    let text = sentence(&report);
+    let without = " Without proof: 1 which the registry was not asked about. ";
+    assert!(text.contains(without), "{text}");
+    assert!(!text.contains("sign"), "{text}");
+}
+
+/// A version that its host has withdrawn is counted and named, and the result is what it is without that.
+#[test]
+fn a_withdrawn_version_is_told_and_changes_no_result() {
+    use crate::signed::tests::{Index, file, gives, line, sha256};
+    use serde_json::json;
+    let (good, evil) = (file("good"), file("evil"));
+    let world = Unsigned::new(false, Index::default());
+    let own = line("1.0.0", &sha256(&good));
+    let withdrawn = format!("{} withdrawn\n", own.trim_end());
+    let both = [
+        world.member("a", &good, LOCK),
+        world.member("ab", &evil, LOCK),
+    ];
+    let clean = world.run(&both[..1]);
+    let mixed = world.run(&both);
+    for (run, paths) in [
+        (&clean, &["vendor/a"][..]),
+        (&mixed, &["vendor/a", "vendor/ab"]),
+    ] {
+        let before = world.ask(run, Some(&own), &gives(&good));
+        let report = world.ask(run, Some(&withdrawn), &gives(&good));
+        for field in ["result", "reasons", "vouched", "outsideLockfile"] {
+            assert_eq!(report[field], before[field], "{field}");
+        }
+        let count = paths.len();
+        let told = json!({"count": count, "paths": paths});
+        assert_eq!(report["signatures"]["plain"]["withdrawn"], told);
+        let says =
+            format!(" plain packages whose version plain's registry has withdrawn: {count}. ");
+        assert!(sentence(&report).contains(&says), "{report}");
+        assert!(!sentence(&before).contains("withdrawn"), "{before}");
+        let offline = world.ask(run, None, NO_FETCH);
+        assert_eq!(offline["signatures"]["plain"].get("withdrawn"), None);
+        assert!(!sentence(&offline).contains("withdrawn"), "{offline}");
+    }
+}
+
+/// Class: the words of one host said of the other's packages, and what is new in an answer for one that signs.
+#[test]
+fn of_two_managers_each_is_told_by_what_its_host_does() {
+    use crate::signed::tests::{Index, file, gives, line, sha256};
+    use serde_json::json;
+    let (good, evil) = (file("good"), file("evil"));
+    let world = Unsigned::new(true, Index::default());
+    let own = line("1.0.0", &sha256(&good));
+    let run = world.run(&[world.member("a", &good, LOCK)]);
+    let report = world.ask(&run, Some(&own), &gives(&good));
+    assert_eq!(report["result"], "verified", "{report}");
+    let vouched = json!({"npm": {"signed": 1}, "plain": {"published": 1}});
+    assert_eq!(report["vouched"], vouched);
+    let says = sentence(&report);
+    let first = format!("verified, packages: 1 npm signed, 1 plain published: {OF_THESE}");
+    assert!(says.starts_with(&first), "{says}");
+    assert!(says.contains(" npm packages with npm's signature: 1. "));
+    let of = &report["signatures"]["npm"];
+    let keys: BTreeSet<_> = of.as_object().unwrap().keys().map(|key| &key[..]).collect();
+    let want = [
+        "signed",
+        "other",
+        "otherInCache",
+        "unproven",
+        "unprovenPaths",
+    ];
+    assert_eq!(keys, BTreeSet::from(want));
+
+    // One that differs does not have the other told so.
+    let run = world.run(&[world.member("a", &evil, LOCK)]);
+    let report = world.ask(&run, Some(&own), &gives(&good));
+    let says = sentence(&report);
+    let first =
+        "differs: 1 plain package is not the one its registry has. Packages: 1 npm signed. ";
+    assert!(says.starts_with(first), "{says}");
+
+    // With nobody asked each says what was not.
+    let report = world.ask(&run, None, NO_FETCH);
+    let first = "verified, packages: 1 npm locked, their signatures not asked, 1 plain locked, their host not asked: ";
+    assert!(sentence(&report).starts_with(first), "{report}");
+}
+
+/// Class: a contradiction lost, or a step lent, for a folder that nobody may be asked about.
+#[test]
+fn a_folder_that_may_not_be_asked_about_is_held_against_what_the_host_said_of_another() {
+    use crate::signed::tests::{Index, file, line, sha256};
+    use serde_json::json;
+    let (good, evil) = (file("good"), file("evil"));
+    let world = Unsigned::new(false, Index::default());
+    world.plain.keep(&good);
+    let withdrawn = format!("{} withdrawn", line("1.0.0", &sha256(&good)).trim_end());
+    let unasked = |bytes: &[u8]| {
+        let id = hex(&world.plain.id(bytes));
+        format!(
+            "ref:folder:x;state=swh:1:dir:{id}#other/a;kind=unasked;manager=plain;claims=a@1.0.0;address=host{LOCK}"
+        )
+    };
+    for (bytes, vouched, paths) in [
+        (
+            &good,
+            json!({"published": 1, "locked": 1}),
+            &["vendor/a"][..],
+        ),
+        (
+            &evil,
+            json!({"published": 1, "contradicted": 1}),
+            &["other/a", "vendor/a"],
+        ),
+    ] {
+        let run = world.run(&[world.member("a", &good, LOCK), unasked(bytes)]);
+        let report = world.ask(&run, Some(&withdrawn), NO_FETCH);
+        assert_eq!(report["vouched"], json!({"plain": vouched}), "{report}");
+        let told = &report["signatures"]["plain"]["withdrawn"]["paths"];
+        assert_eq!(told, &json!(paths));
+        // Folders are counted, also where two have one version.
+        let says = " plain packages whose version plain's registry has withdrawn: ";
+        let says = format!("{says}{}. ", paths.len());
+        assert!(sentence(&report).contains(&says), "{report}");
+    }
+}
+
+/// Class: an answer that asked its host, hidden by a later one that asked nobody.
+#[test]
+fn a_published_answer_stands_before_a_later_one_offline() {
+    use crate::signed::tests::{Index, file, line, sha256};
+    let good = file("good");
+    let world = Unsigned::new(false, Index::default());
+    world.plain.keep(&good);
+    let run = world.run(&[world.member("a", &good, LOCK)]);
+    let own = line("1.0.0", &sha256(&good));
+    world.ask(&run, Some(&own), NO_FETCH);
+    world.ask(&run, None, NO_FETCH);
+    let data = world.rig.at("data");
+    let full = journal::find(&data, &run).unwrap().unwrap().id;
+    let all = journal::verifications(&data, &[&full]).unwrap();
+    assert_eq!(all[&full].len(), 2);
+    let stands = Verification::standing(&all[&full]).unwrap();
+    let vouched = serde_json::to_value(&stands.vouched).unwrap();
+    assert_eq!(vouched, serde_json::json!({"plain": {"published": 1}}));
+    assert!(!stands.offline);
 }

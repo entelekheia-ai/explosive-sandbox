@@ -34,11 +34,13 @@ const MAX_ENTRIES: usize = 2_000_000;
 /// The most paths one list has.
 const MAX_LISTED: usize = 1000;
 
-/// The steps of the scale, the highest first, by their words in [`Report::vouched`]. An altered package, and one its host signed another of, is
+/// The steps of the scale, the highest first, by their words in [`Report::vouched`]. An altered package, and one its host signed or has another of, is
 /// [`CONTRADICTED`] whatever else vouches for it, and one with no step is [`NONE`].
-const STEPS: [&str; 4] = [SIGNED, "published", "git-commit", LOCKED];
+const STEPS: [&str; 4] = [SIGNED, PUBLISHED, "git-commit", LOCKED];
 /// It is the archive its host signed for its name and version.
 const SIGNED: &str = "signed";
+/// It is the archive that its host, which signs nothing, says it has for its name and version, asked now.
+const PUBLISHED: &str = "published";
 /// It is the archive that the lockfile of the commit has the hash of.
 const LOCKED: &str = "locked";
 const CONTRADICTED: &str = "contradicted";
@@ -99,7 +101,7 @@ pub(crate) struct Report {
     /// Why no host was asked about the packages; absent when one could be, and when there was none to ask about.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offline_because: Option<&'static str>,
-    /// What signatures say of the packages of each manager that were as an archive of this machine's caches, or that nothing was at hand to
+    /// What the host of each manager says, by its signatures or asked now, of the packages that were as an archive of this machine's caches, or that nothing was at hand to
     /// compare with and that can be asked about, and that are not the commit's own.
     pub signatures: BTreeMap<String, Signatures>,
     /// Of the untracked, the files that nothing vouches for and that leave the run verified all the same: `.DS_Store` files as
@@ -114,33 +116,44 @@ pub(crate) struct Report {
     pub test_files: Paths,
 }
 
-/// What is known of the packages of one manager by the signatures of its host.
+/// What is known of the packages of one manager by the signatures of its host, or by what a host that signs nothing says now.
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct Signatures {
     /// How many are the archive that was signed for their name and version.
     pub signed: u64,
-    /// Of these, the packages that have a file from another signed one, which their install script puts there.
+    /// How many are the archive that the host, which signs nothing, has for their name and version, asked now. Left out when there are none.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub published: u64,
+    /// Of the two, the packages that have a file from another that is so too, which their install script puts there.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub with: Vec<String>,
-    /// The folders of those that are not.
+    /// The folders of those that are not what their host signed, or has.
     pub other: Paths,
-    /// How many of those came so from the manager's cache, which has another archive in the place of the signed one.
+    /// How many of those came so from the manager's cache, which has another archive in the place of the one its host signed, or has.
     #[serde(rename = "otherInCache")]
     pub other_in_cache: u64,
+    /// The folders of those whose version the host, asked now, has withdrawn, whatever else is said of them. It changes no result. Left out when there
+    /// are none.
+    #[serde(skip_serializing_if = "Paths::is_empty")]
+    pub withdrawn: Paths,
     /// How many could not be told, by why. A lockfile can vouch for one all the same.
     pub unproven: BTreeMap<Unproven, u64>,
     /// The folders of those.
     #[serde(rename = "unprovenPaths")]
     pub unproven_paths: Paths,
-    /// How many of those are locked all the same, by why no signature told. They are counted in [`Report::vouched`].
+    /// How many of those are locked all the same, by why their host did not tell. They are counted in [`Report::vouched`].
     #[serde(skip)]
     pub locked: BTreeMap<Unproven, u64>,
     /// Of the locked ones that their host may not be asked about, how many for a setting of the project's own, by what is said of it.
     #[serde(skip)]
     pub since: BTreeMap<&'static str, u64>,
-    /// Whether the host of the manager signs nothing, so that no signature can be asked of it.
+    /// Whether the host of the manager signs nothing, so that no signature can be asked of it and no sentence may speak of one.
     #[serde(skip)]
     pub is_unsigned: bool,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// One reason for a result.
@@ -165,11 +178,11 @@ pub(crate) enum Why {
     TrackedMissing,
     FoldersDiffer,
     PackagesAltered,
-    /// Not what is in the archive signed for their name and version.
+    /// Not what is in the archive that their host signed for their name and version, or has for them when it signs nothing.
     PackagesNotSigned,
     /// Neither the commit's nor a package's. A folder with nothing tracked counts as one.
     OtherFiles,
-    /// With no step: no signature to tell them by, no archive that is signed on this machine or a manager that is not known here, and no
+    /// With no step: no word of their host to tell them by, no archive that it names on this machine or a manager that is not known here, and no
     /// lockfile that vouches in the place of a host.
     PackagesUnproven,
     /// Links to a folder of the project that is not known to be the commit's.
@@ -194,13 +207,17 @@ impl Why {
         )
     }
 
-    /// What `count` of it are, for a sentence; the packages are those of `manager`.
-    fn says(self, count: u64, manager: &str) -> String {
+    /// What `count` of it are, for a sentence; the packages are those of `manager`, whose host signs nothing when `is_unsigned`.
+    fn says(self, count: u64, manager: &str, is_unsigned: bool) -> String {
         let (one, more) = match self {
             Why::TrackedDiffer => ("tracked file differs", "tracked files differ"),
             Why::TrackedMissing => ("tracked file was missing", "tracked files were missing"),
             Why::FoldersDiffer => ("folder differs", "folders differ"),
             Why::PackagesAltered => ("{} package was altered", "{} packages were altered"),
+            Why::PackagesNotSigned if is_unsigned => (
+                "{} package is not the one its registry has",
+                "{} packages are not the ones their registry has",
+            ),
             Why::PackagesNotSigned => (
                 "{} package is not the one {} signed",
                 "{} packages are not the ones {} signed",
@@ -264,7 +281,7 @@ enum Had {
 /// How many packages of each manager, by its name.
 type Counts = BTreeMap<String, u64>;
 
-/// How many packages of a manager the members have, of those no signature can speak for.
+/// How many packages of a manager the members have, of those no word of a host can speak for.
 #[derive(Debug, Default, Clone)]
 struct Said {
     /// Those that were altered.
@@ -292,7 +309,7 @@ struct Content {
     root: Option<Id>,
     /// What the members say of the packages of each manager, one that is not known here included.
     said: BTreeMap<String, Said>,
-    /// The packages that a signature can speak for, by their folder: those that were as the user's cache had them, and those it had
+    /// The packages that a word of their host can speak for, by their folder: those that were as the user's cache had them, and those it had
     /// nothing of that their host may be asked about.
     named: BTreeMap<Vec<u8>, Asked>,
     /// The packages that no host may be asked about, though each was as its archive, by their folder. What the caches have of their host's word
@@ -612,7 +629,7 @@ fn compare(
     let proofs = signed::prove(&asked, with.managers, with.network.ok(), with.stop);
     let proved = at.iter().zip(&asked).zip(proofs);
     for ((path, one), proof) in proved {
-        let (manager, proof) = (one.manager, proof.is());
+        let (manager, is_withdrawn, proof) = (one.manager, proof.is_withdrawn(), proof.is());
         if content.unconfirmed.contains_key(path) {
             if !matches!(proof, Proved::Other | Proved::OtherInCache) {
                 continue;
@@ -624,8 +641,16 @@ fn compare(
         }
         let signatures = report.signatures.entry(manager.to_owned());
         let signatures = signatures.or_default();
-        if matches!(proof, Proved::Signed | Proved::SignedWith(_)) {
-            signatures.signed += 1;
+        if is_withdrawn {
+            signatures.withdrawn.add(path);
+        }
+        let step = match proof {
+            Proved::Signed | Proved::SignedWith(_) => Some(&mut signatures.signed),
+            Proved::Published | Proved::PublishedWith(_) => Some(&mut signatures.published),
+            Proved::OtherInCache | Proved::Other | Proved::Unproven(_) => None,
+        };
+        if let Some(count) = step {
+            *count += 1;
             if lock_of(path).is_none() {
                 *report
                     .outside_lockfile
@@ -634,8 +659,8 @@ fn compare(
             }
         }
         match proof {
-            Proved::Signed => {}
-            Proved::SignedWith(from) => {
+            Proved::Signed | Proved::Published => {}
+            Proved::SignedWith(from) | Proved::PublishedWith(from) => {
                 explained.insert(&path[..]);
                 let with = format!("{}, with a file from {}", one.package, asked[from].package);
                 if !signatures.with.contains(&with) {
@@ -669,7 +694,8 @@ fn compare(
         let each = report.signatures.iter();
         each.map(|(name, one)| (name.clone(), count(one))).collect()
     };
-    let (signed, other) = (of(|one| one.signed), of(|one| one.other.count));
+    let (signed, published) = (of(|one| one.signed), of(|one| one.published));
+    let other = of(|one| one.other.count);
     let locked = of(|one| one.locked.values().sum());
     // Those in a folder that is one member are counted with that folder.
     let mut unproven = of(|one| one.unproven_paths.count - one.locked.values().sum::<u64>());
@@ -679,6 +705,7 @@ fn compare(
     }
     for (word, counts) in [
         (SIGNED, &signed),
+        (PUBLISHED, &published),
         (LOCKED, &locked),
         (CONTRADICTED, &altered),
         (CONTRADICTED, &other),
@@ -804,7 +831,7 @@ fn places(unknown: &BTreeMap<Vec<u8>, u64>) -> Vec<VerifyPlace> {
     places.map(at).collect()
 }
 
-/// How many packages of each manager have each step, for a sentence, and of those that are locked why no signature vouches for them; empty when
+/// How many packages of each manager have each step, for a sentence, and of those that are locked why their host does not vouch for them; empty when
 /// none has a step.
 fn steps(report: &Report) -> String {
     let mut says = Vec::new();
@@ -859,9 +886,11 @@ fn unsigned_since(why: Unproven, some: Option<u64>, is_unsigned: bool) -> Option
         },
         // None of these leaves a package locked.
         Unproven::NoSignature
+        | Unproven::NoVersion
         | Unproven::UnknownKey
         | Unproven::BadSignature
         | Unproven::NoArchive
+        | Unproven::TooLarge
         | Unproven::NotRead
         | Unproven::NoGiver => return None,
     })
@@ -883,7 +912,9 @@ fn summary(
         .iter()
         .map(|reason| {
             let manager = reason.manager.as_deref().unwrap_or_default();
-            let mut says = reason.why.says(reason.count, manager);
+            let host = report.signatures.get(manager);
+            let is_unsigned = host.is_some_and(|one| one.is_unsigned);
+            let mut says = reason.why.says(reason.count, manager, is_unsigned);
             for (n, at) in reason.at.iter().take(3).enumerate() {
                 // Quoted and cut, since the project chose it.
                 let name: String = at.path.chars().take(40).collect();
@@ -938,15 +969,34 @@ fn summary(
                 " {manager} packages with {manager}'s signature: {}.",
                 one.signed
             );
-            for with in &one.with {
-                says += &format!(" {with}.");
-            }
+        }
+        if one.published > 0 {
+            says += &format!(
+                " {manager} packages that are what {manager}'s registry has: {}.",
+                one.published
+            );
+        }
+        for with in &one.with {
+            says += &format!(" {with}.");
         }
     }
     for (manager, one) in &report.signatures {
         if one.other_in_cache > 0 {
             let n = one.other_in_cache;
-            says += &format!(" Not as signed already in {manager}'s cache: {n}.");
+            let was = if one.is_unsigned {
+                "published"
+            } else {
+                "signed"
+            };
+            says += &format!(" Not as {was} already in {manager}'s cache: {n}.");
+        }
+    }
+    for (manager, one) in &report.signatures {
+        if !one.withdrawn.is_empty() {
+            let n = one.withdrawn.count;
+            says += &format!(
+                " {manager} packages whose version {manager}'s registry has withdrawn: {n}."
+            );
         }
     }
     let mut unproven: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -955,7 +1005,7 @@ fn summary(
             let n = n - one.locked.get(why).copied().unwrap_or_default();
             if n > 0 {
                 let each = unproven.entry(manager).or_default();
-                each.push(format!("{n} {}", why.says(manager)));
+                each.push(format!("{n} {}", why.says(manager, one.is_unsigned)));
             }
         }
     }

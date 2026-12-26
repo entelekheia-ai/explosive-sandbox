@@ -89,9 +89,10 @@ pub(crate) trait Adapter: Sync {
     fn caches(&self) -> Vec<Option<PathBuf>>;
     /// Whether this can be the name and the version of a package: what is not is never put in an address or a sentence.
     fn is_package(&self, package: &Package) -> bool;
-    /// The outermost folders that hold packages.
+    /// The outermost folders that hold packages. Another adapter can have the same ones: only a package is of one adapter alone.
     fn tops(&self, look: &Look) -> Vec<String>;
-    /// What is known of the packages in them. `look` has nothing that is in the folder of another adapter's.
+    /// What is known of the packages in them. `look` has nothing that is in a package of another adapter's. It can be read twice, the first time with
+    /// what is in those too.
     fn project<'a>(&'a self, look: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete>;
     /// What it needs of an archive.
     fn wants(&self) -> Wants;
@@ -276,15 +277,17 @@ pub(crate) trait Host: Sync {
     fn word_at(&self, package: &Package) -> Address;
     /// Where the archive is.
     fn archive_at(&self, package: &Package) -> Address;
-    /// What it signs of a version, for the archive with the hash `hash`: all of `package` and of `hash` is in it, or a signature over another
+    /// What it signs of a version, when it has [keys](Host::keys), for the archive with the hash `hash`: all of `package` and of `hash` is in it, or a signature over another
     /// counts for this one.
     fn message(&self, package: &Package, hash: &Hash) -> String;
-    /// Its word on `package`, of the answer; `None` when the answer has none, or is about another.
+    /// Its word on `package`, of the answer; `None` when the answer has none, or is about another. One answer can be about many versions, and is
+    /// asked for once: this is called for each.
     fn word(&self, package: &Package, answer: &str) -> Option<Word>;
-    /// Its word as a cache has it. It counts only by a signature.
+    /// Its word as a cache has it. It counts only by a signature, so a host with no [keys](Host::keys) is not asked for one.
     fn cached_word(&self, caches: &Files, package: &Package) -> Option<Word>;
-    /// Where a cache has the archive with the hash `hash`, if it does.
-    fn cached_archive(&self, hash: &Hash) -> Option<Place>;
+    /// Where a cache has the archive of `package` with the hash `hash`, if it does. By that hash, or by the name and the version, where another can be
+    /// too: what is there is hashed, and counts only when it has this hash.
+    fn cached_archive(&self, caches: &Files, package: &Package, hash: &Hash) -> Option<Place>;
     /// The hash of the archive a cache has for `package`, which can be another than the published one.
     fn cached_as(&self, caches: &Files, package: &Package) -> Option<Hash>;
 }
@@ -293,12 +296,11 @@ pub(crate) trait Host: Sync {
 #[derive(Debug, Clone)]
 pub(crate) struct Word {
     /// The hash of the archive; for one of a kind that is not known here, what is signed of it, which proves nothing and tells a signature
-    /// that does not hold.
+    /// that does not hold. A host with no keys signs nothing of it, and any text will do.
     pub reference: Result<Hash, String>,
     /// `None` when it signed nothing.
     pub signed: Option<Signed>,
-    /// Whether the host has withdrawn the version. It is still what was published.
-    #[expect(dead_code, reason = "npm says it of none, crates.io does")]
+    /// Whether the host has withdrawn the version. It is still what was published, so it is told and changes no answer.
     pub withdrawn: bool,
 }
 
@@ -409,8 +411,13 @@ impl Found {
         is_in(rest, self.nested)
     }
 
-    /// The outermost folder with packages that `path` is below.
+    /// The outermost folder with packages that `path` is below, when that is one of [`Found::placed`]: another manager can have the same folder.
     pub(crate) fn top_of<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let is_own = self.placed.contains(path);
+        is_own.then(|| self.top_above(path)).flatten()
+    }
+
+    fn top_above<'a>(&self, path: &'a str) -> Option<&'a str> {
         above(path).find(|above| self.tops.contains(*above))
     }
 }
@@ -432,16 +439,44 @@ pub(crate) struct Stage<'a> {
 /// The entries of a stage by path, as an adapter sees them.
 type Seen<'a> = BTreeMap<&'a str, Kind>;
 
-/// The entries of `stage` that the engine takes in, but for those in the folders `others`. This is the one place that leaves any out:
-/// git's own, and those of another adapter's.
-fn seen<'a>(stage: &Stage<'a>, others: &BTreeSet<String>) -> Seen<'a> {
+/// The folders of packages, each with the place of its manager in the list. None is in one of another manager's.
+type Owners = HashMap<String, Owner>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Owner {
+    place: usize,
+    /// The folder in the package that holds others ([`Project::nested`]). What is in that one is not in the package: no comparison of it says anything
+    /// of that.
+    nested: Option<&'static str>,
+}
+
+/// Whether `path`, which is `up` or below it, is of the package at `up`: its folder, or what is in it but for its folder `nested`.
+fn is_in_package(path: &str, up: &str, nested: Option<&str>) -> bool {
+    path.get(up.len() + 1..)
+        .is_none_or(|rest| !is_in(rest, nested))
+}
+
+/// What is hidden from the manager in the place `from`: the packages of the others.
+#[derive(Clone, Copy)]
+struct Hidden<'a> {
+    by: &'a Owners,
+    from: usize,
+}
+
+/// The entries of `stage` that the engine takes in, but for those that are `hidden`. This is the one place that leaves any out:
+/// git's own, and those in a package of another adapter's.
+fn seen<'a>(stage: &Stage<'a>, hidden: Hidden) -> Seen<'a> {
     let entries = stage.entries.iter();
-    let entries = entries.filter(|(path, _)| is_seen(path, others));
+    let entries = entries.filter(|(path, _)| is_seen(path, hidden));
     entries.map(|(path, e)| (path.as_str(), e.kind)).collect()
 }
 
-fn is_seen(path: &str, others: &BTreeSet<String>) -> bool {
-    !in_git(path) && (others.is_empty() || !up_from(path).any(|up| others.contains(up)))
+fn is_seen(path: &str, hidden: Hidden) -> bool {
+    let is_others = |up: &str| {
+        let of = hidden.by.get(up).filter(|of| of.place != hidden.from);
+        of.is_some_and(|of| is_in_package(path, up, of.nested))
+    };
+    !in_git(path) && (hidden.by.is_empty() || !up_from(path).any(is_others))
 }
 
 /// The lockfiles of an adapter by their folder, each with its kind ([`Adapter::lockfile`]) and its path, whatever is there.
@@ -465,8 +500,8 @@ pub(crate) struct Look<'a> {
     stage: &'a Stage<'a>,
     entries: &'a Seen<'a>,
     lockfiles: &'a Lockfiles<'a>,
-    /// The folders of other adapters.
-    others: &'a BTreeSet<String>,
+    /// The packages of other adapters.
+    hidden: Hidden<'a>,
     manager: &'a Manager,
     late: &'a (dyn Fn() -> bool + Sync),
 }
@@ -500,7 +535,7 @@ impl<'a> Look<'a> {
 
     /// The text of the target of the link at `path`.
     pub(crate) fn target(&self, path: &str) -> Option<String> {
-        (self.stage.target)(path).filter(|_| is_seen(path, self.others))
+        (self.stage.target)(path).filter(|_| is_seen(path, self.hidden))
     }
 
     /// Whether the file at `path` is one that is let through wherever it is.
@@ -555,39 +590,18 @@ fn is_in(rest: &str, nested: Option<&str>) -> bool {
     nested.is_some() && rest.split('/').next() == nested
 }
 
-/// The outermost folders of the packages of each of `managers`, in their order. A package belongs to the outermost one that holds it, so
-/// one that is in another is none, and one that two name is the first's.
-fn tops(
-    stage: &Stage,
-    managers: &Managers,
-    late: &(dyn Fn() -> bool + Sync),
-) -> Vec<BTreeSet<String>> {
-    let others = BTreeSet::new();
-    let entries = seen(stage, &others);
-    let lockfiles = Lockfiles::new();
-    let mut named: Vec<(String, usize)> = Vec::new();
-    for (n, manager) in managers.iter().enumerate() {
-        let look = Look {
-            stage,
-            entries: &entries,
-            lockfiles: &lockfiles,
-            others: &others,
-            manager,
-            late,
-        };
-        let own = manager.adapter.tops(&look).into_iter();
-        // One of the stage.
-        let own = own.filter(|top| look.kind(top) == Some(Kind::Dir));
-        named.extend(own.map(|top| (top, n)));
-    }
+/// The outermost folders that hold packages of the manager that `look` is of. Those of two managers can be one, or one in the other: only a
+/// package is of one manager alone.
+fn tops(look: &Look) -> BTreeSet<String> {
+    let mut named = look.manager.adapter.tops(look);
+    // One of the stage.
+    named.retain(|top| look.kind(top) == Some(Kind::Dir));
     // A folder comes before those in it.
     named.sort_unstable();
-    let mut taken: HashSet<String> = HashSet::new();
-    let mut tops = vec![BTreeSet::new(); managers.0.len()];
-    for (top, n) in named {
-        if !up_from(&top).any(|up| taken.contains(up)) {
-            taken.insert(top.clone());
-            tops[n].insert(top);
+    let mut tops = BTreeSet::new();
+    for top in named {
+        if !up_from(&top).any(|up| tops.contains(up)) {
+            tops.insert(top);
         }
     }
     tops
@@ -654,69 +668,362 @@ pub(crate) fn inspect(
     late: &(dyn Fn() -> bool + Sync),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<Found>, Incomplete> {
-    let tops = tops(stage, managers, late);
-    let each = managers.iter().zip(&tops).enumerate();
-    each.map(|(n, (manager, own))| {
-        let others = tops.iter().enumerate().filter(|(other, _)| *other != n);
-        let others = others.flat_map(|(_, tops)| tops.iter().cloned()).collect();
-        inspect_one(stage, manager, own, &others, late, cancelled)
-    })
-    .collect()
+    let mut owners = Owners::new();
+    let mut folders: Vec<Folders> = {
+        let whole = Whole::of(stage, managers, &owners, late);
+        whole
+            .looks()
+            .iter()
+            .map(|look| Folders::Tops(tops(look)))
+            .collect()
+    };
+    let has_tops = |folders: &Folders| matches!(folders, Folders::Tops(tops) if !tops.is_empty());
+    let mut order: Vec<usize> = (0..folders.len()).collect();
+    match folders.iter().filter(|one| has_tops(one)).count() {
+        // What is in the packages of the one is hidden from the others, which have none.
+        0 | 1 => order.sort_by_key(|n| !has_tops(&folders[*n])),
+        _ => (owners, folders) = settled(stage, managers, folders, late, cancelled)?,
+    }
+    let mut found: Vec<Option<Found>> = managers.iter().map(|_| None).collect();
+    for n in order {
+        let own = std::mem::replace(&mut folders[n], Folders::Tops(BTreeSet::new()));
+        let hidden = Hidden {
+            by: &owners,
+            from: n,
+        };
+        let one = inspect_one(stage, &managers.0[n], own, hidden, late, cancelled)?;
+        let owner = Owner {
+            place: n,
+            nested: one.nested,
+        };
+        owners.extend(one.packages.keys().map(|folder| (folder.clone(), owner)));
+        found[n] = Some(one);
+    }
+    let mut found: Vec<Found> = found.into_iter().flatten().collect();
+    tell_once(&mut found);
+    Ok(found)
 }
 
-/// The packages of one of the managers, whose folders are `tops`; those of the other ones are `others`.
+/// What is known of where the packages of a manager are, before they are looked at.
+enum Folders {
+    /// The outermost folders that hold some.
+    Tops(BTreeSet<String>),
+    /// All of them, where two managers have some.
+    Settled(Settled),
+}
+
+#[derive(Default)]
+struct Settled {
+    tops: BTreeSet<String>,
+    packages: BTreeSet<String>,
+    holds: HashSet<String>,
+    /// Those that were altered, as the manager by itself has it. That stands, also where what they were compared by is in a package of another and
+    /// hidden since.
+    altered: BTreeMap<String, Installed>,
+}
+
+impl Settled {
+    fn of(look: &Look, project: &dyn Project, tops: BTreeSet<String>) -> Settled {
+        let packages = folders_of(project.packages(), project.nested(), look, &tops);
+        let below = |path: &str| up_from(path).any(|up| tops.contains(up));
+        let holds = look.entries().filter(|(path, kind)| {
+            *kind == Kind::Dir && !packages.contains(*path) && below(path) && project.holds(path)
+        });
+        Settled {
+            holds: holds.map(|(path, _)| path.to_owned()).collect(),
+            packages,
+            tops,
+            altered: BTreeMap::new(),
+        }
+    }
+}
+
+/// A stage as each manager sees it by itself, with nothing hidden.
+struct Whole<'a> {
+    stage: &'a Stage<'a>,
+    managers: &'a Managers,
+    owners: &'a Owners,
+    entries: Seen<'a>,
+    lockfiles: Vec<Lockfiles<'a>>,
+    late: &'a (dyn Fn() -> bool + Sync),
+}
+
+impl<'a> Whole<'a> {
+    /// `owners` has none.
+    fn of(
+        stage: &'a Stage<'a>,
+        managers: &'a Managers,
+        owners: &'a Owners,
+        late: &'a (dyn Fn() -> bool + Sync),
+    ) -> Whole<'a> {
+        let entries = seen(
+            stage,
+            Hidden {
+                by: owners,
+                from: 0,
+            },
+        );
+        let lockfiles = managers.iter().map(|one| lockfiles(&entries, one.adapter));
+        Whole {
+            stage,
+            managers,
+            owners,
+            lockfiles: lockfiles.collect(),
+            entries,
+            late,
+        }
+    }
+
+    fn looks(&self) -> Vec<Look<'_>> {
+        let each = self.managers.iter().zip(&self.lockfiles).enumerate();
+        let look = |(from, (manager, lockfiles))| Look {
+            stage: self.stage,
+            entries: &self.entries,
+            lockfiles,
+            hidden: Hidden {
+                by: self.owners,
+                from,
+            },
+            manager,
+            late: self.late,
+        };
+        each.map(look).collect()
+    }
+}
+
+/// Whose each package is where more than one manager has a folder of some, whose outermost ones are `folders`: that of the outermost package it is
+/// in, and of one folder that two take for a package, that of the first in the list. But a package that there is nothing to compare with is a claim of
+/// the project, and one file can make it. It is none where another manager's in it, or at it, was altered: a contradiction would go untold.
+fn settled(
+    stage: &Stage,
+    managers: &Managers,
+    folders: Vec<Folders>,
+    late: &(dyn Fn() -> bool + Sync),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Owners, Vec<Folders>), Incomplete> {
+    let stop = AtomicBool::new(false);
+    let late = &|| late() || stop.load(Ordering::Relaxed);
+    let nobody = Owners::new();
+    let whole = Whole::of(stage, managers, &nobody, late);
+    let looks = whole.looks();
+    let mut projects = Vec::new();
+    let mut alone = Vec::new();
+    for (look, folders) in looks.iter().zip(folders) {
+        let tops = match folders {
+            Folders::Tops(tops) => tops,
+            Folders::Settled(settled) => settled.tops,
+        };
+        // One with no folder has no package.
+        if tops.is_empty() {
+            projects.push(None);
+            alone.push(Settled::default());
+            continue;
+        }
+        let project = look.manager.adapter.project(look)?;
+        alone.push(Settled::of(look, &*project, tops));
+        projects.push(Some(project));
+        if late() || cancelled() {
+            return Err(Incomplete::OutOfTime);
+        }
+    }
+    // The managers that take each folder for a package, the first of the list first.
+    let mut takers: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (n, one) in alone.iter().enumerate() {
+        for folder in &one.packages {
+            takers.entry(folder).or_default().push(n);
+        }
+    }
+    let nested: Vec<_> = projects.iter().map(|one| one.as_ref()?.nested()).collect();
+    // Those of another manager than `n` that `folder` is, or is below.
+    let around = |folder: &'_ str, n: usize| -> Vec<(&str, usize)> {
+        let ups = up_from(folder).filter_map(|up| takers.get_key_value(up));
+        let each = ups.flat_map(|(up, all)| all.iter().map(|of| (*up, *of)));
+        each.filter(|(_, of)| *of != n).collect()
+    };
+    let mut contested: Vec<BTreeSet<String>> = vec![BTreeSet::new(); alone.len()];
+    for (folder, all) in &takers {
+        for n in all {
+            let around = around(folder, *n);
+            if !around.is_empty() {
+                contested[*n].insert((*folder).to_owned());
+            }
+            for (up, of) in around {
+                contested[of].insert(up.to_owned());
+            }
+        }
+    }
+    // Whether each of these was compared.
+    let mut compared: HashMap<(&str, usize), bool> = HashMap::new();
+    let mut altered: Vec<BTreeMap<String, Installed>> = vec![BTreeMap::new(); alone.len()];
+    for (n, project) in projects.iter().enumerate() {
+        let Some(project) = project.as_deref().filter(|_| !contested[n].is_empty()) else {
+            continue;
+        };
+        let mut files = contents_of(&looks[n], &alone[n].packages, project.nested());
+        files.retain(|(folder, _)| contested[n].contains(*folder));
+        let all = compare_all(&looks[n], project, &alone[n].tops, &files, &stop, cancelled)?;
+        for (folder, _) in &files {
+            compared.insert((folder, n), all[*folder].is_compared());
+        }
+        altered[n] = all;
+        altered[n].retain(|_, one| one.standing.is() == compare::Compared::Altered);
+    }
+    let mut claims: HashSet<(&str, usize)> = HashSet::new();
+    for (n, altered) in altered.iter().enumerate() {
+        for folder in altered.keys() {
+            let around = around(folder, n).into_iter();
+            // Those it is in.
+            let around = around.filter(|(up, of)| is_in_package(folder, up, nested[*of]));
+            claims.extend(around.filter(|one| compared.get(one) == Some(&false)));
+        }
+    }
+    let mut owners = Owners::new();
+    // A folder comes before those in it.
+    for (folder, all) in &takers {
+        let is_free = |n: usize| {
+            let mut ups = above(folder).filter_map(|up| Some((up, owners.get(up)?)));
+            ups.all(|(up, of)| of.place == n || !is_in_package(folder, up, of.nested))
+        };
+        let mut all = all.iter().copied();
+        let first = all.find(|n| !claims.contains(&(*folder, *n)) && is_free(*n));
+        if let Some(place) = first {
+            let nested = nested[place];
+            owners.insert((*folder).to_owned(), Owner { place, nested });
+        }
+    }
+    drop(takers);
+    let folders = alone.into_iter().enumerate().map(|(from, mut one)| {
+        let is_in_sight = |path: &String| is_seen(path, Hidden { by: &owners, from });
+        one.tops.retain(is_in_sight);
+        one.packages
+            .retain(|folder| owners.get(folder).is_some_and(|of| of.place == from));
+        one.holds.retain(is_in_sight);
+        one.altered = std::mem::take(&mut altered[from]);
+        one.altered
+            .retain(|folder, _| one.packages.contains(folder));
+        Folders::Settled(one)
+    });
+    let folders = folders.collect();
+    Ok((owners, folders))
+}
+
+/// Leaves what is beside the packages with one manager each: the first in the list that has a word on a path. A folder that holds packages is
+/// nothing that can be loaded, whoever else says so. All of a manager's own work below one folder is one member, and one folder has one such, so where two
+/// managers have some it is the first's, and the files of the other are files like any other.
+fn tell_once(found: &mut [Found]) {
+    let has_any = |one: &&Found| {
+        !(one.packages.is_empty()
+            && one.placed.is_empty()
+            && one.linked.is_empty()
+            && one.loose.is_empty())
+    };
+    if found.iter().filter(has_any).count() < 2 {
+        return;
+    }
+    let mut met: HashSet<String> = HashSet::new();
+    let mut with_work: HashSet<String> = HashSet::new();
+    for n in 0..found.len() {
+        let (before, rest) = found.split_at_mut(n);
+        let [one, after @ ..] = rest else {
+            return;
+        };
+        one.placed.retain(|path| !met.contains(path));
+        one.linked.retain(|link| !met.contains(&link.path));
+        let holds = |path: &str| {
+            before
+                .iter()
+                .chain(&*after)
+                .any(|other| other.holds.contains(path))
+        };
+        one.loose.retain(|path| !met.contains(path) && !holds(path));
+        let tops: HashSet<String> = {
+            let tops = one.placed.iter().filter_map(|path| one.top_above(path));
+            tops.map(str::to_owned).collect()
+        };
+        let work = std::mem::take(&mut one.placed).into_iter();
+        let of_others = |path: &String| {
+            one.top_above(path)
+                .is_some_and(|top| with_work.contains(top))
+        };
+        one.placed = work.filter(|path| !of_others(path)).collect();
+        with_work.extend(tops);
+        met.extend(one.placed.iter().cloned());
+        met.extend(one.linked.iter().map(|link| link.path.clone()));
+        met.extend(one.loose.iter().cloned());
+    }
+}
+
+/// The packages of one of the managers, which are in `folders`; `hidden` are those of the other ones.
 fn inspect_one(
     stage: &Stage,
     manager: &Manager,
-    tops: &BTreeSet<String>,
-    others: &BTreeSet<String>,
+    folders: Folders,
+    hidden: Hidden,
     late: &(dyn Fn() -> bool + Sync),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Found, Incomplete> {
     let stop = AtomicBool::new(false);
     let late = &|| late() || stop.load(Ordering::Relaxed);
-    let entries = &seen(stage, others);
+    let entries = &seen(stage, hidden);
     let look = &Look {
         stage,
         entries,
         lockfiles: &lockfiles(entries, manager.adapter),
-        others,
+        hidden,
         manager,
         late,
     };
     let project = &*manager.adapter.project(look)?;
     let nested = project.nested();
-    let packages = folders_of(project.packages(), nested, look, tops);
+    let Settled {
+        tops,
+        packages,
+        holds,
+        altered,
+    } = match folders {
+        Folders::Tops(tops) => Settled::of(look, project, tops),
+        Folders::Settled(settled) => settled,
+    };
     let beside = project.beside(&packages, &|| late() || cancelled())?;
     let Beside {
         loose,
         linked,
         placed,
-    } = checked(beside, look, tops, &packages, nested);
-    let below = |path: &str| up_from(path).any(|up| tops.contains(up));
-    let holds = look.entries().filter(|(path, kind)| {
-        *kind == Kind::Dir && !packages.contains(*path) && below(path) && project.holds(path)
-    });
-    let found = Found {
+    } = checked(beside, look, &tops, &packages, nested);
+    let files = contents_of(look, &packages, nested);
+    let mut compared = compare_all(look, project, &tops, &files, &stop, cancelled)?;
+    compared.extend(altered);
+    Ok(Found {
         manager: manager.adapter.name(),
         manifest: manager.adapter.manifest(),
         nested,
-        tops: tops.clone(),
-        holds: holds.map(|(path, _)| path.to_owned()).collect(),
-        packages: BTreeMap::new(),
+        tops,
+        holds,
+        packages: compared,
         loose,
         linked,
         placed,
         settings: project.settings(),
-    };
-    let folders = contents_of(look, &packages, nested);
+    })
+}
+
+/// Compares each of `folders`, which are packages with their files, over a few threads. `stop` is what [`Look::is_late`] of `look` goes by too, and is set
+/// when `cancelled()` or when one fails.
+fn compare_all(
+    look: &Look,
+    project: &dyn Project,
+    tops: &BTreeSet<String>,
+    folders: &[(&str, Vec<(&str, &str)>)],
+    stop: &AtomicBool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<BTreeMap<String, Installed>, Incomplete> {
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let threads = threads.min(MAX_THREADS).min(folders.len());
     let next = AtomicUsize::new(0);
     let work = || {
         let mut done = Vec::new();
         while let Some((folder, files)) = folders.get(next.fetch_add(1, Ordering::Relaxed)) {
-            if late() {
+            if look.is_late() {
                 return Err(Incomplete::OutOfTime);
             }
             let one = compare::installed(look, project, tops, folder, files)?;
@@ -752,7 +1059,7 @@ fn inspect_one(
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
-        packages.map(|packages| Found { packages, ..found })
+        packages
     })
 }
 

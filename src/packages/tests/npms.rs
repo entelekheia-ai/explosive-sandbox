@@ -29,9 +29,10 @@ impl Tool for Npms {
     fn hash(&self, bytes: &[u8]) -> String {
         integrity(bytes)
     }
-    fn place(&self, _: &Package, bytes: &[u8]) -> String {
+    fn place(&self, package: &Package, bytes: &[u8]) -> String {
         let hash = sha512_of(&integrity(bytes)).unwrap();
-        match self.adapter().host().unwrap().cached_archive(&hash) {
+        let host = self.adapter().host().unwrap();
+        match host.cached_archive(&Files(&[]), package, &hash) {
             Some(Place::Cache(0, path)) => path,
             other => panic!("{other:?}"),
         }
