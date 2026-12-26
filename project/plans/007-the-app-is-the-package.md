@@ -234,6 +234,17 @@ offline. The question about the container system stays where it is, after the re
 of the module. Before it asks, the module looks in `validate` for what needs a yes, so a refusal under "never"
 is not taken for one under "ask".
 
+**What the person does in the app asks nothing.** The three choices are about what a run or an agent wants. The
+app's Start button starts the container system at one click, also under "never". Downloading the kernel, some
+680 MB, is a choice of its own, off until it is chosen, and the module follows it: its "Start it" no longer
+brings the kernel along, and when none is installed the question says so and offers "Start it and download the
+kernel" as another answer. "Always allow" never downloads it.
+
+**A setting that allows more is confirmed.** The two permissions are keys of the policy, so they are saved as
+Plan-005's editor saves: a change that allows more than the file does lists all that changed and asks. "Always
+allow" is one, and so is taking away a fixed number of slots. The list and the notice about open sessions of
+0.2.0 are one question, not two.
+
 The same holds for the policy: an agent with a shell on the host can edit it, as it can any file of the user.
 
 ### A run is a process, and can be ended
@@ -368,7 +379,8 @@ The app never configures itself unasked. "Connect to Claude Code" lists the step
 3. `claude plugin install`, passing on the options of the old plugin, and `uninstall` of
    `explosive-sandbox@entelekheia`: with two plugins of one name only one's hooks load.
 4. `setup`, and the link `~/.local/bin/explosive-sandbox` to the command, with the line to add when that folder
-   is not in the path.
+   is not in the path. `setup` here starts nothing and downloads nothing. A stopped container system has the
+   Start button beside it, and a missing image the command that pulls it, as in the policy editor.
 5. Say that sessions already open keep the old version until they are opened again.
 
 Every step goes through the `claude` command, found in its known places or chosen by the user, and its JSON
@@ -395,9 +407,9 @@ For other harnesses the app shows what to register, `explosive-sandbox mcp`, wit
   know, or without `queue.maxConcurrent`; the three were tried with the published binary. So Connect and `setup`
   write none of them to a policy that exists: every default of this plan is the meaning of an absent key, and a
   number of slots already there stays. Only the user's change of a setting writes one. Before that the app looks
-  for processes that run from `release/` in the data directory, and says how many open sessions will refuse runs
-  until they are opened again, with "Save" and "Cancel". An old session that is missed refuses, with the policy
-  named, and runs nothing with less than was asked.
+  for processes that run from `release/` in the data directory, and says, in the question that a save may ask
+  anyway, how many open sessions will refuse runs until they are opened again. An old session that is missed
+  refuses, with the policy named, and runs nothing with less than was asked.
 - **Processes of old versions** go on until their sessions close. 0.2.0 shares the queue, and its entries are
   read.
 - **What is left over**, `release/` in the data directory and the old plugin's own directory, is named in the
@@ -497,10 +509,11 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
       leaves three; `stop` refuses a run of 0.2.0, a name that is not alive and a pid whose start is not the
       entry's; it ends one that waits as `refused`; and it fails, killing nothing, when the process is
       suspended; with `secure` on, no text of a run is in the queue or the journal; each choice of "Asking the
-      person" does what its table says, in a session, in `claude -p`, over MCP and on the command line; a model
-      that sends the approval as an argument gets none, in Claude Code and over MCP; and with a session and its
-      pane open and no run, no process of the product exists. It writes ADR-0003: no process at rest, and one
-      for each run. A security review on the strongest model reads it before it merges.
+      person" does what its table says, in a session, in `claude -p`, over MCP and on the command line; no
+      answer but the one that names the kernel downloads it; a model that sends the approval as an argument gets
+      none, in Claude Code and over MCP; and with a session and its pane open and no run, no process of the
+      product exists. It writes ADR-0003: no process at rest, and one for each run. A security review on the
+      strongest model reads it before it merges.
 - [ ] **Track 3 — What a run costs.** The trash, the single probe, the journal read from its end. The disk watch
       is fixed before this plan starts, by the rule under "The cost of a run". At the end, on a project of some
       17,000 files, a run answers in half the time of before, measured on the same machine; an idle run uses at
@@ -516,7 +529,8 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
       connects with one click and keeps its policy, history and options, while a session of 0.2.0 left open
       still runs; changing a setting that one cannot read warns first; the other plugins of the public
       marketplace still load; after an interactive session `codesign --verify --deep --strict` accepts the
-      bundle; and a moved app is repaired from the app.
+      bundle; and a moved app is repaired from the app; the Start button works under "never"; and a permission
+      changed to "always allow" is listed and confirmed.
 - [ ] **Track 6 — The certificate, and the app's memory.** The screen, the button, and what the 46 MB are. At
       the end, a run verified from the terminal shows its answer in the app without a click; a run of each kind
       reads as the design says; "verified" is on screen only after `verify` answered it; nothing is asked of the
@@ -534,8 +548,9 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
 
 ## Success criteria
 
-- On a clean account, the disk image, "Connect to Claude Code" and one request in a new session give a verdict,
-  with nothing typed in a terminal.
+- On a clean account of a Mac with `container`, its kernel and the default image, the app's disk image, "Connect
+  to Claude Code" and one request in a new session give a verdict, with nothing typed in a terminal. Where one
+  of the three is missing the app says which, and what to do.
 - With that session open and no run, `pgrep -f explosive-sandbox` prints nothing once the app is closed, and a
   run asked then works.
 - `/usr/bin/time -l` of a run of `sleep 10` shows at most 0.5 s of processor more than one of `sleep 0`.
@@ -655,6 +670,13 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
   Rationale: the picture is the maintainer's request. Before the release a reader could not install what it
   shows, and the certificate's screen is still to change.
   Date / Author: 2026-12-23 / Danilo Borges, relayed by the coordinating session; the moment is that session's
+
+- Decision: the app's Start button starts the container system at one click, and only the kernel's download is a
+  separate choice, off by default. A save of the policy that allows more asks, and lists all that changed. The
+  images are suggested from those on the Mac, and a missing one shows the command that pulls it.
+  Rationale: the maintainer's rulings while trying the policy editor of Plan-005. What follows for the module's
+  question, the two permissions and the setup here is this session's reading of them.
+  Date / Author: 2026-12-25 / Danilo Borges, relayed by the coordinating session
 
 ## Outcomes & Retrospective
 
