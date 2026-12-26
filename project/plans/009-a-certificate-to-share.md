@@ -48,6 +48,7 @@ tell the project under test from the files that test it, which today it mixes.
 
 - Test files in a place of their own, told apart in the record and in the answer of `verify`.
 - The `certificate` parameter of a run, `certificate check`, the public form, and the private copy.
+- `verify` of a run already made, over MCP.
 - A first real use, on ref-id.
 
 ### Out of scope
@@ -106,9 +107,12 @@ MCP is the main way agents use the sandbox, so what a run can be asked is asked 
 
 It asks for `verify` too, against the run's own commit. The declaration is written only when both hold: the command ended with 0,
 and the files are `verified`. Nobody has to be there to confirm, and a failure is never published by mistake, before its fix. In
-any other case nothing is written, and the answer says which of the two failed. On the command line that is an exit code of its own
-when the command itself ended with 0, so that a script can stop. Over MCP the answer has `certificate`, with the file's path or the
-reason there is none.
+any other case nothing is written, and the answer says which of the two failed. `run` exits with 0 whatever the verdict, so with
+`--certificate` it has an exit code of its own when there is no declaration, and a script can stop. Over MCP the answer has
+`certificate`, with the file's path or the reason there is none.
+
+`verify` of a run already made is on the command line alone today. It becomes a tool too, under the policy's `verifyNetwork` as
+`run --verify` is.
 
 It is refused before the run with `secure`, which keeps no record, and for a project that is in no commit.
 
@@ -221,7 +225,7 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
       it. It writes ADR-0005 and corrects `README.md` and `docs/reference/verify.md`. A security review on the strongest model reads it
       before it merges.
 - [ ] **Track 2 — The declaration.** The parameter on both entrances, the public form, the private record, `certificate check`, the
-      reference page. At the end, one run over MCP leaves the declaration, and the same on the command line; a command that fails, files
+      reference page, and `verify` as a tool. At the end, one run over MCP leaves the declaration, and the same on the command line; a command that fails, files
       that differ and packages without proof leave none, and say why; a declaration of a run made to have a distinct text in the command,
       the output, the image, the environment, each path and each test file has none of them; a `.explosive-sandbox` or a `journal` in it
       that is a link, a file or a pipe is refused; the record outlives the journal and one changed byte of it fails `check`; and a forged
