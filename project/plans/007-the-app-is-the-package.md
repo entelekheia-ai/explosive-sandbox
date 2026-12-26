@@ -547,6 +547,25 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
       kept. Stays unchecked until the plan is actually closed; a track list that is otherwise complete but has
       this box open is not finished.
 
+## Carried from the plans before
+
+Debts and conditions found while Plans 005 and 006 ran, each with the track that meets its place in the code. A track either
+settles its items or says why not.
+
+- **Track 2.** Asking for a slot, and reading the queue, wait for `queue.lock` with no limit (`crates/core/src/queue.rs`): a
+  process suspended while it holds that lock stops every run. A run's start is written only when the queue is free within
+  250 ms and is not tried again, so a run at work can stay "preparing". A `container` killed at its deadline can leave a
+  process it started (`ContainerProgram.ask`).
+- **Track 3.** Reading the journal takes a line whole, whatever its length (`crates/core/src/journal.rs`). A pack entry that
+  yields nothing costs about a second for each GB between two looks at the clock (`src/repo.rs`).
+- **Track 5.** A process killed between a new policy file and its rename leaves `.policy.json.<pid>.<nanos>`, which nothing
+  removes.
+- **Track 6.** A member can hold characters that reverse the direction of text, so the certificate's screen shows them as the
+  app's other text does. A link to another signed version than the lockfile's is `verified` with no doubt recorded.
+- **Track 7.** No workflow builds the XCFramework or runs the Swift tests. The app names only UniFFI, which is under MPL-2.0,
+  and the other crates in the library ask for notices of their own. The built app holds paths of the machine that built it,
+  from Rust and from Swift. Its version is 0.0.0.
+
 ## Success criteria
 
 - On a clean account of a Mac with `container`, its kernel and the default image, the app's disk image, "Connect

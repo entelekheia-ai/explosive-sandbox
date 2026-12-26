@@ -308,7 +308,7 @@ are the order of writing, not of work.
       with the core's message, the file as it was; an edit made elsewhere meanwhile is not overwritten without
       asking; the editor keeps what it does not show, and needs no `queue.maxConcurrent` to be there; and with
       the container system stopped, one click starts it and `container system status` reports it running. Setup in the app was cut from this track: it moved to Plan-007.
-- [ ] **Track 5 — Launchers signed in advance.** *Cut on 2026-12-23: moved to Plan-007, which has the app carry
+- [x] ~~**Track 5 — Launchers signed in advance.**~~ *Cut on 2026-12-23: moved to Plan-007, which has the app carry
       the binary and so decides who signs and copies the launchers.* The release signs the launchers with the home-relative
       exception; `setup` copies them for the default data directory and signs only for a custom one. At
       the end, the native integration tests pass on both kinds of launcher; a launcher signed in advance
@@ -324,7 +324,7 @@ are the order of writing, not of work.
       run is in its entry and nowhere in the status document, is absent with `--secure`, and is gone from the
       disk once the run ends. The binding's `status` gives 250 runs; the command and the MCP tool still give 100
       at most and 20 by default. A security review on the strongest model reads it before it merges.
-- [ ] **Track 7 — Stopping a run, and its memory while it works.** *Cut on 2026-12-23: moved to Plan-007, since how
+- [x] ~~**Track 7 — Stopping a run, and its memory while it works.**~~ *Cut on 2026-12-23: moved to Plan-007, since how
       a run is stopped follows from which process owns it, which that plan changes.* Measures what sampling costs, then adds
       the `stop` command, the request the owner reads, the published sample, and both in the app. At the end,
       on each backend a stopped run ends as `interrupted` with the user named as the cause, its other
@@ -532,16 +532,34 @@ are the order of writing, not of work.
 
 ## Outcomes & Retrospective
 
-*Not started.*
+The app exists, over a core that Swift and the command line share. It shows the queue and the last runs, opens a run, tells
+when a long one ends, and edits the policy. It does not carry the binary or the plugin yet. The maintainer decided on
+2026-12-23 that it must, and that it becomes required; Plan-007 designs that, and took Tracks 5 and 7 with it.
+
+Against the goals:
+
+1. **The channel.** Decided from the spike: a Developer ID, outside the Mac App Store.
+2. **The core.** `crates/core` builds for Linux with no Darwin API, and both the binary and the binding use it. When it was
+   split, 161 of 161 answers were those of version 0.2.0.
+3. **The binding.** Met.
+4. **The menu and the history.** Met. The maintainer used both on the screen and accepted them on 2026-12-25.
+5. **Setup, policy and the container system without a terminal.** Two of three. The policy is edited with its validation, and a
+   change that allows more is asked about first. The container system starts with one click, with no question, which is the
+   maintainer's choice and not what the goal says. Setup went to Plan-007, because it needs the binary inside the app.
+6. **Launchers signed in advance.** Cut to Plan-007.
+7. **Time left, output, notices.** Met for runs of this version. A run of 0.2.0 records neither its timeout nor its start.
+8. **Stopping a run, and its memory while it works.** Cut to Plan-007.
+9. **The link.** Met: it opens a run and refuses anything else.
+
+**The success criteria.** Met: the channel, the workspace's tests, the core for Linux, the XCFramework, the build of the app
+with the slot of a `queue-hold` in its menu, and `./scripts/check.sh`. Met in another way: the container system was stopped
+and started by the function behind the button and not by a click on the real one. Not met as written: a run of each backend
+started *through the plugin* and seen with its time left, since the installed plugin is still 0.2.0. Runs of
+`apple-container` made with this version's command line were seen so; none of `macos-native` was.
+
+What the app left for later is listed in Plan-007, under "Carried from the plans before".
 
 ---
-
-## Open questions
-
-- Where the app installing the plugin it carries lands — a track here once Track 3 exists, or with the
-  release in the plan that follows the channel ruling. Claude Code adds a marketplace from a local
-  directory (`claude plugin marketplace add <path>`) and installs from it, which is the likely route.
-- The app's deployment target, macOS 13 or later.
 
 ## Related
 

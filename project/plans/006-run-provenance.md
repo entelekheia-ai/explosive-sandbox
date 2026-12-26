@@ -627,13 +627,39 @@ composition.
 
 ## Outcomes & Retrospective
 
-*Not started.*
+A run's line in the journal is now its certificate, and `verify` says how much of it can be proved. The plan grew while it
+ran: it was to compare files with a commit, and it ended by proving each npm package by npm's signature, whether npm or pnpm
+installed it, and by keeping the answers. Each of those was the maintainer's decision.
+
+Against the goals:
+
+1. **The envelope.** Met, with another composition than the plan's first. A member for each file made a line of 27 MB for a
+   project of 153,000 files. A commit and what differs from it, with packages and folders as one member each, makes 191 KB.
+2. **The cost.** Met, and lower than before the plan. On 61,600 files a run adds about 4 s where 0.2.0 added 12, and on
+   152,000 about 8 s where it added 28. The machine was in use, so these are approximate.
+3. **What the run changed.** Met.
+4. **`verify`.** Met, and wider: it answers `verified`, `differs` or `unconfirmed`, and names what it could not check.
+5. **The measurement and the ADR.** Met, in [ADR-0002](../adr/0002-the-commit-and-what-differs-from-it.md).
+
+**Two decisions of 2026-12-17 were reversed by what the work found.** Files were to be hashed through a cache keyed by date.
+A review showed that a write through a live mapping moves no date, so the cache could record the hash of bytes that did not
+run, and it was taken out. And `gix` was to read the repository; `gix-pack` with a reader of our own took its place, so that
+no configuration of a hostile repository is obeyed.
+
+**The reviews earned their cost.** Several rounds in a row found a way to a false `verified`, each under a name or a link
+nobody had thought of. What ended it was a rule in place of patches: `verified` only when every file is the commit's or a
+signed package's. After it, 4,207 planted files gave no false answer, and one more, brought in with a later version of pnpm,
+was found before it was merged.
+
+**The success criteria.** All met on the joined code of this plan and Plan-005, `tests/container_service.rs` included. One test
+failed in that whole run and passed alone, twice: it samples the free space of the entire disk, and does so in 0.2.0 too.
+
+**Known limits.** Packages of yarn and bun have no proof. pnpm's scripts are known by their exact form, so a version of pnpm
+with a new one leaves its projects `unconfirmed` until its hash is added. Repositories in SHA-256 or with reftable have no
+commit in their certificate; [Plan-008](./008-the-git-formats-of-3-0.md) reads them. The smaller debts are in Plan-007, under
+"Carried from the plans before".
 
 ---
-
-## Open questions
-
-None. Those asked on 2026-12-23 are answered in the Decision Log.
 
 ## Related
 
