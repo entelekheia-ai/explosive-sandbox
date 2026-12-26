@@ -4,9 +4,10 @@
 //!
 //! A field is here by its name: nothing of a run gets into a declaration by being new in the journal.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
+use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::context::Timestamp;
@@ -86,11 +87,14 @@ pub fn is_plain(c: char) -> bool {
             | '\u{200b}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
             | '\u{3164}'
             | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
             | '\u{ffa0}'
             | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
             | '\u{e0000}'..='\u{e0fff}'
     );
     !c.is_control() && !hidden
@@ -189,7 +193,8 @@ impl Declaration {
     }
 
     /// Reads the declaration `text` in the form of the program's `version`. Everything in it can be another's. Refuses one that a later
-    /// version wrote, whose form is not known here, and one that is not in this form to the last field.
+    /// version wrote, whose form is not known here, and one that is not in this form to the last field. A name that is there twice at any
+    /// depth is no form: a person can read the one and a program the other.
     pub fn parse(text: &str, version: &str) -> Result<Declaration, Refusal> {
         /// The one field that every form has.
         #[derive(Deserialize)]
@@ -197,6 +202,8 @@ impl Declaration {
             by: String,
         }
         let no = |why: &str| Refusal::unkeyed(format!("it is no declaration: {why}"));
+        serde_json::from_str::<Once>(text)
+            .map_err(|_| no("it is no JSON, or has a name twice in one place"))?;
         let By { by } =
             serde_json::from_str(text).map_err(|_| no("it does not say who wrote it"))?;
         let own = by.strip_prefix(PROGRAM).and_then(version_of);
@@ -274,6 +281,54 @@ pub fn passed(entry: &StoredEntry) -> Result<(), Refusal> {
         ));
     }
     Ok(())
+}
+
+/// Any JSON in which no object has a name twice.
+struct Once;
+
+impl<'de> Deserialize<'de> for Once {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Once, D::Error> {
+        from.deserialize_any(Once)
+    }
+}
+
+impl<'de> Visitor<'de> for Once {
+    type Value = Once;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Once, E> {
+        Ok(Once)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Once, E> {
+        Ok(Once)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Once, E> {
+        Ok(Once)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Once, E> {
+        Ok(Once)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Once, E> {
+        Ok(Once)
+    }
+    fn visit_unit<E>(self) -> Result<Once, E> {
+        Ok(Once)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut all: A) -> Result<Once, A::Error> {
+        while all.next_element::<Once>()?.is_some() {}
+        Ok(Once)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut all: A) -> Result<Once, A::Error> {
+        let mut met = BTreeSet::new();
+        while let Some((name, _)) = all.next_entry::<String, Once>()? {
+            if !met.insert(name) {
+                return Err(serde::de::Error::custom("a name twice"));
+            }
+        }
+        Ok(Once)
+    }
 }
 
 fn is_hex(text: &str) -> bool {

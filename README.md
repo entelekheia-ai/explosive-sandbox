@@ -135,7 +135,7 @@ read the verdict, not the exit code. Only with `--certificate` it exits 4 when t
 
 Out of the box only code passed inline, in the spec's `files`, runs. To run a project, list its folder under
 `projectPaths` in `policy.json`, in the [data directory](https://github.com/entelekheia-ai/explosive-sandbox/blob/main/docs/reference/data-directory.md), and name it as `project` in the spec.
-The run works on a copy, and never writes to the original.
+The run works on a copy. On `macos-native`, keeping it from the original is best effort, as `enforced.filesystem` says.
 
 To test the project with a script of your own, put the script in the spec's `files` under `.explosive-sandbox/tests/`. `verify` tells the
 files there from the project's, and says how many there were:

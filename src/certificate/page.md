@@ -4,8 +4,8 @@ Each file in `journal/` says that a commit of this repository was tested in
 [explosive-sandbox](https://github.com/entelekheia-ai/explosive-sandbox), and when, and under what isolation. The program writes one only when the command
 of the test ended with exit code 0 and the project's files were those of the commit.
 
-**Nothing signs these files.** They are written by whoever ran the test, and anyone can write one by hand. Only the commit that adds one to
-this repository tells who it was, when that commit is signed.
+**Nothing signs these files.** They are written by whoever ran the test, and anyone can write one by hand. The commit that adds one to
+this repository tells who added it, when that commit is signed. Nothing tells who ran the test.
 
 A declaration does not show:
 
@@ -20,12 +20,12 @@ A declaration does not show:
 | `about` | what was tested, in the words of whoever asked for the test |
 | `reading` | what they concluded, in their words |
 | `projectFolder` | the folder that was tested, when it was not all of the repository |
-| `packages` | how many installed packages there were, by package manager and by what vouches for them |
+| `packages` | how many installed packages there were that are not files of the commit itself, by package manager and by what vouches for them |
 | `outsideLockfile` | how many of these no lockfile of the commit names |
 | `excepted` | how many files were there that nothing vouches for, such as a `.DS_Store` |
 | `testFiles` | how many files were put beside the project to test it |
 | `enforced` | how strong each limit of the sandbox was. `soft` and `best-effort` can be passed, and `open` and `none` are no limit |
-| `by` | the program's version |
+| `by` | the version of the program that wrote the file |
 | `record` | the hash of the full record, which stays with whoever ran the test |
 
 What vouches for a package never says that it is safe: `signed`, a signature of its registry; `published`, its registry's word on the day it was asked;

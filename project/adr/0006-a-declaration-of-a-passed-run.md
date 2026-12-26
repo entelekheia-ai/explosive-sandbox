@@ -40,10 +40,10 @@ We will write, when it is asked for and the run passed, one small public file in
   and the hash of the record. It has no command, image, output, environment, nor the path or name of any file. The folder of the project in its repository is the one exception.
 - **What is the same in every one is not in it.** A `README.md` in `.explosive-sandbox/` says it once: that nothing signs the files, and what they do not show. It is made with the first
   declaration and never changed.
-- `reading` is written by a person or an agent, and never taken from what the tested program printed.
+- `reading` is written by a person or an agent. Nothing here takes it from what the tested program printed, and whoever writes it is told not to.
 - **The hash covers the declaration too,** and 16 random bytes. So a declaration with one word changed names no record, and a short command cannot be guessed from the hash.
 - It is asked for in the same way over MCP and on the command line, for a new run or for one of the journal.
-- What runs in the sandbox never writes there. The host does, once the run is over: a new file, no link followed, nothing replaced, in a repository that `projectPaths` admits.
+- What runs in the sandbox has no part in the writing. The host does it, once the run is over: a new file, no link followed, nothing replaced, in a repository that `projectPaths` admits.
 
 ## Options considered
 
@@ -62,7 +62,8 @@ We will write, when it is asked for and the run passed, one small public file in
 - `about`, `reading` and the folder's name are public text that nobody checks. They can say too much of the method, or claim more than the run showed.
 - A command that prints failures and ends with 0 passes. The script of a test has to turn a finding into a failure.
 - The form cannot change without a new version of the program, and each released form has to be read from then on.
-- The record is outside the journal's rotation: it stays until the user deletes `certificates/`, with all that the run printed.
+- The record is outside the journal's rotation: it stays until the user deletes `certificates/`, with all that the run printed. Past 1 GiB there
+  are no new ones.
 - Two new files can appear in a project that the policy admits, asked for by whoever may ask for a run, an agent included.
 - An uncommitted declaration is a file that the commit does not have: the next run is `unconfirmed` until it is committed.
 

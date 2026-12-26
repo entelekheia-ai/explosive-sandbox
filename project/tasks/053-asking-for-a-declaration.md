@@ -112,3 +112,18 @@ The three texts of `src/main.rs` that Plan-010 left wrong go in with this: `run 
 - Ruling: a kept answer that counts no package of a run that had some is asked again — it was made by a build before the counts — cost if wrong: one comparison more.
 - Observation: a copy of the build folder keeps test binaries that start the program of the folder it was copied from, so a fault planted in a copy can pass every test. The test files have to
   be touched first.
+- Observation: a name written twice in the JSON made `check` answer `agrees` for a declaration that a person reads otherwise: `"npm": {"signed": 117}` before the real
+  `"npm": {"locked": 117}`. Found by the security review. `Declaration::parse` refuses a name that is there twice at any depth, and one test tries each name of the form.
+- Observation: `save` did not hear `secure` from the server's flag or the variables, and would have kept the text of a run on a machine whose user asked for none. It is refused now.
+- Observation: over MCP, a run with no commit could be compared with any admitted repository, and so a guess of a file's content confirmed for a project the policy does not admit. `sandbox_verify` asks now that `repo`
+  is the project that ran, or has the commit it started from.
+- Ruling: past 1 GiB in `certificates/` there is no new declaration, and the answer names the folder — nothing removes a record, and one can have as much as a line of the journal — cost if wrong: who
+  keeps many large ones has to delete some.
+- Ruling: `agrees` says that the record is the one named, unchanged, and not that its run says the same: a record made up whole could say anything — cost if wrong: a reader who does not open a record shown
+  by another is not told that it contradicts itself. The summary and the reference say it.
+- Ruling: a file with another name than its own is told in the summary, and changes no result — cost if wrong: a renamed file is `agrees`.
+- Ruling: `sandbox_verify` is not marked read-only, since it keeps its answer — cost if wrong: a client asks its user once more.
+- Deferred minor: an access list that the data directory passes on applies to the records, as it does to the journal. The reference says so.
+- Deferred minor: a program killed as it writes a declaration can leave a cut file, which `check` calls no declaration.
+- Reviewed: 96543ff..154dcdf, with the security lens, on the strongest model, in two parts: what the public file gives away and claims, and what can be made to happen on the host. One BLOCKER, seven
+  SHOULD-FIX, all mended; of the notes, two are deferred.

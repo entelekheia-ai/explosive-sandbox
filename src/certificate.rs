@@ -45,6 +45,8 @@ const PARTS: [(&str, u64); 5] = [
     (SPEC_PART, 64 << 20),
     ("random", RANDOM as u64),
 ];
+/// The most bytes all records have together before a new one: past it there is none until the user deletes some.
+const MAX_RECORDS: u64 = 1 << 30;
 /// The one part that a record can be without.
 const SPEC_PART: &str = "spec.json";
 /// The random bytes of a record, so that its digest cannot be guessed from what is public of the run.
@@ -122,17 +124,44 @@ pub fn may_have(run: &str) -> bool {
     entry.is_ok_and(|entry| entry.is_some_and(|entry| passed(&entry).is_ok()))
 }
 
+/// Refuses to compare the run `run` of this process's journal with the repository of `repo`, a canonical folder, unless `repo` is the project
+/// that ran, or its repository has the commit the run started from at that folder. Else who may name one repository would learn, by
+/// commits of its own making, what files a run of another project had.
+pub fn is_of(run: &str, repo: &Path) -> Result<(), Refusal> {
+    let data = data::canonical(&data::data_dir()?);
+    let entry = journal::find(&data, run)
+        .map_err(|e| Refusal::unkeyed(format!("cannot read the journal: {e}")))?;
+    let Some(entry) = entry else {
+        return Ok(());
+    };
+    let project = entry
+        .data
+        .get("project")
+        .and_then(|project| project.as_str());
+    let project = project.and_then(|project| std::fs::canonicalize(project).ok());
+    if project.as_deref() == Some(repo) {
+        return Ok(());
+    }
+    verify::has_run_commit(&entry, repo).map(|_| ())
+}
+
 /// [`declare`] in the data directory of this process, under the user's policy at `policy`. Refuses also when the data
-/// directory is not the user's alone or the policy cannot be read.
+/// directory is not the user's alone or the policy cannot be read, and when `secure`, by which the user asked that no text of a run
+/// be kept: a record is one more copy of it.
+#[allow(clippy::too_many_arguments)]
 pub fn save(
     run: &str,
     project: &Path,
     request: &Request,
     spec: Option<&RunSpec>,
+    secure: bool,
     policy: Result<PathBuf, Refusal>,
     ask: &dyn Fn() -> Result<Verification, Refusal>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Declared, Refusal> {
+    if secure {
+        return Err(no("`secure` is on, and a record keeps the text of the run"));
+    }
     let data = data::canonical(&data::data_dir()?);
     data::check_private(&data)?;
     let policy = Policy::load(&policy?)?;
@@ -187,6 +216,9 @@ pub fn declare(
     }
     let (root, inside) = root_of(project)?;
     admitted(&root, policy)?;
+    // Held from here on: what is written goes to the folder that was admitted, whatever its path leads to later.
+    let root_fd =
+        open_dir(&root).map_err(|e| no(&format!("the repository cannot be opened: {e}")))?;
     let answer = answer(&data, &entry, ask)?;
     let commit = verify::has_run_commit(&entry, project)?;
     let folder = (!inside.is_empty()).then_some(inside.as_str());
@@ -207,7 +239,11 @@ pub fn declare(
         .file_name()
         .ok_or_else(|| io::Error::other("the declaration has no name"))
         .and_then(|name| {
-            let folder = write_declaration(&root, &name, &in_file(&declaration))?;
+            // The record can take long to write.
+            if cancelled() {
+                return Err(io::Error::other("the call was cancelled"));
+            }
+            let folder = write_declaration(&root_fd, &name, &in_file(&declaration))?;
             Ok((name, folder))
         });
     let (name, folder) = match written {
@@ -263,7 +299,7 @@ pub fn before(
 /// What a check of a declaration came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// The record is here and says what the declaration says, and the repository has the commit.
+    /// The record is here and is the one the declaration names, unchanged, and the repository has the commit.
     Agrees,
     /// The record here is not the one the declaration names, or is not whole.
     Contradicted,
@@ -343,11 +379,12 @@ impl Checked {
 /// Checks the declaration in `file` against the repository that holds `repo` and against the record in the data
 /// directory `data`. The file is not followed when it is a link. Writes nothing.
 pub fn check(data: &Path, file: &Path, repo: &Path) -> Checked {
+    let name = file.file_name().and_then(|name| name.to_str());
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(file);
-    checked(data, file, repo)
+    checked(data, file, name, repo)
 }
 
 /// [`check`] of the file `name` of the [`JOURNAL`] at the root of the repository that holds `repo`, a canonical folder.
@@ -381,11 +418,11 @@ pub fn check_named(
         let journal = open_at(&folder, JOURNAL, libc::O_DIRECTORY)?;
         open_at(&journal, name, libc::O_NONBLOCK).map(File::from)
     };
-    Ok(checked(data, file(), repo))
+    Ok(checked(data, file(), Some(name), repo))
 }
 
-/// The answer about the declaration in `file`, which the caller opened.
-fn checked(data: &Path, file: io::Result<File>, repo: &Path) -> Checked {
+/// The answer about the declaration in `file`, which the caller opened by the name `name`.
+fn checked(data: &Path, file: io::Result<File>, name: Option<&str>, repo: &Path) -> Checked {
     let declaration = match read_declaration(file) {
         Ok(declaration) => declaration,
         Err(why) => {
@@ -410,9 +447,11 @@ fn checked(data: &Path, file: io::Result<File>, repo: &Path) -> Checked {
         _ => Outcome::Unchecked,
     };
     let of_record = match record {
-        RecordFound::Agrees => "the record on this machine says what the declaration says",
+        RecordFound::Agrees => {
+            "the record on this machine is the one the declaration names, unchanged"
+        }
         RecordFound::Differs => {
-            "the record on this machine that the declaration names says something else, or was changed"
+            "the record on this machine with the name the declaration gives is of another declaration, or was changed"
         }
         RecordFound::Absent => {
             "the record is not on this machine, so what the declaration says could not be checked"
@@ -425,11 +464,16 @@ fn checked(data: &Path, file: io::Result<File>, repo: &Path) -> Checked {
         CommitFound::There => "the repository has the commit",
         _ => "the commit was not found in the repository, so it could not be checked",
     };
+    // The name has a day and a commit too, and who lists the folder reads only that.
+    let of_name = match declaration.file_name().as_deref() == name {
+        true => "",
+        false => "; the file does not have the name it was written with",
+    };
     Checked {
         outcome,
         commit,
         record,
-        summary: format!("{of_record}; {of_commit}"),
+        summary: format!("{of_record}; {of_commit}{of_name}"),
     }
 }
 
@@ -542,6 +586,28 @@ fn records(data: &Path) -> io::Result<Option<OwnedFd>> {
     }
 }
 
+/// Whether the files of the records in `records` have less than `most` bytes together. Nothing removes a record, and one can have
+/// as much as a line of the journal, so who asks again and again would fill the disk.
+fn has_room(records: &OwnedFd, most: u64) -> io::Result<bool> {
+    let mut left = most;
+    for name in list_names(records)? {
+        // What is no folder of ours is not counted.
+        let Ok(record) = open_at(records, &name.to_string_lossy(), libc::O_DIRECTORY) else {
+            continue;
+        };
+        for (part, _) in PARTS {
+            let size = open_at(&record, part, libc::O_NONBLOCK)
+                .and_then(|file| File::from(file).metadata())
+                .map_or(0, |file| file.len());
+            match left.checked_sub(size).filter(|left| *left > 0) {
+                Some(rest) => left = rest,
+                None => return Ok(false),
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Makes the record, whole under another name and then renamed, and gives its digest.
 fn keep_record(
     data: &Path,
@@ -576,6 +642,13 @@ fn keep_record(
     let records = records(data)
         .and_then(|dir| dir.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound)))
         .map_err(failed)?;
+    if !has_room(&records, MAX_RECORDS).map_err(failed)? {
+        return Err(no(&format!(
+            "the records take {} MiB or more; delete those you do not need in {}",
+            MAX_RECORDS >> 20,
+            folder.display()
+        )));
+    }
     let temporary = format!(
         ".new-{}-{}",
         std::process::id(),
@@ -652,9 +725,8 @@ fn new_file(dir: &OwnedFd, name: &str, bytes: &[u8], mode: libc::mode_t) -> io::
 }
 
 /// Makes the file of a declaration in the repository at `root`, and gives [`FOLDER`] there.
-fn write_declaration(root: &Path, name: &str, bytes: &[u8]) -> io::Result<OwnedFd> {
-    let root = open_dir(root)?;
-    let folder = make_folder(&root, FOLDER, 0o755)?;
+fn write_declaration(root: &OwnedFd, name: &str, bytes: &[u8]) -> io::Result<OwnedFd> {
+    let folder = make_folder(root, FOLDER, 0o755)?;
     let journal = make_folder(&folder, JOURNAL, 0o755)?;
     new_file(&journal, name, bytes, 0o644)?;
     Ok(folder)

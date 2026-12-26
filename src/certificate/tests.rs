@@ -555,6 +555,115 @@ fn a_cancelled_call_writes_nothing() {
     w.wrote_nothing();
 }
 
+/// The record of a run that printed much takes long to write, and the call can end in between.
+#[test]
+fn a_call_cancelled_while_the_record_is_made_leaves_neither() {
+    let w = world();
+    let run = w.record(PASSED);
+    let asked = std::cell::Cell::new(0);
+    let cancelled = declare(
+        &w.data(),
+        &run,
+        &w.rig.at("p"),
+        &request(),
+        None,
+        &w.policy,
+        &|| w.ask(&run, "p"),
+        &|| asked.replace(asked.get() + 1) > 0,
+    );
+    assert!(cancelled.unwrap_err().reason.contains("cancelled"));
+    assert_eq!(asked.get(), 2);
+    assert_eq!(w.records().len(), 0);
+    assert!(!w.rig.at("p/.explosive-sandbox").exists());
+}
+
+/// The comparison can take minutes. What is written goes to the folder that the policy admitted, and not to where its path leads by
+/// then.
+#[test]
+fn a_folder_changed_for_another_while_it_was_compared_gets_nothing() {
+    let w = world();
+    let at = |path: &str| w.rig.at(path);
+    for zone in ["zone", "outside"] {
+        std::fs::create_dir(at(zone)).unwrap();
+        let copied = std::process::Command::new("cp")
+            .arg("-R")
+            .args([at("p"), at(zone)])
+            .status();
+        assert!(copied.unwrap().success());
+    }
+    let run = w.record(Ran {
+        folder: "zone/p",
+        ..PASSED
+    });
+    let policy = Policy {
+        project_paths: vec![at("zone/p")],
+        ..Policy::default()
+    };
+    let declared = declare(
+        &w.data(),
+        &run,
+        &at("zone/p"),
+        &request(),
+        None,
+        &policy,
+        &|| {
+            let answer = w.ask(&run, "zone/p");
+            std::fs::rename(at("zone"), at("moved")).unwrap();
+            symlink(at("outside"), at("zone")).unwrap();
+            answer
+        },
+        &|| false,
+    );
+    declared.unwrap();
+    assert!(!at("outside/p/.explosive-sandbox").exists());
+    assert_eq!(names(&at("moved/p/.explosive-sandbox/journal")).len(), 1);
+}
+
+#[test]
+fn there_is_room_for_a_record_until_all_have_so_many_bytes() {
+    let w = world();
+    let folder = |w: &World| records(&w.data()).unwrap().unwrap();
+    let run = w.record(PASSED);
+    w.declare(&run).unwrap();
+    let size: u64 = PARTS
+        .iter()
+        .filter_map(|(part, _)| {
+            let at = w
+                .rig
+                .at("data/certificates")
+                .join(&w.records()[0])
+                .join(part);
+            Some(at.metadata().ok()?.len())
+        })
+        .sum();
+    assert!(!has_room(&folder(&w), size).unwrap());
+    assert!(has_room(&folder(&w), size + 1).unwrap());
+    w.declare(&run).unwrap();
+    assert!(!has_room(&folder(&w), size + 1).unwrap());
+}
+
+/// Who lists the folder reads a day and a commit in each name.
+#[test]
+fn a_file_with_another_name_than_its_own_is_told() {
+    let w = world();
+    let declared = w.declared();
+    assert!(
+        !w.check(&declared.path)
+            .summary
+            .contains("name it was written with")
+    );
+    let other = declared
+        .path
+        .with_file_name("2031-01-01-ffffffffffff-00000000.json");
+    std::fs::rename(&declared.path, &other).unwrap();
+    let checked = w.check(&other);
+    assert_eq!(checked.exit_code(), 0);
+    assert!(
+        checked.summary.contains("name it was written with"),
+        "{checked:?}"
+    );
+}
+
 #[test]
 fn a_text_that_is_not_seen_as_it_is_is_refused_before_anything() {
     let w = world();

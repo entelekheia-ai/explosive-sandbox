@@ -203,6 +203,9 @@ fn a_text_is_bound_and_seen_as_it_is() {
         "a\u{2066}b",
         "a\u{200b}b",
         "a\u{2028}b",
+        "a\u{1d173}",
+        "a\u{1bca0}",
+        "\u{2800}",
         "a\u{feff}",
         "a\u{e0041}",
         "a\u{ad}b",
@@ -231,6 +234,32 @@ fn a_declaration_is_read_as_it_was_written() {
     assert!(Declaration::parse(&text, "0.10.0").is_ok());
     let later = Declaration::parse(&text, "0.2.9").unwrap_err();
     assert!(later.reason.contains("later version"), "{later:?}");
+}
+
+/// Class: a name that is there twice. A person reads the first, and a program that keeps the last one would find the file as it was
+/// written.
+#[test]
+fn a_name_that_is_there_twice_at_any_depth_is_no_declaration() {
+    let (entry, answer) = run(|_, answer| {
+        answer.outside_lockfile = BTreeMap::from([("npm".into(), 5)]);
+    });
+    let one = Declaration::of(&entry, &answer, &request(), Some("a"), V).unwrap();
+    let good = serde_json::to_string(&one.with_record(&"ab".repeat(32))).unwrap();
+    assert!(Declaration::parse(&good, V).is_ok());
+    let names: Vec<_> = good.match_indices("\":").map(|(end, _)| end).collect();
+    assert!(names.len() > 15, "{good}");
+    for end in names {
+        let start = good[..end].rfind('"').unwrap();
+        let name = &good[start + 1..end];
+        // The same name again, before it, with a value of the same kind and with another, and as an escape writes it.
+        let escaped = format!("\\u{:04x}{}", name.as_bytes()[0], &name[1..]);
+        for again in [name, &escaped] {
+            for value in ["1", "\"x\"", "{}", "{\"signed\":117}"] {
+                let twice = format!("{}\"{again}\":{value},{}", &good[..start], &good[start..]);
+                assert!(Declaration::parse(&twice, V).is_err(), "{twice}");
+            }
+        }
+    }
 }
 
 /// Class: a file that is another's. Nothing of it is repeated in the refusal.

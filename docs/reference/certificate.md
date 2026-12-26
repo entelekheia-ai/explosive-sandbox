@@ -18,13 +18,14 @@ Over MCP every `repo` is an absolute path under the policy's `projectPaths`.
 or another character that is not seen as it is, such as one that changes the direction of the text.
 
 **Both are public.** Leave out how the test was made, and any flaw that is not mended. With the run, `reading` is written before the result is known, so
-write what a pass would mean. It is never taken from what the program printed.
+write what a pass would mean. Do not copy it from what the
+program printed: a hostile one can print what it wants you to say.
 
 A declaration is written only when the command ended with exit code 0 and [`verify`](./verify.md) finds the files `verified` against the run's own commit. Else nothing is written, and
 the answer says why. `run --certificate` and `save` exit with 4 when there is none. **A command that prints problems and ends with 0 passes:** the script of the test
 has to turn a finding into another exit code.
 
-A run is refused before it starts when it is `secure`, when its project is in no commit, when a text is out of its bounds, when `.explosive-sandbox` or its `journal` is there and is no
+`save` is refused too where `secure` is on: by the variable, by the plugin's setting or by the server's flag. A run is refused before it starts when it is `secure`, when its project is in no commit, when a text is out of its bounds, when `.explosive-sandbox` or its `journal` is there and is no
 folder, and when the root of the repository is not under the policy's `projectPaths`: the file goes to the root, also when the project is a folder of it.
 
 On the command line the last line is `{"certificate": {"file": "…"}}` or `{"certificate": {"none": "why"}}`, and over MCP the same is `certificate` in the answer. A run that passed is
@@ -57,7 +58,7 @@ compared as with `--verify`, and that answer is given too. `page` is there with 
 | `commit` | the commit that was tested, by its full name |
 | `testedAt` | the day the run started, in UTC |
 | `projectFolder` | the folder that was tested; absent when it was the whole repository |
-| `packages` | how many installed packages have each [step](./verify.md#what-vouches-for-a-package), by package manager; absent when there was none |
+| `packages` | how many installed packages have each [step](./verify.md#what-vouches-for-a-package), by package manager; absent when there was none but those that are files of the commit itself |
 | `outsideLockfile` | how many of these no lockfile of the commit names; absent when it names each |
 | `excepted` | how many files were [let through](./verify.md#what-is-let-through) with nothing to vouch for them; absent when none was |
 | `testFiles` | how many [test files](./verify.md#test-files) were put beside the project; absent when none was |
@@ -75,15 +76,17 @@ not have, and that run is `unconfirmed`.
 
 | File | |
 |---|---|
-| `declaration.json` | the declaration, without `record` |
-| `run.json` | the run's line of the [journal](./journal.md): the command, **all that it printed**, the limits, the policy's masks, the image and its digest |
+| `declaration.json` | the declaration, with `record` empty |
+| `run.json` | the run's line of the [journal](./journal.md): the command, **all that it printed**, the files it changed with their contents, the path of the project on your disk, the limits, the policy's masks, the image and its digest |
 | `verification.json` | the answer of `verify` |
-| `spec.json` | the spec with its test files, and the environment's names without the values; absent when it was not given |
+| `spec.json` | the spec with its test files and the path of the project, and the environment's names without the values; absent when it was not given |
 | `random` | 16 random bytes, so that nobody can confirm a guess of the command by the hash |
 
-It is not rotated with the journal. Delete its folder to erase it: the declaration then names a record that nobody has.
+It is not rotated with the journal. Delete its folder to erase it: the declaration then names a record that nobody has. When `certificates/` has 1 GiB, no declaration is written until you
+delete some. As with the journal, an access list that your data directory passes on applies to it.
 
-To show it to someone, give them the folder. The hash covers every byte of it, so they can tell that it is the one named in the declaration.
+To show it to someone, read the folder first, and then give it to them whole. They put it, under its own name, in `certificates/` of their data directory and
+[check](#checking-one) the declaration. The hash covers every byte of these five files, and nothing else that is in the folder.
 
 ## Checking one
 
@@ -96,10 +99,13 @@ Over MCP it is `sandbox_certificate_check`, with the file's name in `.explosive-
 
 | Exit | `result` | |
 |---|---|---|
-| 0 | `agrees` | the repository has the commit, and the record on this machine is the one named, unchanged, and says the same |
-| 1 | `contradicted` | the record on this machine says something else, or was changed |
+| 0 | `agrees` | the repository has the commit, and the record on this machine is the one named, unchanged |
+| 1 | `contradicted` | the record on this machine is of another declaration, or was changed |
 | 2 | `noDeclaration` | the file is no declaration, or a later version wrote it |
 | 3 | `unchecked` | the form is right, and the record or the commit is not here, or the data directory is not yours alone: the answer says what could not be checked |
+
+`agrees` says that nobody changed the declaration nor the record since they were made. It does not say what is in the record: read `run.json` and `verification.json` for that, above all when the
+record is someone else's. The `summary` tells when the file has another name than it was written with.
 
 ## What it does not show
 

@@ -409,6 +409,7 @@ fn execute(cli: Cli) -> ExitCode {
                         project,
                         request,
                         Some(spec),
+                        context.secure,
                         asked_policy.map_or_else(default_policy_path, Ok),
                         &|| certificate::kept_of(compared.as_ref()),
                         &|| false,
@@ -515,6 +516,7 @@ fn certificate_command(action: CertificateAction) -> ExitCode {
                     &repo,
                     &request,
                     spec.as_ref(),
+                    journal::secure_from_env(),
                     policy.clone().map_or_else(default_policy_path, Ok),
                     &|| {
                         let asked = compared(&run, &repo, None, offline, policy.clone());

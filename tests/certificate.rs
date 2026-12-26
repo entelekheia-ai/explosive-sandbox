@@ -769,6 +769,63 @@ mod with_runs {
         assert!(none(&answer).contains("no such run"), "{answer}");
     }
 
+    /// Each way of saying that no text is to be kept holds for `save` too: a record is a copy of the text that no rotation removes.
+    #[test]
+    fn save_is_refused_where_secure_is_on() {
+        let w = World::native();
+        let project = w.repo("p", &[("a", "1")]);
+        w.run(&spec(&project, "true"), &[]);
+        let run = last_run(&w);
+        let refused = |answer: &Value| {
+            assert!(none(answer).contains("`secure` is on"), "{answer}");
+            assert!(!w.rig.data.join("certificates").exists());
+            assert_eq!(status(&project), "");
+        };
+        for name in [
+            "EXPLOSIVE_SANDBOX_SECURE",
+            "EXPLOSIVE_SANDBOX_PLUGIN_SECURE",
+        ] {
+            let mut cmd = w.cmd();
+            cmd.env(name, "true")
+                .args(["certificate", "save", "--run", &run]);
+            cmd.arg("--repo").arg(&project);
+            cmd.args(["--about", ABOUT, "--reading", READING, "--offline"]);
+            let (code, lines) = w.lines(cmd);
+            assert_eq!(code, 4);
+            refused(&lines[0]);
+            let mut client = w.mcp_with(&[(name, "true")]);
+            let asked = json!({"run": run, "repo": project, "about": ABOUT, "reading": READING});
+            refused(&client.call("sandbox_certificate_save", &asked));
+            client.finish();
+        }
+    }
+
+    /// A client that may name one repository learns nothing by it of a run of another project.
+    #[test]
+    fn a_run_is_compared_over_mcp_with_its_own_project_or_its_own_commit_alone() {
+        let w = World::native();
+        let other = w.rig.root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("zqSECRET"), "4711").unwrap();
+        w.run(&spec(&other, "true"), &[]);
+        let run = last_run(&w);
+        let mine = w.repo("mine", &[("zqSECRET", "4711")]);
+        let mut client = w.mcp();
+        let mut verify = |repo: &Path| {
+            let asked = json!({"run": run, "repo": repo, "commit": "HEAD"});
+            client.call("sandbox_verify", &asked)
+        };
+        let answer = verify(&mine);
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert!(!answer.to_string().contains("zqSECRET"), "{answer}");
+        let why = |answer: &Value| answer["refusal"]["reason"].as_str().unwrap().to_owned();
+        assert!(why(&answer).contains("started from no commit"), "{answer}");
+        // By its own folder it is asked as before, and the answer is about the repository.
+        let own = verify(&other);
+        assert!(why(&own).contains("in no git repository"), "{own}");
+        client.finish();
+    }
+
     #[test]
     fn a_link_a_file_or_a_pipe_where_the_declarations_go_refuses_save() {
         let w = World::native();
