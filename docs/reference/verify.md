@@ -144,6 +144,10 @@ registry, and compares its files with those the run had.
 Names and versions are what the packages declare. A workspace is as good as its folder in the commit, and as
 the [test files](#test-files) in it when that folder is `.explosive-sandbox`.
 
+An altered package is told when the commit's lockfile names it for its folder, also when the altered files are in the commit. Who writes the commit can make a dependency
+into files of the project: moved elsewhere, under another name, or with its hash taken out of the lockfile. `verify` then says that every file is the commit's,
+which is so. What a commit has is for a review of the commit.
+
 ### cargo
 
 Crates are compared when they are in the project's folder, as `cargo vendor` puts them. cargo keeps them elsewhere by default, where a run

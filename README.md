@@ -184,8 +184,8 @@ The answer is kept, and `status` shows it.
 **Network.** Runs stay offline. `verify` sends `registry.npmjs.org` the names and versions of the packages whose signature or archive is missing
 from npm's cache, and crates.io those of vendored crates that cargo asked it for before. `--offline` keeps it on this machine, and `"verifyNetwork": "never"` in the policy does so for every caller.
 
-**Limits.** The project's own `.git` is outside the comparison. npm's signature proves that the package came from its registry, and the
-lockfile that it is the one the project asked for. Neither says that it is safe.
+**Limits.** The project's own `.git` is outside the comparison. npm's signature and crates.io's answer prove that a package came from
+its registry, and the lockfile that it is the one the project asked for. Neither says that it is safe.
 
 [Verifying a run](https://github.com/entelekheia-ai/explosive-sandbox/blob/main/docs/reference/verify.md) has the rules: what is compared, what is asked of the network and what is let through.
 
