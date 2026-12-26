@@ -51,8 +51,8 @@ line and an answer of `verify`. It takes each field by name: nothing of a run ge
 **Change:** `about` has 1 to 200 characters, no control character and none that changes the direction of text. `projectFolder` has the same bounds and is
 there only for a folder inside the repository. `testedAt` is the run's start, a day in UTC. `packages` is by manager and step, as Plan-010 has them.
 `enforced` is the verdict's with its own words: `memory`, `network`, `filesystem`, `pids`, `disk`, `tree`. `reading` is
-free text of who asks, required, of 1 to 1000 characters, with the bounds of `about` for the rest. `$schema` is a constant with the address of the
-schema at the tag of the version in `by`; the schema is a file of `docs/reference/`, and a test fails when it is not the generated one.
+free text of who asks, required, of 1 to 1000 characters, with the bounds of `about` for the rest. `testFiles`, `excepted`,
+`packages` and `projectFolder` are left out when they have nothing to say. There is no field for the outcome, for the form's version, or with a fixed text.
 
 ### 2. What the journal's line gains — P0
 
@@ -78,5 +78,5 @@ environment's variables and not their values. A secure run gets none of the thre
   value today, and a hash would let a short secret be guessed — cost if wrong: a spec with another value is taken for the same.
 - Ruling: a tag that names another digest after the run than before leaves the image's digest out of the record — cost if wrong: a record
   without a digest.
-- Ruling: the address in `$schema` has the version's tag and not a branch — a branch can change under a declaration already published — cost if
-  wrong: the address of a build that was never released leads nowhere, as in the trial.
+- Ruling: the form is told by the version in `by`, so a change of the form always comes with a new version, and `check` reads the form of each version released
+  before it — cost if wrong: two builds of one version with two forms, which only the trial can have.

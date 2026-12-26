@@ -64,7 +64,7 @@ included. Its text is a constant with the version's address.
 
 **What:** the file is read with a bound and without following a link; the form, the commit and the record are answered apart.
 **Change:** with the record at hand its digest is computed again, and each field of the declaration is compared with the one in it. Exit code 0 only
-when the record is there and agrees, 1 when something contradicts, 2 when the file is no declaration, and 3 when the record is not on this machine, with
+when the record is there and agrees, 1 when something contradicts, 2 when the file is no declaration or one of a later version, and 3 when the record is not on this machine, with
 the sentence that nothing of the test could be checked.
 
 ## Implementation order

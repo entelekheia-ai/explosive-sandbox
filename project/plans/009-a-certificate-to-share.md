@@ -127,33 +127,30 @@ repository:
 
 ```json
 {
-  "$schema": "https://raw.githubusercontent.com/entelekheia-ai/explosive-sandbox/v0.3.0/docs/reference/certificate.schema.json",
-  "formatVersion": 1,
   "commit": "2d00fbf…",
   "testedAt": "2026-12-25",
   "about": "Hostile input against the four implementations",
-  "ended": { "kind": "ok", "exitCode": 0 },
-  "filesMatchCommit": { "result": "verified", "excepted": 1, "packages": { "npm": { "signed": 117 }, "cargo": { "locked": 25 } } },
-  "testFiles": 0,
+  "reading": "No input of the round made a parser crash or hang. It says nothing of memory errors that do not crash.",
+  "packages": { "npm": { "signed": 117 }, "cargo": { "locked": 25 } },
+  "excepted": 1,
   "enforced": { "memory": "hard", "network": "blocked", "filesystem": "clone", "pids": "hard", "disk": "soft", "tree": "contained" },
   "by": "explosive-sandbox 0.3.0",
-  "record": "sha256:…",
-  "reading": "No input of the round made a parser crash or hang. It says nothing of memory errors that do not crash."
+  "record": "sha256:…"
 }
 ```
+
+What is the same in every declaration is not in it, and the page of the folder says it once: that there is one only when the command ended with 0 and the files
+were `verified`, and that a command which prints failures and ends with 0 passes for one that passed.
 
 - `about` is a sentence of who asks: what the test is. It has a bound and no control characters.
 - `reading` is of who asks too: what was concluded from this run. It is required, and bound as `about` is, with more room. With `certificate save` it is
   written after the result was read; as a parameter of a run it goes with the request, and is published only if the run passes. It is never
   taken from what the program printed, which can be hostile.
-- `$schema` is the address of the form at the tag of the version, for who gets the file alone: each field is described there. Nothing here ever opens the
-  address, and `check` takes the form from the program.
 - `projectFolder` is there only when the project is a folder inside the repository, as a package of a monorepo, and says which. `about`, `reading` and
   it are the only free texts, and the reference warns not to describe in them the method, nor a flaw that is not fixed.
-- `ended` is how the command ended. A command that prints failures and exits with 0 is `ok`, and the reference tells the reader so.
-- `filesMatchCommit` is the answer of `verify`, with how many files were let through, and how many packages each step of Plan-010's
-  scale vouches for. Never a path. It is not called `verified`, since a
-  reader would take that for the project.
+- `packages` has how many packages each step of Plan-010's scale vouches for, by package manager. `excepted` is how many files were let through with
+  nothing to vouch for them, and `testFiles` how many test files there were. Each is there only when there is something to count, and none has a path.
+- `by` is the version that wrote it, and the form follows from it: `check` says that it does not know the form of a version later than its own.
 - `enforced` is the verdict's, whole. On `macos-native` it says `best-effort` for the file system, and a reader has to see it.
 
 It is written on the host, after the run let go of its place, in a folder that may hold a hostile project. The folders are opened
@@ -163,7 +160,7 @@ gains this one exception: two new files that whoever asked for the run asked for
 
 The first declaration comes with `.explosive-sandbox/README.md`, written by the same rules, when the folder has none in any letter case. One that is there is
 never replaced nor added to, since it can be the project's. It says in short what the files of `journal/` are, who writes them, that nothing signs them, what
-they do not prove and what each step means, and has the address of the reference at the tag of the version. It names no run.
+they do not prove, that a passed run is the only kind there is, and what each field and each step means, and has the address of the reference at the tag of the version. It names no run.
 
 Whoever may ask for a run may ask for this, an agent included. What it can write is one small file of a fixed form, and once a page that is always the same, in a project that
 the policy already allows. It shows in `git status`, and publishing it is a commit of the user's.
@@ -247,7 +244,7 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
       gets one by its name, and is refused with a spec that is not its own; a declaration of a run made to have a distinct text in the command,
       the output, the image, the environment, each path and each test file has none of them; a `.explosive-sandbox` or a `journal` in it
       that is a link, a file or a pipe is refused; the record outlives the journal and one changed byte of it fails `check`; and a forged
-      declaration is never answered as good; the first declaration makes the folder's `README.md`, the second leaves it alone, and one of the project's stays as it is. It writes ADR-0006, on the public form and what it does not prove, and corrects `AGENTS.md`
+      declaration is never answered as good; the first declaration makes the folder's `README.md`, the second leaves it alone, and one of the project's stays as it is; and no field has to be the same in the declarations of two runs. It writes ADR-0006, on the public form and what it does not prove, and corrects `AGENTS.md`
       and `docs/reference/journal.md`. A security review on the strongest model reads it before it merges.
 - [ ] **Track 3 — The trial on ref-id.** The image, a local build of this version, a planted finding that makes the round fail, the
       round, and a declaration on a branch. At the end, the form was corrected by what the use showed, and its text was read by the
@@ -349,9 +346,17 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
   Rationale: the maintainer's ruling: it need not be in the JSON, and can live in a README or an AGENTS.md there.
   Date / Author: 2026-12-26 / Danilo Borges
 
-- Decision: that page is a `README.md` and no `AGENTS.md`, is made once and never changed, and the declaration has a `$schema`.
-  Rationale: a file of instructions made by us would enter the context of the project's agents by itself. An existing page can be the project's. A file sent alone
-  still leads to what its fields mean.
+- Decision: that page is a `README.md` and no `AGENTS.md`, and is made once and never changed.
+  Rationale: a file of instructions made by us would enter the context of the project's agents by itself. An existing page can be the project's.
+  Date / Author: 2026-12-26 / the coordinating session, revertible by the maintainer
+
+- Decision: nothing that is the same in every declaration is in the JSON.
+  Rationale: the maintainer's ruling: it makes no sense to repeat fixed data there.
+  Date / Author: 2026-12-26 / Danilo Borges
+
+- Decision: by that rule `$schema`, `formatVersion`, `ended` and the result of `verify` are out, and `testFiles`, `excepted` and `projectFolder` are there only
+  when they say something. A declaration of a run that failed, if there ever is one, brings the field of the result with it.
+  Rationale: only a run that ended with 0 on `verified` files has a declaration, and the version in `by` tells the form.
   Date / Author: 2026-12-26 / the coordinating session, revertible by the maintainer
 
 ## Outcomes & Retrospective

@@ -30,7 +30,7 @@ After [052](./052-the-record-and-the-writing.md). Done means the acceptance of T
 the same on the command line; a command that fails, files that differ and packages without proof leave none, and say why; a run made before gets one by
 its name, and is refused with a spec that is not its own; a declaration of a run made to have a distinct text in the command, the output, the image,
 the environment, each path and each test file has none of them; a `.explosive-sandbox` or a `journal` in it that is a link, a file or a pipe is refused; the
-record outlives the journal and one changed byte of it fails `check`; and a forged declaration is never answered as good; the first declaration makes the folder's `README.md`, the second leaves it alone, and one of the project's stays as it is. ADR-0006 is written, and
+record outlives the journal and one changed byte of it fails `check`; and a forged declaration is never answered as good; the first declaration makes the folder's `README.md`, the second leaves it alone, and one of the project's stays as it is; and no field has to be the same in the declarations of two runs. ADR-0006 is written, and
 `AGENTS.md` and `docs/reference/journal.md` corrected. A security review as in Track 1.
 
 Gate, one build directory and `CARGO_INCREMENTAL=0`: `cargo test --workspace`; `cargo test --features integration` with its targets
