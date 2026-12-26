@@ -134,7 +134,7 @@ repository:
   "ended": { "kind": "ok", "exitCode": 0 },
   "filesMatchCommit": { "result": "verified", "excepted": 1, "packages": { "npm": { "signed": 117 }, "cargo": { "locked": 25 } } },
   "testFiles": 0,
-  "enforced": { "memory": "hard", "network": "blocked", "filesystem": "hard", "disk": "soft" },
+  "enforced": { "memory": "hard", "network": "blocked", "filesystem": "clone", "pids": "hard", "disk": "soft", "tree": "contained" },
   "by": "explosive-sandbox 0.3.0",
   "record": "sha256:…",
   "reading": "Written by who ran the test; nothing signs it. Exit code 0 means that the command ended with 0. Only the project's files and the packages counted here were compared: not its .git, nor what came with the system image."
@@ -225,13 +225,13 @@ since `by` names the version and the trial may change the form.
 The order is 1, 2, 3, 4. Plan-010's Tracks 1 and 2 come before Track 1, and its Track 3, on cargo, between Tracks 2 and 3. Track 1 writes in `src/stage.rs`, `src/compose.rs` and `src/verify.rs`, and is in before Plan-007's
 Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 waits for Track 3.
 
-- [ ] **Track 1 — Tested and tester.** The place, the refusals, the kind of member, and the count in every form of the answer. At the
+- [ ] **Track 1 — Tested and tester.** ([050](../tasks/050-tested-and-tester.md)) The place, the refusals, the kind of member, and the count in every form of the answer. At the
       end, a run of an unchanged project with one test file is `verified` and says so in its first line, in the kept answer and in the
       status; a file under `Sources/` or at a new `build.rs` leaves it `unconfirmed`; one under `.git` or `.GIT` is refused, as is a
       run with test files on a project that has the folder; and an untracked file of the project is never covered by a test file beside
       it. It writes ADR-0005 and corrects `README.md` and `docs/reference/verify.md`. A security review on the strongest model reads it
       before it merges.
-- [ ] **Track 2 — The declaration.** The parameter on both entrances, `certificate save`, the public form, the private record, `certificate check`, the
+- [ ] **Track 2 — The declaration.** ([051](../tasks/051-the-form-of-the-declaration.md), [052](../tasks/052-the-record-and-the-writing.md), [053](../tasks/053-asking-for-a-declaration.md)) The parameter on both entrances, `certificate save`, the public form, the private record, `certificate check`, the
       reference page, and `verify` as a tool. At the end, one run over MCP leaves the declaration, and the same on the command line; a command that fails, files
       that differ and packages without proof leave none, and say why; a run made before
       gets one by its name, and is refused with a spec that is not its own; a declaration of a run made to have a distinct text in the command,
@@ -324,6 +324,16 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
   and the security reviews' triage stay with the session that runs the plan.
   Rationale: the form is a promise to readers outside, and a plausible wrong sentence in it is the failure to avoid.
   Date / Author: 2026-12-25 / the coordinating session, revertible by the maintainer
+
+## Open questions
+
+- **Track 2: the text of `reading`,** for the maintainer to approve before the track closes. Options: (a) the text in the example above, which
+  is short and says nothing of `excepted`, `testFiles`, the steps of the packages or a weak `enforced`; (b), recommended, one that covers each field a
+  reader could take for more than it is: "Written by whoever ran the test. Nothing signs this file, and it does not show that the test
+  ran or what it looked for. Exit code 0 means only that the command ended with 0. The project's files were compared with the commit; those
+  counted in 'excepted' were let through unchecked, and 'testFiles' counts files added for the test. A 'signed' package is the one its
+  registry signed, and a 'locked' one is the one the commit's lockfile names; neither means that it is safe. The project's .git and what
+  came with the system image were not compared. In 'enforced', a 'soft' or 'best-effort' limit can be passed, and 'open' or 'none' is no limit."
 
 ## Outcomes & Retrospective
 
