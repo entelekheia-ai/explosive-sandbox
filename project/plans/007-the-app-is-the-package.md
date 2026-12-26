@@ -245,7 +245,8 @@ Plan-005's editor saves: a change that allows more than the file does lists all 
 allow" is one, and so is taking away a fixed number of slots. The list and the notice about open sessions of
 0.2.0 are one question, not two.
 
-The same holds for the policy: an agent with a shell on the host can edit it, as it can any file of the user.
+The policy, like the flag, holds against requests through the tool: an agent with a shell on the host can edit
+it, as it can any file of the user.
 
 ### A run is a process, and can be ended
 
@@ -529,7 +530,7 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
       connects with one click and keeps its policy, history and options, while a session of 0.2.0 left open
       still runs; changing a setting that one cannot read warns first; the other plugins of the public
       marketplace still load; after an interactive session `codesign --verify --deep --strict` accepts the
-      bundle; and a moved app is repaired from the app; the Start button works under "never"; and a permission
+      bundle; a moved app is repaired from the app; the Start button works under "never"; and a permission
       changed to "always allow" is listed and confirmed.
 - [ ] **Track 6 — The certificate, and the app's memory.** The screen, the button, and what the 46 MB are. At
       the end, a run verified from the terminal shows its answer in the app without a click; a run of each kind
