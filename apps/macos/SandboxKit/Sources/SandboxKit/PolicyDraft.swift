@@ -122,7 +122,9 @@ public struct PolicyDraft: Equatable, Sendable {
     return self[number.path]?.whole.map(number.text) ?? ""
   }
 
+  /// What the field already holds is no edit: a field also gives it when it only gets the keyboard.
   public mutating func type(_ text: String, for number: PolicyNumber) {
+    guard text != self.text(of: number) else { return }
     typed[number] = text
     if let value = number.value(of: text) { set(.unsigned(value), at: number.path) }
   }

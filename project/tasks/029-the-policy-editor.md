@@ -72,7 +72,8 @@ What the core refuses stands beside the save, which is off until the core accept
 than the file does asks first, and lists all that it allows; the maintainer asked for this question. One that writes
 over a file changed elsewhere asks about that, and then about what it allows more than that file.
 
-The field where an image is typed suggests those on this Mac, and a click adds one. An image the policy names that is
+The field where an image is typed suggests those on this Mac, in a menu that floats under it while it has the
+keyboard, and a click adds one. An image the policy names that is
 not there says so, with the command that downloads it: the maintainer found the bare list of names unclear. The app
 downloads none.
 

@@ -273,7 +273,7 @@ private struct Card: ViewModifier {
 }
 
 /// A row that says it can be clicked when the pointer is on it.
-struct RowButton: ButtonStyle {
+private struct RowButton: ButtonStyle {
   /// How far the ground reaches past the row on each side, so that the text stays in line with the titles.
   var inset: CGFloat = 6
 

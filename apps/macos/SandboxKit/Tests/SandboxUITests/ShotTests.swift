@@ -149,6 +149,15 @@ func history(
     XCTAssertFalse(isOffered(.stopped, isUsed: false))
   }
 
+  func testTheSuggestions() throws {
+    let pick = SuggestionPick()
+    pick.at = 1
+    let words: [Exact] = ["debian:trixie-slim", "node:22-alpine", "rust:1-trixie"]
+    try shoot(
+      "suggestions", SuggestionList(title: "On this Mac", words: words, pick: pick, choose: { _ in }),
+      size: CGSize(width: 440, height: SuggestionList.height(of: words.count)))
+  }
+
   func testThePolicy() throws {
     let text = """
       { "memoryMiB": {"default": 512, "max": 2048}, "timeoutMs": {"default": 30000, "max": 300000},
