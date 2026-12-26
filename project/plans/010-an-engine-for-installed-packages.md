@@ -322,6 +322,12 @@ the code in its new place.
   Rationale: it could name a private registry, and asking tells the names. Who masks it to keep a token gets `locked` in the place of `signed`.
   Date / Author: 2026-12-26 / the session that runs the plan, revertible by the maintainer
 
+- Decision: that an adapter changes neither `src/compose.rs` nor `src/verify.rs` holds from the commit that gives the engine its step `published`. That commit comes before
+  cargo's adapter and is apart from it.
+  Rationale: the step is of every host that does not sign, and names no package manager. Track 2 brought the four names, and left the engine with no way to prove this one, since npm has
+  no use for it. Swift and Python find it made.
+  Date / Author: 2026-12-26 / the session that runs the plan and the coordinating session, revertible by the maintainer
+
 ## Open questions
 
 Both wait for the maintainer, and are to be answered before 0.3.0. Neither changes the form of the record.
