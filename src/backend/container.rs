@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::os::fd::FromRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -669,8 +670,9 @@ pub struct ContainerBackend {
     signed_by_apple: std::sync::OnceLock<bool>,
 }
 
-/// How often the host measures the clone while the workload runs. The overshoot of a soft bound is
-/// what a workload writes in one interval, plus one walk, plus the kill's latency.
+/// How long after one look at the clone the host asks whether another is due (see [`Pace`]). The
+/// overshoot of a soft bound is what a workload writes in one interval, plus one walk, plus the kill's
+/// latency.
 const DISK_POLL: Duration = Duration::from_millis(100);
 
 /// What one walk of a directory may cost before it is abandoned: a workload that makes millions of
@@ -844,6 +846,108 @@ impl Walk {
     }
 }
 
+/// The longest the clone goes without a walk while nothing calls for one, unless one walk takes so long
+/// that [`REST_WALKS`] of them are more.
+const DISK_REST: Duration = Duration::from_secs(10);
+
+/// How many times the last walk's duration that same wait is at the least: walks of a run in which
+/// nothing happens take a twentieth of one processor at the most.
+const REST_WALKS: u32 = 20;
+
+/// What the kernel says in one poll, without a walk.
+#[derive(Debug, Clone, Copy)]
+struct Reading {
+    /// What the VM's process wrote so far ([`VmProcess::written`]).
+    written: u64,
+    /// The free bytes of the volume that holds the clone.
+    free: u64,
+}
+
+/// When the clone is walked again.
+///
+/// A walk is due when the VM's process wrote since the last one began. How much it wrote is not used:
+/// space can be taken with next to nothing written, by reserving it or by writing single bytes far
+/// apart, so a small step of the count does not mean that little was taken. Now and then a reservation
+/// leaves the count still. So a walk is also due when the volume's free space moved, since the last
+/// walk, by more than what the run had left under its ceiling, and after [`DISK_REST`] in any case.
+/// Free space moves for other programs too: that costs a walk, and never saves one. What they give back
+/// can hide what the run takes, so a move counts the same in both directions.
+///
+/// Once the kernel does not answer, a walk is due at every poll until the run ends.
+struct Pace {
+    limit: u64,
+    /// The last reading; `None` before the first.
+    last: Option<Reading>,
+    /// How far free space moved since the last walk began, every step added up.
+    moved: u64,
+    /// What the last walk measured.
+    measured: u64,
+    /// When the wait since the last walk is over.
+    rested: Option<Instant>,
+    unanswered: bool,
+}
+
+impl Pace {
+    /// The pace of a run with a ceiling of `limit` bytes, whose first walk is due.
+    fn new(limit: u64) -> Pace {
+        Pace {
+            limit,
+            last: None,
+            moved: 0,
+            measured: 0,
+            rested: None,
+            unanswered: false,
+        }
+    }
+
+    /// Whether a walk is due at `now`, given what was just read. A caller told `true` walks at once and
+    /// then calls [`walked`](Self::walked): what is taken during that walk is found by the next poll.
+    /// A count that went backwards moved like any other. An error makes a walk due, a VM that is gone
+    /// included, since the walk is what tells it.
+    fn due(&mut self, now: Instant, reading: Result<Reading, ProcError>) -> bool {
+        let Ok(r) = reading else {
+            self.unanswered = true;
+            return true;
+        };
+        let wrote = self.last.is_none_or(|l| l.written != r.written);
+        let step = self.last.map_or(0, |l| l.free.abs_diff(r.free));
+        self.moved = self.moved.saturating_add(step);
+        self.last = Some(r);
+        let due = self.unanswered
+            || wrote
+            || self.measured.saturating_add(self.moved) > self.limit
+            || self.rested.is_some_and(|at| now >= at);
+        if due {
+            self.moved = 0;
+        }
+        due
+    }
+
+    /// Notes a walk that ended at `now`, took `took` and measured `bytes`.
+    fn walked(&mut self, now: Instant, took: Duration, bytes: u64) {
+        self.measured = bytes;
+        self.rested = Some(now + DISK_REST.max(took.saturating_mul(REST_WALKS)));
+    }
+}
+
+/// One poll's [`Reading`] for the clone at `dir`, served by `vm`.
+fn read_kernel(dir: &Path, vm: &VmProcess) -> Result<Reading, ProcError> {
+    let written = vm.written()?;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())
+        .map_err(|e| ProcError::Failed(format!("the clone's path: {e}")))?;
+    // SAFETY: an all-zero struct is a valid out-parameter.
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is NUL-terminated and `fs` is a live `statfs`.
+    if unsafe { libc::statfs(path.as_ptr(), &mut fs) } != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(ProcError::Failed(format!("statfs of the clone: {e}")));
+    }
+    Ok(Reading {
+        written,
+        free: fs.f_bfree.saturating_mul(u64::from(fs.f_bsize)),
+    })
+}
+
 /// What the watcher thread shares with the run loop.
 struct DiskShared {
     /// Largest allocated size seen, in bytes.
@@ -875,8 +979,9 @@ impl Drop for DiskWatch {
 }
 
 impl DiskWatch {
-    /// Starts polling `dir` every [`DISK_POLL`] against `limit_bytes`, with `baseline` already seen.
-    /// Each poll adds what `vm` holds open under `dir` (see [`look`]).
+    /// Starts watching `dir` against `limit_bytes`, with `baseline` already seen. Every [`DISK_POLL`]
+    /// it asks [`Pace`] whether to measure `dir` again; what `vm` holds open under it counts too (see
+    /// [`look`]).
     fn start(dir: &Path, limit_bytes: u64, baseline: Usage, vm: VmProcess) -> DiskWatch {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         let shared = std::sync::Arc::new(DiskShared {
@@ -887,8 +992,13 @@ impl DiskWatch {
         });
         let (s, dir, watched) = (shared.clone(), dir.to_owned(), vm.clone());
         let handle = std::thread::spawn(move || {
+            let mut pace = Pace::new(limit_bytes);
             while !s.stop.load(Ordering::Relaxed) {
-                look(&s, &dir, &watched, limit_bytes);
+                let began = Instant::now();
+                if pace.due(began, read_kernel(&dir, &watched)) {
+                    let measured = look(&s, &dir, &watched, limit_bytes);
+                    pace.walked(Instant::now(), began.elapsed(), measured.bytes);
+                }
                 if s.over.load(Ordering::Relaxed) || s.vm_gone.load(Ordering::Relaxed) {
                     return;
                 }
@@ -950,8 +1060,9 @@ impl DiskWatch {
 /// One poll: the walk of `dir` plus the allocation of the files `vm` holds open under it that the
 /// walk did not see (a file unlinked while open has no name to walk). A VM that cannot be listed makes
 /// the sample incomplete, so the run fails closed as `disk_limit`. One that is gone holds no file and
-/// writes no more, so the walk is the whole measure, and `vm_gone` ends the run, never as `ok`.
-fn look(s: &DiskShared, dir: &Path, vm: &VmProcess, limit_bytes: u64) {
+/// writes no more, so the walk is the whole measure, and `vm_gone` ends the run, never as `ok`. Returns
+/// what it recorded.
+fn look(s: &DiskShared, dir: &Path, vm: &VmProcess, limit_bytes: u64) -> Usage {
     let (walk, seen) = measure_files(dir, WALK_BUDGET);
     let usage = match vm.open_bytes(&seen) {
         Ok(open) => Usage {
@@ -968,6 +1079,7 @@ fn look(s: &DiskShared, dir: &Path, vm: &VmProcess, limit_bytes: u64) {
         },
     };
     record(s, usage, limit_bytes);
+    usage
 }
 
 /// Folds one walk into the shared state: the peak rises, and the run is over the ceiling when the
@@ -2234,6 +2346,123 @@ mod tests {
         );
     }
 
+    const MIB: u64 = 1 << 20;
+
+    /// What a [`Pace`] with a ceiling of 100 MiB says at each poll. A poll is what the kernel answers,
+    /// the count and the free MiB, 100 ms after the last one; each walk takes `took` and measures 60 MiB.
+    fn polls(took: Duration, polls: &[Result<(u64, u64), ProcError>]) -> Vec<bool> {
+        let mut pace = Pace::new(100 * MIB);
+        let mut now = Instant::now();
+        let mut said = Vec::new();
+        for p in polls {
+            let reading = p.clone().map(|(written, free)| Reading {
+                written,
+                free: free * MIB,
+            });
+            let due = pace.due(now, reading);
+            if due {
+                now += took;
+                pace.walked(now, took, 60 * MIB);
+            }
+            said.push(due);
+            now += DISK_POLL;
+        }
+        said
+    }
+
+    const QUICK: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn a_count_that_stands_still_makes_no_walk_due() {
+        assert_eq!(polls(QUICK, &vec![Ok((7, 500)); 3]), [true, false, false]);
+        // A process that has written nothing yet is a count like another.
+        assert_eq!(polls(QUICK, &vec![Ok((0, 500)); 2]), [true, false]);
+    }
+
+    /// One byte is enough: the count does not say how much space was taken. However long a walk takes,
+    /// the next is not put off.
+    #[test]
+    fn a_count_that_moved_at_all_makes_a_walk_due_at_the_next_poll() {
+        let counts = [7, 8, 8, 9, 10, 10].map(|n| Ok((n, 500)));
+        for took in [QUICK, Duration::from_secs(2)] {
+            assert_eq!(
+                polls(took, &counts),
+                [true, true, false, true, true, false],
+                "{took:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_count_that_goes_backwards_or_is_the_largest_there_is_is_only_another_count() {
+        let counts = [u64::MAX, u64::MAX, 3, 3, u64::MAX].map(|n| Ok((n, 500)));
+        assert_eq!(polls(QUICK, &counts), [true, false, true, false, true]);
+    }
+
+    /// 60 of 100 MiB are used: the 40 left may go before the count says anything.
+    #[test]
+    fn free_space_that_fell_by_more_than_what_is_left_makes_a_walk_due() {
+        let free = [500, 480, 460, 459, 459].map(|mib| Ok((7, mib)));
+        assert_eq!(polls(QUICK, &free), [true, false, false, true, false]);
+        // At once, when it goes at once.
+        let free = [500, 100, 100].map(|mib| Ok((7, mib)));
+        assert_eq!(polls(QUICK, &free), [true, true, false]);
+    }
+
+    /// Another program gives back what the run takes: the level hardly changes, and its moves add up.
+    #[test]
+    fn free_space_that_came_and_went_counts_every_move() {
+        let free = [500, 515, 500, 515, 500].map(|mib| Ok((7, mib)));
+        assert_eq!(polls(QUICK, &free), [true, false, false, true, false]);
+    }
+
+    /// The moves add up to more than a `u64` holds, and a run over its ceiling has nothing left.
+    #[test]
+    fn moves_of_free_space_do_not_overflow() {
+        let mut pace = Pace::new(100);
+        let now = Instant::now();
+        let read = |free| Ok(Reading { written: 7, free });
+        assert!(pace.due(now, read(0)));
+        pace.walked(now, QUICK, u64::MAX);
+        assert!(pace.due(now, read(u64::MAX)));
+        assert!(pace.due(now, read(0)));
+    }
+
+    #[test]
+    fn a_run_in_which_nothing_moves_is_walked_every_ten_seconds() {
+        let said = polls(QUICK, &vec![Ok((7, 500)); 250]);
+        let walks: Vec<_> = (0..250).filter(|i| said[*i]).collect();
+        assert_eq!(walks, [0, 100, 200]);
+    }
+
+    /// Twenty times a walk of two seconds is more than ten seconds.
+    #[test]
+    fn the_wait_of_a_still_run_grows_with_the_walk() {
+        let said = polls(Duration::from_secs(2), &vec![Ok((7, 500)); 450]);
+        let walks: Vec<_> = (0..450).filter(|i| said[*i]).collect();
+        assert_eq!(walks, [0, 400]);
+    }
+
+    /// The old way, and to the end: an answer that comes back does not say what was missed.
+    #[test]
+    fn without_an_answer_every_poll_walks_from_then_on() {
+        let (ok, none) = (Ok((7, 500)), Err(ProcError::Failed("no answer".into())));
+        assert_eq!(
+            polls(
+                QUICK,
+                &[ok.clone(), ok.clone(), none.clone(), ok.clone(), ok.clone()]
+            ),
+            [true, false, true, true, true]
+        );
+        assert_eq!(polls(QUICK, &[none, ok.clone(), ok]), [true, true, true]);
+    }
+
+    #[test]
+    fn a_vm_that_is_gone_makes_the_walk_due_that_tells_it() {
+        let polled = [Ok((7, 500)), Ok((7, 500)), Err(ProcError::Gone)];
+        assert_eq!(polls(QUICK, &polled), [true, false, true]);
+    }
+
     #[test]
     fn an_incomplete_or_oversized_walk_marks_the_run_over() {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2824,6 +3053,57 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
         );
         assert_eq!(digest(&p), before);
         no_containers_left();
+    }
+
+    /// Runs `script` under a ceiling of 128 MiB and asserts that the host ended it for its disk, at most
+    /// `over` MiB past the ceiling. The size is the run's own allocation, measured again after the kill,
+    /// so what other programs write meanwhile does not count.
+    fn is_stopped_near_128_mib(label: &str, script: &str, over: u64) {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        let run = with_disk(spec(&["sh", "-c", script], Some(p), 256, 60_000), 128);
+        let v = go(&work, &run, label, &[]);
+        assert_eq!(v.verdict, VerdictKind::DiskLimit, "{v:?}");
+        assert_eq!(v.enforced.unwrap().disk, Strength::Soft);
+        let peak = v.disk_peak_mib.unwrap();
+        eprintln!("{label}: peak {peak} MiB");
+        assert!((128..=128 + over).contains(&peak), "peak {peak}: {v:?}");
+        assert!(v.duration_ms < 20_000, "ended by the host: {v:?}");
+        no_containers_left();
+    }
+
+    #[test]
+    fn container_a_file_that_grows_while_open_is_stopped_near_the_disk_limit() {
+        is_stopped_near_128_mib(
+            "grows",
+            "exec 3>big; i=0; while [ $i -lt 100 ]; do dd if=/dev/zero bs=1M count=10 >&3; \
+             sleep 0.1; i=$((i+1)); done; sleep 20",
+            256,
+        );
+    }
+
+    /// Space reserved without writing: the kernel's count of what was written hardly moves.
+    #[test]
+    fn container_space_reserved_without_writing_is_stopped_near_the_disk_limit() {
+        is_stopped_near_128_mib(
+            "reserved",
+            "i=0; while [ $i -lt 50 ]; do fallocate -o $((i*20))M -l 20M big; sleep 0.3; \
+             i=$((i+1)); done; sleep 20",
+            256,
+        );
+    }
+
+    /// The file system fills the gap between two bytes written a mebibyte apart.
+    #[test]
+    fn container_single_bytes_far_apart_are_stopped_near_the_disk_limit() {
+        is_stopped_near_128_mib(
+            "apart",
+            "i=0; while [ $i -lt 900 ]; do dd if=/dev/zero of=big bs=1 count=1 \
+             seek=$((i*1048576)) conv=notrunc 2>/dev/null; sleep 0.01; i=$((i+1)); done; sleep 20",
+            256,
+        );
     }
 
     /// A named file that is also held open is one file: counting it through the walk and through the

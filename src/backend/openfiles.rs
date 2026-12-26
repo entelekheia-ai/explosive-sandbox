@@ -167,6 +167,44 @@ impl VmProcess {
         let files = list_or_gone(|| is_own_vm(self.pid), || vnode_fds(self.pid))?;
         Ok(unseen_bytes(&files, &self.clone, seen))
     }
+
+    /// The kernel's count of what the VM process wrote, in bytes (`ri_logical_writes`).
+    ///
+    /// It says that something was written, never how much space was taken: a reservation of any size
+    /// (`fallocate`), or one byte written far past the end of a file, moves it by the file system's
+    /// records alone, and now and then a reservation does not move it.
+    ///
+    /// `Err(ProcError::Gone)` when the process is gone or its pid now belongs to another program,
+    /// `Err(ProcError::Failed)` when the kernel does not answer for one that is there.
+    pub fn written(&self) -> Result<u64, ProcError> {
+        if !is_own_vm(self.pid) {
+            return Err(ProcError::Gone);
+        }
+        logical_writes(self.pid)
+    }
+}
+
+/// `ri_logical_writes` of `pid`; [`ProcError::Gone`] when there is no such process.
+fn logical_writes(pid: libc::c_int) -> Result<u64, ProcError> {
+    // SAFETY: an all-zero struct is a valid out-parameter.
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    // SAFETY: the buffer is exactly the struct that `RUSAGE_INFO_V4` names.
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V4,
+            (&mut info as *mut libc::rusage_info_v4).cast(),
+        )
+    };
+    if rc == 0 {
+        return Ok(info.ri_logical_writes);
+    }
+    let e = std::io::Error::last_os_error();
+    Err(if e.raw_os_error() == Some(libc::ESRCH) {
+        ProcError::Gone
+    } else {
+        ProcError::Failed(format!("proc_pid_rusage of pid {pid}: {e}"))
+    })
 }
 
 /// Whether a VM process of this user holds a file or a folder in `dir`, or `dir` itself: the container that shares it is
@@ -461,6 +499,43 @@ mod tests {
         let got = unseen_bytes(&files, &dir, &HashSet::new());
         assert!(got >= 4 << 20, "{got}");
         drop(f);
+    }
+
+    /// Real `libproc`: this test process's own count moves when it writes, and also when it only
+    /// reserves space, by far less than what it reserved.
+    #[test]
+    fn the_count_moves_for_a_write_and_for_a_reservation() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let pid = std::process::id() as libc::c_int;
+        let mut f = tempfile::tempfile().unwrap();
+        let start = logical_writes(pid).unwrap();
+        f.write_all(&vec![1u8; 4 << 20]).unwrap();
+        let written = logical_writes(pid).unwrap();
+        assert!(written >= start + (4 << 20), "{start} then {written}");
+
+        let mut store = libc::fstore_t {
+            fst_flags: libc::F_ALLOCATEALL,
+            fst_posmode: libc::F_PEOFPOSMODE,
+            fst_offset: 0,
+            fst_length: 32 << 20,
+            fst_bytesalloc: 0,
+        };
+        // SAFETY: `f` is open and `store` is a live `fstore_t`.
+        let rc = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_PREALLOCATE, &mut store) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        assert!(logical_writes(pid).unwrap() > written);
+    }
+
+    #[test]
+    fn a_process_that_is_gone_has_no_count() {
+        let mut dead = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = dead.id() as libc::c_int;
+        dead.wait().unwrap();
+        assert_eq!(logical_writes(pid), Err(ProcError::Gone));
+        // A live process that is not a VM of this user is not the run's any more.
+        let own = VmProcess::of_pid(std::process::id() as libc::c_int, Path::new("/c"));
+        assert_eq!(own.written(), Err(ProcError::Gone));
     }
 
     /// A VM on its way out lists no descriptors for a moment before its pid is free: it is gone, not
