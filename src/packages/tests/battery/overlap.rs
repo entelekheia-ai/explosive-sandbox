@@ -8,7 +8,7 @@ use crate::packages::tests::crates::MARKED;
 use crate::repo::id_of;
 use crate::stage::tree::folder_of;
 
-const SUMS: &str = ".cargo-checksum.json";
+const SUMS: &str = ".crates-checksum.json";
 
 /// The two, in both orders.
 fn orders() -> [Vec<&'static dyn Tool>; 2] {
@@ -118,7 +118,7 @@ fn packages_side_by_side_are_each_of_their_own_manager() {
             "web/package-lock.json",
             "node_modules/zebra",
         );
-        installed(&world, &MARKED, "web/zebra", "Cargo.lock", "web/zebra");
+        installed(&world, &MARKED, "web/zebra", "Crates.lock", "web/zebra");
         let told = world.run(&[], true);
         assert_eq!(told.report["result"], "verified", "{}", told.report);
         let vouched = json!({"npm": {"locked": 1}, "crates": {"locked": 1}});
@@ -529,7 +529,7 @@ fn what_is_installed_in_a_package_is_not_hidden_by_it() {
             "node_modules/zebra",
         );
         let at = format!("{npms}/node_modules/.x/zebra");
-        let lock = format!("{npms}/node_modules/Cargo.lock");
+        let lock = format!("{npms}/node_modules/Crates.lock");
         installed(&world, &MARKED, &at, &lock, &at);
         world.write(&format!("{at}/lib/okapi"), &Body::File("evil".into()));
         for tracked in [false, true] {
@@ -595,7 +595,7 @@ fn a_lockfile_in_a_package_of_the_other_manager_still_contradicts() {
             let around = "web/node_modules/quagga";
             plant(&world, &format!("{around}/package.json"), false);
             let at = format!("{around}/node_modules/{name}");
-            installed(&world, &MARKED, &at, &format!("{around}/Cargo.lock"), &at);
+            installed(&world, &MARKED, &at, &format!("{around}/Crates.lock"), &at);
             world.write(&format!("{at}/lib/okapi"), &Body::File("evil".into()));
             world.track("web");
             let told = world.run(&[], true);

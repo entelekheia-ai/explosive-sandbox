@@ -10,6 +10,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use super::cargos::Cargos;
 use super::commits::Commits;
 use super::crates::{CRATES, HOSTED, TOP};
 use super::npms::Npms;
@@ -27,7 +28,7 @@ mod overlap;
 fn tools() -> Vec<&'static dyn Tool> {
     vec![
         &Npms, //
-        &CRATES, &Commits,
+        &CRATES, &Commits, &Cargos,
     ]
 }
 
@@ -62,6 +63,11 @@ pub(super) trait Tool: Sync {
     /// Asked only of a tool whose lockfile gives a step.
     fn without_hash(&self, _text: &str, _bytes: &[u8]) -> [String; 2] {
         unreachable!("no lockfile of it gives a step")
+    }
+
+    /// The answer to the case `what`, where the way of this tool makes it another.
+    fn answer(&self, _what: &str) -> Option<Want> {
+        None
     }
 
     fn name(&self) -> &'static str {
@@ -421,7 +427,7 @@ fn record(rig: &Rig, provenance: Provenance) -> String {
 
 /// What a case has to be answered with, always of the manager whose packages they are.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Want {
+pub(super) enum Want {
     /// As published, this many. The one place that says what a clean run is answered with.
     Clean(u64),
     /// `differs`: compared, and one is not what was published.
@@ -430,6 +436,8 @@ enum Want {
     Unproven(u64),
     /// `unconfirmed`, by this many paths that are of no manager.
     NotOurs(u64),
+    /// The same by the second count, beside as many packages as the first that are as published.
+    CleanBeside(u64, u64),
 }
 
 impl Told {
@@ -465,11 +473,17 @@ impl Told {
                 json!({name: {"none": n}}),
             ),
             Want::NotOurs(_) => ([0; 3], "unconfirmed", Value::Null, json!({})),
+            Want::CleanBeside(n, _) => (
+                [n, 0, 0],
+                "unconfirmed",
+                Value::Null,
+                json!({name: {step.unwrap_or("none"): n}}),
+            ),
         };
         assert_eq!(self.report["result"], result, "{what}");
         assert_eq!(self.report["vouched"], vouched, "{what}");
         assert_eq!(self.report["outsideLockfile"], json!({}), "{what}");
-        if let Want::NotOurs(n) = want {
+        if let Want::NotOurs(n) | Want::CleanBeside(_, n) = want {
             let all = self.report["reasons"].as_array().unwrap();
             let [one] = &all[..] else { panic!("{what}") };
             assert_eq!(
@@ -792,6 +806,7 @@ fn battery(tool: &'static dyn Tool) {
                 {
                     let (world, at) = clean(tool, &all);
                     spoil(&world, tool, &at);
+                    let want = tool.answer(what).unwrap_or(*want);
                     // Or no answer would say anything of `locked`.
                     let changed = git(
                         &world.rig.at("p"),
@@ -801,7 +816,7 @@ fn battery(tool: &'static dyn Tool) {
                     let masked = format!("{at}/lib/okapi");
                     let masks = if *masks { &[&masked[..]][..] } else { &[] };
                     for offline in [false, true] {
-                        world.run(masks, offline).check(what, tool, *want);
+                        world.run(masks, offline).check(what, tool, want);
                     }
                 }
             });
@@ -823,6 +838,11 @@ fn clean(tool: &'static dyn Tool, all: &[&'static dyn Tool]) -> (World, String) 
 #[test]
 fn npm_passes_the_battery() {
     battery(&Npms);
+}
+
+#[test]
+fn cargo_passes_the_battery() {
+    battery(&Cargos);
 }
 
 #[test]
@@ -893,7 +913,7 @@ fn a_package_with_no_leave_to_ask_is_asked_about_by_no_path() {
         "verified, packages: 1 crates locked, no host may be asked about them: every file is the commit's or of one of these packages. ",
     );
     let members = told.line["sets"]["over"].to_string();
-    let want = "#vendor/zebra;kind=unasked;manager=crates;claims=zebra@1.0.0;lock=Cargo.lock\"";
+    let want = "#vendor/zebra;kind=unasked;manager=crates;claims=zebra@1.0.0;lock=Crates.lock\"";
     assert!(members.contains(want), "{members}");
     assert!(!members.contains("ref:pkg:"), "{members}");
     // Nor is it said that a host was not asked, which is so with the network too.
@@ -934,6 +954,36 @@ fn a_package_with_no_leave_to_ask_is_asked_about_by_no_path() {
     assert_eq!(told.report["vouched"], json!({}), "{}", told.report);
     let why = json!([{"why": "other-files", "count": 1, "in": [{"path": TOP, "count": 1}]}]);
     assert_eq!(told.report["reasons"], why);
+}
+
+/// Class: an altered crate taken for files of the commit, by a list of cargo's that somebody wrote beside the folder that holds it, or in it.
+#[test]
+fn an_altered_crate_is_told_whatever_lists_the_commit_has() {
+    for planted in [
+        "rust/x/.cargo-checksum.json",
+        "rust/.cargo-checksum.json",
+        "rust/vendor/.cargo-checksum.json",
+        "rust/vendor/zebra/lib/x/.cargo-checksum.json",
+    ] {
+        // The made-up `crates` has every `vendor` for its own.
+        let world = World::new(&[&Npms, &Cargos]);
+        let good = release(&Cargos, named("zebra", "1.0.0"), "1");
+        let hash = world.publish(&Cargos, &good.package, &Cargos.pack(&good));
+        let at = "rust/vendor/zebra";
+        world.lock(&Cargos, Cargos.lock(), &[(at, &good.package, hash)]);
+        world.install(&Cargos, at, &good);
+        world.write(&format!("{at}/lib/okapi"), &Body::File("2".into()));
+        world.write(planted, &Body::File("{}".into()));
+        world.track(".");
+        for offline in [false, true] {
+            let told = world.run(&[], offline);
+            assert_eq!(told.report["result"], "differs", "{planted}");
+            let why = json!([{"why": "packages-altered", "manager": "cargo", "count": 1}]);
+            assert_eq!(told.report["reasons"], why, "{planted}");
+            let list = &told.line["data"]["packages"]["cargo"]["alteredList"];
+            assert_eq!(list[0]["path"], at, "{planted}");
+        }
+    }
 }
 
 /// Class: files that two managers speak for, or none. A package in the folder of another is that one's, whatever the lockfile and the cache of its

@@ -53,7 +53,6 @@ pub(crate) struct File {
 
 impl File {
     /// The file with these bytes, that the tool adds to a package.
-    #[cfg_attr(not(test), expect(dead_code, reason = "cargo adds a file, npm none"))]
     pub(crate) fn made(content: &[u8]) -> Option<File> {
         Some(File {
             id: object("blob", content).ok()?,
@@ -83,10 +82,6 @@ impl File {
     }
 
     /// Its SHA-256, when [`Wants::sha256`] asked for it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "cargo's list has it, npm has none")
-    )]
     pub(crate) fn sha256(&self) -> Option<&[u8; 32]> {
         self.sha256.as_ref()
     }
@@ -115,10 +110,6 @@ pub(crate) struct Archive {
 
 impl Archive {
     /// The hash it was found by, and has.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "cargo's list has it, npm has none")
-    )]
     pub(crate) fn hash(&self) -> &Hash {
         &self.hash
     }

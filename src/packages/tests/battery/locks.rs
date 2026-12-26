@@ -40,7 +40,9 @@ struct Case {
     later: Option<Make>,
     is_bare: bool,
     want: Expect,
-    /// The answer for the made-up `crates`, where its cache makes it another.
+    /// The answer where a cache has each archive by its name, when that makes it another.
+    by_name: Option<Expect>,
+    /// The answer for the made-up `crates`, which looks no further than the nearest lockfile.
     of_crates: Option<Expect>,
 }
 
@@ -75,6 +77,7 @@ const PLAIN: Case = Case {
     later: None,
     is_bare: false,
     want: LOCKED,
+    by_name: None,
     of_crates: None,
 };
 
@@ -243,7 +246,7 @@ fn cases() -> Vec<Case> {
                 w.install(s.tool, &format!("sub/{}", s.at()), &evil);
                 write(w, &format!("sub/{}", s.lock()), &s.text(&s.at(), &hash));
             },
-            // For npm the one above says another thing of the folder, so neither names it. The made-up one looks no further than the nearest.
+            // The one above says another thing of the package, so neither names it.
             want: Expect {
                 named: false,
                 ..UNTRACKED
@@ -296,8 +299,8 @@ fn cases() -> Vec<Case> {
                 result: "differs",
                 reasons: &[("packages-altered", 1)],
             },
-            // Its cache has each archive by its name, and the one there has another hash.
-            of_crates: Some(Expect {
+            // The one there has another hash.
+            by_name: Some(Expect {
                 named: true,
                 ..NOT_NAMED
             }),
@@ -319,7 +322,7 @@ fn cases() -> Vec<Case> {
                 named: true,
                 ..NOT_NAMED
             },
-            of_crates: Some(NOT_NAMED),
+            by_name: Some(NOT_NAMED),
             ..PLAIN
         },
         Case {
@@ -485,7 +488,8 @@ fn judge(tool: &'static dyn Tool, case: &Case) {
     }
     let rev = (case.is_bare || case.later.is_some()).then_some("HEAD");
     let own = case.of_crates.as_ref().filter(|_| name == "crates");
-    let want = own.unwrap_or(&case.want);
+    let by_name = case.by_name.as_ref().filter(|_| name != "npm");
+    let want = own.or(by_name).unwrap_or(&case.want);
 
     let told = world.ask(&id, case.project, rev, None);
     let what = format!(
@@ -516,12 +520,8 @@ fn judge(tool: &'static dyn Tool, case: &Case) {
     let vouched = &told.report["vouched"][name];
     let is_locked = want.step == "locked";
     let is_signed = vouched["signed"] == 1;
-    assert_eq!(
-        vouched["locked"] == 1,
-        is_locked && name == "crates",
-        "{what}"
-    );
-    assert!(is_signed || !is_locked || name == "crates", "{what}");
+    assert_eq!(vouched["locked"] == 1, is_locked && name != "npm", "{what}");
+    assert!(is_signed || !is_locked || name != "npm", "{what}");
     let outside = match is_signed && !is_locked {
         true => json!({"npm": 1}),
         false => json!({}),
@@ -532,6 +532,11 @@ fn judge(tool: &'static dyn Tool, case: &Case) {
 #[test]
 fn no_lockfile_of_npms_gives_a_step_but_the_commits() {
     group(&Npms);
+}
+
+#[test]
+fn no_lockfile_of_cargos_gives_a_step_but_the_commits() {
+    group(&Cargos);
 }
 
 #[test]

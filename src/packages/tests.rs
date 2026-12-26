@@ -16,6 +16,7 @@ use crate::stage::Stage as Held;
 use crate::stage::tree::object;
 
 mod battery;
+mod cargos;
 mod commits;
 mod crates;
 mod npms;

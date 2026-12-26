@@ -12,8 +12,9 @@ use super::*;
 use crate::packages::address::Address;
 
 pub(super) const TOP: &str = "vendor";
-const LOCK: &str = "Cargo.lock";
-const SUMS: &str = ".cargo-checksum.json";
+/// Not cargo's own names, or the real adapter would find these crates too.
+const LOCK: &str = "Crates.lock";
+const SUMS: &str = ".crates-checksum.json";
 
 /// As it is in the battery, or with a public host and a file that one crate takes from another. No claim of these two says that a host may be
 /// asked. Those of the other two say it of every crate the lockfile has.

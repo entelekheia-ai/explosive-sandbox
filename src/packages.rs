@@ -9,6 +9,7 @@
 pub(crate) mod address;
 pub(crate) mod archive;
 pub(crate) mod cache;
+pub(crate) mod cargo;
 mod commit;
 pub(crate) mod compare;
 pub(crate) mod npm;
@@ -31,7 +32,7 @@ use cache::Files;
 use compare::Installed;
 
 /// Every package manager that is known. This is the one place that names them all.
-static ALL: &[&dyn Adapter] = &[&npm::NPM];
+static ALL: &[&dyn Adapter] = &[&npm::NPM, &cargo::CARGO];
 
 const MAX_THREADS: usize = 8;
 /// The files that are let through wherever they are, by their exact name and their first bytes: they do not alter a
