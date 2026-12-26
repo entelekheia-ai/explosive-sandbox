@@ -215,7 +215,8 @@ that finds something publishes nothing until the fix. What the reading of that r
   it and keeps its recipe. Scratch space goes inside the project's clone: the root is read-only, and `/tmp` is memory of the run.
 - **The policy.** The user adds the image and the folder, and higher ceilings: the defaults allow 2048 MiB, 300 s and only
   `alpine`.
-- **What it does not cover.** Three of the four implementations have dependencies that no signature was checked for.
+- **What it does not cover.** The 25 crates that its Rust implementation is built with, and the compilers, come in the image and
+  are compared with nothing. Its Swift and Python implementations have no dependency at run time.
 - **The address.** `security-insights.yml` has a self assessment that says every change of input handling is tested before it merges.
   One declaration does not show that, so it is added beside the address there today, and does not replace it.
 
