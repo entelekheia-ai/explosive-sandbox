@@ -46,10 +46,10 @@ import XCTest
     drawing.window.orderOut(nil)
   }
 
-  private func press(_ code: UInt16) -> Bool {
+  private func press(_ code: UInt16, _ flags: NSEvent.ModifierFlags = [], in window: NSWindow? = nil) -> Bool {
     let event = NSEvent.keyEvent(
-      with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: drawing.window.windowNumber,
-      context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!
+      with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+      windowNumber: (window ?? drawing.window).windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!
     defer { drawing.settle() }
     return anchor.isTaken(event)
   }
@@ -138,13 +138,39 @@ import XCTest
     // The one that is typed into keeps the keyboard.
     XCTAssertTrue(form.window.firstResponder === own.currentEditor())
     let height = panel.frame.height
-    own.currentEditor()?.insertText("node")
+    // What an input method is still composing is not the menu's, nor are its keys.
+    let editor = try XCTUnwrap(own.currentEditor() as? NSTextView)
+    let nowhere = NSRange(location: NSNotFound, length: 0)
+    func press(_ code: UInt16) -> Bool {
+      anchor.isTaken(
+        NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: form.window.windowNumber,
+          context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!)
+    }
+    editor.setMarkedText("n", selectedRange: NSRange(location: 1, length: 0), replacementRange: nowhere)
+    for code: UInt16 in [125, 126, 36, 53] { XCTAssertFalse(press(code), "\(code)") }
+    editor.unmarkText()
+    XCTAssertTrue(press(125))
+    editor.selectAll(nil)
+    editor.insertText("node", replacementRange: editor.selectedRange())
     form.settle(0.3)
     XCTAssertLessThan(try XCTUnwrap(anchor.panel).frame.height, height, "fewer are left")
     XCTAssertTrue(form.window.makeFirstResponder(other))
     form.settle(0.3)
     XCTAssertNil(anchor.panel)
     XCTAssertEqual(edited.draft, draft)
+
+    // A name in its other form is another name, and what is added is what was typed last.
+    XCTAssertTrue(form.window.makeFirstResponder(own))
+    for name in ["caf\u{E9}", "cafe\u{301}"] {
+      let editor = try XCTUnwrap(own.currentEditor() as? NSTextView)
+      editor.selectAll(nil)
+      editor.insertText(name, replacementRange: editor.selectedRange())
+      form.settle(0.2)
+    }
+    (own.currentEditor() as? NSTextView)?.insertNewline(nil)
+    form.settle(0.3)
+    XCTAssertEqual(edited.draft.words(of: .images), ["alpine", "cafe\u{301}"])
   }
 
   private final class Edited: ObservableObject {
@@ -162,6 +188,46 @@ import XCTest
           edit: { $0(&edited.draft) }, save: {}, confirm: { _ in }, keepEditing: {}, reopen: {}, showFile: {},
           chooseFolder: { nil }))
     }
+  }
+
+  func testKeysThatAreNotForItAreLeftAlone() {
+    XCTAssertFalse(press(125, .shift))
+    XCTAssertNil(anchor.panel)
+    XCTAssertTrue(press(125))
+    for flags in [NSEvent.ModifierFlags.shift, .command, .option, .control] { XCTAssertFalse(press(126, flags)) }
+    let other = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+    other.isReleasedWhenClosed = false
+    XCTAssertFalse(press(125, in: other))
+    // Of an arrow the system sets these two, and they are no modifier.
+    XCTAssertTrue(press(125, [.numericPad, .function]))
+  }
+
+  func testAScrollAndAnotherWindowCloseIt() throws {
+    _ = press(125)
+    let scroll = try XCTUnwrap(
+      CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: 1, wheel2: 0, wheel3: 0)
+        .flatMap(NSEvent.init(cgEvent:)))
+    XCTAssertFalse(anchor.isTaken(scroll))
+    drawing.settle()
+    XCTAssertNil(anchor.panel)
+    _ = press(125)
+    XCTAssertNotNil(anchor.panel)
+    NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: drawing.window)
+    drawing.settle()
+    XCTAssertNil(anchor.panel)
+  }
+
+  func testNothingIsListenedToWithoutTheKeyboard() {
+    XCTAssertTrue(anchor.isListening)
+    field.isFocused = false
+    drawing.settle()
+    XCTAssertFalse(anchor.isListening)
+    field.isFocused = true
+    drawing.settle()
+    let anchor = anchor
+    XCTAssertTrue(anchor.isListening)
+    drawing.window.contentView = nil
+    XCTAssertFalse(anchor.isListening)
   }
 
   func testAClickOnAWordChoosesIt() throws {

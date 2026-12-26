@@ -10,7 +10,7 @@ public struct ImageList: Equatable, Sendable {
 
   /// Those a policy could name, by the shortest name each is found by.
   public var choices: [Exact] {
-    names.filter { !$0.text.hasPrefix("ghcr.io/apple/containerization/") }.map { name in
+    names.filter { !$0.text.hasPrefix("ghcr.io/apple/containerization/") && has($0) }.map { name in
       name.text.hasSuffix(":latest") ? Exact(String(name.text.dropLast(":latest".count))) : name
     }
   }

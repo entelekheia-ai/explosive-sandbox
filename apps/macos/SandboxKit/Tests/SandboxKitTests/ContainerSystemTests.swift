@@ -41,7 +41,7 @@ final class ContainerSystemProgramTests: XCTestCase {
     let list = try XCTUnwrap(
       ContainerProgram.images(
         of: program(
-          #"[ "$*" = "image list --quiet" ] && printf 'alpine:latest\nnode:alpine\nghcr.io/a/b:1\nghcr.io/apple/containerization/vminit:0.54.0\n'"#)))
+          #"[ "$*" = "image list --quiet" ] && printf 'alpine:latest\nnode:alpine\nghcr.io/a/b:1\nghcr.io/apple/containerization/vminit:0.54.0\nx@sha256:abc\n'"#)))
     XCTAssertEqual(list.choices, ["alpine", "node:alpine", "ghcr.io/a/b:1"])
     for image in list.choices { XCTAssertTrue(list.has(image), image.text) }
     // The cases of the binary's own test.
