@@ -42,8 +42,9 @@ memory. Runs work with the app closed.
    other.
 3. A run answers before its copy is deleted, and an idle run costs at most 5% of a core on the host.
 4. How many runs work at once follows the machine's memory, and the app shows what the sandbox uses of it.
-5. The app connects itself to Claude Code after one click that says what it will do, and moves a user of version
-   0.2.0 over without losing the policy, the history or the plugin's options.
+5. The app connects itself to Claude Code after one click that says what it will do, and moves a user of the
+   plugin that downloads its binary (0.2.0, and 0.3.0 which comes before the app) over without losing the
+   policy, the history or the plugin's options.
 6. The app shows a run's certificate, and the word "verified" appears only as the answer of `verify`.
 7. The app updates itself, and the next run of every client uses the new version.
 
@@ -54,7 +55,8 @@ memory. Runs work with the app closed.
 - The single executable, the bundle's layout, and the app as a Developer ID release: signed, notarised, updated.
 - The plugin's tools served by its hooks module, one process per run, cancellation and stopping.
 - The cost of a run outside its command, admission by memory, and the usage the app shows.
-- Connecting to Claude Code, the command on the terminal's path, and the migration from 0.2.0.
+- Connecting to Claude Code, the command on the terminal's path, and the migration from the versions before the
+  app.
 - The certificate screen, and `verify` from the app.
 - From Plan-005: the app's setup (part of its Track 4), and its Tracks 5 and 7. See "What moves from Plan-005".
 
@@ -163,14 +165,14 @@ its pane. The module registers `sandbox_run`, `sandbox_validate` and `sandbox_st
 and serves each from `tool.run`, which fires after the permission check, by starting the app's executable with
 `$.process.spawn`. The plugin declares no MCP server.
 
-**Which executable.** The module starts one path and no other: `../../../MacOS/explosive-sandbox` from its
-own folder in the bundle. It takes none from `PATH`, a setting or the environment. Tried with a marketplace
-inside a bundle, the module's root is the folder in the bundle, not Claude Code's copy, and the path starts. The
-module checks no signature: it is in the same bundle as the executable, so who can replace one can replace the
-other. The signature is checked where the bundle comes in: by macOS at the first start, by Sparkle at an update,
-and by Connect, which refuses a bundle that `codesign --verify --deep --strict` does not accept or that another
-team signed. That takes the place of the shim's check at each download. When the app was moved or removed the
-start fails, and the tool's error says to open the app, which repairs the path. When it was updated, the new
+**Which executable.** The module starts one path and no other: `../../../MacOS/explosive-sandbox` from its own
+folder in the bundle. It takes none from `PATH`, a setting or the environment. Tried with a marketplace inside a
+bundle, the module's root is the folder in the bundle, not Claude Code's copy, and the path starts. The module
+checks no signature: it is in the same bundle as the executable, so who can replace one can replace the other.
+The signature is checked where the bundle comes in: by macOS at the first start, by Sparkle at an update, and by
+Connect, which refuses a bundle that `codesign --verify --deep --strict` does not accept or that another team
+signed. That takes the place of the shim's check at each download. When the app was moved or removed the start
+fails, and the tool's error says to open the app, which repairs the path. When it was updated, the new
 executable is the one that runs.
 
 The names, descriptions and schemas come from the executable (`explosive-sandbox tools`), which the MCP server
@@ -256,7 +258,7 @@ kernel" as another answer. "Always allow" never downloads it.
 **A setting that allows more is confirmed.** The two permissions are keys of the policy, so they are saved as
 Plan-005's editor saves: a change that allows more than the file does lists all that changed and asks. "Always
 allow" is one, and so is taking away a fixed number of slots. The list and the notice about open sessions of
-0.2.0 are one question, not two.
+older versions are one question, not two.
 
 The policy, like the flag, holds against requests through the tool: an agent with a shell on the host can edit
 it, as it can any file of the user.
@@ -303,8 +305,8 @@ process of the run. There is no file to plant and nothing to poll. The app uses 
   lock on the run's slot, or on its waiting file, is held; and the pid's start, as the kernel gives it, equals
   the one the entry has in its new field `ownerStart`. The two are compared for equality and never with the
   clock, which can be set back.
-- **An entry with no `ownerStart`** is of 0.2.0, whose process may own other runs and has no handler. `stop`
-  refuses it, and says that the run ends with its session.
+- **An entry with no `ownerStart`** is of a version before the app, 0.2.0 or 0.3.0, whose process may own other
+  runs and has no handler. `stop` refuses it, and says that the run ends with its session.
 - **A run that waits, or is being prepared**, leaves the queue and is `refused`, since it never ran. No virtual
   machine is started after the signal: the flag is asked once more right before `container run`.
 - **A run at work** ends as a timeout does, and its verdict is `interrupted` only after `container` no longer
@@ -405,11 +407,11 @@ The app never configures itself unasked. "Connect to Claude Code" lists the step
    `entelekheia-explosive-sandbox`. It cannot be `entelekheia`, the public one: a second marketplace of a name
    replaces the first, and in a test another plugin of that one stopped loading. For the same reason it is not a
    name for several apps.
-3. Read the old plugin's options with `claude plugin configure --json`, from 0.2.0 or from the notice; `claude
-   plugin install` with them; read them back; and only then `uninstall` `explosive-sandbox@entelekheia`, which
-   deletes its values. Where the options cannot be read, or come back different, Connect stops and says so, and
-   removes nothing: a lost `secure` would write what was asked to be kept out. The old one has to go, since with
-   two plugins of one name only one's hooks load.
+3. Read the old plugin's options with `claude plugin configure --json`, from the version before the app or from
+   the notice; `claude plugin install` with them; read them back; and only then `uninstall`
+   `explosive-sandbox@entelekheia`, which deletes its values. Where the options cannot be read, or come back
+   different, Connect stops and says so, and removes nothing: a lost `secure` would write what was asked to be
+   kept out. The old one has to go, since with two plugins of one name only one's hooks load.
 4. Look for rules that name the old tools, `mcp__plugin_explosive-sandbox_explosive-sandbox__*`, among those of
    `allow`, `ask` and `deny` and in the matchers of hooks, in the settings of the user. Connect lists them with
    the new name beside each and changes none. A `deny` that names the old tool stops nothing any more, so it
@@ -428,26 +430,31 @@ without a turn. Track 5 repeats it with an interactive one.
 
 For other harnesses the app shows what to register, `explosive-sandbox mcp`, with a button to copy it.
 
-### Who has 0.2.0
+### Who has a version before the app
+
+Two versions of the plugin download their binary: 0.2.0, and 0.3.0, which is released before this plan's app.
+What follows holds for both.
+
 
 - **The data** stay where they are, in the same format: policy, journal, launchers.
 - **The public marketplace** `entelekheia` goes on, with its other plugins. This repository's root, which its
-  entry reads from the default branch, becomes a plugin 0.3.0 with no tool, which says that the product is now
-  an app and where to get it. Its manifest keeps both options of 0.2.0: Claude Code shows a value only while the
-  installed manifest declares it. The app's plugin lives in a folder of its own. So the change reaches the
-  default branch with the release that has the app, and never before it.
+  entry reads from the default branch, becomes, at the app's own version, a plugin with no tool, which says that
+  the product is now an app and where to get it. Its manifest keeps both options of the plugin before it: Claude
+  Code shows a value only while the installed manifest declares it. The app's plugin lives in a folder of its
+  own. So the change reaches the default branch with the release that has the app, and never before it.
 - **The network of `verify`**: in Plan-006 an absent key means `allow`, because nothing asks by itself yet. Here
   absent means `ask`, so nothing is written to change it. A key already written keeps its value.
 - **`container_service`** is taken to the policy by Connect, before the old plugin is removed, and only when it
-  is the stricter: a policy with `start` and an option of `refuse` becomes `refuse`, a value 0.2.0 knows.
-- **A policy 0.2.0 cannot read.** It shares the file, and refuses every run over a key or a value it does not
-  know, or without `queue.maxConcurrent`; the three were tried with the published binary. So Connect and `setup`
+  is the stricter: a policy with `start` and an option of `refuse` becomes `refuse`, a value both know.
+- **A policy they cannot read.** They share the file, and refuse every run over a key or a value they do not
+  know, or without `queue.maxConcurrent`. Tried with the published 0.2.0: `verifyNetwork`, `containerService:
+  never` and no `maxConcurrent`. 0.3.0 will know the first and neither of the others. So Connect and `setup`
   write none of them to a policy that exists: every default of this plan is the meaning of an absent key, and a
   number of slots already there stays. Only the user's change of a setting writes one. Before that the app looks
   for processes that run from `release/` in the data directory, and says, in the question that a save may ask
   anyway, how many open sessions will refuse runs until they are opened again. An old session that is missed
   refuses, with the policy named, and runs nothing with less than was asked.
-- **Processes of old versions** go on until their sessions close. 0.2.0 shares the queue, and its entries are
+- **Processes of old versions** go on until their sessions close. They share the queue, and their entries are
   read.
 - **What is left over**, `release/` in the data directory and the old plugin's own directory, is named in the
   release's notes, to be removed by hand. There are no users to build a screen for.
@@ -531,10 +538,12 @@ starts from there.
 
 ## Tracks
 
-The order is 1, 2, 3, 4, 5, 6, 7, one at a time. Track 1 is in before Plan-008 opens its Track 2. Tracks 2, 3
-and 4 write in `src/backend/` and the queue. Track 5 shows what Track 4 adds to the status. Tracks 5 and 6 both
-write in the app's run view and settings. Only the second half of Track 6, finding out what the app's memory
-holds, can run beside Tracks 3 and 4, since it changes nothing.
+The order is 1, 2, 3, 4, 5, 6, 7, one at a time. Track 1 is in before Plan-008 opens its Track 2. Track 3 comes
+after the first track of the plan for a shared statement of a run (its number is 009), which writes in
+`src/stage.rs`, `src/compose.rs` and `src/verify.rs` too. Tracks 2, 3 and 4 write in `src/backend/` and the
+queue. Track 5 shows what Track 4 adds to the status. Tracks 5 and 6 both write in the app's run view and
+settings. Only the second half of Track 6, finding out what the app's memory holds, can run beside Tracks 3 and
+4, since it changes nothing.
 
 Until Track 7 the plugin at the repository's root, which is its manifest, `hooks/`, `commands/` and `bin/`, is
 not touched: the public marketplace serves it from the default branch. Track 2 makes the app's plugin in a
@@ -552,8 +561,8 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
       function that asks. At the end, on each backend, an interrupted run ends as `interrupted` with its output
       and a line in the journal, its virtual machine or processes gone; Escape in an interactive session and
       killing Claude Code do the same, and touch no run of another session; of four runs, killing one process
-      leaves three; `stop` refuses a run of 0.2.0, a name that is not alive and a pid whose start is not the
-      entry's; it ends one that waits as `refused`; and it fails, killing nothing, when the process is
+      leaves three; `stop` refuses a run of 0.2.0 or 0.3.0, a name that is not alive and a pid whose start is
+      not the entry's; it ends one that waits as `refused`; and it fails, killing nothing, when the process is
       suspended; with `secure` on, no text of a run is in the queue or the journal; each choice of "Asking the
       person" does what its table says, in a session, in `claude -p`, over MCP and on the command line; no
       answer but the one that names the kernel downloads it; a model that sends the approval as an argument gets
@@ -576,11 +585,11 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
       with enough it enters; an existing policy with `maxConcurrent: 1` still means one; and the usage shown is
       within 10% of what macOS reports for the virtual machines.
 - [ ] **Track 5 — The app, setup and Claude Code.** The usage panel, stopping, the two permissions in the
-      settings, setup, Connect, the repair of the path, the migration. At the end, an account with 0.2.0, and
-      one that already has the notice of 0.3.0, connects with one click and keeps its policy, history and
+      settings, setup, Connect, the repair of the path, the migration. At the end, an account with 0.2.0, one
+      with 0.3.0 and one that already has the notice connect with one click and keep their policy, history and
       options; options that cannot be read stop it with nothing removed; a `deny` of the old name is shown; a
-      session of 0.2.0 left open still runs; changing a setting that one cannot read warns first; the other
-      plugins of the public marketplace still load; after an interactive session `codesign --verify --deep
+      session of 0.2.0 or 0.3.0 left open still runs; changing a setting that one cannot read warns first; the
+      other plugins of the public marketplace still load; after an interactive session `codesign --verify --deep
       --strict` accepts the bundle; a moved app is repaired from the app; the Start button works under "never";
       and a permission changed to "always allow" is listed and confirmed.
 - [ ] **Track 6 — The certificate, and the app's memory.** The screen, the button, and what the 46 MB are. At
@@ -614,9 +623,9 @@ track either settles its items or says why not.
   debt in `src/repo.rs`, on pack entries that yield nothing, goes to Plan-008, which changes that file while
   this plan runs.
 - **Track 5.** A process killed between a new policy file and its rename leaves `.policy.json.<pid>.<nanos>`,
-  which nothing removes. Edits of the policy that were not saved are lost when the app quits, with
-  no question. No test holds that a folder chosen in the panel joins the list as it is by then, or that Save is off
-  while a text is typed and not added.
+  which nothing removes. Edits of the policy that were not saved are lost when the app quits, with no question.
+  No test holds that a folder chosen in the panel joins the list as it is by then, or that Save is off while a
+  text is typed and not added.
 - **Track 6.** A member can hold characters that reverse the direction of text, so the certificate's screen
   shows them as the app's other text does.
 - **Track 7.** No workflow builds the XCFramework or runs the Swift tests. The app names only UniFFI, which is
