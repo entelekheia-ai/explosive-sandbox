@@ -50,8 +50,8 @@ tests.
 line and an answer of `verify`. It takes each field by name: nothing of a run gets in by being new.
 **Change:** `about` has 1 to 200 characters, no control character and none that changes the direction of text. `projectFolder` has the same bounds and is
 there only for a folder inside the repository. `testedAt` is the run's start, a day in UTC. `packages` is by manager and step, as Plan-010 has them.
-`enforced` is the verdict's with its own words: `memory`, `network`, `filesystem`, `pids`, `disk`, `tree`. `reading` is
-free text of who asks, optional, of 1 to 1000 characters, with the bounds of `about` for the rest.
+`enforced` is the verdict's with its own words: `memory`, `network`, `filesystem`, `pids`, `disk`, `tree`. `reading` is a constant, and its text is the
+maintainer's to approve.
 
 ### 2. What the journal's line gains — P0
 
@@ -77,4 +77,3 @@ environment's variables and not their values. A secure run gets none of the thre
   value today, and a hash would let a short secret be guessed — cost if wrong: a spec with another value is taken for the same.
 - Ruling: a tag that names another digest after the run than before leaves the image's digest out of the record — cost if wrong: a record
   without a digest.
-- Ruling: `reading` may be left out, and the declaration then has none — cost if wrong: a declaration that does not say what it means.

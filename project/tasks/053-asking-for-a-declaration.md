@@ -52,7 +52,7 @@ ADR-0006.
 ### 1. `certificate` as a parameter of a run — P0
 
 **What:** a run with it is a run, its line in the journal, and then the same function `save` calls, with the spec from memory.
-**Change:** refused before the run: `secure` from any of its four sources, a project in no commit, an `about` or a `reading` out of bounds, a root the policy does
+**Change:** refused before the run: `secure` from any of its four sources, a project in no commit, an `about` out of bounds, a root the policy does
 not admit. The answer of `verify` is given too. On the command line it is a second line and the certificate a third.
 
 ### 2. `certificate save` and `certificate check` — P0
@@ -76,8 +76,7 @@ exception. No text says "proof" or "certified by".
 - [ ] Red tests, the distinct texts first: the project at the root of its repository for "no path", and a folder in one apart, since `projectFolder` is
       there by design
 - [ ] Items 1 to 3, by one implementer behind the gate
-- [ ] Item 4, in the main loop, with the notice as the maintainer decides it; the reference says that `about` and `reading` are public,
-      and that how the test was made does not belong in them
+- [ ] Item 4, in the main loop, with the text of `reading` as the maintainer approved it
 - [ ] The security review over the whole track, its triage in the main loop, and the acceptance observed here
 
 ## Surprises & Discoveries
