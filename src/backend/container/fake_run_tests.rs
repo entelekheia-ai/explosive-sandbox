@@ -25,6 +25,7 @@ d=$ES_FAKE_RIG
 up() { kill -0 "$(cat "$d/vm.pid")" 2>/dev/null; }
 end_vm() { kill -9 "$(cat "$d/vm.pid")" 2>/dev/null; while up; do sleep 0.02; done; }
 echo "$1 $2" >> "$d/calls"
+[ -z "$CONTAINER_ES_FAKE" ] || echo inherited >> "$d/calls"
 case "$*" in
 "system status") echo "status running" ;;
 "image ls") printf 'NAME TAG DIGEST\nalpine latest abc\n' ;;
@@ -48,6 +49,8 @@ case "$*" in
   case $ES_FAKE_CASE in
   no-process) echo 'no workload process appeared' >&2; exit "$ES_FAKE_NO_PROCESS" ;;
   release-fails) : > "$d/gate"; sleep 0.5; echo boom >&2; exit 1 ;;
+  timeout-refused-a-while) : > "$d/refused"; (sleep 4; rm "$d/refused") > /dev/null 2>&1 & ;;
+  timeout-refused) : > "$d/refused"; (sleep 8; end_vm) > /dev/null 2>&1 & ;;
   esac
   : > "$d/gate" ;;
 *"populated 0"*)
@@ -114,6 +117,11 @@ fn the_run_itself() {
         Ok(r) => Verdict::finished(&r.observations, backend.id(), enforced, r.outcome),
         Err(r) => Verdict::refused(r, Some(backend.id()), Some(enforced)),
     };
+    // Asked here, where the slot of the queue would be let go.
+    let vm = std::fs::read_to_string(rig.join("vm.pid")).unwrap();
+    let vm: libc::pid_t = vm.trim().parse().unwrap();
+    // SAFETY: signal 0 only asks whether the process exists.
+    assert_eq!(unsafe { libc::kill(vm, 0) }, -1, "the VM is up at the end");
     std::fs::write(rig.join("starts"), starts.get().to_string()).unwrap();
     std::fs::write(
         rig.join("verdict.json"),
@@ -147,6 +155,7 @@ fn run_case(case: &str, timeout_ms: u64) -> Verdict {
         .args(["--exact", &test_path("the_run_itself")])
         .env(RIG, &rig)
         .env("ES_FAKE_CASE", case)
+        .env("CONTAINER_ES_FAKE", "set")
         .env("ES_FAKE_TIMEOUT_MS", timeout_ms.to_string())
         .env("ES_FAKE_VM_TEST", test_path("the_vm_itself"))
         .env("ES_FAKE_NO_PROCESS", NO_PROCESS_EXIT.to_string())
@@ -162,7 +171,11 @@ fn run_case(case: &str, timeout_ms: u64) -> Verdict {
 
     let calls = std::fs::read_to_string(rig.join("calls")).unwrap();
     let stops = calls.lines().filter(|l| l.starts_with("stop ")).count();
-    assert_eq!(stops, 1, "{case}: {calls}");
+    assert!(!calls.contains("inherited"), "{case}: {calls}");
+    let refused = case == "timeout-refused";
+    assert_eq!(stops, usize::from(!refused), "{case}: {calls}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(said.contains("could not be stopped"), refused, "{said}");
     let vm: libc::pid_t = std::fs::read_to_string(rig.join("vm.pid"))
         .unwrap()
         .trim()
@@ -282,4 +295,24 @@ fn a_timeout_stands_when_the_counters_are_lost() {
     assert_eq!(v.verdict, VerdictKind::Timeout, "{v:?}");
     assert_eq!((v.peak_mib, v.interruption.as_deref()), (None, None));
     assert_kept(&v);
+}
+
+/// A `container` whose signature is no longer valid is not started, for a stop neither: it is asked for again until
+/// it can be.
+#[test]
+fn a_stop_that_was_refused_for_a_while_is_asked_for_again() {
+    let v = run_case("timeout-refused-a-while", 700);
+    assert_eq!(v.verdict, VerdictKind::Timeout, "{v:?}");
+    assert_eq!(v.interruption, None, "the VM was stopped");
+}
+
+/// The run lasts until the VM is gone, since its memory is taken until then, and the verdict says why.
+#[test]
+fn a_run_whose_vm_could_not_be_stopped_waits_for_its_end_and_says_so() {
+    let v = run_case("timeout-refused", 700);
+    assert_eq!(v.verdict, VerdictKind::Timeout, "{v:?}");
+    let said = v.interruption.as_deref().unwrap();
+    assert!(said.contains("could not be stopped"), "{said}");
+    assert!(said.contains("signature"), "{said}");
+    assert!(v.duration_ms > 7_000, "{v:?}");
 }

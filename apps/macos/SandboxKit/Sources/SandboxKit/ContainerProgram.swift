@@ -39,6 +39,10 @@ public enum ContainerProgram {
     let ended = DispatchSemaphore(value: 0)
     process.executableURL = URL(fileURLWithPath: program)
     process.arguments = arguments
+    // As the binary starts it: without what would change which system it talks to, or what it loads.
+    process.environment = ProcessInfo.processInfo.environment.filter { name, _ in
+      !name.hasPrefix("CONTAINER_") && !name.hasPrefix("DYLD_")
+    }
     process.standardInput = FileHandle.nullDevice
     process.standardOutput = pipe
     process.standardError = withErrors ? pipe : FileHandle.nullDevice

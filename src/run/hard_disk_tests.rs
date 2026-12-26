@@ -233,7 +233,10 @@ mod attached {
                 &id,
                 &run_with(DiskMode::Soft),
                 &Policy::default(),
-                &|id| stopped.borrow_mut().push(id.to_owned()),
+                &|id| {
+                    stopped.borrow_mut().push(id.to_owned());
+                    true
+                },
             )
             .unwrap();
             drop(stage);
@@ -290,7 +293,7 @@ mod attached {
                 &id,
                 &run_with(DiskMode::Hard),
                 &Policy::default(),
-                &|_| {},
+                &|_| true,
             )
             .unwrap();
             let dev = |q: &Path| std::fs::metadata(q).unwrap().dev();

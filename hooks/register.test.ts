@@ -48,10 +48,9 @@ test('with nobody to answer, the refusal stands and nothing is started', async (
   expect(calls).toBe(1)
 })
 
-/** `signature` is what codesign ends with, and `'throws'` a check that cannot run; `installed` is what exists. */
+/** `signature` is what codesign ends with, and `'throws'` a check that cannot run; `installed` is what there is that can run. */
 function harness(on: any, answer: string, exitCode: number, signature: number | 'throws' = 0, installed = PLACES) {
   const seen = { started: [] as string[][], checked: [] as string[][], calls: 0, asked: [] as string[], toasts: [] as string[] }
-  on('fs.exists', (_: unknown, e: any) => ({ value: installed.includes(e.path) }))
   on('ui.toast', (_: unknown, e: any) => {
     seen.toasts.push(JSON.stringify(e))
     return { value: undefined }
@@ -63,6 +62,11 @@ function harness(on: any, answer: string, exitCode: number, signature: number | 
     return { result: { questions: e.questions, answers: { [question]: answer } } }
   })
   on('process.run', (_: unknown, e: any) => {
+    if (e.argv[0] === '/bin/test') {
+      const [, ...asked] = e.argv
+      expect(asked).toEqual(['-f', asked[1], '-a', '-x', asked[1]])
+      return { value: { exitCode: installed.includes(asked[1]) ? 0 : 1, stdout: '', stderr: '' } }
+    }
     if (e.argv[0] === '/usr/bin/codesign') {
       seen.checked.push([...e.argv])
       if (signature === 'throws') throw new Error('no answer')

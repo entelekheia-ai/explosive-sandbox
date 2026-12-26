@@ -169,6 +169,21 @@ impl VmProcess {
     }
 }
 
+/// Whether a VM process of this user holds a file or a folder in `dir`, or `dir` itself: the container that shares it is
+/// up. One whose files cannot be listed counts as if it did, and so does a machine whose processes cannot be.
+pub fn is_held_by_a_vm(dir: &Path) -> bool {
+    // The kernel reports canonical paths. One that is not there any more is held by nobody.
+    let Ok(dir) = std::fs::canonicalize(dir) else {
+        return false;
+    };
+    let Ok(pids) = list_pids() else { return true };
+    let holds = |pid: libc::c_int| match list_or_gone(|| is_own_vm(pid), || vnode_fds(pid)) {
+        Ok(files) => files.iter().any(|f| f.path.starts_with(&dir)),
+        Err(e) => e != ProcError::Gone,
+    };
+    pids.into_iter().any(|pid| is_own_vm(pid) && holds(pid))
+}
+
 /// What `list` returns for a process that `alive` says is there, asked again for up to [`EXIT_GRACE`]
 /// while it fails. `Err(ProcError::Gone)` as soon as `alive` says no or `list` finds the process gone;
 /// the last failure when the grace ran out.

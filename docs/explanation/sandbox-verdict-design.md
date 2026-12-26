@@ -187,6 +187,9 @@ code is safe; it compares what it can with sources already on the machine, and n
     the sweep is kept, with `truncated: true`.
   - It guarantees that no limit the host had seen is hidden: a timeout or a disk limit already observed,
     and an `oom` or a `pid_limit` in counters that were read, are the verdict instead.
+  - A container that could not be stopped is asked again, and then waited for until its own clock ends it, which is the
+    run's timeout and a minute more; the run keeps its place in the queue meanwhile, because the VM keeps its memory.
+    `interruption` says so even beside a limit such as `timeout`, and standard error does when the wait begins.
   - It does not guarantee that no other limit was hit. `oom` and `pid_limit` come only from the guest's
     counters, read after the command ends; when they are lost, `peakMiB` is `null` and the reason says
     neither could be ruled out. A caller treats `interrupted` as a run that proved nothing, never as `ok`.

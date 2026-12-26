@@ -37,7 +37,7 @@ if [ "$(/usr/bin/basename "$0")" = install.sh ] && [ -f "$0" ] &&
 else
   raw="https://raw.githubusercontent.com/$REPO/$REF/bin"
   for f in explosive-sandbox release.sha256; do
-    /usr/bin/curl --fail --silent --show-error --location --proto '=https' --output "$PREFIX/bin/$f" "$raw/$f"
+    /usr/bin/curl -q --fail --silent --show-error --location --proto '=https' --output "$PREFIX/bin/$f" "$raw/$f"
   done
 fi
 /bin/chmod 0755 "$PREFIX/bin/explosive-sandbox"

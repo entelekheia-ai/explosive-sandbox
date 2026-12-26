@@ -102,15 +102,19 @@ pub fn record_ended(
 }
 
 /// Writes why a run is not recorded to standard error, once per reason and for a bounded number of
-/// them. A client that never reads it can leave its pipe full, so a thread of its own does the write,
-/// and only a moment is given to it.
+/// them.
 pub fn report(why: &str) {
     static REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let new = is_new(&mut REPORTED.lock().unwrap_or_else(|e| e.into_inner()), why);
     if !new {
         return;
     }
-    let line = format!("journal: the run is not recorded: {why}");
+    tell(format!("journal: the run is not recorded: {why}"));
+}
+
+/// Writes `line` to standard error. A client that never reads it can leave its pipe full, so a thread of its own does
+/// the write, and only a moment is given to it.
+pub fn tell(line: String) {
     let (written, done) = std::sync::mpsc::channel();
     let writer = std::thread::Builder::new().spawn(move || {
         // Not `eprintln!`: it panics when standard error is closed.

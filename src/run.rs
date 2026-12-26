@@ -112,8 +112,10 @@ pub fn run_text_unless(
                 wait,
                 cancelled,
                 |id| {
-                    let stage =
-                        container_stage(&data, id, &run, &policy, &container::stop_run_container)?;
+                    let stage = container_stage(&data, id, &run, &policy, &|id| {
+                        let dir = data::container_root(&data).join(id);
+                        container::stop_run_container(id, &dir)
+                    })?;
                     hash_stage(&stage, &run, context, cancelled);
                     Ok((Box::new(stage), 0))
                 },
@@ -129,7 +131,7 @@ fn container_stage(
     id: &str,
     run: &ResolvedRun,
     policy: &Policy,
-    stop: &dyn Fn(&str),
+    stop: &dyn Fn(&str) -> bool,
 ) -> Result<Stage, Refusal> {
     let root = data::container_root(data);
     remove_orphan_stages(&root, stop);
@@ -172,23 +174,22 @@ fn hash_stage(
 
 /// Removes every run directory under `root` whose host is gone ([`owner_alive`] is `Some(false)`):
 /// a CLI or MCP process killed in the middle of a run leaves its stage behind. For each, `stop` is
-/// called with the run id first, so a container the dead host started does not run on unwatched; then
+/// called with the run id first, so a container the dead host started does not run on unwatched, and says whether it is
+/// gone: the directory of one that is still up is left for the next run, which stops it again. Then
 /// the images a dead run left attached are detached ([`detach_orphan_images`]), so the
 /// removal does not descend into a mounted volume. A directory whose host still runs, or whose name is
 /// not a run id, is left alone. Best effort: a directory that cannot be removed now is tried again by
 /// the next run, and a failed listing of the attached images skips the detaching.
-fn remove_orphan_stages(root: &Path, stop: &dyn Fn(&str)) {
+fn remove_orphan_stages(root: &Path, stop: &dyn Fn(&str) -> bool) {
     let Ok(names) = crate::stage::names_in(root) else {
         return;
     };
-    let dead: Vec<_> = names
+    let (dead, up): (Vec<_>, Vec<_>) = names
         .into_iter()
         .filter(|n| owner_alive(n) == Some(false))
-        .collect();
-    for name in &dead {
-        stop(name);
-    }
+        .partition(|name| stop(name));
     if !dead.is_empty()
+        && up.is_empty()
         && let Ok(attached) = image::attached()
     {
         detach_orphan_images(root, &attached, &|target| {
@@ -293,7 +294,12 @@ mod tests {
         }
 
         let stopped = std::cell::RefCell::new(Vec::new());
-        remove_orphan_stages(root, &|id| stopped.borrow_mut().push(id.to_owned()));
+        remove_orphan_stages(root, &|id| {
+            stopped.borrow_mut().push(id.to_owned());
+            false
+        });
+        assert!(root.join(&orphan).exists(), "its container is still up");
+        remove_orphan_stages(root, &|_| true);
 
         let mut left = crate::stage::names_in(root).unwrap();
         left.sort();
@@ -319,7 +325,8 @@ mod tests {
         let stopped = std::cell::RefCell::new(Vec::new());
         let id = run_id();
         let stage = container_stage(data, &id, &resolved(), &Policy::default(), &|id| {
-            stopped.borrow_mut().push(id.to_owned())
+            stopped.borrow_mut().push(id.to_owned());
+            true
         })
         .unwrap();
 

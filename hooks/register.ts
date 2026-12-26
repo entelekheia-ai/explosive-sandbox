@@ -42,7 +42,13 @@ export const START_ARGS = ['system', 'start', '--enable-kernel-install']
 async function container($: EngineInterface): Promise<{ program: string } | { why: string }> {
   try {
     let program: string | undefined
-    for (const place of PLACES) if (!program && (await $.fs.exists(place))) program = place
+    for (const place of PLACES) {
+      // As the core takes it: a file that can run, or a link to one.
+      const { exitCode } = await $.process.run(['/bin/test', '-f', place, '-a', '-x', place], { timeoutMs: 10_000 })
+      if (exitCode !== 0) continue
+      program = place
+      break
+    }
     if (!program) return { why: `there is no container at ${PLACES.join(' or ')}: install it with Apple's installer or Homebrew` }
     const check = ['/usr/bin/codesign', '--verify', '--strict', program]
     const { exitCode } = await $.process.run(check, { timeoutMs: 10_000 })

@@ -57,11 +57,17 @@ fn the_shim_starts_no_tool_found_in_the_path() {
     let shim = root.join("explosive-sandbox");
     symlink("plugin/bin/explosive-sandbox", &shim).unwrap();
     let path = format!("{}:/usr/bin:/bin:/usr/sbin", tools.display());
+    let home = root.join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join(".curlrc"), "write-out = \"CURLRC\"\n").unwrap();
     let call = || {
         let out = Command::new(&shim)
             .arg("--data")
             .arg(&data)
             .env("PATH", &path)
+            // Settings of the user's own, which would change what the tools do.
+            .env("HOME", &home)
+            .env("PERL5OPT", "-MNoSuchModule")
             .env(
                 "EXPLOSIVE_SANDBOX_RELEASE_URL",
                 format!("file://{}", release.display()),
@@ -77,9 +83,24 @@ fn the_shim_starts_no_tool_found_in_the_path() {
     assert_eq!(refused.status.code(), Some(126), "{refused:?}");
     let said = String::from_utf8_lossy(&refused.stderr);
     assert!(said.contains("no valid Developer ID signature"), "{said}");
+    let printed = String::from_utf8_lossy(&refused.stdout);
+    assert_eq!(printed, "", "a setting was read");
 
     let binary = data.join(format!("release/{version}/bin/explosive-sandbox"));
     program(&binary, "#!/bin/sh\necho \"$PATH\"\n");
     let ran = call();
     assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), path, "{ran:?}");
+}
+
+/// `install.sh` downloads from the network, so it is only read here.
+#[test]
+fn every_curl_of_the_scripts_reads_no_setting() {
+    for text in [
+        include_str!("../install.sh"),
+        include_str!("../bin/explosive-sandbox"),
+    ] {
+        let calls: Vec<_> = text.split("/usr/bin/curl").skip(1).collect();
+        assert!(!calls.is_empty());
+        assert!(calls.iter().all(|c| c.starts_with(" -q ")), "{calls:?}");
+    }
 }

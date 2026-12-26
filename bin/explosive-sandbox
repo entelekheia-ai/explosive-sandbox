@@ -76,9 +76,9 @@ install_release() {
   trap '/bin/rm -rf "$stage" "$tree"' EXIT INT TERM
 
   echo "explosive-sandbox: downloading $VERSION from $URL" >&2
-  /usr/bin/curl --fail --silent --show-error --location --proto '=https,file' --output "$stage/$ASSET" "$URL" ||
+  /usr/bin/curl -q --fail --silent --show-error --location --proto '=https,file' --output "$stage/$ASSET" "$URL" ||
     die "download failed: $URL"
-  got=$(/usr/bin/shasum -a 256 "$stage/$ASSET" | /usr/bin/awk '{ print $1 }')
+  got=$(/usr/bin/env -i /usr/bin/shasum -a 256 "$stage/$ASSET" | /usr/bin/awk '{ print $1 }')
   [ "$got" = "$pin" ] || die "sha256 mismatch for $ASSET: got $got, pinned $pin"
 
   /usr/bin/tar -xzf "$stage/$ASSET" -C "$tree" || die "cannot unpack $ASSET"
