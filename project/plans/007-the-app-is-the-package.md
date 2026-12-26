@@ -556,8 +556,8 @@ settles its items or says why not.
   process suspended while it holds that lock stops every run. A run's start is written only when the queue is free within
   250 ms and is not tried again, so a run at work can stay "preparing". A `container` killed at its deadline can leave a
   process it started (`ContainerProgram.ask`).
-- **Track 3.** Reading the journal takes a line whole, whatever its length (`crates/core/src/journal.rs`). A pack entry that
-  yields nothing costs about a second for each GB between two looks at the clock (`src/repo.rs`).
+- **Track 3.** Reading the journal takes a line whole, whatever its length (`crates/core/src/journal.rs`). The
+  debt in `src/repo.rs`, on pack entries that yield nothing, goes to Plan-008, which changes that file while this plan runs.
 - **Track 5.** A process killed between a new policy file and its rename leaves `.policy.json.<pid>.<nanos>`, which nothing
   removes.
 - **Track 6.** A member can hold characters that reverse the direction of text, so the certificate's screen shows them as the

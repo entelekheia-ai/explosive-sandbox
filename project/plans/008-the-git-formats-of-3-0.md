@@ -70,18 +70,27 @@ in `src/repo.rs` takes exactly 40 digits. The same type carries the stage's own 
 packages with npm's archives and make `data.files.tree`.
 
 Tried on 2026-12-23 with git 2.54.0: a repository made with `--object-format=sha256`, and one made with
-`--ref-format=reftable`, each give a run that ends `ok` with `noCommit: no-such-commit`. In the second, `.git/HEAD` holds
-the placeholder `ref: refs/heads/.invalid`; the real one is a record in the reftable. A separate fix gives each case a
-reason of its own before this plan starts.
+`--ref-format=reftable`, each give a run that ends `ok` and has no commit in its certificate. The reasons are
+`sha256-repository` and `reftable-refs`, and the journals already written keep them readable. In the second case `.git/HEAD`
+holds the placeholder `ref: refs/heads/.invalid`; the real one is a record in the reftable.
 
 ### Two readers, one decision
 
-The format is read before anything else, from the repository's `config`, by the bounded reader that already exists in
-`crates/core/src/project_name.rs`. No other key of the configuration is obeyed, and nothing is executed.
+The format is read before anything else, from the `config` of the repository, and from that of the main one for a linked
+worktree. No other key is obeyed, and nothing is executed. An include and `config.worktree` are not read: git takes neither
+key from them.
+
+The reader is a strict one, new for this. The one in `crates/core/src/project_name.rs` takes the first value of a key where
+git takes the last, and says "none" both for a key that is absent and for a value it cannot read. A hostile repository could
+use either to have us read its files where git reads its reftable, and so name a commit that git would not show. The new
+reader tells absent from unreadable. A repeated key, an escape, a line that goes on, a `config` over its bound and an
+extension under `repositoryFormatVersion` 0, which git refuses, all give no commit.
 
 ```mermaid
 flowchart TD
-    C["Read extensions from .git/config, bounded"] --> F{"objectFormat"}
+    C["Read extensions from .git/config, bounded"] --> U{"Read without doubt?"}
+    U -- no --> N
+    U -- yes --> F{"objectFormat"}
     F -- "absent or sha1" --> R
     F -- "sha256" --> R
     F -- "anything else" --> N["No commit, with the reason"]
@@ -94,7 +103,8 @@ flowchart TD
 ```
 
 A `refStorage` given as a URI can name any path on the machine, and in a hostile repository it would lead the reader out
-of the project. It is refused with a reason, never followed.
+of the project. It is refused, never followed. `NoCommit` gains one reason for a format this does not read, which covers the
+URI and any other name, and one for a configuration that cannot be read without doubt.
 
 ### Reftable
 
@@ -102,9 +112,13 @@ No Rust reader fits. `gix-ref` reports the format as unsupported, and the one pu
 Rust than this project's minimum and, by reading its source, can be made to panic by a crafted file. The reader is ours,
 and it is small because it answers one question: what does this name point to?
 
-It reads `tables.list` and searches the tables from the newest to the oldest. In each it checks the header, the footer and
-the footer's CRC-32, and walks the ref blocks. The index, object and log blocks are skipped. A deletion record ends the
-search: an older table still holds the name, and falling through would bring a deleted branch back. A linked worktree has a
+It reads `tables.list` and searches the tables from the newest to the oldest. A name in that list is git's own form for a
+table, two numbers and a suffix, or the stack is refused: git itself follows a name such as `../../../b/.git/reftable/…` into
+another repository. Each table is opened without following a link. In each it checks the header, the footer and the footer's
+CRC-32, and walks the ref blocks. Both versions of the header are read from the start, 24 bytes for SHA-1 and 28 for the one
+that names its hash, and the hash has to be the repository's. The index, object and log blocks are skipped. A deletion record ends the
+search: an older table still holds the name, and falling through would bring a deleted branch back. A symbolic ref is followed
+one level, as today, and a detached `HEAD` is a record that holds an id. A linked worktree has a
 stack of its own for `HEAD` and shares the main one for branches. When a table in the list is missing, git has compacted
 the stack meanwhile, and the list is read once more.
 
@@ -118,7 +132,8 @@ minimum Rust. What fixes SHA-1 is our own code, listed above. The commit's name 
 hash stays 20 bytes. Keeping them apart in the type system is the point: today one type does both jobs, and a mix-up of
 the two would be a wrong certificate rather than an error.
 
-In a SHA-256 repository a name of 40 digits is an abbreviation, so what counts as a whole name depends on the format.
+In a SHA-256 repository a name of 40 digits is an abbreviation, so what counts as a whole name depends on the format. The
+commit in a certificate always has the whole length of its repository's names.
 
 ### One hash for files, in every repository
 
@@ -128,14 +143,23 @@ it both open, so nothing that stays on disk can use it.
 
 These hashes are computed from the content, so they are valid in a SHA-256 project too. They also have to stay for other
 reasons: npm packages are compared by them, and two runs of the same files in two repositories get the same root. What
-changes is the comparison with the commit. In a SHA-256 repository the stage hashes each file twice, once for the
-certificate and once to compare with the commit's tree. Apple silicon does SHA-256 in hardware, so the expected cost is
-small, and Track 1 measures it before the design is settled.
+changes is the comparison with the commit. In a SHA-256 repository a tracked file needs both hashes, one for the certificate
+and one to compare with the commit's tree, made from one reading. Only tracked files need the second, but the stage is hashed
+before the repository is opened, and without a second hash for whole folders the comparison reads more trees. Apple silicon
+does SHA-256 in hardware, so the expected cost is small. Track 1 measures both ways before the design is settled.
 
-`verify` has a harder case. It has no files, only the recorded members and the repository. Against the run's own commit
-that is enough: a tracked path with a member of its own is one that differed. Against another commit it needs the SHA-1 of
-the commit's version of those paths, which a SHA-256 repository does not have. It reads those blobs and hashes them, only
-for the paths that have a member, under a bound of bytes; past the bound the answer is `unconfirmed` with a reason.
+`verify` has a harder case. It has no files, only the recorded members and the repository, and the members are in SHA-1. A
+tracked path with a member of its own is not always one that differed: an installed package that is committed gets a member
+whenever something beside it changed, and today `verify` finds it equal by comparing its hash with the commit's folder. In a
+SHA-256 repository those two never match, and a package that did not change would be `differs`.
+
+So where a member and a tracked path meet, `verify` makes the SHA-1 of the commit's version from its content, against the
+run's own commit as against any other. A file needs its blob, a folder or a package every blob and tree below it, and a
+certificate with one member for the whole project needs the whole commit. That asks two things of the reader that it does not
+do today: to unpack blobs, and to go past 32 MiB for one. The bounds are of bytes, entries and time together. A path that
+passes one is `unconfirmed` with a reason, and the rest of the answer stands; it never refuses the whole comparison.
+
+The comparison with npm's signed packages does not change. It is made in SHA-1 on both sides.
 
 ### The commit's name in the scheme
 
@@ -151,21 +175,27 @@ honest and needs no migration.
 The reftable track needs nothing from outside and helps SHA-1 repositories at once, so it goes before the hash.
 
 - [ ] **Track 1 — Measure, and settle the hash.** A throwaway program hashes the stages of a small, a medium and a large
-      project once and twice, and reads a real SHA-256 pack with the pinned crates. At the end this plan has the numbers,
+      project once, twice for tracked files only and twice for all, from one reading, and reads a real SHA-256 pack with the
+      pinned crates. At the end this plan has the numbers,
       ADR-0004 records that files keep one hash in every repository, and ADR-0002's sentence on SHA-256 repositories points
       to it. If the second hash adds more than a tenth to the time of preparing a run, the maintainer decides before
       Track 4.
-- [ ] **Track 2 — Reftable.** The format is detected, and the reader resolves `HEAD`, branches and tags. At the end, every
-      existing test of refs runs over both storages, including the linked worktree and the submodule; a deleted branch
-      stays deleted; and crafted tables with a bad length, a bad checksum, a loop or too many records end in a reason
-      within the bounds. A security review runs on this track alone.
+- [ ] **Track 2 — Reftable.** The strict reader of the format, and the reader of refs in a file of its own, for both header
+      versions. At the end, the tests that make a repository through git run over both storages, the linked worktree and the
+      submodule among them; those that write `HEAD` or a ref as a file have a counterpart for reftable: a pipe as
+      `tables.list` and as a table, a symbolic ref that names itself. A deleted branch stays deleted. A name in `tables.list`
+      that leaves the folder, a table that is a link, a bad length, a bad checksum and too many records end in a reason
+      within the bounds. For each way a `config` can say two things, the answer is git's commit or none. A security review
+      runs on this track alone.
 - [ ] **Track 3 — The form in the scheme.** The change is proposed in the `ref-id` repository, with its vectors, and
       released there. At the end `state=git:` with 64 digits is `ok` in the version this project pins, 41 to 63 digits stay
       `malformed`, and every other form reads as before.
 - [ ] **Track 4 — SHA-256 repositories.** The two kinds of name part ways in the types, and the reader, the comparison and
       `verify` take both formats. At the end the provenance tests run over the four combinations of object format and ref
-      storage with the same answers, a SHA-1 repository's certificate is byte for byte what it was, and `verify` against
-      another commit reads no more than its bound. It ends with a second security review.
+      storage with the same answers, a SHA-1 repository's certificate is byte for byte what it was, and in a SHA-256
+      one a committed package beside a file that changed is still `verified`, a blob over the bound leaves only its path
+      `unconfirmed`, and `verify` reads no more than its bounds. It takes from Plan-007 the debt in `src/repo.rs` on pack
+      entries that yield nothing, and ends with a second security review.
 - [ ] **Track 5 — What the reader is told.** The reference page for `verify` names the formats that are read, the reasons
       for having no commit, and what a 64-digit commit means to an older version. The reasons stay for what is still not
       read.
@@ -218,6 +248,12 @@ The reftable track needs nothing from outside and helps SHA-1 repositories at on
   separate reviewer on the strongest model does the security review of Tracks 2 and 4.
   Rationale: the maintainer's yes. The two reading tracks take hostile input and need their own design and red tests.
   Date / Author: 2026-12-25 / Danilo Borges
+
+- Decision: the design is changed by a review of 2026-12-25, made before anything was built, with nine findings.
+  Rationale: two of its claims were wrong. A tracked path with a member of its own is not always one that differed, and the
+  reader of `config` that was to be reused does not agree with git on a repeated key. Both were checked in the code. The
+  names in `tables.list` had not been thought of as a way out of the project.
+  Date / Author: 2026-12-25 / the coordinating session, revertible by the maintainer
 
 ## Outcomes & Retrospective
 
