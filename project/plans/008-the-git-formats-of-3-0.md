@@ -203,20 +203,27 @@ The reftable track needs nothing from outside and helps SHA-1 repositories at on
   Rationale: it depends on no other repository, and a SHA-1 repository can already use it.
   Date / Author: 2026-12-23 / the coordinating session, revertible by the maintainer
 
+- Decision: Tracks 1 to 3 run beside Plan-007, and Track 4 after it.
+  Rationale: the maintainer's yes to the recommendation. Both plans change `src/stage.rs`, and only Track 4 of this one
+  touches it.
+  Date / Author: 2026-12-25 / Danilo Borges
+
+- Decision: the 64-digit form is asked for in
+  [entelekheia-ai/ref-id#68](https://github.com/entelekheia-ai/ref-id/issues/68), and that repository's own process
+  releases it. Track 3 here ends when the version is pinned.
+  Rationale: the maintainer's yes. The scheme has its own release and five implementations to keep equal.
+  Date / Author: 2026-12-25 / Danilo Borges
+
+- Decision: Tracks 1 and 3 are done by the main session, Tracks 2 and 4 by a lead, Track 5 by an implementer, and a
+  separate reviewer on the strongest model does the security review of Tracks 2 and 4.
+  Rationale: the maintainer's yes. The two reading tracks take hostile input and need their own design and red tests.
+  Date / Author: 2026-12-25 / Danilo Borges
+
 ## Outcomes & Retrospective
 
 *Not started.*
 
 ---
-
-## Open questions
-
-- **When it runs relative to Plan-007.** Both change `src/stage.rs`. Options: before it, while the reader is fresh; after
-  it; or Tracks 1 to 3 beside it and Track 4 after, which is the recommendation, because only Track 4 touches the stage.
-- **Who carries Track 3.** The scheme is another repository with its own release. Recommended: open an issue there with
-  the precedent and the exact form, and let its own process release it.
-- **How the work is divided.** Recommended: Tracks 1 and 3 in the main session, a lead for Tracks 2 and 4, an implementer
-  for Track 5, and a separate security reviewer on the strongest model for Tracks 2 and 4.
 
 ## Related
 
