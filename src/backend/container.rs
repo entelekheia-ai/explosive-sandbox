@@ -2675,8 +2675,17 @@ mod acceptance {
         )
     }
 
+    /// Held whole by a run that samples the free space of the volume, and shared by every other: these write too, some 300 MiB each.
+    static VOLUME: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
     /// Runs `run` in a fresh stage under `work`, masks applied, and builds its verdict.
     fn go(work: &Path, run: &ResolvedRun, label: &str, masks: &[String]) -> Verdict {
+        let _shared = VOLUME.read().unwrap_or_else(|e| e.into_inner());
+        go_unshared(work, run, label, masks)
+    }
+
+    /// [`go`] for who holds [`VOLUME`].
+    fn go_unshared(work: &Path, run: &ResolvedRun, label: &str, masks: &[String]) -> Verdict {
         let id = unique(label);
         MINE.with(|m| m.borrow_mut().push(format!("es-{id}")));
         let stage = Stage::create_masked(
@@ -2829,8 +2838,10 @@ mod acceptance {
             512,
             3_000,
         );
+        // The wait for a run that samples the volume is not of this one.
+        let _shared = VOLUME.read().unwrap_or_else(|e| e.into_inner());
         let t0 = Instant::now();
-        let v = go(&work, &run, "loop", &[]);
+        let v = go_unshared(&work, &run, "loop", &[]);
         assert_eq!(v.verdict, VerdictKind::Timeout, "{v:?}");
         // The wall bound covers VM start and stop as well as the 3 s timeout; a parallel suite boots
         // a dozen VMs at once and took 10.008 s here, so the bound is loose and the verdict is the proof.
@@ -3055,9 +3066,8 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
     fn go_sampling(work: &Path, run: &ResolvedRun, label: &str) -> (Verdict, u64) {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-        // Two sampling runs at once would each see the other's writes as free-space drop.
-        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // What another run writes meanwhile would be seen as free-space drop.
+        let _alone = VOLUME.write().unwrap_or_else(|e| e.into_inner());
         let start = free_bytes(work.parent().unwrap());
         let drop_max = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
@@ -3072,7 +3082,7 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
                 std::thread::sleep(Duration::from_millis(20));
             }
         });
-        let v = go(work, run, label, &[]);
+        let v = go_unshared(work, run, label, &[]);
         stop.store(true, Ordering::Relaxed);
         t.join().unwrap();
         (v, drop_max.load(Ordering::Relaxed) >> 20)

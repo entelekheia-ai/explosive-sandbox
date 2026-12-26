@@ -69,7 +69,7 @@ shaped for Linux and Windows later.
   `tests/container_service.rs` runs `container system stop`, which ends every container on the machine:
   check `container list` and ask the user before running it, or name the other targets
   (`--bin explosive-sandbox`, `--test <name>`) to leave it out. The tests that say "free space fell" sample
-  the whole disk, so they fail when anything else writes: run one alone before believing it.
+  the whole disk. They wait for the other container tests, and still fail when another program writes: run one alone before believing it.
 - `claude plugin test .` — the tests of the hooks module under `hooks/` (the mod that offers to start
   the container system, and the `/sandbox-status` pane); `cargo test` does not run them.
 - `scripts/package-plugin.sh [out-dir]` builds the release tree (real binary under `bin/`), not the
