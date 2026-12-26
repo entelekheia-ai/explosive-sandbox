@@ -864,3 +864,29 @@ fn a_page_that_cannot_be_written_leaves_the_declaration_and_is_said() {
     records.sort();
     assert_eq!(w.records(), records);
 }
+
+/// An answer kept by a version that counted no packages says nothing of them: it is asked again.
+#[test]
+fn a_kept_answer_without_the_counts_is_asked_again() {
+    let w = world();
+    let run = w.record(PASSED);
+    let mut counted = w.ask(&run, "p").unwrap();
+    let journal = w.rig.at("data/journal/runs.jsonl");
+    let mut line: Value = serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+    line["data"]["packages"] = json!({"npm": {"intact": 1, "altered": 0, "unconfirmed": 0,
+        "doubted": 0, "loose": 0, "linked": 0, "settings": []}});
+    std::fs::write(&journal, format!("{line}\n")).unwrap();
+    counted.vouched = serde_json::from_value(json!({"npm": {"signed": 1}})).unwrap();
+    let declared = declare(
+        &w.data(),
+        &run,
+        &w.rig.at("p"),
+        &request(),
+        None,
+        &w.policy,
+        &|| Ok(counted.clone()),
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(read(&declared.path)["packages"]["npm"]["signed"], 1);
+}

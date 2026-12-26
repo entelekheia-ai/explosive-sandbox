@@ -153,3 +153,111 @@ fn the_server_exits_soon_after_its_input_closes_with_a_run_in_progress() {
         .expect("the server waited for the run it could not stop");
     assert!(took < Duration::from_secs(7), "{took:?}");
 }
+
+/// A passed native run of a committed project, and the arguments that save its declaration.
+fn a_recorded_run(rig: &Rig) -> (std::path::PathBuf, Value) {
+    let project = rig.root.join("repo");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("a"), "1").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &["commit", "-q", "-m", "x"],
+    ] {
+        let done = std::process::Command::new("git")
+            .current_dir(&project)
+            .args(["-c", "user.name=x", "-c", "user.email=x@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(done.success());
+    }
+    rig.run_cli(
+        &json!({"argv": ["/bin/sh", "-c", "true"], "project": project,
+        "backend": "macos-native"}),
+    );
+    let journal = std::fs::read_to_string(rig.data.join("journal/runs.jsonl")).unwrap();
+    let line: Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+    let arguments = json!({"run": line["data"]["localName"], "repo": project,
+        "about": "about", "reading": "reading"});
+    (project, arguments)
+}
+
+/// Holds the journal's lock, so that a call that keeps an answer stands waiting for it.
+fn hold_journal(rig: &Rig) -> std::fs::File {
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(rig.data.join("journal/journal.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    lock
+}
+
+fn native_rig() -> Rig {
+    let rig = Rig::new();
+    rig.setup_launchers();
+    let mut policy = policy(&rig.root, &[], "alpine");
+    policy["verifyNetwork"] = json!("never");
+    rig.write_policy(&policy);
+    rig
+}
+
+#[test]
+fn a_verify_or_a_save_past_its_cap_is_refused_at_once_and_validate_answers() {
+    let rig = native_rig();
+    let (project, save) = a_recorded_run(&rig);
+    let verify = json!({"run": save["run"], "repo": project});
+    let validate = json!({"argv": ["true"], "project": project, "backend": "macos-native"});
+    for (tool, arguments) in [
+        ("sandbox_verify", &verify),
+        ("sandbox_certificate_save", &save),
+    ] {
+        let mut client = McpClient::start(&rig.data);
+        let held = hold_journal(&rig);
+        for _ in 0..2 {
+            client.send_call(tool, arguments);
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        let extra = client.send_call(tool, arguments);
+        let reply = client
+            .reply_within(extra, Duration::from_millis(900))
+            .unwrap_or_else(|| panic!("{tool} past the cap was not answered at once"));
+        let answer = &reply["result"]["structuredContent"];
+        assert!(
+            answer["refusal"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("pending"),
+            "{reply}"
+        );
+        let id = client.send_call("sandbox_validate", &validate);
+        let reply = client
+            .reply_within(id, Duration::from_millis(900))
+            .expect("sandbox_validate was answered while calls were pending");
+        assert_eq!(reply["result"]["structuredContent"]["ok"], true, "{reply}");
+        drop(held);
+        assert!(client.close_and_wait(Duration::from_secs(8)).is_some());
+    }
+}
+
+#[test]
+fn a_cancelled_save_writes_nothing() {
+    let rig = native_rig();
+    let (project, save) = a_recorded_run(&rig);
+    let mut client = McpClient::start(&rig.data);
+    let held = hold_journal(&rig);
+    let id = client.send_call("sandbox_certificate_save", &save);
+    std::thread::sleep(Duration::from_millis(500));
+    client.cancel(id);
+    std::thread::sleep(Duration::from_millis(300));
+    drop(held);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!project.join(".explosive-sandbox").exists());
+    let records = std::fs::read_dir(rig.data.join("certificates"));
+    assert_eq!(records.map_or(0, |all| all.count()), 0);
+    // Not cancelled, the same call writes one.
+    let answer = client.call("sandbox_certificate_save", &save);
+    assert!(answer["certificate"]["file"].is_string(), "{answer}");
+}

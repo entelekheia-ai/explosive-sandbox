@@ -12,7 +12,10 @@ repository, and keeps the full record on your machine. How the test was made sta
 | For a run already made | `explosive-sandbox certificate save --run <run> --repo <project> --about "…" --reading "…" [--spec <file>]` |
 | The same, over MCP | `sandbox_certificate_save` with `run`, `repo`, `about`, `reading` and `spec` |
 
-`about` is what was tested, in at most 200 characters. `reading` is what you concluded from the run, in at most 1000. Neither has a line break.
+Over MCP every `repo` is an absolute path under the policy's `projectPaths`.
+
+`about` is what was tested, in at most 200 characters. `reading` is what you concluded from the run, in at most 1000. Neither has a line break
+or another character that is not seen as it is, such as one that changes the direction of the text.
 
 **Both are public.** Leave out how the test was made, and any flaw that is not mended. With the run, `reading` is written before the result is known, so
 write what a pass would mean. It is never taken from what the program printed.
@@ -21,8 +24,11 @@ A declaration is written only when the command ended with exit code 0 and [`veri
 the answer says why. `run --certificate` and `save` exit with 4 when there is none. **A command that prints problems and ends with 0 passes:** the script of the test
 has to turn a finding into another exit code.
 
-A run is refused before it starts when it is `secure`, when its project is in no commit, when a text is out of its bounds, and when the root of the repository is not under
-the policy's `projectPaths`: the file goes to the root, also when the project is a folder of it.
+A run is refused before it starts when it is `secure`, when its project is in no commit, when a text is out of its bounds, when `.explosive-sandbox` or its `journal` is there and is no
+folder, and when the root of the repository is not under the policy's `projectPaths`: the file goes to the root, also when the project is a folder of it.
+
+On the command line the last line is `{"certificate": {"file": "…"}}` or `{"certificate": {"none": "why"}}`, and over MCP the same is `certificate` in the answer. A run that passed is
+compared as with `--verify`, and that answer is given too. `page` is there with the reason when the folder's `README.md` could not be written.
 
 `--spec` with `save` puts the spec and its test files in the record. It has to be the spec of that run; the values of its environment variables are not compared. Without it the record says that it has none.
 
@@ -85,14 +91,15 @@ To show it to someone, give them the folder. The hash covers every byte of it, s
 explosive-sandbox certificate check <file> --repo <project>
 ```
 
-Over MCP it is `sandbox_certificate_check`, with the file's name in `.explosive-sandbox/journal/`.
+Over MCP it is `sandbox_certificate_check`, with the file's name in `.explosive-sandbox/journal/`. The answer has `result`, `commit` (`there`, `absent` or `notLooked`), `record` (`agrees`, `differs`,
+`absent` or `notLooked`) and a `summary`.
 
-| Exit | |
-|---|---|
-| 0 | the repository has the commit, and the record on this machine is the one named, unchanged, and says the same |
-| 1 | the record on this machine says something else, or was changed |
-| 2 | the file is no declaration, or a later version wrote it |
-| 3 | the form is right, and the record or the commit is not here, or the data directory is not yours alone: the answer says what could not be checked |
+| Exit | `result` | |
+|---|---|---|
+| 0 | `agrees` | the repository has the commit, and the record on this machine is the one named, unchanged, and says the same |
+| 1 | `contradicted` | the record on this machine says something else, or was changed |
+| 2 | `noDeclaration` | the file is no declaration, or a later version wrote it |
+| 3 | `unchecked` | the form is right, and the record or the commit is not here, or the data directory is not yours alone: the answer says what could not be checked |
 
 ## What it does not show
 

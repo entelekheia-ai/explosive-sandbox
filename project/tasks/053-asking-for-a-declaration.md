@@ -16,7 +16,7 @@ vibe-ops-template: task@3
 
 | Field | Value |
 |---|---|
-| Status | Planned |
+| Status | In Progress |
 | Created | 2026-12-26 |
 | Author | Danilo Borges |
 | Issue | none; the plan holds the summary |
@@ -91,10 +91,10 @@ The three texts of `src/main.rs` that Plan-010 left wrong go in with this: `run 
 
 ## Implementation order
 
-- [ ] Red tests, the distinct texts first: the project at the root of its repository for "no path", and a folder in one apart, since `projectFolder` is
+- [x] Red tests, the distinct texts first: the project at the root of its repository for "no path", and a folder in one apart, since `projectFolder` is
       there by design
-- [ ] Items 1 to 3, by one implementer behind the gate
-- [ ] Item 4, in the main loop, and in the reference each field and each step of the scale, and the warning that `about`,
+- [x] Items 1 to 3, by one implementer behind the gate
+- [x] Item 4, in the main loop, and in the reference each field and each step of the scale, and the warning that `about`,
       `reading` and `projectFolder` are public and not the place for the method nor for a flaw that is not fixed
 - [ ] The security review over the whole track, its triage in the main loop, and the acceptance observed here
 
@@ -104,3 +104,11 @@ The three texts of `src/main.rs` that Plan-010 left wrong go in with this: `run 
   `unconfirmed` — cost if wrong: a number in the reference changes before 0.3.0.
 - Ruling: over MCP `check` takes a file's name in the one folder, and not a path — a model chooses it, and a path would tell which files of the user's exist — cost if wrong: a
   declaration from elsewhere is checked on the command line.
+- Ruling: `by`, `enforced` and `testedAt` can be the same in two declarations, as two runs of one version on one backend and one day are — the rule is that no field is always the
+  same — cost if wrong: another form.
+- Ruling: each of the three new tools takes two calls at a time — cost if wrong: a busy client is refused and asks again.
+- Ruling: with `--certificate` alone a run that did not pass is not compared — cost if wrong: a line less, and nothing asked of a registry.
+- Ruling: over MCP a `repo` is absolute, and one that is relative, is not there or is not admitted gets one and the same refusal — cost if wrong: a caller sends the whole path.
+- Ruling: a kept answer that counts no package of a run that had some is asked again — it was made by a build before the counts — cost if wrong: one comparison more.
+- Observation: a copy of the build folder keeps test binaries that start the program of the folder it was copied from, so a fault planted in a copy can pass every test. The test files have to
+  be touched first.

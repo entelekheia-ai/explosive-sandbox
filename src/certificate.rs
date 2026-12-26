@@ -6,14 +6,6 @@
 //! The repository is hostile. It is written through descriptors, from its root, one step at a time: no link is
 //! followed, no pipe is waited for, and nothing that is there is replaced.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the command line and the MCP server do not call it yet"
-    )
-)]
-
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::File;
@@ -22,6 +14,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::data;
@@ -35,7 +28,7 @@ use crate::spec::RunSpec;
 use crate::state::{StoredEntry, Verification, VerifyResult};
 use crate::verify;
 use explosive_sandbox_core::certificate::{
-    Declaration, FOLDER, JOURNAL, MAX_BYTES, PAGE, Request, passed,
+    Declaration, FOLDER, JOURNAL, MAX_BYTES, PAGE, Request, is_plain, passed,
 };
 
 /// The page of [`FOLDER`], with `{version}` where the program's version goes.
@@ -87,11 +80,82 @@ pub struct Declared {
     pub page_not_written: Option<String>,
 }
 
+/// The member `certificate` of an answer: `{"file": path}`, with `page` when the page could not be written, or
+/// `{"none": why}` when there is no declaration.
+pub fn answer_of(declared: &Result<Declared, Refusal>) -> Value {
+    match declared {
+        Ok(one) => {
+            let mut said = json!({"file": one.path.to_string_lossy()});
+            if let Some(why) = &one.page_not_written {
+                said["page"] = json!(why);
+            }
+            said
+        }
+        Err(refusal) => json!({"none": refusal.reason}),
+    }
+}
+
+/// Refuses a run of `spec`, whose text is `text`, that is asked with the certificate `request`, before it starts: what
+/// the run itself would refuse under the policy at `policy`, and what [`before`] does. `secure` is whether no text of
+/// the run is to be kept.
+pub fn before_run(
+    text: &str,
+    spec: &RunSpec,
+    request: &Request,
+    secure: bool,
+    policy: Result<PathBuf, Refusal>,
+) -> Result<(), Refusal> {
+    let data = data::canonical(&data::data_dir()?);
+    // Before the policy is parsed: a file another user can write is not read at all.
+    data::check_private(&data)?;
+    let (policy, _) = crate::document::validate_text(text, &policy?)?;
+    before(spec, request, secure, &policy)
+}
+
+/// Whether the run `run` of this process's journal can have a declaration, whatever its files are: it was recorded,
+/// with its texts, and its command ended with 0.
+pub fn may_have(run: &str) -> bool {
+    let Ok(data) = data::data_dir() else {
+        return false;
+    };
+    let entry = journal::find(&data::canonical(&data), run);
+    entry.is_ok_and(|entry| entry.is_some_and(|entry| passed(&entry).is_ok()))
+}
+
+/// [`declare`] in the data directory of this process, under the user's policy at `policy`. Refuses also when the data
+/// directory is not the user's alone or the policy cannot be read.
+pub fn save(
+    run: &str,
+    project: &Path,
+    request: &Request,
+    spec: Option<&RunSpec>,
+    policy: Result<PathBuf, Refusal>,
+    ask: &dyn Fn() -> Result<Verification, Refusal>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Declared, Refusal> {
+    let data = data::canonical(&data::data_dir()?);
+    data::check_private(&data)?;
+    let policy = Policy::load(&policy?)?;
+    declare(&data, run, project, request, spec, &policy, ask, cancelled)
+}
+
+/// What `verify::of_user` gives: what a comparison answered, and what of it was kept.
+pub type Compared = (Result<verify::Report, Refusal>, Option<Verification>);
+
+/// The kept answer a declaration rests on, of the comparison `compared`. Refuses when there was none, or nothing of it
+/// was kept, with the comparison's own refusal when it had one.
+pub fn kept_of(compared: Option<&Compared>) -> Result<Verification, Refusal> {
+    let not = || no("the files were not compared");
+    let (answer, kept) = compared.ok_or_else(not)?;
+    kept.clone()
+        .ok_or_else(|| answer.as_ref().err().cloned().unwrap_or_else(not))
+}
+
 /// Writes the declaration of the run `run` of the journal under `data`, by its local name or its identifier: the full
 /// record in `data`, then one new file in the repository that holds `project`, at its root, and the page about them
 /// when there is none. `spec`, when given, must be the one the run had, but for the values of the environment. The
-/// kept answer of `verify` that stands is used when it is `verified` about the run's own commit, and else `ask` makes one
-/// and keeps it.
+/// kept answer of `verify` that stands is used when it is `verified` about the run's own commit and counts the packages
+/// the run had, and else `ask` makes one and keeps it.
 ///
 /// Refuses, leaving no file in the repository and no record, though a folder of ours it had to make stays: what `request` has that is not seen as it is, a run that
 /// gets no declaration, another spec, a repository whose root `policy` does not admit or that lacks the run's commit at
@@ -242,6 +306,28 @@ pub struct Checked {
 }
 
 impl Checked {
+    /// The answer as a document: `result`, `commit`, `record` and `summary`.
+    pub fn to_json(&self) -> Value {
+        let result = match self.outcome {
+            Outcome::Agrees => "agrees",
+            Outcome::Contradicted => "contradicted",
+            Outcome::NoDeclaration => "noDeclaration",
+            Outcome::Unchecked => "unchecked",
+        };
+        let commit = match self.commit {
+            CommitFound::There => "there",
+            CommitFound::Absent => "absent",
+            CommitFound::NotLooked => "notLooked",
+        };
+        let record = match self.record {
+            RecordFound::Agrees => "agrees",
+            RecordFound::Differs => "differs",
+            RecordFound::Absent => "absent",
+            RecordFound::NotLooked => "notLooked",
+        };
+        json!({"result": result, "commit": commit, "record": record, "summary": self.summary})
+    }
+
     /// 0 when it agrees, 1 when something contradicts, 2 when the file is no declaration, and 3 when a part could not
     /// be checked.
     pub fn exit_code(&self) -> u8 {
@@ -257,6 +343,49 @@ impl Checked {
 /// Checks the declaration in `file` against the repository that holds `repo` and against the record in the data
 /// directory `data`. The file is not followed when it is a link. Writes nothing.
 pub fn check(data: &Path, file: &Path, repo: &Path) -> Checked {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(file);
+    checked(data, file, repo)
+}
+
+/// [`check`] of the file `name` of the [`JOURNAL`] at the root of the repository that holds `repo`, a canonical folder.
+/// No link is followed at either folder or at the file. Refuses a `name` that is a path or has what is not seen as it
+/// is, a `repo` in no repository, and a root `policy` does not admit.
+pub fn check_named(
+    data: &Path,
+    repo: &Path,
+    name: &str,
+    policy: &Policy,
+) -> Result<Checked, Refusal> {
+    let is_name = !name.is_empty()
+        && name != "."
+        && !name.contains('/')
+        && !name.contains("..")
+        && name.chars().all(is_plain);
+    if !is_name {
+        return Err(Refusal::unkeyed(format!(
+            "`file` is the name of a file in the repository's {FOLDER}/{JOURNAL}/, not a path"
+        )));
+    }
+    let (root, _) = root_of(repo).map_err(|_| Refusal::unkeyed("`repo` is in no repository"))?;
+    if !policy.admits_project(&root) {
+        return Err(Refusal::keyed(
+            "projectPaths",
+            "the root of `repo`'s repository, which holds the declarations, is not under `projectPaths`",
+        ));
+    }
+    let file = || -> io::Result<File> {
+        let folder = open_at(&open_dir(&root)?, FOLDER, libc::O_DIRECTORY)?;
+        let journal = open_at(&folder, JOURNAL, libc::O_DIRECTORY)?;
+        open_at(&journal, name, libc::O_NONBLOCK).map(File::from)
+    };
+    Ok(checked(data, file(), repo))
+}
+
+/// The answer about the declaration in `file`, which the caller opened.
+fn checked(data: &Path, file: io::Result<File>, repo: &Path) -> Checked {
     let declaration = match read_declaration(file) {
         Ok(declaration) => declaration,
         Err(why) => {
@@ -344,11 +473,19 @@ fn answer(
     let mut all = journal::verifications(data, &[&entry.id])
         .map_err(|e| Refusal::unkeyed(format!("cannot read the journal: {e}")))?;
     let all = all.remove(&entry.id).unwrap_or_default();
+    let had_packages = entry.data.get("packages").and_then(|p| p.as_object());
+    let had_packages = had_packages.is_some_and(|p| !p.is_empty());
     match Verification::standing(&all) {
         Some(one) if one.result == VerifyResult::Differs => Err(no(
             "`verify` found that the run's files differ from its commit",
         )),
-        Some(one) if one.result == VerifyResult::Verified && one.own_commit => Ok(one.clone()),
+        Some(one)
+            if one.result == VerifyResult::Verified
+                && one.own_commit
+                && !(had_packages && one.vouched.is_empty()) =>
+        {
+            Ok(one.clone())
+        }
         _ => ask(),
     }
 }
@@ -554,12 +691,17 @@ fn read_bounded(file: File, most: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Opens `name` of `dir` to read, with `flags` too, and follows no link.
+fn open_at(dir: &OwnedFd, name: &str, flags: libc::c_int) -> io::Result<OwnedFd> {
+    let name = CString::new(name)?;
+    let flags = flags | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: a valid descriptor and C string; the returned fd is owned by `own`.
+    own(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) })
+}
+
 /// The declaration in `file`; else why there is none to check.
-fn read_declaration(file: &Path) -> Result<Declaration, String> {
-    let bytes = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(file)
+fn read_declaration(file: io::Result<File>) -> Result<Declaration, String> {
+    let bytes = file
         .and_then(|file| read_bounded(file, MAX_BYTES))
         .map_err(|_| {
             format!("the file cannot be read as a declaration: it has to be a regular file, not a link, of at most {MAX_BYTES} bytes")
@@ -581,20 +723,14 @@ fn record_of(data: &Path, declaration: &Declaration) -> RecordFound {
         Ok(None) => return RecordFound::Absent,
         Err(_) => return RecordFound::NotLooked,
     };
-    let open = |dir: &OwnedFd, name: &str, flags: libc::c_int| -> io::Result<OwnedFd> {
-        let name = CString::new(name)?;
-        let flags = flags | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        // SAFETY: a valid descriptor and C string; the returned fd is owned by `own`.
-        own(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) })
-    };
-    let record = match open(&records, digest, libc::O_DIRECTORY) {
+    let record = match open_at(&records, digest, libc::O_DIRECTORY) {
         Ok(record) => record,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return RecordFound::Absent,
         Err(_) => return RecordFound::Differs,
     };
     let mut parts: [Option<Vec<u8>>; PARTS.len()] = Default::default();
     for ((name, most), part) in PARTS.iter().zip(&mut parts) {
-        let read = open(&record, name, libc::O_NONBLOCK)
+        let read = open_at(&record, name, libc::O_NONBLOCK)
             .and_then(|file| read_bounded(File::from(file), *most));
         match read {
             Ok(bytes) => *part = Some(bytes),
