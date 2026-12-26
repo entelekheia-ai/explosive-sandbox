@@ -33,6 +33,8 @@ pub(crate) struct Made {
     /// The path of a file that is in no archive, which it says the tool adds.
     adds: Option<&'static str>,
     reference: Says<Option<Reference>>,
+    from_host: bool,
+    lock: Says<Option<Lock>>,
     pub(crate) host: Option<&'static dyn Host>,
     pub(crate) swap: Option<&'static Swap>,
 }
@@ -52,6 +54,8 @@ impl Made {
             ask: Box::new(|| Err(NotAsked::NoEvidence)),
             adds: None,
             reference: Box::new(|| None),
+            from_host: true,
+            lock: Box::new(|| None),
             host: None,
             swap: None,
         }
@@ -133,6 +137,8 @@ impl Project for &Made {
             ask: (self.ask)(),
             doubts: Vec::new(),
             reference: (self.reference)(),
+            from_host: self.from_host,
+            lock: (self.lock)(),
         }
     }
 }
@@ -765,5 +771,104 @@ fn the_links_beside_the_packages_are_those_of_a_manager() {
             "one;kind=links;manager=first",
             "two;kind=links;manager=second",
         ]
+    );
+}
+
+/// Class: a lockfile that an adapter says names a package, and that does not govern its folder, is no file, or has the hash of another
+/// archive. The proof is the engine's.
+#[test]
+fn a_lockfile_counts_only_where_it_governs_and_with_the_archives_hash() {
+    let (rig, reference) = kept();
+    rig.write(&[
+        ("lock", "1"),
+        ("src-/lock", "1"),
+        ("top/lock", "1"),
+        ("top/a/lock", "1"),
+        ("in/vendor/a/x", "1"),
+        ("in/lock", "1"),
+        ("both/lock", "1"),
+        ("both/in/lock", "1"),
+        ("both/in/vendor/a/x", "1"),
+    ]);
+    std::os::unix::fs::symlink("lock", rig.at("p/link")).unwrap();
+    std::fs::remove_file(rig.at("p/top/a/lock")).unwrap();
+    let Reference::Archive { hash, .. } = reference(package()) else {
+        unreachable!()
+    };
+    let judge = |path: &str, of: Package, hash, is_kept: bool, at: &'static str| {
+        let lock = Lock {
+            path: path.to_owned(),
+            package: of,
+            hash,
+        };
+        let top = split(at).0;
+        let made = Made {
+            reference: Box::new(move || is_kept.then(|| reference(package()))),
+            lock: Box::new(move || Some(lock.clone())),
+            ..Made::new("made", &[Box::leak(top.to_owned().into_boxed_str())], &[at])
+        };
+        let one = found(&rig, vec![made]).remove(0).packages.remove(at);
+        let one = one.unwrap();
+        (one.standing.is(), one.lock)
+    };
+    let named = |path: &str| Some(path.to_owned());
+    let (intact, unconfirmed) = (Compared::Intact, Compared::Unconfirmed);
+    let at = "top/a";
+    assert_eq!(
+        judge("lock", package(), hash, true, at),
+        (intact, named("lock"))
+    );
+    for bad in [
+        "",
+        "none",
+        "src-",
+        "link",
+        "/lock",
+        "./lock",
+        "top/../lock",
+        "top",
+        "top/lock",
+        "top/a/x",
+        "src-/lock",
+    ] {
+        assert_eq!(
+            judge(bad, package(), hash, true, at),
+            (intact, None),
+            "{bad:?}"
+        );
+        assert_eq!(
+            judge(bad, package(), hash, false, at),
+            (unconfirmed, None),
+            "{bad:?}"
+        );
+    }
+    let other = Package {
+        version: "2.0.0".to_owned(),
+        ..package()
+    };
+    for is_kept in [true, false] {
+        let of = |package, hash| judge("lock", package, hash, is_kept, at).1;
+        assert_eq!(of(other.clone(), hash), None);
+        // With nothing to compare with, it says only that the lockfile names it.
+        let another = (!is_kept).then(|| "lock".to_owned());
+        assert_eq!(of(package(), Hash::Sha256([0; 32])), another);
+    }
+    // The nearest one.
+    let deep = "both/in/vendor/a";
+    let of = |path: &str| judge(path, package(), hash, false, deep).1;
+    assert_eq!(of("both/in/lock"), named("both/in/lock"));
+    assert_eq!(
+        (of("both/lock"), of("lock"), of("in/lock")),
+        (None, None, None)
+    );
+    assert_eq!(
+        judge("in/lock", package(), hash, false, "in/vendor/a").1,
+        named("in/lock")
+    );
+    // An altered one is not what any lockfile asked for.
+    rig.write(&[("top/a/more", "1")]);
+    assert_eq!(
+        judge("lock", package(), hash, true, at),
+        (Compared::Altered, None)
     );
 }

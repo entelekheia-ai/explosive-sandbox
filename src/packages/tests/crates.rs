@@ -176,6 +176,7 @@ impl Project for Vendored<'_> {
             Some(Package { name, version })
         });
         let locked = self.locked(folder);
+        let path = super::battery::join(split(split(folder).0).0, LOCK);
         let is_named = |p: &Package| p.name == split(folder).1;
         let own = locked
             .iter()
@@ -202,6 +203,14 @@ impl Project for Vendored<'_> {
             ask: Err(NotAsked::NoEvidence),
             doubts,
             reference,
+            from_host: false,
+            lock: own.and_then(|(package, sum)| {
+                Some(Lock {
+                    path,
+                    package: package.clone(),
+                    hash: Hash::Sha256(bytes_of(sum)?),
+                })
+            }),
         }
     }
 }
@@ -254,6 +263,10 @@ impl Tool for Crates {
             format!("\n[[package]]\nname = {name}\nversion = {version}\nchecksum = {sum}\n")
         };
         format!("version = 4\n{}", all.iter().map(table).collect::<String>())
+    }
+    /// Nobody can be asked about them, or may be.
+    fn step(&self, _: bool) -> Option<&'static str> {
+        Some("locked")
     }
     fn hostile(&self, good: &Release) -> Vec<(&'static str, Vec<u8>)> {
         hostile_archives("zebra-1.0.0", good)

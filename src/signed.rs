@@ -68,6 +68,10 @@ impl Proof {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Unproven {
+    /// Nobody can be asked: its package manager has no host here.
+    NoHost,
+    /// Its host may not be asked about it, or it has no name that can be.
+    Unasked,
     /// The registry was not to be asked, and the cache has no signature.
     Offline,
     /// The registry gave no answer.
@@ -78,16 +82,40 @@ pub(crate) enum Unproven {
     UnknownKey,
     /// The signature is not over this name, version and hash.
     BadSignature,
-    /// The cache does not have the archive that is signed, nor was it fetched.
+    /// A signed hash is known, and the cache does not have the archive, nor was it fetched.
     NoArchive,
-    /// There was no time left, or there were too many packages.
+    /// There was no time left to ask, or there were too many packages.
     OutOfTime,
+    /// There was no time left to read what is at hand: the cache, which can have a signature, or the archive that is signed.
+    NotRead,
+    /// It is not as the signed archive, by the one file it can take from another package, and of that one nothing is known.
+    NoGiver,
 }
 
 impl Unproven {
+    /// Whether the lockfile can still vouch for a package its host said this of: only when nobody was asked, or nobody answered. A host that has
+    /// no word on it, or one that cannot be judged here, was asked; and where a signed hash is known, the package was not found to be that one.
+    pub(crate) fn leaves_lockfile(self) -> bool {
+        match self {
+            Unproven::NoHost
+            | Unproven::Unasked
+            | Unproven::Offline
+            | Unproven::OutOfTime
+            | Unproven::Unreachable => true,
+            Unproven::NoSignature
+            | Unproven::UnknownKey
+            | Unproven::BadSignature
+            | Unproven::NoArchive
+            | Unproven::NotRead
+            | Unproven::NoGiver => false,
+        }
+    }
+
     /// For a sentence, after how many, of a package of `manager`.
     pub(crate) fn says(self, manager: &str) -> String {
         match self {
+            Unproven::NoHost => "which no host can be asked about",
+            Unproven::Unasked => "as its archive has it, which no host may be asked about",
             Unproven::Offline => {
                 return format!(
                     "with no signature in {manager}'s cache, and the registry was not asked"
@@ -98,7 +126,11 @@ impl Unproven {
             Unproven::UnknownKey => "signed with a key this version does not know",
             Unproven::BadSignature => "with a signature that does not hold",
             Unproven::NoArchive => "whose signed archive could not be had",
-            Unproven::OutOfTime => "not looked at in the time there is",
+            Unproven::OutOfTime => "not asked about in the time there is",
+            Unproven::NotRead => "not looked at in the time there is",
+            Unproven::NoGiver => {
+                "with a file that can be another package's, of which nothing is known"
+            }
         }
         .to_owned()
     }
@@ -178,27 +210,32 @@ pub(crate) fn prove(
     let mut names: Vec<&Asked> = packages.iter().collect();
     names.sort_by_key(|one| one.key());
     names.dedup_by_key(|one| one.key());
+    // Whether the cache was looked at, and the hash that is signed there.
     let from_cache = each(&names, |one| {
+        let Ok((manager, host)) = host_of(managers, one) else {
+            return (true, None);
+        };
         if Instant::now() >= end || stop() {
-            return None;
+            return (false, None);
         }
-        let (manager, host) = host_of(managers, one)?;
-        let word = host.cached_word(&manager.files(), &one.package)?;
-        signed_hash(host, &one.package, &word).ok()
+        let word = host.cached_word(&manager.files(), &one.package);
+        let hash = word.and_then(|word| signed_hash(host, &one.package, &word).ok());
+        (true, hash)
     });
     // By their manager, as the names are.
     let mut open: Vec<(&Asked, &dyn Host, Url)> = Vec::new();
-    for (one, hash) in names.iter().zip(from_cache) {
+    for (one, (_, hash)) in names.iter().zip(&from_cache) {
         let at = || {
             let (_, host) = host_of(managers, one)?;
-            Some((*one, host, host.word_at(&one.package).url()?))
+            let url = host.word_at(&one.package).url();
+            Ok((*one, host, url.ok_or(Unproven::Unasked)?))
         };
-        let why = match (hash, at()) {
+        let why = match (*hash, at()) {
             (Some(hash), _) => Ok(hash),
-            (None, None) => Err(Unproven::NoSignature),
+            (None, Err(why)) => Err(why),
             (None, _) if network.is_none() => Err(Unproven::Offline),
             (None, _) if open.len() == MAX_ASKED => Err(Unproven::OutOfTime),
-            (None, Some(one)) => {
+            (None, Ok(one)) => {
                 open.push(one);
                 continue;
             }
@@ -243,6 +280,14 @@ pub(crate) fn prove(
             hashes.insert(one.key(), hash);
         }
     }
+    // A signature against a package can be in a cache that nobody looked at, so nothing else stands in for the host's word then.
+    for (one, (is_read, _)) in names.iter().zip(&from_cache) {
+        let hash = hashes.entry(one.key());
+        let hash = hash.or_insert(Err(Unproven::Unreachable));
+        if !is_read && hash.is_err_and(Unproven::leaves_lockfile) {
+            *hash = Err(Unproven::NotRead);
+        }
+    }
     let end = Instant::now() + READING + network.map_or(Duration::ZERO, |_| FETCHING);
     let late = || Instant::now() >= end || stop();
     let fetch = network.map(|network| network.fetch);
@@ -255,9 +300,9 @@ pub(crate) fn prove(
         let signed = hashes.get(&one.key()).copied();
         let signed = signed.unwrap_or(Err(Unproven::Unreachable))?;
         if late() {
-            return Err(Unproven::OutOfTime);
+            return Err(Unproven::NotRead);
         }
-        let (manager, host) = host_of(managers, one).ok_or(Unproven::NoSignature)?;
+        let (manager, host) = host_of(managers, one)?;
         // The one the cache was given under the address of this version, when it is another.
         let given = host.cached_as(&manager.files(), &one.package);
         let other = given.filter(|given| *given != signed);
@@ -296,7 +341,7 @@ pub(crate) fn prove(
             Ok(one) if is_it(&one.contents) => Proved::Signed,
             Ok(one) if is_it(&one.other) => Proved::OtherInCache,
             Ok(one) if one.contents.is_some() => Proved::Other,
-            Ok(_) if late() => Proved::Unproven(Unproven::OutOfTime),
+            Ok(_) if late() => Proved::Unproven(Unproven::NotRead),
             Ok(_) => Proved::Unproven(Unproven::NoArchive),
         }
     };
@@ -331,7 +376,14 @@ pub(crate) fn prove(
         });
         let unproven = |m: usize| match proofs[m] {
             // One the host does not have gives nothing: any name can be put there.
-            Proved::Unproven(Unproven::NoSignature | Unproven::BadSignature) => None,
+            Proved::Unproven(
+                Unproven::NoSignature
+                | Unproven::BadSignature
+                | Unproven::Unasked
+                | Unproven::NoHost,
+            ) => None,
+            // What is signed of this one is known, whatever is not known of the other.
+            Proved::Unproven(why) if why.leaves_lockfile() => Some(Unproven::NoGiver),
             Proved::Unproven(why) => Some(why),
             _ => None,
         };
@@ -347,14 +399,18 @@ pub(crate) fn prove(
     proofs.into_iter().map(Proof).collect()
 }
 
-/// The manager of `one` and who can be asked about it; `None` when nobody can, or when it has no name that can be asked about.
-fn host_of<'a>(managers: &'a Managers, one: &Asked) -> Option<(&'a Manager, &'a dyn Host)> {
-    let manager = managers.get(one.manager)?;
+/// The manager of `one` and who can be asked about it. Fails when nobody can, or when it has no name that can be asked about.
+fn host_of<'a>(
+    managers: &'a Managers,
+    one: &Asked,
+) -> Result<(&'a Manager, &'a dyn Host), Unproven> {
+    let manager = managers.get(one.manager).ok_or(Unproven::NoHost)?;
     let adapter = manager.adapter();
-    let host = adapter
-        .host()
-        .filter(|_| adapter.is_package(&one.package))?;
-    Some((manager, host))
+    let host = adapter.host().ok_or(Unproven::NoHost)?;
+    match adapter.is_package(&one.package) {
+        true => Ok((manager, host)),
+        false => Err(Unproven::Unasked),
+    }
 }
 
 /// What is known of the archive of one version.

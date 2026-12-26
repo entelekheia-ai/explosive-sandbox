@@ -49,10 +49,10 @@ pub(super) trait Tool: Sync {
     fn locked(&self, all: &[(&str, &Package, String)]) -> String;
     /// What cannot be read safely, of which a careless reader makes the files of `good`.
     fn hostile(&self, good: &Release) -> Vec<(&'static str, Vec<u8>)>;
-    /// Whether something vouches for a package that is as published. None does yet for a manager without a host: Track 2 of Plan-010 brings a
-    /// step for the lockfile, and changes this.
-    fn is_vouched(&self) -> bool {
-        false
+    /// The step of a package that is as published and that the commit's lockfile names, with the network and without it. A folder of a commit
+    /// has none yet: Track 4 of Plan-010 brings it.
+    fn step(&self, _offline: bool) -> Option<&'static str> {
+        None
     }
 
     fn name(&self) -> &'static str {
@@ -247,6 +247,7 @@ struct World {
 
 /// What became of a run.
 struct Told {
+    offline: bool,
     report: Value,
     /// What the record has, and what the status has.
     line: Value,
@@ -345,6 +346,7 @@ impl World {
             .expect("it is composed");
         let id = record(&self.rig, stage.provenance().unwrap());
         let data = self.rig.at("data");
+        let offline = network.is_none();
         let with = With {
             managers: &self.managers,
             network: network.ok_or(Offline::Requested),
@@ -355,6 +357,7 @@ impl World {
         let line = std::fs::read_to_string(data.join("journal/runs.jsonl")).unwrap();
         let status = crate::status::read(&data, 1).unwrap();
         Told {
+            offline,
             report: serde_json::to_value(report).unwrap(),
             line: serde_json::from_str(line.lines().last().unwrap()).unwrap(),
             status: serde_json::to_value(status).unwrap(),
@@ -404,19 +407,17 @@ impl Told {
             "{name}, {what}: {want:?}\n{}\n{}\n{packages}",
             self.report, self.line["sets"]
         );
+        let step = tool.step(self.offline);
         let ([intact, altered, unconfirmed], result, reasons, vouched) = match want {
-            Want::Clean(n) if tool.is_vouched() => (
-                [n, 0, 0],
-                "verified",
-                json!([]),
-                json!({name: {"signed": n}}),
-            ),
-            Want::Clean(n) => (
-                [n, 0, 0],
-                "unconfirmed",
-                json!([{"why": "packages-unproven", "manager": name, "count": n}]),
-                json!({name: {"none": n}}),
-            ),
+            Want::Clean(n) => match step {
+                Some(step) => ([n, 0, 0], "verified", json!([]), json!({name: {step: n}})),
+                None => (
+                    [n, 0, 0],
+                    "unconfirmed",
+                    json!([{"why": "packages-unproven", "manager": name, "count": n}]),
+                    json!({name: {"none": n}}),
+                ),
+            },
             Want::Altered => (
                 [0, 1, 0],
                 "differs",
@@ -433,6 +434,7 @@ impl Told {
         };
         assert_eq!(self.report["result"], result, "{what}");
         assert_eq!(self.report["vouched"], vouched, "{what}");
+        assert_eq!(self.report["outsideLockfile"], json!({}), "{what}");
         if let Want::NotOurs(n) = want {
             let all = self.report["reasons"].as_array().unwrap();
             let [one] = &all[..] else { panic!("{what}") };
@@ -471,6 +473,10 @@ impl Told {
             shown["verification"]["vouched"], self.report["vouched"],
             "{what}"
         );
+        assert_eq!(
+            shown["verification"]["outsideLockfile"], self.report["outsideLockfile"],
+            "{what}"
+        );
         let read = |of: &Value| -> Packages {
             serde_json::from_value(of["data"]["packages"].clone()).unwrap_or_default()
         };
@@ -490,6 +496,7 @@ impl Told {
         for name in NAMES {
             assert!(!text.contains(name), "{name} in {text}\n{what}");
         }
+        assert!(!text.contains("lock="), "{text}\n{what}");
     }
 }
 
@@ -738,7 +745,8 @@ fn hostile_names() -> Vec<Package> {
     names.chain(versions).collect()
 }
 
-/// Runs every case over `tool`, with all the managers looked for each time.
+/// Runs every case over `tool`, with all the managers looked for each time, and asks about each run with the network and without it: a case is
+/// answered alike, but for what vouches for a clean one.
 fn battery(tool: &'static dyn Tool) {
     let all = tools();
     let next = AtomicUsize::new(0);
@@ -752,7 +760,9 @@ fn battery(tool: &'static dyn Tool) {
                     spoil(&world, tool, &at);
                     let masked = format!("{at}/lib/okapi");
                     let masks = if *masks { &[&masked[..]][..] } else { &[] };
-                    world.run(masks, false).check(what, tool, *want);
+                    for offline in [false, true] {
+                        world.run(masks, offline).check(what, tool, *want);
+                    }
                 }
             });
         }
@@ -838,10 +848,10 @@ fn a_package_with_no_leave_to_ask_is_asked_about_by_no_path() {
     told.check("as its archive", &HOSTED, Want::Clean(1));
     says(
         &told,
-        " Without proof: 1 as its archive has it, which no host may be asked about. ",
+        "verified, packages: 1 crates locked, no host may be asked about them: every file is the commit's or of one of these packages. ",
     );
     let members = told.line["sets"]["over"].to_string();
-    let want = "#vendor/zebra;kind=unasked;manager=crates;claims=zebra@1.0.0\"";
+    let want = "#vendor/zebra;kind=unasked;manager=crates;claims=zebra@1.0.0;lock=Cargo.lock\"";
     assert!(members.contains(want), "{members}");
     assert!(!members.contains("ref:pkg:"), "{members}");
     // Nor is it said that a host was not asked, which is so with the network too.
@@ -864,7 +874,8 @@ fn a_package_with_no_leave_to_ask_is_asked_about_by_no_path() {
     world.write(&format!("{at}/lib/okapi"), &Body::File("2".into()));
     let told = run();
     assert_eq!(told.report["result"], "unconfirmed", "{}", told.report);
-    assert_eq!(told.report["vouched"], json!({"crates": {"none": 2}}));
+    let vouched = json!({"crates": {"locked": 1, "none": 1}});
+    assert_eq!(told.report["vouched"], vouched);
     let packages = &told.line["data"]["packages"]["crates"];
     let count = |name: &str| packages[name].as_u64().unwrap();
     assert_eq!(
@@ -1038,10 +1049,10 @@ fn the_status_of_three_managers_has_their_counts_and_no_name() {
     let told = world.run(&[], false);
     let shown = &told.status["recent"][0];
     for tool in tools() {
-        let word = if tool.is_vouched() { "signed" } else { "none" };
-        let mut vouched = json!({"contradicted": 1, "none": 1});
-        let count = if tool.is_vouched() { 1 } else { 2 };
-        vouched[word] = json!(count);
+        let vouched = match tool.step(false) {
+            Some(step) => json!({"contradicted": 1, "none": 1, step: 1}),
+            None => json!({"contradicted": 1, "none": 2}),
+        };
         let name = tool.name();
         assert_eq!(shown["verification"]["vouched"][name], vouched, "{name}");
         let packages = &shown["envelope"]["data"]["packages"][name];

@@ -68,7 +68,7 @@ impl Tool for Npms {
         hostile_archives("package", good)
     }
     /// Its registry signs what the cache has.
-    fn is_vouched(&self) -> bool {
-        true
+    fn step(&self, offline: bool) -> Option<&'static str> {
+        Some(if offline { "locked" } else { "signed" })
     }
 }

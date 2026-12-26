@@ -95,8 +95,9 @@ pub(crate) trait Adapter: Sync {
     fn project<'a>(&'a self, look: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete>;
     /// What it needs of an archive.
     fn wants(&self) -> Wants;
-    /// What the tool makes of an archive as it installs it, in each way it can. The first is compared file by file. Asked only of an
-    /// archive that has the hash it was to have.
+    /// What the tool makes of an archive as it installs it, in each way it can. A package is as its archive when it is one of these to the last
+    /// file, and else its differences are those from the nearest, the first of them where two are as near. Asked only of an archive that has
+    /// the hash it was to have.
     fn layouts(&self, archive: &Archive) -> Vec<Layout>;
     /// Whether the file at `path` is a list the tool keeps for itself, let through and named.
     fn is_own_list(&self, _path: &str, _kind: Kind) -> bool {
@@ -160,6 +161,21 @@ pub(crate) struct Claim {
     pub doubts: Vec<PackageDoubt>,
     /// What to compare it with, when that is at hand.
     pub reference: Option<Reference>,
+    /// Whether a cache has it that the host gave `reference` under the package's name. Only then has one that is as its reference the
+    /// host's name in the record, when the host may be asked about it too.
+    pub from_host: bool,
+    /// The lockfile that names the package.
+    pub lock: Option<Lock>,
+}
+
+/// What a lockfile says of the package at a folder: which one it is, and which archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Lock {
+    /// The path of the lockfile, which governs the folder: the nearest one above the outermost folder that holds the package.
+    pub path: String,
+    pub package: Package,
+    /// The hash it has for the archive. An entry that has none, or one of a kind that is not read, names nothing.
+    pub hash: Hash,
 }
 
 /// Why no host is asked about a package.
@@ -492,7 +508,7 @@ fn up_from(path: &str) -> impl Iterator<Item = &str> {
 }
 
 /// The folders above `path`, from the inside out, without the root.
-fn above(path: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn above(path: &str) -> impl Iterator<Item = &str> {
     path.rmatch_indices('/').map(|(end, _)| &path[..end])
 }
 
@@ -661,7 +677,7 @@ fn inspect_one(
             if late() {
                 return Err(Incomplete::OutOfTime);
             }
-            let one = compare::installed(look, project, folder, files)?;
+            let one = compare::installed(look, project, tops, folder, files)?;
             done.push(((*folder).to_owned(), one));
         }
         Ok(done)

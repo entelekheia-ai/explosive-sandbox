@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use ref_id::{BuildParts, FragmentParts, Pair, QualifierValue};
 
 use crate::packages::compare::{Compared, Installed};
-use crate::packages::{Found, Package};
+use crate::packages::{Found, Package, above};
 use crate::repo::{Mode, NoCommit, Repo, hex};
 use crate::stage::tree::{Entries, Id, Kind, folder_of, in_git, split};
 use crate::stage::{Contents, json_len, swhid};
@@ -116,7 +116,8 @@ impl<'a> Tree<'a> {
 
     /// The hash of the package's folder at `path`, by its files alone: without the packages installed in it, the
     /// files that are tolerated anywhere and empty folders, so that a package has one hash wherever it is and whatever is
-    /// installed in it. The first two have members of their own.
+    /// installed in it. The first two have members of their own, and so have the folders of a package that was not compared
+    /// ([`Tree::bare`]).
     fn own(&self, found: &Found, path: &str) -> Option<Id> {
         let below = format!("{path}/");
         let inside = self.entries.range(below.clone()..);
@@ -132,6 +133,32 @@ impl<'a> Tree<'a> {
             })
             .collect();
         folder_of(files?.into_iter())
+    }
+
+    /// The outermost folders of the package at `path` that have no file but those that are tolerated anywhere, without those of the packages
+    /// installed in it. The hash of the package says nothing of them.
+    fn bare(&self, found: &Found, path: &str) -> Vec<&'a str> {
+        let below = format!("{path}/");
+        let inside = self.entries.range(below.clone()..);
+        let inside = inside.take_while(|(path, _)| path.starts_with(&below));
+        let (mut folders, mut filled) = (Vec::new(), HashSet::new());
+        for (path, entry) in inside.filter(|(path, _)| !found.is_nested(&path[below.len()..])) {
+            if entry.kind == Kind::Dir {
+                folders.push(path.as_str());
+            } else if !self.tolerated.contains(path.as_str()) {
+                filled.extend(above(path));
+            }
+        }
+        // A folder comes before those in it.
+        let mut bare: Vec<&str> = Vec::new();
+        let mut met = HashSet::new();
+        for folder in folders.into_iter().filter(|f| !filled.contains(f)) {
+            if !above(folder).any(|up| met.contains(up)) {
+                bare.push(folder);
+                met.insert(folder);
+            }
+        }
+        bare
     }
 
     /// Adds `path`, which the base has otherwise, and what is there.
@@ -155,7 +182,12 @@ impl<'a> Tree<'a> {
             self.folded.borrow_mut().push(path);
             return;
         }
-        if let Some((found, _)) = self.package_at(&path) {
+        if let Some((found, package)) = self.package_at(&path) {
+            // Of one that was compared it is known whether a folder without files is more than was published.
+            let bare = match package.is_compared() {
+                true => Vec::new(),
+                false => self.bare(found, &path),
+            };
             let installed = found.nested_in(&path);
             if let Some(installed) = installed.filter(|at| self.entries.contains_key(at)) {
                 self.add(installed, tracked, out);
@@ -164,9 +196,17 @@ impl<'a> Tree<'a> {
             let inside = self.entries.range(below.clone()..);
             let inside = inside.take_while(|(path, _)| path.starts_with(&below));
             for (path, _) in inside.filter(|(path, _)| self.tolerated.contains(path.as_str())) {
-                if !found.is_nested(&path[below.len()..]) {
+                let is_in = |bare: &&str| {
+                    let rest = path.strip_prefix(*bare);
+                    rest.is_some_and(|rest| rest.starts_with('/'))
+                };
+                // The member of a folder says all there is in it.
+                if !found.is_nested(&path[below.len()..]) && !bare.iter().any(is_in) {
                     self.add(path.clone(), tracked, out);
                 }
+            }
+            for bare in bare {
+                self.add(bare.to_owned(), tracked, out);
             }
         }
         if matches!(what, What::Dir(_)) && self.found.iter().any(|f| f.holds.contains(&path)) {
@@ -302,20 +342,24 @@ impl<'a> Tree<'a> {
         build(subject, &state, Some(&encode(path)), &refinements)
     }
 
-    /// The member of the package at `path`. Only one that is as published, and that its host may be asked about, is named as its host's; any
-    /// other is a folder of the project, with what is known of it, its manager and the name its manifest declares.
+    /// The member of the package at `path`. Only one that is as its archive, that a cache says its host gave, and that its host may be asked
+    /// about, is named as its host's; any other is a folder of the project, with what is known of it, its manager and the name its manifest
+    /// declares. Each has the lockfile that names it: of one that is as its archive that is the one the archive was taken by.
     fn package(&self, subject: (&str, &str), path: &str, state: &str) -> Option<String> {
         let (found, installed) = self.package_at(path)?;
         let standing = installed.standing.is();
-        let is_named = standing == Compared::Intact && installed.may_be_asked;
-        if is_named
+        let lock = installed.lock.as_ref().map(|lock| encode(lock.as_bytes()));
+        let lock = lock.as_deref();
+        if standing == Compared::Intact
+            && installed.may_be_asked
+            && installed.from_host
             && let Some(package) = &installed.package
-            && let Some(member) = package_member(found, path, state, package)
+            && let Some(member) = package_member(found, path, state, package, lock)
         {
             return Some(member);
         }
         let kind = match standing {
-            Compared::Intact if is_named => "intact",
+            Compared::Intact if installed.may_be_asked => "intact",
             Compared::Intact => "unasked",
             Compared::Altered => "altered",
             Compared::Claimed => "claimed",
@@ -328,6 +372,7 @@ impl<'a> Tree<'a> {
             ("kind", Some(kind)),
             ("manager", Some(found.manager)),
             ("claims", claims.as_deref()),
+            ("lock", lock),
         ];
         build(subject, state, Some(&path), &refinements)
     }
@@ -483,28 +528,40 @@ fn build(
     .ok()
 }
 
-/// The member of the folder at `path` as the published `package` of the manager of `found`; `None` when the scheme does not take it.
-fn package_member(found: &Found, path: &str, state: &str, package: &Package) -> Option<String> {
+/// The member of the folder at `path` as the published `package` of the manager of `found`, with the path of the lockfile that names it as
+/// [`encode`] writes it; `None` when the scheme does not take it. The scheme passes on `lock`, a qualifier it does not know.
+fn package_member(
+    found: &Found,
+    path: &str,
+    state: &str,
+    package: &Package,
+    lock: Option<&str>,
+) -> Option<String> {
     let Package { name, version } = package;
     let file = format!("{path}/{}", found.manifest);
     let name = match name.strip_prefix('@') {
         Some(rest) => format!("%40{rest}"),
         None => name.to_owned(),
     };
+    let mut qualifiers = vec![
+        ("state".into(), QualifierValue::Plain(state.into())),
+        ("corpus".into(), QualifierValue::Plain(file.clone())),
+    ];
+    qualifiers.extend(lock.map(|lock| ("lock".into(), QualifierValue::Plain(lock.into()))));
     let built = ref_id::build(&BuildParts {
         r#type: "pkg".into(),
         locator: format!("{}/{name}@{version}", found.manager),
-        qualifiers: vec![
-            ("state".into(), QualifierValue::Plain(state.into())),
-            ("corpus".into(), QualifierValue::Plain(file.clone())),
-        ],
+        qualifiers,
         fragment: None,
     })
     .ok()?;
-    // The path must come back from it as it is.
+    // The paths must come back from it as they are.
     let parsed = ref_id::parse(&built).ok().filter(|p| p.status == "ok")?;
-    let corpus = parsed.qualifiers.iter().find(|q| q.key == "corpus")?;
-    (corpus.value == file).then_some(built)
+    let value = |key: &str| {
+        let found = parsed.qualifiers.iter().find(|q| q.key == key);
+        found.map(|q| q.value.as_str())
+    };
+    (value("corpus") == Some(&file) && value("lock") == lock).then_some(built)
 }
 
 /// The path [`encode`] wrote as `text`; `None` when it wrote no such text.

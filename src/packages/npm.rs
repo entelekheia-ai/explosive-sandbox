@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! npm's packages and pnpm's: one adapter, since they share the layout, the registry and the evidence of where a package came from.
 //!
-//! The archive is the one npm keeps in the user's cache, where npm's own index says that it came from the public registry under that
-//! name and version. That is as good as npm was when it fetched it: a project's `.npmrc` can send npm through a proxy that answers for
-//! the registry.
+//! The archive is the one with the hash that the lockfile has for the package, wherever it came from, when npm's cache of this user has it.
+//! npm's own index says besides whether it came from the public registry under that name and version. That is as good as npm was when it
+//! fetched it: a project's `.npmrc` can send npm through a proxy that answers for the registry.
 
 pub(crate) mod pnpm;
 pub(crate) mod signatures;
@@ -17,14 +17,15 @@ use serde::{Deserialize, Deserializer};
 use super::archive::{Archive, File, MAX_ARCHIVE, Wants};
 use super::compare::MAX_CLAIM;
 use super::{
-    Adapter, Beside, Claim, Host, Layout, Look, NotAsked, Package, Place, Project, Reference, Swap,
-    led_to,
+    Adapter, Beside, Claim, Host, Layout, Lock as Named, Look, NotAsked, Package, Place, Project,
+    Reference, Swap, led_to,
 };
 use crate::stage::tree::{Kind, split};
 use crate::state::{Incomplete, PackageDoubt, PackageLinked};
 use pnpm::Registries;
 use signatures::{
-    KEYS, REGISTRY, Registry, came_as, content, is_name, is_version, sha512_of, url_of,
+    KEYS, REGISTRY, Registry, came_as, content, integrity_of, is_name, is_version, sha512_of,
+    url_of,
 };
 
 /// The lockfile. The nearest one above a package's outermost `node_modules` speaks for it.
@@ -221,6 +222,20 @@ impl<'a> Tree<'a> {
         };
         from.is_some_and(|from| from.has_public(&package.name)) || is_told()
     }
+
+    /// What pnpm's lockfile says of `package`, which the manifest at `folder` says it is. The lockfile has no folders, so only where the name of
+    /// the folder in pnpm's store says that this very version belongs there: a package anywhere else can be in the place of another.
+    fn named_by_pnpms(&self, folder: &str, package: &Package) -> Option<Named> {
+        let store = format!("{}/{PNPM}/", outermost(folder)?);
+        let (step, name) = folder.strip_prefix(&store)?.split_once("/node_modules/")?;
+        (name == package.name && pnpm::is_kept_in(step, package)).then_some(())?;
+        let (at, lock) = lock_of(&self.pnpm, folder)?;
+        Some(Named {
+            path: join(at, pnpm::LOCK),
+            package: package.clone(),
+            hash: sha512_of(lock.packages.get(&package.to_string())?)?,
+        })
+    }
 }
 
 impl Project for Tree<'_> {
@@ -291,25 +306,30 @@ impl Project for Tree<'_> {
         let public = from_registry
             .filter(|_| !self.npm_elsewhere)
             .map(|s| &s.package);
-        let reference = from_registry.and_then(|source| {
-            let hash = sha512_of(&source.integrity)?;
-            let given = came_as(&self.look.files(), &source.url);
-            (given == Some(hash)).then_some(())?;
-            Some(Reference::Archive {
-                package: source.package.clone(),
-                at: Place::Cache(NPM_CACHE, content(&hash)?),
-                hash,
-                integrity: source.integrity.clone(),
+        let by_npms = lock.zip(locked).and_then(|((at, _), locked)| {
+            Some(Named {
+                path: join(at, LOCK),
+                package: locked.package(folder)?,
+                hash: sha512_of(locked.integrity.as_deref()?)?,
             })
         });
+        let named = by_npms.or_else(|| self.named_by_pnpms(folder, declared.as_ref()?));
+        let archive = named.as_ref().and_then(|named| {
+            let at = Place::Cache(NPM_CACHE, content(&named.hash)?);
+            Some((named, at))
+        });
+        // npm's own index says that this archive came from the public registry under this name.
+        let from_host = from_registry.is_some_and(|source| {
+            let hash = sha512_of(&source.integrity);
+            hash.is_some() && came_as(&self.look.files(), &source.url) == hash
+        });
         let by_pnpm = || declared.as_ref().filter(|p| self.is_pnpms(folder, p));
-        // npm's own index says that the archive came from the public registry: it was asked before, whatever the settings say now. Only with
-        // the archive there: without it the package is not known to be that one.
-        let by_npm = || match &reference {
-            Some(Reference::Archive { package, at, .. }) => {
-                self.look.is_cached(at, MAX_ARCHIVE).then_some(package)
-            }
-            _ => None,
+        // Then it was asked before, whatever the settings say now. Only with the archive there: without it the package is not known to be that
+        // one. An archive that is there for its hash alone says nothing of who can be asked.
+        let by_npm = || {
+            let (named, at) = archive.as_ref().filter(|_| from_host)?;
+            let is_there = self.look.is_cached(at, MAX_ARCHIVE);
+            is_there.then_some(&named.package)
         };
         let ask = match public.or_else(by_npm).or_else(by_pnpm) {
             Some(p) if is_name(&p.name) && is_version(&p.version) => Ok(p.clone()),
@@ -317,12 +337,20 @@ impl Project for Tree<'_> {
             None if is_elsewhere => Err(NotAsked::Elsewhere),
             None => Err(NotAsked::NoEvidence),
         };
+        let reference = archive.map(|(named, at)| Reference::Archive {
+            package: named.package.clone(),
+            at,
+            hash: named.hash,
+            integrity: integrity_of(&named.hash),
+        });
         Claim {
             declared,
             lockfile: source.map(|source| source.package),
             ask,
             doubts,
             reference,
+            from_host,
+            lock: named,
         }
     }
 }
@@ -421,6 +449,17 @@ struct Locked {
     integrity: Option<String>,
     #[serde(default)]
     link: bool,
+}
+
+impl Locked {
+    /// The package the entry of `folder` is of; `None` for a link, and for one with no version.
+    fn package(&self, folder: &str) -> Option<Package> {
+        let name = self.name.as_deref().or_else(|| named_by(folder))?;
+        (!self.link).then_some(Package {
+            name: name.to_owned(),
+            version: self.version.clone()?,
+        })
+    }
 }
 
 /// The parts of a manifest that are read.

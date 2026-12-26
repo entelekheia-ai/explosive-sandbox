@@ -327,10 +327,20 @@ fn a_package_is_confirmed_only_by_what_came_from_the_registry_under_that_name() 
             "version": "19.0.0", "resolved": resolved, "integrity": integrity(&forged),
         })
     };
+    let member = || {
+        let (members, _) = rig.composed(&rig.at("p"), &[]);
+        let own = members
+            .list
+            .iter()
+            .find(|m| m.contains("node_modules/react"));
+        own.unwrap().clone()
+    };
     for resolved in ["https://example.com/react-19.0.0.tgz", "file:react.tgz"] {
         npm.locked("node_modules/react", entry(resolved));
+        // It is what the lockfile asks for, and is not said to be the registry's.
         let found = npm.found();
-        assert_eq!(counts(&found), [0, 0, 1, 1]);
+        assert_eq!(counts(&found), [1, 0, 0, 1]);
+        assert!(member().contains(";kind=unasked;"), "{}", member());
         assert_eq!(
             found.doubted_list.unwrap()[0].why,
             [PackageDoubt::OtherSource]
@@ -339,17 +349,20 @@ fn a_package_is_confirmed_only_by_what_came_from_the_registry_under_that_name() 
     npm.locked("node_modules/react", entry(&url("react", "19.0.0")));
     assert_eq!(
         counts(&npm.found()),
-        [0, 0, 1, 0],
-        "the registry never gave this archive"
+        [1, 0, 0, 0],
+        "the registry never gave this archive, and the lockfile asks for it"
     );
-    // The registry's own is another, so what is there cannot be it.
+    assert!(member().contains(";kind=intact;"), "{}", member());
+    // The registry's own is another, so it has no name of the registry's.
     npm.cache(
         &url("react", "19.0.0"),
         &archive(&[("package/index.js", file, 0o644, b"y")]),
     );
-    assert_eq!(counts(&npm.found()), [0, 0, 1, 0]);
+    assert_eq!(counts(&npm.found()), [1, 0, 0, 0]);
+    assert!(member().contains(";kind=intact;"), "{}", member());
     npm.cache(&url("react", "19.0.0"), &forged);
     assert_eq!(counts(&npm.found()), [1, 0, 0, 0]);
+    assert!(member().starts_with("ref:pkg:npm/react@19.0.0;"));
     // Content that is not what its name says.
     let content = sharded("content-v2/sha512", &Sha512::digest(&forged));
     std::fs::write(rig.at("npm").join(content), b"other").unwrap();
@@ -914,7 +927,7 @@ fn a_ds_store_file_alters_no_package_and_is_recorded_apart() {
     let of = || {
         npm.write_lock();
         let (members, found) = rig.composed(&rig.at("p"), &[]);
-        let end = "corpus=node_modules/a/package.json";
+        let end = "corpus=node_modules/a/package.json;lock=package-lock.json";
         let package = members.list.iter().find(|m| m.ends_with(end)).cloned();
         (package, members, counts(&of_npm(found)))
     };
@@ -1086,4 +1099,132 @@ fn a_project_that_sends_npm_elsewhere_has_no_package_taken_for_the_public_regist
     assert!(claimed());
     rig.write(&[(".npmrc", "registry=https://x\n")]);
     assert!(!claimed());
+}
+
+/// Class: a package nobody touched told as altered, by what made it of the archive. pnpm keeps the name of a `.gitignore`, and npm does not.
+#[test]
+fn a_package_pnpm_installed_is_as_the_archive_that_npms_cache_has_of_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new(&[("x", "1")]);
+    let npm = Npm::new(&rig);
+    let manifest = r#"{"name":"a","version":"1.0.0","bin":"run"}"#;
+    let file = tar::EntryType::Regular;
+    let bytes = archive(&[
+        ("package/package.json", file, 0o644, manifest.as_bytes()),
+        ("package/.gitignore", file, 0o644, b"x"),
+        ("package/run", file, 0o644, b"#!/usr/bin/env node\r\n"),
+    ]);
+    npm.cache("https://elsewhere.example/a", &bytes);
+    let at = "node_modules/.pnpm/a@1.0.0/node_modules/a";
+    let of = integrity(&bytes);
+    let lock = format!(
+        "lockfileVersion: '9.0'\n\npackages:\n\n  a@1.0.0:\n    resolution: {{integrity: {of}}}\n"
+    );
+    rig.write(&[
+        ("pnpm-lock.yaml", &lock),
+        (&format!("{at}/package.json"), manifest),
+        (&format!("{at}/.gitignore"), "x"),
+        (&format!("{at}/run"), "#!/usr/bin/env node\r\n"),
+    ]);
+    let member = || {
+        let (members, _) = rig.composed(&rig.at("p"), &[]);
+        let own = members.list.into_iter().find(|m| m.contains(at));
+        own.unwrap().split_once('#').unwrap().1.to_owned()
+    };
+    let want = |kind: &str| format!("{at};kind={kind};manager=npm;claims=a@1.0.0");
+    let lock = ";lock=pnpm-lock.yaml";
+    assert_eq!(member(), want("unasked") + lock);
+    // The command as pnpm makes one of it.
+    rig.write(&[(&format!("{at}/run"), "#!/usr/bin/env node\n")]);
+    let run = rig.at("p").join(at).join("run");
+    std::fs::set_permissions(run, PermissionsExt::from_mode(0o755)).unwrap();
+    assert_eq!(member(), want("unasked") + lock);
+    let registries = "registries:\n  default: https://registry.npmjs.org/\n";
+    rig.write(&[("node_modules/.modules.yaml", registries)]);
+    assert_eq!(member(), want("intact") + lock);
+    // One difference from what pnpm makes, and three from what npm does.
+    rig.write(&[(&format!("{at}/.gitignore"), "evil")]);
+    let found = of_npm(rig.composed(&rig.at("p"), &[]).1);
+    assert_eq!(found.altered_list.unwrap()[0].count, 1);
+    assert_eq!(member(), want("altered"));
+    std::fs::remove_dir_all(rig.at("npm")).unwrap();
+    assert_eq!(member(), want("claimed") + lock);
+}
+
+/// The hash in the lockfile says which archive it is, and an address says only who can be asked.
+#[test]
+fn a_lockfile_names_a_package_without_an_address_too() {
+    let rig = Rig::new(&[("x", "1")]);
+    let npm = Npm::new(&rig);
+    npm.install("node_modules/a", "a", "1.0.0", &index(), true);
+    let mut entry = npm.lock.borrow()["node_modules/a"].clone();
+    entry.as_object_mut().unwrap().remove("resolved");
+    npm.locked("node_modules/a", entry);
+    npm.write_lock();
+    let (members, _) = rig.composed(&rig.at("p"), &[]);
+    let own = members.list.iter().find(|m| m.contains("node_modules/a"));
+    let end = "#node_modules/a;kind=unasked;manager=npm;claims=a@1.0.0;lock=package-lock.json";
+    assert!(own.unwrap().ends_with(end), "{own:?}");
+}
+
+/// Class: a package in the place of another one that the lockfile names too. pnpm's lockfile has no folders, and the manifest is the project's to
+/// write: the name of the folder in pnpm's store says which one belongs there.
+#[test]
+fn pnpms_lockfile_names_a_package_only_in_the_folder_pnpm_keeps_it_in() {
+    let rig = Rig::new(&[("x", "1")]);
+    let npm = Npm::new(&rig);
+    let manifest = |name: &str| format!(r#"{{"name":"{name}","version":"2.0.0"}}"#);
+    let file = tar::EntryType::Regular;
+    let mut lock = "lockfileVersion: '9.0'\n\npackages:\n".to_owned();
+    for name in ["a", "@s/a"] {
+        let manifest = manifest(name);
+        let bytes = archive(&[("package/package.json", file, 0o644, manifest.as_bytes())]);
+        npm.cache(&format!("https://elsewhere.example/{name}"), &bytes);
+        let of = integrity(&bytes);
+        for version in ["1.0.0", "2.0.0"] {
+            lock += &format!("\n  '{name}@{version}':\n    resolution: {{integrity: {of}}}\n");
+        }
+    }
+    rig.write(&[("pnpm-lock.yaml", &lock)]);
+    let is_named = |folder: &str, name: &str| {
+        rig.write(&[(&format!("{folder}/package.json"), &manifest(name))]);
+        let (members, _) = rig.composed(&rig.at("p"), &[]);
+        let all = members.list.join("\n");
+        let is = all.contains(";lock=pnpm-lock.yaml");
+        assert_eq!(
+            is,
+            all.contains(&format!("#{folder};kind=unasked;")),
+            "{all}"
+        );
+        std::fs::remove_dir_all(rig.at("p/node_modules")).unwrap();
+        is
+    };
+    for (step, name, want) in [
+        ("a@2.0.0", "a", true),
+        ("a@2.0.0_b@1.0.0", "a", true),
+        ("@s+a@2.0.0", "@s/a", true),
+        // The files of 2.0.0 where 1.0.0 belongs.
+        ("a@1.0.0", "a", false),
+        ("a@1.0.0_a@2.0.0", "a", false),
+        ("a@2.0.0-rc", "a", false),
+        ("a@2.0.01", "a", false),
+        ("b@2.0.0", "a", false),
+        ("a@2.0.0", "@s/a", false),
+        ("@s/a@2.0.0", "@s/a", false),
+        ("node_modules", "a", false),
+    ] {
+        let folder = format!("node_modules/.pnpm/{step}/node_modules/{name}");
+        assert_eq!(is_named(&folder, name), want, "{folder}");
+    }
+    // Under another name than its own, and where no folder says the version.
+    for (folder, name) in [
+        ("node_modules/.pnpm/a@2.0.0/node_modules/b", "a"),
+        ("node_modules/a", "a"),
+        (
+            "node_modules/a/node_modules/.pnpm/a@2.0.0/node_modules/a",
+            "a",
+        ),
+    ] {
+        assert!(!is_named(folder, name), "{folder}");
+    }
 }

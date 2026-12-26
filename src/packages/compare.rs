@@ -2,14 +2,15 @@
 //! Comparing a package with what it should be. [`Standing`] is made here alone: its field is private to this module, so no adapter can
 //! give one.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
 
 use super::archive::{self, Archive, MAX_ARCHIVE};
 use super::cache::is_plain;
 use super::commit::tree_of;
 use super::{
-    Adapter, Hash, Layout, Look, Package, Project, Reference, Swap, TOLERATED, is_tolerated,
+    Adapter, Hash, Layout, Lock, Look, Package, Project, Reference, Swap, TOLERATED, above,
+    is_tolerated, up_from,
 };
 use crate::stage::swhid;
 use crate::stage::tree::{Id, Kind, folder_of, split};
@@ -52,14 +53,50 @@ pub(crate) struct Installed {
     pub package: Option<Package>,
     /// Whether its host may be asked about `package`: that it is as its archive is no leave to.
     pub may_be_asked: bool,
+    /// Whether a cache has it that its host gave this archive under the name of `package`.
+    pub from_host: bool,
+    /// The path of the lockfile that names `package`, none for one that is altered. When the package is as its archive, that one has the hash
+    /// this lockfile has for it; when it was not compared, the lockfile only names it.
+    pub lock: Option<String>,
     pub altered: Option<PackageAltered>,
     pub doubted: Option<PackageDoubted>,
 }
 
-/// Compares the package at `folder`, whose files are `files` by path in the stage and in the package.
+impl Installed {
+    /// Whether there was something to compare it with, whatever came of it.
+    pub(crate) fn is_compared(&self) -> bool {
+        self.standing.is() == Compared::Intact || self.altered.is_some()
+    }
+}
+
+/// Whether the file at `path` is one that can speak for the package at `folder`, whose outermost folder is among `tops`: a regular file above
+/// that one, in no other of them, with none of its name nearer.
+fn governs(look: &Look, tops: &BTreeSet<String>, path: &str, folder: &str) -> bool {
+    let (at, name) = split(path);
+    let is_file = matches!(look.kind(path), Some(Kind::File { .. }));
+    let Some(top) = up_from(folder).find(|up| tops.contains(*up)) else {
+        return false;
+    };
+    // The folders above the outermost one, from the inside out, and last the root.
+    let mut between = above(top).chain([""]).take_while(|up| *up != at);
+    let is_above = at.is_empty() || above(top).any(|up| up == at);
+    let is_nearer = |up: &str| {
+        let other = if up.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{up}/{name}")
+        };
+        look.kind(&other).is_some()
+    };
+    is_file && is_above && !between.any(is_nearer)
+}
+
+/// Compares the package at `folder`, whose files are `files` by path in the stage and in the package. `tops` are the outermost folders of its
+/// manager.
 pub(super) fn installed(
     look: &Look,
     project: &dyn Project,
+    tops: &BTreeSet<String>,
     folder: &str,
     files: &[(&str, &str)],
 ) -> Result<Installed, Incomplete> {
@@ -76,12 +113,30 @@ pub(super) fn installed(
         why: claim.doubts,
     });
     let ask = claim.ask.ok().filter(is_package);
-    let of = |standing, package: Option<Package>, altered| Installed {
-        standing: Standing(standing),
-        may_be_asked: ask.is_some() && ask == package,
-        package,
-        altered,
-        doubted: doubted.clone(),
+    let lock = claim.lock;
+    let lock = lock.filter(|lock| governs(look, tops, &lock.path, folder));
+    let compared_with = match &claim.reference {
+        Some(Reference::Archive { hash, .. }) => Some(*hash),
+        _ => None,
+    };
+    let of = |standing, package: Option<Package>, altered| {
+        // What an adapter says of the two goes for nothing: the archive that it was compared with is the one the lockfile has.
+        let names = |lock: &&Lock| match standing {
+            Compared::Intact => compared_with == Some(lock.hash),
+            Compared::Claimed | Compared::Unconfirmed => true,
+            Compared::Altered => false,
+        };
+        let lock = lock.as_ref().filter(names);
+        let lock = lock.filter(|lock| package.as_ref() == Some(&lock.package));
+        Installed {
+            standing: Standing(standing),
+            may_be_asked: ask.is_some() && ask == package,
+            from_host: claim.from_host,
+            lock: lock.map(|lock| lock.path.clone()),
+            package,
+            altered,
+            doubted: doubted.clone(),
+        }
     };
     let unknown = || match &ask {
         Some(package) => of(Compared::Claimed, Some(package.clone()), None),
@@ -102,7 +157,7 @@ pub(super) fn installed(
             let Some(published) = found else {
                 return Ok(unknown());
             };
-            (package, integrity, by_file(look, folder, files, &published))
+            (package, integrity, by_any(look, folder, files, &published))
         }
         Some(Reference::Commit {
             package,
@@ -146,15 +201,32 @@ pub(super) fn installed(
     })
 }
 
-/// How `files` differ from the first layout of `published`.
+/// How `files` differ from the layout of `published` that is nearest to them, the first of those as near.
+fn by_any(look: &Look, folder: &str, files: &[(&str, &str)], published: &Published) -> Differences {
+    let mut nearest: Option<Differences> = None;
+    for layout in &published.layouts {
+        let left = nearest.as_ref().map_or(u64::MAX, |one| one.count);
+        if left == 0 {
+            break;
+        }
+        let one = by_file(look, folder, files, &layout.0, &published.folders);
+        if one.count < left {
+            nearest = Some(one);
+        }
+    }
+    // There is always one: [`Published`] is made of no archive without.
+    nearest.unwrap_or_default()
+}
+
+/// How `files` differ from `wanted`, in the folders `folders` and those the files are in.
 fn by_file(
     look: &Look,
     folder: &str,
     files: &[(&str, &str)],
-    published: &Published,
+    wanted: &BTreeMap<String, archive::File>,
+    folders: &HashSet<String>,
 ) -> Differences {
     let stage = look.stage;
-    let wanted = published.layouts.first().map(|layout| &layout.0);
     let mut differences = Differences::default();
     let mut seen = HashSet::new();
     // A folder with nothing but what is let through is one more than was published.
@@ -167,14 +239,14 @@ fn by_file(
             continue;
         };
         // A folder is what is in it; an empty one is more than was published.
-        if kind == Kind::Dir && (filled.contains(path) || published.folders.contains(*rest)) {
+        if kind == Kind::Dir && (filled.contains(path) || folders.contains(*rest)) {
             continue;
         }
         seen.insert(*rest);
         if stage.tolerated.contains(*path) {
             continue;
         }
-        let want = wanted.and_then(|files| files.get(*rest));
+        let want = wanted.get(*rest);
         let same = want.is_some_and(|want| {
             Some(&want.id()) == id
                 && kind
@@ -194,7 +266,7 @@ fn by_file(
             });
         }
     }
-    for (rest, want) in wanted.into_iter().flatten() {
+    for (rest, want) in wanted {
         if !seen.contains(rest.as_str()) {
             let path = format!("{folder}/{rest}");
             let masked = |m: &String| {

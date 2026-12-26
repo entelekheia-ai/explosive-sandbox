@@ -262,9 +262,11 @@ fn only_a_package_as_published_has_the_registrys_name() {
     npm.write_lock();
     let clean = ends(&rig.members().list);
     let pkg = |name: &str, at: &str| {
-        format!("pkg:npm/{name}@1.0.0 swh:1:dir ;corpus=node_modules/{at}/package.json")
+        format!(
+            "pkg:npm/{name}@1.0.0 swh:1:dir ;corpus=node_modules/{at}/package.json;lock=package-lock.json"
+        )
     };
-    let far = "folder:x swh:1:dir #node_modules/far;kind=claimed;manager=npm;claims=far@1.0.0";
+    let far = "folder:x swh:1:dir #node_modules/far;kind=claimed;manager=npm;claims=far@1.0.0;lock=package-lock.json";
     let good = [
         pkg("%40s/good", "@s/good"),
         pkg("inner", "bad/node_modules/inner"),
@@ -297,18 +299,16 @@ fn only_a_package_as_published_has_the_registrys_name() {
         ]
     );
     // What is installed in a package is no part of its hash, and has a member of its own.
-    let inner = "corpus=node_modules/bad/node_modules/inner/package.json";
+    let inner = "corpus=node_modules/bad/node_modules/inner/package.json;lock=package-lock.json";
     assert_eq!(hash(&before, inner), hash(&after, inner));
-    let bad_before = hash(&before, "corpus=node_modules/bad/package.json");
+    let of_bad = "corpus=node_modules/bad/package.json;lock=package-lock.json";
+    let bad_before = hash(&before, of_bad);
     rig.write(&[
         ("node_modules/bad/index.js", "// bad"),
         ("node_modules/bad/node_modules/loose.js", "x"),
     ]);
     let again = rig.members();
-    assert_eq!(
-        hash(&again, "corpus=node_modules/bad/package.json"),
-        bad_before
-    );
+    assert_eq!(hash(&again, of_bad), bad_before);
     assert!(
         again
             .list
@@ -778,4 +778,94 @@ fn every_path_gives_a_member_of_its_own_that_reads_back() {
             }
         }
     }
+}
+
+/// Class: the path of a lockfile that ends the word it is in, or reads as another. What the scheme does not take in the name of a package is
+/// written as a folder's.
+#[test]
+fn the_path_of_a_lockfile_comes_back_as_it_is() {
+    for (folder, is_named) in [
+        ("plain", true),
+        ("with a space", true),
+        ("\u{e9}t\u{e9} \u{2028}", true),
+        ("%", false),
+        ("100%3B", false),
+        ("a;lock=b", false),
+        ("a#b", false),
+        ("a\nb", false),
+        ("a;b/%3B/\u{85}", false),
+    ] {
+        let rig = Rig::new(&[("x", "1")]);
+        let npm = Npm::new(&rig);
+        npm.install("node_modules/a", "a", "1.0.0", &[], true);
+        npm.write_lock();
+        let to = rig.at("p").join(folder);
+        std::fs::create_dir_all(&to).unwrap();
+        for name in ["node_modules", "package-lock.json"] {
+            std::fs::rename(rig.at("p").join(name), to.join(name)).unwrap();
+        }
+        // Or all of the folder is one member.
+        git(&to, &["add", "package-lock.json"]);
+        git(&to, &["commit", "-qm", "lock"]);
+        let members = rig.differences();
+        let own: Vec<_> = members.iter().filter(|m| m.contains("lock=")).collect();
+        let [own] = own[..] else {
+            panic!("{members:?}")
+        };
+        assert_eq!(own.starts_with("ref:pkg:npm/a@1.0.0;"), is_named, "{own}");
+        let parsed = ref_id::parse(own).unwrap();
+        let found = match &parsed.fragment {
+            Some(fragment) => {
+                assert!(own.contains(";kind=intact;manager=npm;"), "{own}");
+                fragment.refinements.last().unwrap()
+            }
+            None => parsed.qualifiers.last().unwrap(),
+        };
+        let path = format!("{folder}/package-lock.json");
+        assert_eq!(found.key, "lock");
+        assert_eq!(decode(&found.value).as_deref(), Some(path.as_bytes()));
+    }
+}
+
+/// Each member says the lockfile that names the package, whatever else is known of it, and an altered one says none.
+#[test]
+fn a_member_has_the_lockfile_that_names_the_package() {
+    let rig = Rig::new(&[("x", "1")]);
+    let npm = Npm::new(&rig);
+    let evil = [("index.js".to_owned(), "x".to_owned())];
+    npm.install("node_modules/a", "a", "1.0.0", &evil, true);
+    npm.write_lock();
+    let member = || {
+        let members = rig.differences();
+        let own = members.iter().find(|m| m.contains("node_modules/a"));
+        let own = own.unwrap().split_once("swh:1:dir:").unwrap();
+        format!("{}{}", own.0, &own.1[40..])
+    };
+    let folder = |kind: &str, end: &str| {
+        format!("ref:folder:x;state=#node_modules/a;kind={kind};manager=npm;claims=a@1.0.0{end}")
+    };
+    let lock = ";lock=package-lock.json";
+    let pkg = format!("ref:pkg:npm/a@1.0.0;state=;corpus=node_modules/a/package.json{lock}");
+    assert_eq!(member(), pkg);
+    // npm's index says that the registry gave it another.
+    let url = "https://registry.npmjs.org/a/-/a-1.0.0.tgz";
+    npm.cache(url, b"another");
+    assert_eq!(member(), folder("intact", lock));
+    // The project sends npm elsewhere, so nothing says that the public registry was asked for it.
+    rig.write(&[(".npmrc", "registry=https://x\n")]);
+    assert_eq!(member(), folder("unasked", lock));
+    rig.write(&[("node_modules/a/index.js", "y")]);
+    assert_eq!(member(), folder("altered", ""));
+    std::fs::remove_dir_all(rig.at("npm")).unwrap();
+    assert_eq!(member(), folder("unconfirmed", lock));
+    std::fs::remove_file(rig.at("p/.npmrc")).unwrap();
+    assert_eq!(member(), folder("claimed", lock));
+    // The lockfile names another version.
+    let own = r#"{"name":"a","version":"2.0.0"}"#;
+    rig.write(&[
+        ("node_modules/a/package.json", own),
+        (".npmrc", "registry=https://x\n"),
+    ]);
+    let other = folder("unconfirmed", "").replace("a@1.0.0", "a@2.0.0");
+    assert_eq!(member(), other);
 }

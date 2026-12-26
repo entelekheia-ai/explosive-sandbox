@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use sha2::{Digest, Sha256};
 
+use super::Package;
 use super::signatures::REGISTRY;
 
 /// The lockfile. As npm's, the nearest one above a package's outermost `node_modules` speaks for it.
@@ -75,6 +76,14 @@ fn plain(word: &str) -> &str {
 fn package(text: &str) -> &str {
     let text = text.strip_prefix('/').unwrap_or(text);
     text.split('(').next().unwrap_or(text)
+}
+
+/// Whether `step` is the folder of pnpm's store that `package` belongs in: its name with each slash as a plus, and its version. After an underscore
+/// come its peers, or a hash. A name too long for pnpm is cut, and then says nothing.
+pub(crate) fn is_kept_in(step: &str, package: &Package) -> bool {
+    let own = package.to_string().replace('/', "+");
+    let rest = step.strip_prefix(&own);
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
 }
 
 /// The registries pnpm installed from, as its versions to 11.22 keep them.

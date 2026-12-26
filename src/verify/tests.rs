@@ -686,7 +686,7 @@ fn a_ds_store_as_finder_writes_it_is_let_through_and_listed() {
         check(&rig, &run, "HEAD").unwrap()
     };
     let report = of();
-    let says = "verified, except 2 files not checked, .DS_Store, a@1.0.0 + .DS_Store: every other file is the commit's or of a package npm signed.";
+    let says = "verified, packages: 1 npm signed, except 2 files not checked, .DS_Store, a@1.0.0 + .DS_Store: every other file is the commit's or of one of these packages.";
     assert!(report.summary.starts_with(says), "{}", report.summary);
     assert_eq!(report.result, Outcome::Verified);
     let both = [".DS_Store", "node_modules/a/.DS_Store"];
@@ -728,7 +728,7 @@ fn what_is_let_through_beside_the_packages_is_named_or_not_let_through() {
     assert_eq!(of().result, Outcome::Verified, "{}", of().summary);
     rig.write(&[("node_modules/.package-lock.json", "echo any")]);
     let report = of();
-    let says = "verified, except 1 file not checked, .package-lock.json in \"node_modules\": ";
+    let says = "verified, packages: 1 npm signed, except 1 file not checked, .package-lock.json in \"node_modules\": ";
     assert!(report.summary.starts_with(says), "{}", report.summary);
     std::fs::set_permissions(modules.join(".package-lock.json"), exec).unwrap();
     assert_eq!(of().result, Outcome::Unconfirmed);
@@ -1454,23 +1454,29 @@ fn the_sentence_says_whose_the_packages_are_when_there_are_several_managers() {
     };
     let says = |result, all: Vec<(&str, Signatures)>, said: &BTreeMap<String, Said>| {
         let all = all.into_iter().map(|(name, one)| (name.to_owned(), one));
+        let signatures: BTreeMap<_, Signatures> = all.collect();
+        let signed = signatures.iter().filter(|(_, one)| one.signed > 0);
+        let signed =
+            signed.map(|(name, one)| (name.clone(), [("signed".into(), one.signed)].into()));
         let report = Report {
             result,
-            signatures: all.collect(),
+            vouched: signed.collect(),
+            signatures,
             ..Default::default()
         };
         summary(&report, 0, "", said, 0, false)
     };
     let none = BTreeMap::new();
     for (names, whose) in [
-        (&["npm"][..], "npm"),
-        (&["b", "npm"], "b or npm"),
-        (&["b", "c", "npm"], "b, c or npm"),
+        (&["npm"][..], "1 npm signed"),
+        (&["b", "npm"], "1 b signed, 1 npm signed"),
+        (&["b", "c", "npm"], "1 b signed, 1 c signed, 1 npm signed"),
     ] {
         let all = names.iter().map(|name| (*name, one(1, &[]))).collect();
         let says = says(Outcome::Verified, all, &none);
-        let first =
-            format!("verified: every file is the commit's or of a package {whose} signed. ");
+        let first = format!(
+            "verified, packages: {whose}: every file is the commit's or of one of these packages. "
+        );
         assert!(says.starts_with(&first), "{says}");
         for name in names {
             let each = format!(" {name} packages with {name}'s signature: 1.");
@@ -1577,10 +1583,10 @@ fn a_package_that_npms_signature_contradicts_differs() {
     assert_eq!(asked, 1);
     differs(&report, &kept);
 
-    // Nobody was asked, so nothing is known against it, and nothing for it.
+    // Nobody was asked, so nothing is known against it. It is what the commit asked for, and is not called signed.
     let (report, kept, _) = ask(None);
-    assert_eq!(report["result"], "unconfirmed", "{report}");
-    assert_eq!(report["vouched"], json!({"npm": {"none": 1}}));
+    assert_eq!(report["result"], "verified", "{report}");
+    assert_eq!(report["vouched"], json!({"npm": {"locked": 1}}));
     assert_eq!(report["signatures"]["npm"]["signed"], 0);
     assert_eq!(
         report["signatures"]["npm"]["unproven"],
@@ -1588,9 +1594,16 @@ fn a_package_that_npms_signature_contradicts_differs() {
     );
     assert_eq!(report["offlineBecause"], "requested");
     let summary = report["summary"].as_str().unwrap();
-    assert!(summary.starts_with("unconfirmed: "), "{summary}");
+    let first = "verified, packages: 1 npm locked, their signatures not asked: every file is the commit's or of one of these packages. ";
+    assert!(summary.starts_with(first), "{summary}");
     assert!(!summary.contains("npm's signature"), "{summary}");
-    assert_eq!(kept.result, VerifyResult::Unconfirmed);
+    assert!(!summary.contains(" signed"), "{summary}");
+    assert_eq!(kept.result, VerifyResult::Verified);
+    // That answer does not hide the one before it.
+    let full = journal::find(&rig.at("data"), &run).unwrap().unwrap().id;
+    let all = journal::verifications(&rig.at("data"), &[&full]).unwrap();
+    let stands = Verification::standing(&all[&full]).unwrap();
+    assert_eq!(stands.result, VerifyResult::Differs);
 
     // npm's own cache has the registry's word on it, with the signature.
     let one: serde_json::Value = serde_json::from_str(&word).unwrap();
@@ -1605,7 +1618,6 @@ fn a_package_that_npms_signature_contradicts_differs() {
 /// Class: one package answered in two ways, by what the user's cache happens to have. An empty folder more is a difference when the archive is at
 /// hand as the run starts, and is nowhere in the record when it is not.
 #[test]
-#[ignore = "a defect of the record: the hash of a package leaves out its empty folders, and nothing says that one was there"]
 fn an_empty_folder_in_a_package_is_told_without_the_archive_too() {
     let (rig, ..) = with_a_signed_one();
     std::fs::create_dir(rig.at("p/node_modules/a/empty")).unwrap();
@@ -1616,4 +1628,611 @@ fn an_empty_folder_in_a_package_is_told_without_the_archive_too() {
     std::fs::rename(rig.at("away"), rig.at("npm")).unwrap();
     let report = check(&rig, &run, "HEAD").unwrap();
     assert_ne!(report.result, Outcome::Verified, "{}", report.summary);
+}
+
+/// Class: the same, of a package that the commit tracks, and of a folder with nothing but what is let through.
+#[test]
+fn a_folder_more_with_no_file_in_a_package_never_leaves_a_run_verified() {
+    use crate::packages::npm::tests::FINDER;
+    let of = |tracked: bool, more: &dyn Fn(&Rig), away: bool| {
+        let (rig, ..) = with_a_signed_one();
+        if tracked {
+            rig.commit();
+        }
+        more(&rig);
+        if away {
+            std::fs::rename(rig.at("npm"), rig.at("away")).unwrap();
+        }
+        let run = record(&rig, &[], false);
+        if away {
+            std::fs::rename(rig.at("away"), rig.at("npm")).unwrap();
+        }
+        check(&rig, &run, "HEAD").unwrap()
+    };
+    let folder = |path: &'static str| {
+        move |rig: &Rig| std::fs::create_dir_all(rig.at("p/node_modules/a").join(path)).unwrap()
+    };
+    let finder = |rig: &Rig| rig.write(&[("node_modules/a/more/.DS_Store", FINDER)]);
+    let all: [&dyn Fn(&Rig); 4] = [
+        &folder("empty"),
+        &folder("empty/deep/er"),
+        &finder,
+        &|rig: &Rig| {
+            finder(rig);
+            folder("more/deep")(rig);
+            folder("more-")(rig);
+        },
+    ];
+    for tracked in [false, true] {
+        assert_eq!(of(tracked, &|_| (), true).result, Outcome::Verified);
+        for (n, more) in all.iter().enumerate() {
+            let report = of(tracked, more, true);
+            let what = format!("{n}, tracked: {tracked}: {}", report.summary);
+            assert_eq!(report.result, Outcome::Unconfirmed, "{what}");
+            let why: Vec<_> = report.reasons.iter().map(|r| r.why).collect();
+            assert_eq!(why, [Why::OtherFiles], "{what}");
+            assert_eq!(of(tracked, more, false).result, Outcome::Differs, "{what}");
+        }
+    }
+}
+
+/// The report of `run` against `commit` at `project`, over `network`.
+fn asked_over(
+    rig: &Rig,
+    run: &str,
+    project: &Path,
+    commit: Option<&str>,
+    network: Result<signed::Network, Offline>,
+) -> serde_json::Value {
+    let cache = rig.at("npm");
+    let with = With {
+        managers: &managers(Some(&cache), None),
+        network,
+        stop: &|| false,
+    };
+    let (report, kept) = verify(&rig.at("data"), run, project, commit, with);
+    let report = serde_json::to_value(report.unwrap()).unwrap();
+    let kept = serde_json::to_value(kept.unwrap()).unwrap();
+    for field in ["result", "vouched", "outsideLockfile", "summary"] {
+        assert_eq!(kept[field], report[field]);
+    }
+    report
+}
+
+fn offline(rig: &Rig, run: &str, commit: Option<&str>) -> serde_json::Value {
+    asked_over(rig, run, &rig.at("p"), commit, Err(Offline::Requested))
+}
+
+/// The lockfile of a project, changed.
+fn relock(rig: &Rig, change: impl Fn(&mut serde_json::Value)) {
+    let path = rig.at("p/package-lock.json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut lock = serde_json::from_str(&text).unwrap();
+    change(&mut lock);
+    std::fs::write(&path, lock.to_string()).unwrap();
+}
+
+/// Class: a package called locked that the commit did not ask for. Each way in which a lockfile gives no step.
+#[test]
+fn a_lockfile_that_is_not_the_commits_or_does_not_name_the_package_gives_no_step() {
+    use serde_json::json;
+    type Spoil = fn(&Rig);
+    let entry = "node_modules/a";
+    let track = |rig: &Rig| {
+        git(&rig.at("p"), &["add", "-A"]);
+        git(&rig.at("p"), &["commit", "-qm", "x", "--allow-empty"]);
+    };
+    // What is done before the lockfile is committed, what after, and whether the lockfile is one the package has for itself.
+    let cases: &[(&str, Spoil, Spoil)] = &[
+        (
+            "changed since, by a blank",
+            |_| (),
+            |rig| {
+                let path = rig.at("p/package-lock.json");
+                let text = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(path, format!("{text}\n")).unwrap();
+            },
+        ),
+        (
+            "not tracked",
+            |_| (),
+            |rig| {
+                git(&rig.at("p"), &["rm", "-q", "--cached", "package-lock.json"]);
+                git(&rig.at("p"), &["commit", "-qm", "x"]);
+            },
+        ),
+        (
+            "a link",
+            |rig| {
+                std::fs::rename(rig.at("p/package-lock.json"), rig.at("p/real.json")).unwrap();
+                std::os::unix::fs::symlink("real.json", rig.at("p/package-lock.json")).unwrap();
+            },
+            |_| (),
+        ),
+        (
+            "in the package",
+            |rig| {
+                let own = rig.at("p/node_modules/a/package-lock.json");
+                std::fs::copy(rig.at("p/package-lock.json"), own).unwrap();
+                relock(rig, |lock| lock["packages"] = json!({}));
+            },
+            |_| (),
+        ),
+        (
+            "in another folder",
+            |rig| {
+                std::fs::rename(
+                    rig.at("p/package-lock.json"),
+                    rig.at("p/src/package-lock.json"),
+                )
+                .unwrap();
+            },
+            |_| (),
+        ),
+        (
+            "nearer, and it does not name it",
+            |rig| {
+                std::fs::create_dir(rig.at("p/sub")).unwrap();
+                std::fs::rename(rig.at("p/node_modules"), rig.at("p/sub/node_modules")).unwrap();
+                relock(rig, |lock| {
+                    let own = lock["packages"]["node_modules/a"].take();
+                    lock["packages"] = json!({"sub/node_modules/a": own});
+                });
+                rig.write(&[("sub/package-lock.json", "{\"packages\":{}}")]);
+            },
+            |_| (),
+        ),
+        (
+            "with no hash",
+            |rig| {
+                relock(rig, |lock| {
+                    let own = lock["packages"]["node_modules/a"].as_object_mut();
+                    own.unwrap().remove("integrity");
+                });
+            },
+            |_| (),
+        ),
+        (
+            "with a hash of another kind",
+            |rig| {
+                relock(rig, |lock| {
+                    let of = "sha1-9H3xFfzKDJlYLxxH3uCCvpPbC+w=";
+                    lock["packages"]["node_modules/a"]["integrity"] = json!(of);
+                });
+            },
+            |_| (),
+        ),
+        (
+            "with two hashes",
+            |rig| {
+                relock(rig, |lock| {
+                    let own = &mut lock["packages"]["node_modules/a"]["integrity"];
+                    *own = json!(format!("{0} {0}", own.as_str().unwrap()));
+                });
+            },
+            |_| (),
+        ),
+        (
+            "as a workspace",
+            |rig| {
+                relock(rig, |lock| {
+                    lock["packages"]["node_modules/a"]["link"] = json!(true)
+                });
+            },
+            |_| (),
+        ),
+    ];
+    for (what, before, after) in cases {
+        let (rig, ..) = with_a_signed_one();
+        before(&rig);
+        track(&rig);
+        after(&rig);
+        assert!(rig.at("p").join(entry).exists() || rig.at("p/sub").exists());
+        let run = record(&rig, &[], false);
+        for commit in [None, Some("HEAD")] {
+            let report = offline(&rig, &run, commit);
+            assert_ne!(report["result"], "verified", "{what}: {report}");
+            assert_eq!(report["vouched"], json!({"npm": {"none": 1}}), "{what}");
+            let summary = report["summary"].as_str().unwrap();
+            assert!(!summary.contains("locked"), "{what}: {summary}");
+        }
+        // Whoever signs it vouches for it all the same, and it is counted apart.
+        let report = serde_json::to_value(check(&rig, &run, "HEAD").unwrap()).unwrap();
+        if report["vouched"]["npm"]["signed"] == 1 {
+            assert_eq!(report["outsideLockfile"], json!({"npm": 1}), "{what}");
+        } else {
+            assert_eq!(report["outsideLockfile"], json!({}), "{what}");
+        }
+    }
+}
+
+/// The lockfile is the one the commit asked for has, whichever commit that is, and wherever the project is in its repository.
+#[test]
+fn a_package_is_locked_by_the_commit_that_is_asked_for() {
+    use serde_json::json;
+    let (rig, ..) = with_a_signed_one();
+    let head = || git(&rig.at("p"), &["rev-parse", "HEAD"]);
+    let locked = json!({"npm": {"locked": 1}});
+    let first = head();
+    let run = record(&rig, &[], false);
+    let report = offline(&rig, &run, None);
+    assert_eq!(report["result"], "verified", "{report}");
+    assert_eq!(report["vouched"], locked);
+    assert_eq!(report["outsideLockfile"], json!({}));
+    assert_eq!(report["offlineBecause"], "requested");
+    let first_line = "verified, packages: 1 npm locked, their signatures not asked: every file is the commit's or of one of these packages. ";
+    let summary = report["summary"].as_str().unwrap();
+    assert!(summary.starts_with(first_line), "{summary}");
+    assert!(!summary.contains("Without proof"), "{summary}");
+    // A commit with another lockfile, and one after it that has this one again.
+    let text = std::fs::read_to_string(rig.at("p/package-lock.json")).unwrap();
+    rig.write(&[("package-lock.json", &format!("{text}\n"))]);
+    git(&rig.at("p"), &["commit", "-qam", "other"]);
+    let other = head();
+    rig.write(&[("package-lock.json", &text), ("src/y", "1")]);
+    git(&rig.at("p"), &["add", "src/y"]);
+    git(&rig.at("p"), &["commit", "-qam", "again"]);
+    for (commit, vouched) in [
+        (&first, &locked),
+        (&other, &json!({"npm": {"none": 1}})),
+        (&head(), &locked),
+    ] {
+        let report = offline(&rig, &run, Some(commit));
+        assert_eq!(&report["vouched"], vouched, "{commit}");
+    }
+    // Run with a lockfile of its own, which a later commit has.
+    rig.write(&[("package-lock.json", &format!("{text} "))]);
+    let run = record(&rig, &[], false);
+    assert_eq!(
+        offline(&rig, &run, None)["vouched"],
+        json!({"npm": {"none": 1}})
+    );
+    git(&rig.at("p"), &["commit", "-qam", "as it ran"]);
+    let report = offline(&rig, &run, Some("HEAD"));
+    assert_eq!(report["vouched"], locked);
+    assert_eq!(report["result"], "verified", "{report}");
+
+    // A project that is a folder of its repository.
+    for path in ["package-lock.json", "node_modules", ".gitignore"] {
+        std::fs::create_dir_all(rig.at("p/sub dir")).unwrap();
+        std::fs::rename(rig.at("p").join(path), rig.at("p/sub dir").join(path)).unwrap();
+    }
+    git(&rig.at("p"), &["add", "-A"]);
+    git(&rig.at("p"), &["commit", "-qm", "moved"]);
+    let project = rig.at("p/sub dir");
+    let (members, packages) = rig.composed(&project, &[]);
+    let run = record_with(&rig, members.list, packages, false);
+    let report = asked_over(&rig, &run, &project, None, Err(Offline::Requested));
+    assert_eq!(report["vouched"], locked, "{report}");
+    assert_eq!(report["result"], "verified");
+}
+
+/// A run that started from no commit asked for no archive, whatever it is compared with.
+#[test]
+fn a_run_with_no_commit_has_no_package_that_is_locked() {
+    use serde_json::json;
+    let (rig, ..) = with_a_signed_one();
+    std::fs::rename(rig.at("p/.git"), rig.at("git")).unwrap();
+    let run = record(&rig, &[], false);
+    std::fs::rename(rig.at("git"), rig.at("p/.git")).unwrap();
+    let report = offline(&rig, &run, Some("HEAD"));
+    assert_eq!(report["result"], "unconfirmed", "{report}");
+    assert_eq!(report["vouched"], json!({"npm": {"none": 1}}));
+    let report = serde_json::to_value(check(&rig, &run, "HEAD").unwrap()).unwrap();
+    assert_eq!(report["vouched"], json!({"npm": {"signed": 1}}));
+    assert_eq!(report["outsideLockfile"], json!({"npm": 1}));
+}
+
+/// Each thing that a host can say, or not say, of a package that the commit's lockfile names. The lockfile stands in for one that nobody asked
+/// or that did not answer, and never for one that has no word on the package.
+#[test]
+fn what_a_host_says_leaves_the_lockfile_or_not() {
+    use crate::packages::address::Url;
+    use crate::signed::Answer;
+    use serde_json::json;
+    let (rig, ..) = with_a_signed_one();
+    let run = record(&rig, &[], false);
+    let good: serde_json::Value = serde_json::from_str(&word_on_a(&rig.at("npm"))).unwrap();
+    let with = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut word = good.clone();
+        change(&mut word["dist"]);
+        Some(word.to_string())
+    };
+    let elsewhere = Rig::bare();
+    let other = crate::packages::npm::tests::Npm::new(&elsewhere);
+    let url = crate::packages::npm::signatures::url_of(&package_of("a@1.0.0").unwrap());
+    other.cache(&url, b"another archive");
+    let cases = [
+        ("no answer", None, "locked", "unreachable"),
+        (
+            "no such version",
+            Some(String::new()),
+            "none",
+            "no-signature",
+        ),
+        (
+            "no signature",
+            with(&|dist| dist["signatures"] = json!([])),
+            "none",
+            "no-signature",
+        ),
+        (
+            "one that does not hold",
+            with(&|dist| dist["signatures"][0]["sig"] = json!("eA==")),
+            "none",
+            "bad-signature",
+        ),
+        (
+            "a key that is not known",
+            with(&|dist| dist["signatures"][0]["keyid"] = json!("SHA256:new")),
+            "none",
+            "unknown-key",
+        ),
+        (
+            "an archive that is not had",
+            Some(word_on_a(&elsewhere.at("npm"))),
+            "none",
+            "no-archive",
+        ),
+    ];
+    for (what, answer, word, why) in cases {
+        let ask = |urls: &[Url]| -> Vec<Answer> {
+            let one = |_| match &answer {
+                None => Answer::Unreachable,
+                Some(text) if text.is_empty() => Answer::None,
+                Some(text) => Answer::Text(text.clone()),
+            };
+            urls.iter().map(one).collect()
+        };
+        if why == "no-archive" {
+            // Else the cache tells that it was given another one, and that is what ran.
+            std::fs::remove_dir_all(rig.at("npm/_cacache/index-v5")).unwrap();
+        }
+        let network = signed::Network {
+            ask: &ask,
+            fetch: &|_| None,
+        };
+        let report = asked_over(&rig, &run, &rig.at("p"), None, Ok(network));
+        assert_eq!(report["vouched"], json!({"npm": {word: 1}}), "{what}");
+        assert_eq!(report["signatures"]["npm"]["unproven"], json!({why: 1}));
+        let summary = report["summary"].as_str().unwrap();
+        let (result, first) = match word {
+            "locked" => (
+                "verified",
+                "verified, packages: 1 npm locked, their host gave no answer: every file is the commit's or of one of these packages. ",
+            ),
+            _ => (
+                "unconfirmed",
+                "unconfirmed: nothing differs, and 1 npm package has no proof of being the published one. Tracked files ",
+            ),
+        };
+        assert_eq!(report["result"], result, "{what}");
+        assert!(summary.starts_with(first), "{what}: {summary}");
+        assert_eq!(summary.contains("Without proof: 1 "), word == "none");
+        assert!(!summary.contains("not asked"), "{what}: {summary}");
+    }
+}
+
+/// Class: the name of a package of another registry told to the public one. It is what the commit asked for, and nobody is asked.
+#[test]
+fn a_package_of_another_registry_is_locked_and_nobody_is_asked_about_it() {
+    use serde_json::json;
+    let (rig, ..) = with_a_signed_one();
+    relock(&rig, |lock| {
+        lock["packages"]["node_modules/a"]["resolved"] = json!("https://npm.example/a.tgz")
+    });
+    rig.write(&[(".npmrc", "registry=https://npm.example\n")]);
+    git(&rig.at("p"), &["add", "-A"]);
+    git(&rig.at("p"), &["commit", "-qm", "x"]);
+    let nobody = || signed::Network {
+        ask: &|_| panic!("asked"),
+        fetch: &|_| panic!("fetched"),
+    };
+    let ask = |run: &str| asked_over(&rig, run, &rig.at("p"), None, Ok(nobody()));
+    let run = record(&rig, &[], false);
+    let line = std::fs::read_to_string(rig.at("data/journal/runs.jsonl")).unwrap();
+    let member = "#node_modules/a;kind=unasked;manager=npm;claims=a@1.0.0;lock=package-lock.json\"";
+    assert!(line.contains(member), "{line}");
+    let report = ask(&run);
+    assert_eq!(report["vouched"], json!({"npm": {"locked": 1}}));
+    let first = "verified, packages: 1 npm locked, no host may be asked about them: ";
+    assert!(report["summary"].as_str().unwrap().starts_with(first));
+    assert_eq!(
+        report["signatures"]["npm"]["unproven"],
+        json!({"unasked": 1})
+    );
+    // Not as the archive: it is told now, where nothing was known of it before.
+    rig.write(&[("node_modules/a/more.js", "x")]);
+    let report = ask(&record(&rig, &[], false));
+    assert_eq!(report["result"], "differs", "{report}");
+    assert_eq!(report["vouched"], json!({"npm": {"contradicted": 1}}));
+}
+
+/// Class: a member that says a lockfile names a package, taken for the proof that it is as that one has it, or read in two ways.
+#[test]
+fn the_lockfile_of_a_member_counts_only_on_one_that_is_as_its_archive() {
+    use serde_json::json;
+    let (rig, clean, _) = with_a_signed_one();
+    let head = clean[0].clone();
+    let own = |member: &str, lock: &str| {
+        let member = members_at("node_modules/x", ";manager=npm")
+            .into_iter()
+            .find(|m| m.contains(&format!("kind={member};")));
+        format!("{};lock={lock}", member.unwrap())
+    };
+    let pkg = |manager: &str, lock: &str| {
+        format!(
+            "ref:pkg:{manager}/x@1.0.0;state=swh:1:dir:{HASH};corpus=node_modules/x/package.json;lock={lock}"
+        )
+    };
+    let step = |more: &[String]| {
+        let members = [vec![head.clone()], more.to_vec()].concat();
+        let run = record_members(&rig, members, false);
+        offline(&rig, &run, None)["vouched"].clone()
+    };
+    let (locked, none) = (json!({"npm": {"locked": 1}}), json!({"npm": {"none": 1}}));
+    let lock = "package-lock.json";
+    assert_eq!(step(&[pkg("npm", lock)]), locked);
+    for (kind, want) in [
+        ("intact", &locked),
+        ("unasked", &locked),
+        ("claimed", &none),
+        ("unconfirmed", &none),
+    ] {
+        assert_eq!(&step(&[own(kind, lock)]), want, "{kind}");
+    }
+    // One of a manager that is not known is not judged by it.
+    assert_eq!(step(&[pkg("later", lock)]), json!({"later": {"none": 1}}));
+    // What is at the path is no file, is none, or is in what the list says one thing of.
+    for path in ["src", "none", "src/none", "src/x/y", "package-lock.json/x"] {
+        assert_eq!(step(&[pkg("npm", path)]), none, "{path}");
+    }
+    let of = |rev: &str| git(&rig.at("p"), &["rev-parse", rev]);
+    let src = of("HEAD:src");
+    let folder = |hash: &str| format!("ref:folder:x;state=swh:1:dir:{hash}#src;kind=dir");
+    let in_src = pkg("npm", "src/x");
+    assert_eq!(step(std::slice::from_ref(&in_src)), locked);
+    assert_eq!(step(&[in_src.clone(), folder(&src)]), locked);
+    assert_eq!(step(&[in_src.clone(), folder(HASH)]), none);
+    let gone = "ref:folder:x;state=none#src;kind=absent".to_owned();
+    assert_eq!(step(&[in_src, gone]), none);
+    let file = |hash: &str, end: &str| {
+        format!("ref:folder:x;state=swh:1:cnt:{hash}#package-lock.json{end}")
+    };
+    let is = of("HEAD:package-lock.json");
+    for (member, want) in [
+        (file(&is, ""), &locked),
+        (file(&is, ";kind=exec"), &locked),
+        (file(&is, ";kind=link"), &none),
+        (file(HASH, ""), &none),
+        (
+            "ref:folder:x;state=none#package-lock.json;kind=absent".to_owned(),
+            &none,
+        ),
+    ] {
+        assert_eq!(&step(&[pkg("npm", lock), member.clone()]), want, "{member}");
+    }
+    // The commit has a link there, and the run had a file with the text of its target.
+    std::os::unix::fs::symlink("src/x", rig.at("p/link")).unwrap();
+    git(&rig.at("p"), &["add", "link"]);
+    git(&rig.at("p"), &["commit", "-qm", "link"]);
+    let link = of("HEAD:link");
+    let members = vec![
+        rig.head(),
+        pkg("npm", "link"),
+        format!("ref:folder:x;state=swh:1:cnt:{link}#link"),
+    ];
+    let run = record_members(&rig, members, false);
+    assert_eq!(offline(&rig, &run, None)["vouched"], none);
+    // The forms that are written by nobody.
+    let known = managers(None, None);
+    let read = |member: &str| read_member(member, false, &known, &mut Content::default()).is_some();
+    for good in ["package-lock.json", "a%3Bb%25 \u{e9}/package-lock.json"] {
+        assert!(read(&pkg("npm", good)) && read(&own("claimed", good)));
+    }
+    for bad in ["", "a%3bb", "a%b", "a%41"] {
+        assert!(!read(&pkg("npm", bad)), "{bad:?}");
+        assert!(!read(&own("intact", bad)), "{bad:?}");
+    }
+    assert!(!read(&own("altered", lock)));
+    assert!(!read(&format!("{};lock=x", links_at("d", ";manager=npm"))));
+    assert!(!read(&format!("{}#d", pkg("npm", lock))));
+}
+
+/// The counts of every step come before all else, each reason that no signature was asked with those it is of.
+#[test]
+fn the_steps_of_the_packages_are_the_first_thing_that_is_said() {
+    let counts = |all: &[(&str, u64)]| -> BTreeMap<String, u64> {
+        all.iter()
+            .map(|(word, n)| ((*word).to_owned(), *n))
+            .collect()
+    };
+    let locked = |all: &[(Unproven, u64)], is_unsigned| Signatures {
+        locked: all.iter().copied().collect(),
+        unproven: all.iter().copied().collect(),
+        is_unsigned,
+        ..Default::default()
+    };
+    let says = |result, excepted: &str, all: Vec<(&str, BTreeMap<String, u64>, Signatures)>| {
+        let mut report = Report {
+            result,
+            ..Default::default()
+        };
+        for (name, words, signatures) in all {
+            report.vouched.insert(name.to_owned(), words);
+            report.signatures.insert(name.to_owned(), signatures);
+        }
+        summary(&report, 0, excepted, &BTreeMap::new(), 0, false)
+    };
+    let both = || {
+        let npm = locked(&[(Unproven::Offline, 25)], false);
+        let npm = Signatures { signed: 117, ..npm };
+        let crates = locked(&[(Unproven::NoHost, 3)], true);
+        vec![
+            ("crates", counts(&[("locked", 3), ("published", 2)]), crates),
+            (
+                "npm",
+                counts(&[
+                    ("locked", 25),
+                    ("signed", 117),
+                    ("none", 9),
+                    ("contradicted", 4),
+                ]),
+                npm,
+            ),
+        ]
+    };
+    let steps = "2 crates published, 3 crates locked, 117 npm signed, 25 npm locked, their signatures not asked";
+    let of = says(Outcome::Verified, "", both());
+    let first = format!(
+        "verified, packages: {steps}: every file is the commit's or of one of these packages. "
+    );
+    assert!(of.starts_with(&first), "{of}");
+    let of = says(Outcome::Verified, "1 file not checked, x", both());
+    let first = format!(
+        "verified, packages: {steps}, except 1 file not checked, x: every other file is the commit's or of one of these packages. "
+    );
+    assert!(of.starts_with(&first), "{of}");
+    for result in [Outcome::Differs, Outcome::Unconfirmed] {
+        let of = says(result, "", both());
+        assert!(
+            of.contains(&format!(". Packages: {steps}. Tracked ")),
+            "{of}"
+        );
+    }
+    let of = says(Outcome::Differs, "", vec![]);
+    assert!(!of.contains("ackages:"), "{of}");
+    use Unproven::{NoHost, Offline, OutOfTime, Unasked, Unreachable};
+    for (all, is_unsigned, want) in [
+        (&[(NoHost, 2)][..], false, "2 m locked"),
+        (
+            &[(Unasked, 2)],
+            false,
+            "2 m locked, no host may be asked about them",
+        ),
+        (&[(Offline, 2)], true, "2 m locked, their host not asked"),
+        (
+            &[(OutOfTime, 2)],
+            false,
+            "2 m locked, their signatures not asked in the time there is",
+        ),
+        (
+            &[(Unreachable, 2)],
+            false,
+            "2 m locked, their host gave no answer",
+        ),
+        (
+            &[(Unasked, 1), (Offline, 2), (OutOfTime, 3), (Unreachable, 4)],
+            false,
+            "10 m locked, no host may be asked about 1, the signatures of 2 not asked, the host gave no answer about 4, \
+             the signatures of 3 not asked in the time there is",
+        ),
+    ] {
+        let sum = all.iter().map(|(_, n)| n).sum();
+        let one = ("m", counts(&[("locked", sum)]), locked(all, is_unsigned));
+        let of = says(Outcome::Verified, "", vec![one]);
+        let first = format!("verified, packages: {want}: every file ");
+        assert!(of.starts_with(&first), "{of}");
+        assert!(!of.contains("Without proof"), "{of}");
+    }
 }

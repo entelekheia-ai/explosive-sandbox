@@ -265,7 +265,7 @@ pub(super) fn sharded(folder: &str, hash: &[u8]) -> String {
 }
 
 /// `hash` as an `integrity` has it.
-fn integrity_of(hash: &Hash) -> String {
+pub(super) fn integrity_of(hash: &Hash) -> String {
     use base64::Engine;
     let text = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
     match hash {

@@ -107,6 +107,8 @@ impl Project for Checkouts<'_> {
             ask: Err(NotAsked::NoEvidence),
             doubts,
             reference,
+            from_host: false,
+            lock: None,
         }
     }
 }

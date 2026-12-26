@@ -33,6 +33,16 @@ const MAX_ENTRIES: usize = 2_000_000;
 /// The most paths one list has.
 const MAX_LISTED: usize = 1000;
 
+/// The steps of the scale, the highest first, by their words in [`Report::vouched`]. An altered package, and one its host signed another of, is
+/// [`CONTRADICTED`] whatever else vouches for it, and one with no step is [`NONE`].
+const STEPS: [&str; 4] = [SIGNED, "published", "git-commit", LOCKED];
+/// It is the archive its host signed for its name and version.
+const SIGNED: &str = "signed";
+/// It is the archive that the lockfile of the commit has the hash of.
+const LOCKED: &str = "locked";
+const CONTRADICTED: &str = "contradicted";
+const NONE: &str = "none";
+
 /// The answer in a word.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -41,10 +51,10 @@ pub(crate) enum Outcome {
     #[default]
     Differs,
     /// Nothing differs, and there was nothing to compare a part with: a file that is neither the commit's nor a
-    /// published package's, an installed package that no signature speaks for, or a submodule.
+    /// package's, an installed package that nothing vouches for, or a submodule.
     Unconfirmed,
-    /// Every file the run had is the commit's or of a package its host signed, but for those in [`Report::excepted`], and every one
-    /// the commit tracks was there.
+    /// Every file the run had is the commit's or of a package that has a step ([`STEPS`]), but for those in [`Report::excepted`], and every
+    /// one the commit tracks was there.
     Verified,
 }
 
@@ -82,10 +92,14 @@ pub(crate) struct Report {
     pub packages: Option<serde_json::Value>,
     /// What vouches for the packages of each manager, and for how many.
     pub vouched: Vouched,
+    /// How many packages of each manager have a step, and are not named by a lockfile that the run had as the commit has it. It changes no
+    /// result.
+    pub outside_lockfile: Counts,
     /// Why no host was asked about the packages; absent when one could be, and when there was none to ask about.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offline_because: Option<&'static str>,
-    /// What signatures say of the packages of each manager that were as this machine's cache had them and are not the commit's own.
+    /// What signatures say of the packages of each manager that were as an archive of this machine's caches, or that nothing was at hand to
+    /// compare with and that can be asked about, and that are not the commit's own.
     pub signatures: BTreeMap<String, Signatures>,
     /// Of the untracked, the files that nothing vouches for and that leave the run verified all the same: `.DS_Store` files as
     /// Finder writes them, and a package manager's own list of what it installed.
@@ -107,11 +121,17 @@ pub(crate) struct Signatures {
     /// How many of those came so from the manager's cache, which has another archive in the place of the signed one.
     #[serde(rename = "otherInCache")]
     pub other_in_cache: u64,
-    /// How many could not be told, by why.
+    /// How many could not be told, by why. A lockfile can vouch for one all the same.
     pub unproven: BTreeMap<Unproven, u64>,
     /// The folders of those.
     #[serde(rename = "unprovenPaths")]
     pub unproven_paths: Paths,
+    /// How many of those are locked all the same, by why no signature told. They are counted in [`Report::vouched`].
+    #[serde(skip)]
+    pub locked: BTreeMap<Unproven, u64>,
+    /// Whether the host of the manager signs nothing, so that no signature can be asked of it.
+    #[serde(skip)]
+    pub is_unsigned: bool,
 }
 
 /// One reason for a result.
@@ -140,7 +160,8 @@ pub(crate) enum Why {
     PackagesNotSigned,
     /// Neither the commit's nor a package's. A folder with nothing tracked counts as one.
     OtherFiles,
-    /// With no signature to tell them by, no archive that is signed on this machine, or a manager that is not known here.
+    /// With no step: no signature to tell them by, no archive that is signed on this machine or a manager that is not known here, and no
+    /// lockfile that vouches in the place of a host.
     PackagesUnproven,
     /// Links to a folder of the project that is not known to be the commit's.
     WorkspacesUnknown,
@@ -235,10 +256,16 @@ struct Said {
     altered: u64,
     /// Those that nothing confirms.
     unconfirmed: u64,
-    /// Those that are as their archive, are not the commit's, and that no host may be asked about.
-    unasked: u64,
     /// Those of a manager this version does not know, whatever else is said of them.
     unknown: u64,
+}
+
+/// The lockfile that names a package, as the package's member says.
+#[derive(Debug, Clone)]
+struct Named {
+    path: Vec<u8>,
+    /// Whether the package was compared, and is as the archive this lockfile has the hash of.
+    is_proof: bool,
 }
 
 /// What a run started from, as its members say.
@@ -255,6 +282,8 @@ struct Content {
     named: BTreeMap<Vec<u8>, Asked>,
     /// The manager of each package that no host may be asked about, though it was as its archive, by its folder.
     unasked: BTreeMap<Vec<u8>, String>,
+    /// The lockfile that names a package, by the package's folder.
+    locks: BTreeMap<Vec<u8>, Named>,
     /// The files that were let through for what they are.
     tolerated: BTreeSet<Vec<u8>>,
     /// What replaces the commit's, or is all there is, by path.
@@ -408,6 +437,7 @@ fn kept(
         summary: String::new(),
         reasons: Vec::new(),
         vouched: Vouched::new(),
+        outside_lockfile: Counts::new(),
         excepted: 0,
     };
     let report = match answer {
@@ -436,6 +466,7 @@ fn kept(
         summary: report.summary.clone(),
         reasons: report.reasons.iter().map(reason).collect(),
         vouched: report.vouched.clone(),
+        outside_lockfile: report.outside_lockfile.clone(),
         excepted: report.excepted.count,
         ..none
     }
@@ -498,7 +529,7 @@ fn compare(
     let linked = known().flat_map(|(_, p)| p.linked_list.iter().flatten());
     let linked = linked.map(|link| link.path.clone().into_bytes()).collect();
     let mut unknown = BTreeMap::new();
-    let mut unasked = Counts::new();
+    let mut unasked = Vec::new();
     let mut to_prove = Vec::new();
     let mut compare = Compare {
         unknown: &mut unknown,
@@ -523,7 +554,7 @@ fn compare(
     // A folder can stand for packages in the list, and the counts are not under the identifier.
     let altered = packages.iter().map(|(name, p)| (name.clone(), p.altered));
     let mut altered: Counts = altered.collect();
-    let mut said = content.said.clone();
+    let said = content.said.clone();
     for (name, said) in &said {
         let count = altered.entry(name.clone()).or_default();
         *count = said.altered.max(*count);
@@ -534,20 +565,48 @@ fn compare(
         let unknown = unknown.map_err(|e| unread("a folder of the repository", e))?;
         links.insert(name.clone(), unknown);
     }
+    // The lockfiles that the run had as the commit has them, each looked at once.
+    let mut ours: BTreeMap<&[u8], bool> = BTreeMap::new();
+    for named in content.locks.values() {
+        if !ours.contains_key(&named.path[..]) {
+            let is_ours = compare.is_commits(target, base, &named.path);
+            let is_ours = is_ours.map_err(|e| unread("a folder of the repository", e))?;
+            ours.insert(&named.path, is_ours);
+        }
+    }
+    let lock_of = |package: &[u8]| {
+        let named = content.locks.get(package);
+        named.filter(|named| ours.get(&named.path[..]) == Some(&true))
+    };
     report.packages = entry.data.get("packages").cloned();
     let (at, asked): (Vec<_>, Vec<_>) = to_prove.into_iter().unzip();
     // The packages whose one difference is known for what it is.
     let mut explained = BTreeSet::new();
     let proofs = signed::prove(&asked, with.managers, with.network.ok(), with.stop);
-    for ((path, one), proof) in at.iter().zip(&asked).zip(proofs) {
-        let signatures = report.signatures.entry(one.manager.to_owned());
+    let proved = at.iter().zip(&asked).zip(proofs);
+    let proved = proved.map(|((path, one), proof)| (path, one.manager, Some(one), proof.is()));
+    // Nobody is asked about these.
+    let nobody = Proved::Unproven(Unproven::Unasked);
+    let rest = unasked.iter();
+    let rest = rest.map(|(path, manager): &(_, String)| (path, &manager[..], None, nobody));
+    for (path, manager, one, proof) in proved.chain(rest) {
+        let signatures = report.signatures.entry(manager.to_owned());
         let signatures = signatures.or_default();
-        match proof.is() {
-            Proved::Signed => signatures.signed += 1,
+        if matches!(proof, Proved::Signed | Proved::SignedWith(_)) {
+            signatures.signed += 1;
+            if lock_of(path).is_none() {
+                *report
+                    .outside_lockfile
+                    .entry(manager.to_owned())
+                    .or_default() += 1;
+            }
+        }
+        match proof {
+            Proved::Signed => {}
             Proved::SignedWith(from) => {
                 explained.insert(&path[..]);
-                signatures.signed += 1;
-                let with = format!("{}, with a file from {}", one.package, asked[from].package);
+                let own = one.map(|one| one.package.to_string()).unwrap_or_default();
+                let with = format!("{own}, with a file from {}", asked[from].package);
                 if !signatures.with.contains(&with) {
                     signatures.with.push(with);
                 }
@@ -560,28 +619,35 @@ fn compare(
             Proved::Unproven(why) => {
                 *signatures.unproven.entry(why).or_default() += 1;
                 signatures.unproven_paths.add(path);
+                if why.leaves_lockfile() && lock_of(path).is_some_and(|named| named.is_proof) {
+                    *signatures.locked.entry(why).or_default() += 1;
+                }
             }
         }
+    }
+    for (name, signatures) in &mut report.signatures {
+        let manager = with.managers.get(name);
+        let host = manager.and_then(|manager| manager.adapter().host());
+        signatures.is_unsigned = host.is_none_or(|host| host.keys().is_empty());
     }
     let of = |count: fn(&Signatures) -> u64| -> Counts {
         let each = report.signatures.iter();
         each.map(|(name, one)| (name.clone(), count(one))).collect()
     };
     let (signed, other) = (of(|one| one.signed), of(|one| one.other.count));
+    let locked = of(|one| one.locked.values().sum());
     // Those in a folder that is one member are counted with that folder.
-    let mut unproven = of(|one| one.unproven_paths.count);
-    for (name, count) in unasked {
-        said.entry(name).or_default().unasked = count;
-    }
+    let mut unproven = of(|one| one.unproven_paths.count - one.locked.values().sum::<u64>());
     for (name, said) in &said {
-        let all = said.unconfirmed + said.unasked + said.unknown;
+        let all = said.unconfirmed + said.unknown;
         *unproven.entry(name.clone()).or_default() += all;
     }
     for (word, counts) in [
-        ("signed", &signed),
-        ("contradicted", &altered),
-        ("contradicted", &other),
-        ("none", &unproven),
+        (SIGNED, &signed),
+        (LOCKED, &locked),
+        (CONTRADICTED, &altered),
+        (CONTRADICTED, &other),
+        (NONE, &unproven),
     ] {
         for (name, count) in counts.iter().filter(|(_, count)| **count > 0) {
             let words = report.vouched.entry(name.clone()).or_default();
@@ -679,15 +745,63 @@ fn places(unknown: &BTreeMap<Vec<u8>, u64>) -> Vec<VerifyPlace> {
     places.map(at).collect()
 }
 
-/// `names` for a sentence, any of which can be meant.
-fn any_of(names: &[&str]) -> String {
-    match names {
-        [first @ .., last] if !first.is_empty() => format!("{} or {last}", first.join(", ")),
-        _ => names.concat(),
+/// How many packages of each manager have each step, for a sentence, and of those that are locked why no signature vouches for them; empty when
+/// none has a step.
+fn steps(report: &Report) -> String {
+    let mut says = Vec::new();
+    for (manager, words) in &report.vouched {
+        for step in STEPS {
+            if let Some(count) = words.get(step) {
+                says.push(format!("{count} {manager} {step}"));
+            }
+            if step == LOCKED
+                && let Some(one) = report.signatures.get(manager)
+            {
+                let all = one.locked.len() == 1;
+                let each = one.locked.iter();
+                says.extend(each.filter_map(|(why, n)| {
+                    let of = (!all).then_some(*n);
+                    unsigned_since(*why, of, one.is_unsigned)
+                }));
+            }
+        }
     }
+    says.join(", ")
 }
 
-/// The sentence of `report`, whose result and reasons are set: they come first, and of the `all` places three are named.
+/// Why no host vouches for locked packages, `some` of them or all; `None` when there is no host, and so nothing that was not asked. `is_unsigned`
+/// is of a host that has no signatures to ask for.
+fn unsigned_since(why: Unproven, some: Option<u64>, is_unsigned: bool) -> Option<String> {
+    let not_asked = |when: &str| match (some, is_unsigned) {
+        (None, false) => format!("their signatures not asked{when}"),
+        (None, true) => format!("their host not asked{when}"),
+        (Some(n), false) => format!("the signatures of {n} not asked{when}"),
+        (Some(n), true) => format!("the host not asked about {n}{when}"),
+    };
+    Some(match why {
+        Unproven::NoHost => return None,
+        Unproven::Unasked => match some {
+            None => "no host may be asked about them".to_owned(),
+            Some(n) => format!("no host may be asked about {n}"),
+        },
+        Unproven::Offline => not_asked(""),
+        Unproven::OutOfTime => not_asked(" in the time there is"),
+        Unproven::Unreachable => match some {
+            None => "their host gave no answer".to_owned(),
+            Some(n) => format!("the host gave no answer about {n}"),
+        },
+        // None of these leaves a package locked.
+        Unproven::NoSignature
+        | Unproven::UnknownKey
+        | Unproven::BadSignature
+        | Unproven::NoArchive
+        | Unproven::NotRead
+        | Unproven::NoGiver => return None,
+    })
+}
+
+/// The sentence of `report`, whose result, counts and reasons are set. A run that is verified has the [`steps`] of its packages first; any other
+/// has the reasons first, and then the steps. Of the `all` places three are named.
 /// `said` is what the members say of packages, and `doubted` how many have something that does not agree.
 fn summary(
     report: &Report,
@@ -714,29 +828,30 @@ fn summary(
             says
         })
         .collect();
-    let signers = report.signatures.iter().filter(|(_, one)| one.signed > 0);
-    let signers: Vec<_> = signers.map(|(name, _)| name.as_str()).collect();
+    let steps = steps(report);
     let result = match report.result {
         Outcome::Verified => {
-            let whose = match &signers[..] {
-                [] => "every file is the commit's".to_owned(),
-                all => format!(
-                    "every file is the commit's or of a package {} signed",
-                    any_of(all)
+            let (packages, whose) = match &steps[..] {
+                "" => (String::new(), "the commit's"),
+                _ => (
+                    format!(", packages: {steps}"),
+                    "the commit's or of one of these packages",
                 ),
             };
             match excepted {
-                "" => format!("verified: {whose}"),
-                _ => format!(
-                    "verified, except {excepted}: every other file is{}",
-                    &whose["every file is".len()..]
-                ),
+                "" => format!("verified{packages}: every file is {whose}"),
+                _ => {
+                    format!("verified{packages}, except {excepted}: every other file is {whose}")
+                }
             }
         }
         Outcome::Unconfirmed => "unconfirmed: nothing differs, and ".to_owned(),
         Outcome::Differs => "differs: ".to_owned(),
     };
     let mut says = format!("{result}{}.", because.join("; "));
+    if report.result != Outcome::Verified && !steps.is_empty() {
+        says += &format!(" Packages: {steps}.");
+    }
     says += &format!(
         " Tracked files with the commit's content: {}.",
         report.matched
@@ -761,8 +876,11 @@ fn summary(
     let mut unproven: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for (manager, one) in &report.signatures {
         for (why, n) in &one.unproven {
-            let each = unproven.entry(manager).or_default();
-            each.push(format!("{n} {}", why.says(manager)));
+            let n = n - one.locked.get(why).copied().unwrap_or_default();
+            if n > 0 {
+                let each = unproven.entry(manager).or_default();
+                each.push(format!("{n} {}", why.says(manager)));
+            }
         }
     }
     for (manager, said) in said {
@@ -770,10 +888,6 @@ fn summary(
             (
                 said.unconfirmed,
                 "not known to come from the public registry",
-            ),
-            (
-                said.unasked,
-                "as its archive has it, which no host may be asked about",
             ),
             (
                 said.unknown,
@@ -975,6 +1089,21 @@ impl Content {
         Some(())
     }
 
+    /// Adds that the lockfile at `lock` is said to name the package at `path`, which is as `standing` says. It proves something only of one that is
+    /// as its archive, and is looked up only of one that is proved or asked about. `None` when `lock` is no path as [`encode`](crate::compose::encode)
+    /// writes one.
+    fn add_lock(&mut self, standing: &str, path: &[u8], lock: Option<&str>) -> Option<()> {
+        let Some(lock) = lock else {
+            return Some(());
+        };
+        let named = Named {
+            path: decode(lock).filter(|path| !path.is_empty())?,
+            is_proof: matches!(standing, "intact" | "unasked"),
+        };
+        self.locks.insert(path.to_vec(), named);
+        Some(())
+    }
+
     /// Adds the package at `path`, whose files have the hash `id`, which `manager` is said to have and to be as `standing` says. Only one of a
     /// manager that is known is ever proved or asked about, and none that is `unasked`. `None` when `manager` is no name of one, and for a
     /// package that is as its archive, or that is to be asked about, and has no name.
@@ -1027,7 +1156,7 @@ fn read_member(
     };
     let state = qualifier("state")?;
     let is_named = member.starts_with("ref:pkg:");
-    let is_known = |key: &str| key == "state" || is_named && key == "corpus";
+    let is_known = |key: &str| key == "state" || is_named && matches!(key, "corpus" | "lock");
     let mut keys = parsed.qualifiers.iter().map(|q| &q.key);
     if !keys.all(|key| is_known(key)) || is_named && parsed.fragment.is_some() {
         return None;
@@ -1049,6 +1178,7 @@ fn read_member(
         let named = named.split(';').next()?;
         let named = named.replacen("%40", "@", 1);
         let package = Some(package_of(&named)?);
+        content.add_lock("intact", &path, qualifier("lock"))?;
         content.add_package(managers, manager, "intact", &path, package, content_id)?;
         (path, Had::Package(content_id))
     } else if let Some(fragment) = &parsed.fragment {
@@ -1060,9 +1190,10 @@ fn read_member(
         let known: &[&str] = match kind {
             None => &[],
             Some("links") => &["kind", "manager"],
-            Some("intact" | "unasked" | "claimed" | "altered" | "unconfirmed") => {
-                &["kind", "manager", "claims"]
+            Some("intact" | "unasked" | "claimed" | "unconfirmed") => {
+                &["kind", "manager", "claims", "lock"]
             }
+            Some("altered") => &["kind", "manager", "claims"],
             Some(_) => &["kind"],
         };
         let mut keys = fragment.refinements.iter().map(|r| &r.key[..]);
@@ -1092,6 +1223,7 @@ fn read_member(
                     None
                 };
                 let at = decode(&fragment.path)?;
+                content.add_lock(standing, &at, refinement("lock"))?;
                 content.add_package(managers, manager, standing, &at, package, content_id)?;
                 Had::Package(content_id)
             }
@@ -1139,8 +1271,8 @@ struct Compare<'a> {
     /// How many of the untracked are not known to be anyone's, neither a published package nor a package manager's own, by the first
     /// step of their path.
     unknown: &'a mut BTreeMap<Vec<u8>, u64>,
-    /// How many of [`Content::unasked`] are not the commit's own, by their manager.
-    unasked: &'a mut Counts,
+    /// Those of [`Content::unasked`] that are not the commit's own, each with its manager.
+    unasked: &'a mut Vec<(Vec<u8>, String)>,
     /// The links the run took for ones to a workspace.
     linked: &'a BTreeSet<Vec<u8>>,
     /// The packages that are not the commit's own, by their folder.
@@ -1199,6 +1331,12 @@ impl Compare<'_> {
                         Some((Mode::Dir, tracked)) if tracked == id && !apart => {
                             self.all_match(id)?;
                         }
+                        // Its files are the commit's, and what is more is a folder as any other that nothing is tracked in.
+                        Some((Mode::Dir, tracked))
+                            if tracked == id && self.has_folders(&inside) =>
+                        {
+                            self.all_match(id)?;
+                        }
                         Some(_) => self.report.folders.add(&path),
                         // Each has been counted by its level.
                         None => {
@@ -1207,7 +1345,7 @@ impl Compare<'_> {
                                 self.to_prove.push((path.clone(), one.clone()));
                             }
                             if let Some(manager) = self.content.unasked.get(&path) {
-                                *self.unasked.entry(manager.clone()).or_default() += 1;
+                                self.unasked.push((path.clone(), manager.clone()));
                             }
                         }
                     }
@@ -1348,6 +1486,40 @@ impl Compare<'_> {
             at = (below.mode, below.id);
         }
         Ok(Some(at))
+    }
+
+    /// Whether all that was recorded apart below `prefix` is folders, each as one.
+    fn has_folders(&self, prefix: &[u8]) -> bool {
+        let is_folder = |path| matches!(self.content.at.get(path), Some(Had::At(Mode::Dir, _)));
+        self.under(prefix).all(is_folder)
+    }
+
+    /// Whether the run started from a commit and had at `path` the regular file that the tree `target` has there, by its hash. `base` is the
+    /// tree of the run's own commit. Of a file in a folder that is one member only that is known, so the whole folder has to be the one in
+    /// `target`.
+    fn is_commits(&mut self, target: Id, base: Option<Id>, path: &[u8]) -> Result<bool, NoCommit> {
+        let (Some(base), Ok(path)) = (base, std::str::from_utf8(path)) else {
+            return Ok(false);
+        };
+        let Some((Mode::File { .. }, want)) = self.at(target, path)? else {
+            return Ok(false);
+        };
+        for (end, _) in path.match_indices('/') {
+            let folder = &path[..end];
+            let Some(had) = self.content.at.get(folder.as_bytes()).copied() else {
+                continue;
+            };
+            return Ok(match had {
+                Had::At(Mode::Dir, id) => self.at(target, folder)? == Some((Mode::Dir, id)),
+                _ => false,
+            });
+        }
+        let had = match self.content.at.get(path.as_bytes()) {
+            Some(Had::At(mode, id)) => Some((*mode, *id)),
+            Some(_) => None,
+            None => self.at(base, path)?,
+        };
+        Ok(matches!(had, Some((Mode::File { .. }, id)) if id == want))
     }
 
     /// The paths recorded apart that start with `prefix`.

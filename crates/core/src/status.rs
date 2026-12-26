@@ -1165,6 +1165,9 @@ mod tests {
                 "npm": {"signed": 1, "MARK": 2}, "MARK": {"signed": 1}, "a;MARK": {"none": 1}, "later": {"locked": 3},
             }))
             .unwrap(),
+            outside_lockfile: [("npm", 1), ("MARK", 2), ("a;MARK", 3)]
+                .map(|(name, count)| (name.to_owned(), count))
+                .into(),
             excepted: 0,
         };
         journal::record_verification(&data, &one).unwrap();
@@ -1182,6 +1185,8 @@ mod tests {
             serde_json::to_value(&entry.verification.as_ref().unwrap().vouched).unwrap(),
             json!({"npm": {"signed": 1}, "later": {"locked": 3}})
         );
+        let brief = serde_json::to_value(entry.verification.as_ref().unwrap()).unwrap();
+        assert_eq!(brief["outsideLockfile"], json!({"npm": 1}));
         let whole = crate::run_data::read(&data, &run.local_name)
             .unwrap()
             .unwrap();
@@ -1203,6 +1208,7 @@ mod tests {
         std::fs::write(&path, later).unwrap();
         let none = shown().verification.unwrap();
         assert_eq!((none.result, none.vouched.len()), (VerifyResult::None, 0));
+        assert_eq!(none.outside_lockfile.len(), 0);
         // Answers that cannot be read hide no run.
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink("/nowhere", &path).unwrap();

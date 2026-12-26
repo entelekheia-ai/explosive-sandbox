@@ -348,7 +348,7 @@ fn no_name_that_is_none_is_asked_about() {
     ];
     for one in hostile {
         let proof = prove(&[(one, [0; 20])], None, Some(only(&ask)), &|| false);
-        assert_eq!(proof, [Proof::Unproven(Unproven::NoSignature)]);
+        assert_eq!(proof, [Proof::Unproven(Unproven::Unasked)]);
     }
     let at = NPM.host().unwrap().word_at(&package("@s/a", "1.0.0+b"));
     let config = config(&[at.url().unwrap()]);
@@ -700,9 +700,18 @@ fn each_host_is_asked_about_its_own_packages_alone() {
         fetch: &|_| panic!("nothing is signed"),
     };
     let proofs = super::prove(&packages, &all, Some(network), &|| false);
-    // A word with no signature gives nothing, wherever it is from.
-    for proof in proofs {
-        assert_eq!(proof.is(), Proof::Unproven(Unproven::NoSignature));
+    // A word with no signature gives nothing, wherever it is from. Where nobody was asked, nobody is said to have had none.
+    use Unproven::{NoHost, NoSignature, Unasked};
+    let want = [
+        NoSignature,
+        NoSignature,
+        Unasked,
+        NoHost,
+        NoHost,
+        NoSignature,
+    ];
+    for (proof, want) in proofs.into_iter().zip(want) {
+        assert_eq!(proof.is(), Proof::Unproven(want));
     }
     let asked = asked.into_inner().unwrap();
     let want = [
@@ -845,4 +854,94 @@ fn a_file_is_taken_only_from_a_package_of_the_same_manager() {
     };
     assert_eq!(judge("one"), [Proof::SignedWith(1), Proof::Signed]);
     assert_eq!(judge("two"), [Proof::Other, Proof::Signed]);
+}
+
+/// Class: a package that its host was asked about, or that a signature is known for, saved by the lockfile the project wrote.
+#[test]
+fn a_lockfile_vouches_only_where_nobody_was_asked_or_nobody_answered() {
+    use Unproven::*;
+    for (why, leaves) in [
+        (NoHost, true),
+        (Unasked, true),
+        (Offline, true),
+        (OutOfTime, true),
+        (Unreachable, true),
+        (NoSignature, false),
+        (UnknownKey, false),
+        (BadSignature, false),
+        (NoArchive, false),
+        (NotRead, false),
+        (NoGiver, false),
+    ] {
+        assert_eq!(why.leaves_lockfile(), leaves, "{why:?}");
+    }
+}
+
+/// Class: no time to ask told as no time to read, and the other way round. Only of the first is no signature known.
+#[test]
+fn what_there_was_no_time_for_is_told_apart() {
+    let rig = Rig::bare();
+    let (good, content) = packed("good");
+    let signs = |asked: &[&Package]| -> Vec<Answer> {
+        let answer = |p: &&Package| record(p, &integrity(&good));
+        asked.iter().map(answer).collect()
+    };
+    // The archive that is signed was not read.
+    let stopped = AtomicBool::new(false);
+    let fetch = |_: &Package| -> Option<Box<dyn Read>> {
+        stopped.store(true, Ordering::Relaxed);
+        None
+    };
+    let registry = Registry {
+        ask: &signs,
+        fetch: &fetch,
+    };
+    let one = [(package("a", "1.0.0"), content)];
+    let stop = || stopped.load(Ordering::Relaxed);
+    let proof = prove(&one, None, Some(registry), &stop);
+    assert_eq!(proof, [Proof::Unproven(Unproven::NotRead)]);
+    // Nor was the cache looked at, which can have a signature against it.
+    let proof = prove(&one, Some(&rig.at("npm")), None, &|| true);
+    assert_eq!(proof, [Proof::Unproven(Unproven::NotRead)]);
+    // One more than are asked about.
+    let many: Vec<_> = (0..=MAX_ASKED)
+        .map(|n| (package("a", &format!("1.0.{n:05}")), content))
+        .collect();
+    let none = |asked: &[&Package]| asked.iter().map(|_| Answer::None).collect();
+    let proofs = prove(&many, None, Some(only(&none)), &|| false);
+    assert_eq!(proofs[0], Proof::Unproven(Unproven::NoSignature));
+    assert_eq!(proofs[MAX_ASKED], Proof::Unproven(Unproven::OutOfTime));
+}
+
+/// Class: a package that is not the signed one, excused by nothing being known of another. What is signed of it is known.
+#[test]
+fn a_package_that_only_an_unknown_one_could_explain_is_not_one_nobody_was_asked_about() {
+    let rig = Rig::bare();
+    let npm = crate::packages::npm::tests::Npm::new(&rig);
+    let r = tar::EntryType::Regular;
+    let of = |text: &[u8]| archive(&[("package/bin/esbuild", r, 0o755, text)]);
+    let (signed, evil) = (of(b"script"), of(b"evil"));
+    let esbuild = package("esbuild", "1.0.0");
+    let giver = package("@esbuild/x", "1.0.0");
+    npm.cache(&url_of(&esbuild), &signed);
+    let word = record_of(&esbuild, &integrity(&signed));
+    let sig = &word.dist.signatures[0];
+    let word = serde_json::json!({"versions": {"1.0.0": {"dist": {
+        "integrity": word.dist.integrity, "signatures": [{"keyid": sig.keyid, "sig": sig.sig}],
+    }}}});
+    npm.cache(&format!("{REGISTRY}/esbuild"), word.to_string().as_bytes());
+    let silent = |asked: &[&Package]| asked.iter().map(|_| Answer::Unreachable).collect();
+    let packages = [(esbuild, content_of(&evil)), (giver, [0; 20])];
+    for (registry, of_giver) in [
+        (None, Unproven::Offline),
+        (Some(only(&silent)), Unproven::Unreachable),
+    ] {
+        let proofs = prove(&packages, Some(&rig.at("npm")), registry, &|| false);
+        let want = [Unproven::NoGiver, of_giver].map(Proof::Unproven);
+        assert_eq!(proofs, want);
+    }
+    assert_eq!(
+        prove(&packages[..1], Some(&rig.at("npm")), None, &|| false),
+        [Proof::Other]
+    );
 }

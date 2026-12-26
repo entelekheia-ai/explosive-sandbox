@@ -40,8 +40,9 @@ pub fn is_short_word(text: &str) -> bool {
     text.len() <= 32 && text.starts_with(|c: char| c.is_ascii_lowercase()) && text.bytes().all(rest)
 }
 
-/// How many packages of each manager have each word: the step that vouches for them, as `signed`; `contradicted`, for those altered or not
-/// the ones their host signed; or `none`, for those that nothing vouches for. A count of zero is left out.
+/// How many packages of each manager have each word: the highest step that was proved of them, `signed`, `published`, `git-commit` or `locked`;
+/// `contradicted`, for those altered or not the ones their host signed, whatever else vouches for them; or `none`, for those that nothing
+/// vouches for. A count of zero is left out.
 pub type Vouched = BTreeMap<String, BTreeMap<String, u64>>;
 
 /// What is known of the installed packages of each manager, by its name as a type of Package URL. One that found nothing is not there.
@@ -84,6 +85,10 @@ pub struct Verification {
     /// What vouches for the packages as they ran, and for how many.
     #[serde(default)]
     pub vouched: Vouched,
+    /// How many packages of each manager have a step and are not named by a lockfile that the run had as the commit has it. It says nothing
+    /// against them. A manager with none is left out.
+    #[serde(default)]
+    pub outside_lockfile: BTreeMap<String, u64>,
     /// How many files nothing vouches for, that leave a run verified and that the summary names.
     #[serde(default)]
     pub excepted: u64,
@@ -91,19 +96,22 @@ pub struct Verification {
 
 impl Verification {
     /// The one of `all`, the answers about one run with the newest first, that stands for the run. Only one about the run's own commit does, and
-    /// what a run started from does not change: so the newest that proved something, `verified` or `differs`, stands before any that could
-    /// not tell, and that before none at all. A run nobody compared with its own commit has none.
+    /// what a run started from does not change. So the newest that `differs` stands before all others: one with the network off can be
+    /// `verified` by a lockfile where a registry that was asked signed something else. Then the newest that is `verified` and asked, then
+    /// the newest `verified`, then the newest that could not tell, and last the newest with no answer. A run nobody compared with its own
+    /// commit has none.
     pub fn standing(all: &[Verification]) -> Option<&Verification> {
         let own = || {
             let is_own = |one: &&Verification| one.own_commit || one.result == VerifyResult::None;
             all.iter().filter(is_own)
         };
-        let proved = |one: &&Verification| {
-            matches!(one.result, VerifyResult::Verified | VerifyResult::Differs)
-        };
+        let differs = |one: &&Verification| one.result == VerifyResult::Differs;
+        let verified = |one: &&Verification| one.result == VerifyResult::Verified;
         let compared = |one: &&Verification| one.result != VerifyResult::None;
         own()
-            .find(proved)
+            .find(differs)
+            .or_else(|| own().find(|one| verified(one) && !one.offline))
+            .or_else(|| own().find(verified))
             .or_else(|| own().find(compared))
             .or_else(|| own().next())
     }
@@ -159,6 +167,9 @@ pub struct VerificationBrief {
     /// Empty when there is no answer.
     #[serde(default)]
     pub vouched: Vouched,
+    /// As [`Verification::outside_lockfile`], within the same bounds.
+    #[serde(default)]
+    pub outside_lockfile: BTreeMap<String, u64>,
 }
 
 impl From<&Verification> for VerificationBrief {
@@ -173,7 +184,11 @@ impl From<&Verification> for VerificationBrief {
         let known = one.vouched.iter();
         let known = known.filter(|(name, _)| is_answer && is_short_word(name));
         let known = known.map(|(name, words)| (name.clone(), counts(words)));
+        let outside = one.outside_lockfile.iter();
+        let outside = outside.filter(|(name, _)| is_answer && is_short_word(name));
+        let outside = outside.map(|(name, count)| (name.clone(), *count));
         VerificationBrief {
+            outside_lockfile: outside.take(MAX_MANAGERS).collect(),
             vouched: known.take(MAX_MANAGERS).collect(),
             result: one.result,
             at: one.at.clone(),
@@ -1088,6 +1103,7 @@ mod tests {
             summary: String::new(),
             reasons: Vec::new(),
             vouched: Vouched::new(),
+            outside_lockfile: BTreeMap::new(),
             excepted: 0,
         };
         // Newest first, with the place of the one that stands.
@@ -1105,7 +1121,7 @@ mod tests {
             (vec![(Unconfirmed, true), (Differs, true)], Some(1)),
             // Two that proved something.
             (vec![(Differs, true), (Verified, true)], Some(0)),
-            (vec![(Verified, true), (Differs, true)], Some(0)),
+            (vec![(Verified, true), (Differs, true)], Some(1)),
             // None that did.
             (vec![(Unconfirmed, true), (No, false)], Some(0)),
             (vec![(No, false), (Unconfirmed, true)], Some(1)),
@@ -1118,6 +1134,33 @@ mod tests {
                 .collect();
             let got = Verification::standing(&all).map(|one| one.at.clone());
             assert_eq!(got, stands.map(|n: usize| n.to_string()), "{all:?}");
+        }
+        // Every order of four answers, by how much each says: what differs first, then what was verified with a registry asked.
+        let kinds = [
+            (Differs, true, false, 0),
+            (Differs, true, true, 0),
+            (Verified, true, false, 1),
+            (Verified, true, true, 2),
+            (Unconfirmed, true, true, 3),
+            (No, false, true, 4),
+            (Differs, false, false, 9),
+            (Verified, false, false, 9),
+        ];
+        for order in 0..8usize.pow(4) {
+            let picked = [0, 1, 2, 3].map(|n| kinds[order / 8usize.pow(n) % 8]);
+            let all: Vec<_> = picked
+                .iter()
+                .enumerate()
+                .map(|(n, (result, own, offline, _))| Verification {
+                    offline: *offline,
+                    ..one(*result, *own, n)
+                })
+                .collect();
+            let ranked = picked.iter().enumerate().filter(|(_, kind)| kind.3 < 9);
+            let want = ranked.min_by_key(|(n, kind)| (kind.3, *n));
+            let want = want.map(|(n, _)| n.to_string());
+            let got = Verification::standing(&all).map(|one| one.at.clone());
+            assert_eq!(got, want, "{picked:?}");
         }
     }
 }

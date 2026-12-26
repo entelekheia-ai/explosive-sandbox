@@ -101,7 +101,7 @@ the network had found. So, among the answers about the run's own commit: the new
 
 ## Implementation order
 
-- [ ] P0 — items 1 and 2
+- [x] P0 — items 1 and 2
 - [ ] P0 — item 3
 - [ ] P0 — item 4
 
@@ -109,6 +109,54 @@ the network had found. So, among the answers about the run's own commit: the new
 
 - Deferred minor: `esbuild` with the file of its own package, both named by the lockfile and as their archives, could be `locked` too: today a project
   with it is `unconfirmed` with the network off.
+
+### Items 1 and 2: rulings of the implementer (Claude, a ruling of the run, not a maintainer decision)
+
+- Ruling: the claim has two new fields: `lock`, with the lockfile's path, the package it names and the hash, and `from_host`, whether a cache has it that the host gave
+  that very archive under the package's name — the archive is now found by the lockfile's hash alone, so that it is there and that its host may be asked no longer
+  give a package the form `pkg:` — an adapter that says `from_host` where nothing tells it writes `pkg:` where `kind=intact` is right, and no answer changes.
+- Ruling: the engine looks at the lockfile again (`compare::governs`): a regular file, above the outermost folder that holds the package, with nothing of its name
+  nearer; the package it names is the one of the member; and for one that is as its archive the two hashes are the same — an adapter only claims — a lockfile
+  above a nearer one that is a link, or that npm cannot read, names nothing.
+- Ruling: a package is as its archive when it is any one of the layouts, and else its differences are from the nearest — pnpm's lockfile has a hash
+  too, and npm's cache can have that archive; against npm's layout alone an untouched package of pnpm's was `altered` — a package npm
+  installed that is to the last file what pnpm makes of the archive is no longer `altered`, as `verify` already took it.
+- Ruling: pnpm's packages are `locked` when npm's cache has their archive — "wherever a cache has it" — the plan says that with the network off they have no
+  step, which is so only where that cache does not have it.
+- Ruling: pnpm's lockfile names a package only in the folder of its store that has the package's name and version, as pnpm's `depPathToFilename` writes it
+  — that lockfile has no folders, and by the manifest alone the files of 2.0.0 in the folder of 1.0.0 were `locked` when the lockfile has both — a package pnpm
+  installs without its store (`nodeLinker: hoisted`), and one whose name pnpm cuts, have no step with the network off, and are counted in `outsideLockfile`
+  with it.
+- Ruling: an entry of `package-lock.json` with a hash and no address names a package too — the contract asks for a name, a version and a hash, and npm can be set to
+  leave the address out — none known.
+- Ruling: a folder of a package with nothing in it but what is let through counts as an empty one, and the outermost of these is one member, which covers the
+  `.DS_Store` in it — with the archive at hand it was a difference already, and a member below the member of a folder is a form that is refused — a package
+  published with a folder that has only a `.DS_Store` is `unconfirmed` when its archive was not at hand.
+- Ruling: a package that the commit tracks, whose files are the commit's and that has only folders more, is matched, and each folder counts as a path of nobody's:
+  `unconfirmed` — it was `differs` by the way installed packages are told — anything else in such a package is told as before.
+- Ruling: the values of `Unproven` are now `no-host`, `unasked`, `out-of-time` for no time to ask, `not-read` for no time to read what is at hand, and `no-giver` —
+  `not-read` is also for a cache nobody had time to look at, since it can have a signature against the package; `no-giver` is for `esbuild` when it is
+  not as the signed archive and nothing is known of the package that could explain it: it had the reason of that other package, and so `offline`
+  would have let the lockfile vouch for a package whose signed hash is known — two more words in `signatures.npm.unproven`.
+- Ruling: a name or an address that cannot be asked about is `unasked`, no longer `no-signature` — nobody was asked — none: the engine writes no such name.
+- Ruling: `signatures.<manager>.unproven` and `unprovenPaths` have those that are locked too, and the sentence `Without proof` and the count `none` do not — that no
+  signature told is a fact of its own — who adds the numbers up counts a package twice.
+- Ruling: `outsideLockfile` counts by the same test as `locked`, so all signed packages of a run with no commit are in it — one rule for "the commit's lockfile" — a
+  constant of one condition.
+- Ruling: the lockfile's file is compared by its hash, and not by whether it is executable — the contract says by its hash — the changed mode is a tracked file that
+  differs in any case.
+- Ruling: when the packages of a manager are locked for several reasons, the first line gives the number of each reason; a manager with no host has no reason, and one
+  whose host signs nothing says `their host not asked` — nothing is said that was not proved — words only.
+- Ruling: `standing` takes "that asked" as `offline: false`, also when no host answered — the kept answer has no other word for it — an answer where nobody
+  answered stands before a later one with the network off, both `verified`.
+- Observation: the lockfile takes 23 bytes of the list for each package when it is at the root: 1,000 packages have 159,066 bytes and had 136,066, of the 524,288 there
+  are.
+- Observation: when the 60 seconds for asking are over, `ask_some` answers `Unreachable` for the addresses it never came to, and the sentence says that their host gave
+  no answer. The lockfile stands in either case.
+- Observation: npm goes by `npm-shrinkwrap.json` where a project has one, and nothing here reads it (`git grep shrinkwrap` finds nothing). In such a project a package is
+  told by a `package-lock.json` that npm does not read. It was so before for the doubts; it is `locked` now, by a file that the commit has.
+- Observation: on the three real projects of dossier 045 the answers with the network are the same as before the scale; with it off, 8, 75 and 2 packages that
+  had nothing are `locked`. The list of a run grew by some 10 to 15 in a hundred.
 
 ## Closure
 
