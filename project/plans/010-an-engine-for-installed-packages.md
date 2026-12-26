@@ -318,6 +318,24 @@ the code in its new place.
   names; ADR-0007 states it.
   Date / Author: 2026-12-26 / the session that runs the plan, revertible by the maintainer
 
+- Decision: a `.npmrc` that a mask took out of a run, or that cannot be read, keeps npm from being asked about the project's packages.
+  Rationale: it could name a private registry, and asking tells the names. Who masks it to keep a token gets `locked` in the place of `signed`.
+  Date / Author: 2026-12-26 / the session that runs the plan, revertible by the maintainer
+
+## Open questions
+
+Both wait for the maintainer, and are to be answered before 0.3.0. Neither changes the form of the record.
+
+- **A project whose `.npmrc` sets another registry, with the network on.** Its names can be private, so npm is not asked, and a hostile project can use that to keep
+  npm from being asked.
+  1. `verified` when the commit's lockfile names every package, and the first line says that the registry was not asked and why. A signature in npm's cache that is against a package makes the run
+     `differs`. *Recommended, and what is built*: projects behind a mirror keep their answer.
+  2. `unconfirmed`: stricter, and such a project never gets to `verified` with packages installed.
+- **What `locked` says.** A lockfile of the commit has this archive's hash for this package in this folder; not that an installation would give the same today. An old
+  lockfile left in the commit still names its packages for its own folder.
+  1. Keep it so, and say it. *Recommended, and what is built.*
+  2. No step by a lockfile: with the network off, a project with packages is `unconfirmed`, as before.
+
 ## Outcomes & Retrospective
 
 Nothing yet.

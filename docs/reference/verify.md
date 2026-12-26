@@ -79,7 +79,7 @@ The lockfile is the nearest one above the package's outermost `node_modules`. It
 
 - it is not tracked, was changed, is a link, or is inside a package;
 - there is an `npm-shrinkwrap.json` beside it, or a lockfile further up in the project that says another thing of the package, cannot be read, or
-  has the lockfile's folder as a workspace;
+  has the lockfile's folder as a workspace, as npm and pnpm write it;
 - its entry for the package has no SHA-512, or an address in git or a folder;
 - it is pnpm's, is not beside the packages and does not have their folder among its `importers`, or does not have the package among its `snapshots`;
 - it is not in the form that npm or pnpm writes: a folder or a key is there twice, or a text could be taken for an entry.

@@ -316,10 +316,14 @@ the network had found. So, among the answers about the run's own commit: the new
 - Measured: a run composed over a `package-lock.json` of 32 MiB, peak memory of the whole test, debug build. A list in `inBundle`, `bundleDependencies` or `hasShrinkwrap`: 657 to 658 MB before,
   121 MB after, which is what the same bytes take in a field that is not read. The four fields that are texts hold their text once, and are as before: 254 MB for a `name` or a `version` of 32 MiB, of
   which a claim makes some copies, and 154 MB for `resolved` and `integrity`.
-- Reviewed: 8cd811a..6bb5821, with the security lens, on the strongest model, by a fourth agent, with what counts as a finding said before: ready with fixes, all made in
-  d141be2. No step that is not due, no name told, no cost without bound.
-- Ruling: an `esbuild` from npm whose package for the machine is from another registry stays `differs`, and `docs/reference/verify.md` says so — to call it unknown would
-  let a folder with such a name hide a change — cost if wrong: a right project with that mixture differs with the network on.
+- Reviewed: 8cd811a..6bb5821, with the security lens, on the strongest model, by a fourth agent, with what counts as a finding said before: ready with fixes. d141be2 has
+  them, but for two: one is a ruling below, one is deferred. No step that is not due, no name told, no cost without bound.
+- Ruling: an `esbuild` from npm whose package for the machine is from another registry stays `differs`, and `docs/reference/verify.md` says so — the narrow mend, to call it
+  unknown only when that package is as the archive of the commit's lockfile, keeps out who changes the folder alone, and still lets a hostile commit turn a change that
+  is known into `unconfirmed` — cost if wrong: a right project with that mixture differs with the network on.
+- Deferred minor: that narrow mend of `esbuild`.
+- Deferred minor: an outer lockfile that has the inner one's folder only as a link, with the link itself not in the project's files, does not keep the inner one from naming
+  its packages. npm writes both entries, so it takes a lockfile written by hand. The claim holds: a lockfile of the commit has the hash.
 - Observation: the acceptance, on the last build. A clean clone of a real project installed by `npm ci` with a cache of its own, 176 packages: with the network off
   `verified, packages: 176 npm locked, their signatures not asked`; with it `176 npm signed`; a byte more in a package `differs`, 1 contradicted and 175 locked; a
   lockfile that is not the commit's `differs`, with no step for any. The status keeps the answer that asked before a later one that did not.
