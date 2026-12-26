@@ -100,10 +100,10 @@ MCP is the main way agents use the sandbox, so what a run can be asked is asked 
 
 | | |
 |---|---|
-| MCP | `sandbox_run` with `"certificate": {"about": "Hostile input against the four implementations"}` |
-| Command line | `run --spec <file> --certificate "Hostile input against the four implementations"` |
+| MCP | `sandbox_run` with `"certificate": {"about": "Hostile input against the four implementations", "reading": "No input…"}` |
+| Command line | `run --spec <file> --certificate "Hostile input against the four implementations" --reading "No input…"` |
 
-A run already made has the same, by its name: `certificate save --run <run> --repo <dir> --about "<sentence>"`, and a tool of that name
+A run already made has the same, by its name: `certificate save --run <run> --repo <dir> --about "<sentence>" --reading "<sentences>"`, and a tool of that name
 over MCP. Everything below holds for both.
 
 It asks for `verify` too, against the run's own commit, or takes the answer that is kept. The declaration is written only when both hold: the command ended with 0,
@@ -137,14 +137,20 @@ repository:
   "enforced": { "memory": "hard", "network": "blocked", "filesystem": "clone", "pids": "hard", "disk": "soft", "tree": "contained" },
   "by": "explosive-sandbox 0.3.0",
   "record": "sha256:…",
-  "reading": "Written by who ran the test; nothing signs it. Exit code 0 means that the command ended with 0. Only the project's files and the packages counted here were compared: not its .git, nor what came with the system image."
+  "reading": "No input of the round made a parser crash or hang. It says nothing of memory errors that do not crash.",
+  "notice": "Written by whoever ran the test; nothing signs it, and it does not show that the test ran. What each field does and does not say: https://github.com/entelekheia-ai/explosive-sandbox/blob/v0.3.0/docs/reference/certificate.md"
 }
 ```
 
-- `about` is a sentence of who asks, with a bound and no control characters.
-- `projectFolder` is there only when the project is a folder inside the repository, as a package of a monorepo, and says which. With
-  `about`, it is the only free text.
-- `ended` is how the command ended. A command that prints failures and exits with 0 is `ok`, and `reading` tells the reader.
+- `about` is a sentence of who asks: what the test is. It has a bound and no control characters.
+- `reading` is of who asks too: what was concluded from this run. It is required, and bound as `about` is, with more room. With `certificate save` it is
+  written after the result was read; as a parameter of a run it goes with the request, and is published only if the run passes. It is never
+  taken from what the program printed, which can be hostile.
+- `notice` is the product's own and always the same: a sentence, and the address of the reference page of that version, which says what each field and each
+  step of the packages' scale does and does not say.
+- `projectFolder` is there only when the project is a folder inside the repository, as a package of a monorepo, and says which. `about`, `reading` and
+  it are the only free texts, and the reference warns not to describe in them the method, nor a flaw that is not fixed.
+- `ended` is how the command ended. A command that prints failures and exits with 0 is `ok`, and the reference tells the reader so.
 - `filesMatchCommit` is the answer of `verify`, with how many files were let through, and how many packages each step of Plan-010's
   scale vouches for. Never a path. It is not called `verified`, since a
   reader would take that for the project.
@@ -325,16 +331,16 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
   Rationale: the form is a promise to readers outside, and a plausible wrong sentence in it is the failure to avoid.
   Date / Author: 2026-12-25 / the coordinating session, revertible by the maintainer
 
-## Open questions
+- Decision: `reading` is written by who writes the test, as `about` is, and is no fixed text of the product.
+  Rationale: the maintainer's ruling: `about` is what is tested and `reading` what was concluded from the run, which changes from a test of hostile input to one of
+  memory exploits. The first design had one text for all.
+  Date / Author: 2026-12-26 / Danilo Borges
 
-- **Track 2: the text of `reading`,** for the maintainer to approve before the track closes. Options: (a) the text in the example above, which
-  is short and says nothing of `excepted`, `testFiles`, the steps of the packages or a weak `enforced`; (b), recommended, one that covers each field a
-  reader could take for more than it is: "Written by whoever ran the test. Nothing signs this file, and it does not show that the test
-  ran or what it looked for. Exit code 0 means only that the command ended with 0. The project's files were compared with the commit; those
-  counted in 'excepted' were let through unchecked, and 'testFiles' counts files added for the test. Under
-  'packages' is what vouched for each: 'signed', a signature of its registry; 'published', its host's word on the day it was asked; 'git-commit', the commit that the
-  lockfile names; 'locked', only the lockfile of this commit. None of them means that it is safe. The project's .git and what
-  came with the system image were not compared. In 'enforced', a 'soft' or 'best-effort' limit can be passed, and 'open' or 'none' is no limit."
+- Decision: `reading` is required and never comes from the program's output, and a fixed `notice`, short and with the reference's address, says what the file does
+  not prove.
+  Rationale: the code under test can be hostile, and a conclusion of the author's own does not tell a stranger that nothing signs the file. The notice is not called
+  `limits`, which in a spec is memory and time.
+  Date / Author: 2026-12-26 / the coordinating session, and the name by the session that runs the plan, revertible by the maintainer
 
 ## Outcomes & Retrospective
 

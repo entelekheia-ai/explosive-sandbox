@@ -52,7 +52,7 @@ ADR-0006.
 ### 1. `certificate` as a parameter of a run — P0
 
 **What:** a run with it is a run, its line in the journal, and then the same function `save` calls, with the spec from memory.
-**Change:** refused before the run: `secure` from any of its four sources, a project in no commit, an `about` out of bounds, a root the policy does
+**Change:** refused before the run: `secure` from any of its four sources, a project in no commit, an `about` or a `reading` out of bounds, a root the policy does
 not admit. The answer of `verify` is given too. On the command line it is a second line and the certificate a third.
 
 ### 2. `certificate save` and `certificate check` — P0
@@ -71,12 +71,15 @@ needs, a kept answer is asked again.
 ADR-0006 has the public form and what it does not prove. `AGENTS.md` keeps "the original project is never writable" for what runs, with the one
 exception. No text says "proof" or "certified by".
 
+A `reading` or an `about` that is missing, too long or has a control character is refused before the run. No option takes either from the output.
+
 ## Implementation order
 
 - [ ] Red tests, the distinct texts first: the project at the root of its repository for "no path", and a folder in one apart, since `projectFolder` is
       there by design
 - [ ] Items 1 to 3, by one implementer behind the gate
-- [ ] Item 4, in the main loop, with the text of `reading` as the maintainer approved it
+- [ ] Item 4, in the main loop, and in the reference each field and each step of the scale, and the warning that `about`,
+      `reading` and `projectFolder` are public and not the place for the method nor for a flaw that is not fixed
 - [ ] The security review over the whole track, its triage in the main loop, and the acceptance observed here
 
 ## Surprises & Discoveries
