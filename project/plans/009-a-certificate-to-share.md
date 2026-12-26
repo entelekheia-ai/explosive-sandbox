@@ -163,9 +163,11 @@ by".
 
 ### ref-id as the first use
 
-ref-id keeps its hostile-input batteries in its public repository, in `.agents/skills/verify-hostile-input/`, and they
-stay there: its maintainer decided that their code is public, and that the logs of a round are not. So they are part of the tested
-commit, and the one test file is a script that calls them in order. What the reading of that repository and a few runs of it showed:
+ref-id keeps its hostile-input batteries in its public repository, in `.agents/skills/verify-hostile-input/`, and the
+script that calls them in order goes there too: its maintainer decided that the tests of a project belong in its repository, and
+that this product keeps nobody's. So they are part of the tested commit, and the run has no test file. The round is made before the
+code is pushed: the commit is a local one, which `verify` reads as any other, and what the run printed stays out of git. A round
+that finds something publishes nothing until the fix. What the reading of that repository and a few runs of it showed:
 
 - **The commit.** All four implementations build on Linux since ref-id's pull request 71. The round is wanted before its pull
   request 69 is merged, so it tests a commit of that branch, which has to reach `main` as it is, by a merge commit: squashed, the
