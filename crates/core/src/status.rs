@@ -14,7 +14,8 @@ use crate::journal;
 use crate::policy::{Policy, Refusal};
 use crate::queue::{self, QueueError};
 use crate::state::{
-    MAX_ID_BYTES, NpmSetting, Omitted, StoredEntry, Verification, VerificationBrief,
+    MAX_ID_BYTES, MAX_MANAGERS, Omitted, StoredEntry, Verification, VerificationBrief,
+    is_short_word,
 };
 
 /// The version of the document. It rises when a field is removed or changes meaning; a new field keeps
@@ -116,7 +117,7 @@ pub struct StatusEntry {
     /// too long an `id`, are left out. The stored entry has it all.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clipped: bool,
-    /// The answer kept that stands for the run ([`Verification::standing`]), to whether what ran is its commit's and npm's; absent when
+    /// The answer kept that stands for the run ([`Verification::standing`]), to whether what ran is its commit's and its packages the published ones; absent when
     /// nobody asked that, it was rotated out, or the file of answers cannot be read. It says nothing
     /// of how the run ended. [`run_data::read`](crate::run_data::read) gives it whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -217,16 +218,6 @@ pub(crate) fn ended(mut entry: StoredEntry, taken_at: &Timestamp) -> StatusEntry
     if let Some(changed) = entry.data.get_mut("changed").and_then(Value::as_object_mut) {
         changed.remove("files");
     }
-    if let Some(packages) = entry
-        .data
-        .get_mut("packages")
-        .and_then(Value::as_object_mut)
-    {
-        packages.remove("alteredList");
-        packages.remove("doubtedList");
-        packages.remove("looseList");
-        packages.remove("linkedList");
-    }
     // What a later version adds to these may be a name too.
     let mut unknown = false;
     for (name, shown) in [("files", &FILES_TEXT[..]), ("changed", &FILES_TEXT[..])] {
@@ -234,37 +225,51 @@ pub(crate) fn ended(mut entry: StoredEntry, taken_at: &Timestamp) -> StatusEntry
             unknown |= drop_unknown_text(map, shown);
         }
     }
-    if let Some(packages) = entry
-        .data
-        .get_mut("packages")
-        .and_then(Value::as_object_mut)
-    {
-        // The names of settings are ours; any other text is not known to be.
-        let ours = |name: &str, value: &mut Value| match (name, value) {
-            ("npmrc", settings) => {
-                let known = serde_json::from_value::<Vec<NpmSetting>>(settings.clone()).is_ok();
-                known.then_some(false)
-            }
-            _ => None,
-        };
-        packages.retain(|name, value| match ours(name, value) {
-            Some(cut) => {
-                unknown |= cut;
-                true
-            }
-            None => {
-                let keep = !holds_text(value);
-                unknown |= !keep;
-                keep
-            }
-        });
-    }
+    unknown |= entry.data.get_mut("packages").is_some_and(bare_packages);
     let shown = view(Some(entry), taken_at);
     StatusEntry {
         omitted,
         clipped: shown.clipped || removed || unknown,
         ..shown
     }
+}
+
+/// Leaves in `packages`, by the name of a manager, numbers, booleans and the words of its `settings`, each under a
+/// [short](is_short_word) name, and says whether anything else than the lists was there. A name of any other form can be the project's.
+fn bare_packages(packages: &mut Value) -> bool {
+    let Some(managers) = packages.as_object_mut() else {
+        return !std::mem::take(packages).is_null();
+    };
+    let mut unknown = false;
+    let mut left = MAX_MANAGERS;
+    managers.retain(|name, one| {
+        let one = one
+            .as_object_mut()
+            .filter(|_| is_short_word(name) && left > 0);
+        let Some(one) = one else {
+            unknown = true;
+            return false;
+        };
+        left -= 1;
+        for list in ["alteredList", "doubtedList", "looseList", "linkedList"] {
+            one.remove(list);
+        }
+        one.retain(|name, value| {
+            let is_shown = match value {
+                Value::Array(words) if name == "settings" => {
+                    let all = words.len();
+                    words.retain(|word| word.as_str().is_some_and(is_short_word));
+                    unknown |= words.len() < all;
+                    true
+                }
+                value => is_short_word(name) && (value.is_number() || value.is_boolean()),
+            };
+            unknown |= !is_shown;
+            is_shown
+        });
+        true
+    });
+    unknown
 }
 
 /// The output of `status` and `sandbox_status` over this process's data directory, and whether it is a
@@ -887,14 +892,14 @@ mod tests {
         line["data"]["changed"] = json!({"created": 1, "modified": 0, "deleted": 0, "files": [
             {"path": "MARK", "kind": "created", "size": 1},
         ]});
-        line["data"]["packages"] = json!({"intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1, "loose": 1, "npmrc": ["proxy"],
+        line["data"]["packages"] = json!({"npm": {"intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1, "loose": 1, "settings": ["proxy"],
             "looseList": ["MARK"],
             "alteredList": [{"path": "MARK", "published": "MARK", "integrity": "", "count": 0, "differences": []}],
             "doubtedList": [{"path": "MARK", "why": ["no-name"]}],
-        });
+        }});
         let mut later = line.clone();
         later["data"]["files"]["largest"] = json!("MARK");
-        later["data"]["packages"]["npmrc"] = json!(["MARK"]);
+        later["data"]["packages"]["npm"]["settings"] = json!(["MARK"]);
         later["data"]["changed"]["renamed"] = json!([{"from": "MARK"}]);
         let mut unnamed = fixture("journal-refused-unnamed-project.json");
         let id = unnamed["id"].as_str().unwrap();
@@ -907,7 +912,7 @@ mod tests {
         let data = &shown.envelope.as_ref().unwrap().data;
         assert_eq!(
             data["packages"],
-            json!({"intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1, "loose": 1, "npmrc": ["proxy"]})
+            json!({"npm": {"intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1, "loose": 1, "settings": ["proxy"]}})
         );
         assert_eq!(
             (&data["files"]["count"], &data["changed"]["created"]),
@@ -915,6 +920,102 @@ mod tests {
         );
         assert!(status.recent[1].clipped);
         assert_eq!(status.recent[2].project.as_deref(), Some("unnamed-project"));
+    }
+
+    /// Class: text of the project below, or in the place of, the name of a package manager.
+    #[test]
+    fn what_is_shown_of_packages_is_counts_by_manager_and_plain_words() {
+        let (_t, data) = data();
+        let full = json!({
+            "intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1, "loose": 1, "linked": 1, "cut": true,
+            "settings": ["proxy", "strict-ssl"],
+            "alteredList": [{"path": "MARK"}], "doubtedList": [{"path": "MARK"}], "looseList": ["MARK"],
+            "linkedList": [{"path": "MARK", "target": "MARK"}],
+        });
+        let counts = json!({
+            "intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1, "loose": 1, "linked": 1, "cut": true,
+            "settings": ["proxy", "strict-ssl"],
+        });
+        let one = json!({"intact": 1});
+        let many: serde_json::Map<_, _> =
+            (0..100).map(|n| (format!("m{n}"), one.clone())).collect();
+        let longest = "n".repeat(32);
+        // What the entry has, what is shown of it, and whether that is told.
+        let mut cases = vec![
+            (
+                json!({"npm": full, "later": full}),
+                json!({"npm": counts, "later": counts}),
+                false,
+            ),
+            (json!({longest.clone(): one}), json!({longest: one}), false),
+            (
+                json!({"npm": {"intact": 1, "x": "MARK"}}),
+                json!({"npm": one}),
+                true,
+            ),
+            (
+                json!({"npm": {"intact": 1, "x": {"y": 1}}}),
+                json!({"npm": one}),
+                true,
+            ),
+            (
+                json!({"npm": {"intact": 1, "x": [1]}}),
+                json!({"npm": one}),
+                true,
+            ),
+            (
+                json!({"npm": {"intact": 1, "src/MARK": 1}}),
+                json!({"npm": one}),
+                true,
+            ),
+            (
+                json!({"npm": {"intact": 1, "settings": "MARK"}}),
+                json!({"npm": one}),
+                true,
+            ),
+            (
+                json!({"npm": {"settings": ["ca", "MARK", 1, "a b"]}}),
+                json!({"npm": {"settings": ["ca"]}}),
+                true,
+            ),
+            // The form without managers.
+            (
+                json!({"intact": 3, "altered": 1, "npmrc": ["proxy"]}),
+                json!({}),
+                true,
+            ),
+        ];
+        for name in [
+            "MARK",
+            "",
+            &"m".repeat(33),
+            "npm;kind=intact",
+            "a/MARK",
+            "../x",
+            "1a",
+            "a b",
+            "é",
+        ] {
+            cases.push((json!({name: one, "npm": one}), json!({"npm": one}), true));
+        }
+        for (has, shows, told) in cases {
+            let mut line = fixture("journal-ok.json");
+            line["data"]["packages"] = has.clone();
+            write_journal(&data, &[line]);
+            let shown = read_valid(&data).recent.remove(0);
+            assert_eq!(shown.envelope.unwrap().data["packages"], shows, "{has}");
+            assert_eq!(shown.clipped, told, "{has}");
+        }
+        for has in [json!("MARK"), json!(["MARK"]), json!(many)] {
+            let mut line = fixture("journal-ok.json");
+            line["data"]["packages"] = has.clone();
+            write_journal(&data, &[line]);
+            let shown = read_valid(&data).recent.remove(0);
+            assert!(shown.clipped, "{has}");
+            let shown = shown.envelope.unwrap().data["packages"].clone();
+            assert!(!shown.to_string().contains("MARK"));
+            assert!(shown.as_object().is_none_or(|all| all.len() <= 32));
+        }
     }
 
     /// Class: an entry of any size, in any member, known or not.
@@ -1036,7 +1137,10 @@ mod tests {
             refusal: None,
             summary: "MARK".into(),
             reasons: Vec::new(),
-            signed: 1,
+            vouched: serde_json::from_value(json!({
+                "npm": {"signed": 1, "MARK": 2}, "MARK": {"signed": 1}, "a;MARK": {"none": 1}, "later": {"locked": 3},
+            }))
+            .unwrap(),
             excepted: 0,
         };
         journal::record_verification(&data, &one).unwrap();
@@ -1050,6 +1154,10 @@ mod tests {
             VerifyResult::Differs
         );
         assert!(!serde_json::to_string(&entry).unwrap().contains("MARK"));
+        assert_eq!(
+            serde_json::to_value(&entry.verification.as_ref().unwrap().vouched).unwrap(),
+            json!({"npm": {"signed": 1}, "later": {"locked": 3}})
+        );
         let whole = crate::run_data::read(&data, &run.local_name)
             .unwrap()
             .unwrap();
@@ -1069,7 +1177,8 @@ mod tests {
         let later = text.replace(r#""formatVersion":1"#, r#""formatVersion":2"#);
         assert_ne!(later, text);
         std::fs::write(&path, later).unwrap();
-        assert_eq!(shown().verification.unwrap().result, VerifyResult::None);
+        let none = shown().verification.unwrap();
+        assert_eq!((none.result, none.vouched.len()), (VerifyResult::None, 0));
         // Answers that cannot be read hide no run.
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink("/nowhere", &path).unwrap();

@@ -16,7 +16,7 @@ use crate::packages::archive::{self, MAX_DEPTH, MAX_UNPACKED};
 use crate::packages::compare::{MAX_DIFFERENCES, Published, original};
 use crate::packages::{Hash, Managers};
 use crate::stage::tree::{Id, object};
-use crate::state::{PackagesFound, PathDifference};
+use crate::state::{Packages, PackagesFound, PathDifference};
 
 type Files = [(String, String)];
 
@@ -194,8 +194,13 @@ impl<'a> Npm<'a> {
 
     fn found(&self) -> PackagesFound {
         self.write_lock();
-        self.rig.composed(&self.rig.at("p"), &[]).1.unwrap()
+        of_npm(self.rig.composed(&self.rig.at("p"), &[]).1)
     }
+}
+
+/// What is said of npm's packages.
+fn of_npm(packages: Option<Packages>) -> PackagesFound {
+    packages.unwrap().remove("npm").unwrap()
 }
 
 fn counts(found: &PackagesFound) -> [u64; 4] {
@@ -294,7 +299,7 @@ fn whatever_differs_from_the_archive_is_listed_with_both_hashes() {
         std::os::unix::fs::PermissionsExt::from_mode(0o644),
     )
     .unwrap();
-    let found = rig.composed(&rig.at("p"), &["**/gone"]).1.unwrap();
+    let found = of_npm(rig.composed(&rig.at("p"), &["**/gone"]).1);
     let altered = &found.altered_list.unwrap()[0];
     assert_eq!(
         (altered.count, altered.differences[0].kind),
@@ -795,7 +800,6 @@ fn a_link_to_a_folder_of_the_project_with_its_name_is_told_apart() {
 /// Class: a project that had npm given another archive than the registry's, as far as it still shows.
 #[test]
 fn the_settings_that_lead_npm_elsewhere_are_named_without_their_values() {
-    use NpmSetting::{Ca, OtherFile, Proxy, Registry, StrictSsl, Unread};
     let of = |text: &str| {
         let rig = Rig::bare();
         let npm = Npm::new(&rig);
@@ -804,18 +808,18 @@ fn the_settings_that_lead_npm_elsewhere_are_named_without_their_values() {
         let found = npm.found();
         let json = serde_json::to_string(&found).unwrap();
         assert!(!json.contains("SECRET"), "{json}");
-        found.npmrc
+        found.settings
     };
     let harmless = "; registry=x\n//registry.npmjs.org/:_authToken=SECRET\nsave-exact=true\n\
         registry=https://registry.npmjs.org/\nstrict-ssl=true\n@s:registry=https://SECRET\n";
-    assert_eq!(of(harmless), []);
-    assert_eq!(of("https-proxy = http://u:SECRET@h\r\n"), [Proxy]);
+    assert_eq!(of(harmless), [""; 0]);
+    assert_eq!(of("https-proxy = http://u:SECRET@h\r\n"), ["proxy"]);
     let all = "\"strict-ssl\" = false\nPROXY=SECRET\nregistry=https://SECRET\ncafile=/SECRET\nca[]=SECRET";
-    assert_eq!(of(all), [Registry, Proxy, StrictSsl, Ca]);
-    assert_eq!(of(&"x".repeat(MAX_MANIFEST as usize + 1)), [Unread]);
-    assert_eq!(of("https-prox${NOPE?}y=SECRET"), [Unread]);
-    assert_eq!(of("\"https-pro\\u0078y\"=SECRET"), [Unread]);
-    assert_eq!(of("userconfig=/SECRET"), [OtherFile]);
+    assert_eq!(of(all), ["registry", "proxy", "strict-ssl", "ca"]);
+    assert_eq!(of(&"x".repeat(MAX_MANIFEST as usize + 1)), ["unread"]);
+    assert_eq!(of("https-prox${NOPE?}y=SECRET"), ["unread"]);
+    assert_eq!(of("\"https-pro\\u0078y\"=SECRET"), ["unread"]);
+    assert_eq!(of("userconfig=/SECRET"), ["other-file"]);
 }
 
 /// Class: a small archive, lockfile or link that costs the host much more than its size.
@@ -889,7 +893,7 @@ fn a_ds_store_file_alters_no_package_and_is_recorded_apart() {
         let (members, found) = rig.composed(&rig.at("p"), &[]);
         let end = "corpus=node_modules/a/package.json";
         let package = members.list.iter().find(|m| m.ends_with(end)).cloned();
-        (package, members, counts(&found.unwrap()))
+        (package, members, counts(&of_npm(found)))
     };
     let (package, before, _) = of();
     for path in [
@@ -971,15 +975,15 @@ fn a_setting_is_found_however_npm_would_read_it() {
         let npm = Npm::new(&rig);
         npm.install("node_modules/a", "a", "1.0.0", &index(), true);
         rig.write(&[(path, text)]);
-        assert_eq!(npm.found().npmrc, [NpmSetting::Proxy], "{text:?}");
+        assert_eq!(npm.found().settings, ["proxy"], "{text:?}");
     }
     let rig = Rig::bare();
     let npm = Npm::new(&rig);
     npm.install("node_modules/a", "a", "1.0.0", &index(), true);
     npm.write_lock();
     rig.write(&[(".npmrc", "proxy=http://x")]);
-    let found = rig.composed(&rig.at("p"), &[".npmrc"]).1.unwrap();
-    assert_eq!(found.npmrc, [NpmSetting::Unread]);
+    let found = of_npm(rig.composed(&rig.at("p"), &[".npmrc"]).1);
+    assert_eq!(found.settings, ["unread"]);
 }
 
 #[test]

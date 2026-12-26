@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::packages::npm::tests::{Npm, managers};
 use crate::stage::Stage;
-use crate::state::PackagesFound;
+use crate::state::Packages;
 
 pub(crate) struct Rig {
     _temp: tempfile::TempDir,
@@ -68,11 +68,7 @@ impl Rig {
     }
 
     /// The members of a stage of `project`, and what is said of its packages.
-    pub(crate) fn composed(
-        &self,
-        project: &Path,
-        masks: &[&str],
-    ) -> (Members, Option<PackagesFound>) {
+    pub(crate) fn composed(&self, project: &Path, masks: &[&str]) -> (Members, Option<Packages>) {
         let masks: Vec<_> = masks.iter().map(|m| (*m).to_owned()).collect();
         let none = BTreeMap::new();
         let work = self.at("w");
@@ -268,7 +264,7 @@ fn only_a_package_as_published_has_the_registrys_name() {
     let pkg = |name: &str, at: &str| {
         format!("pkg:npm/{name}@1.0.0 swh:1:dir ;corpus=node_modules/{at}/package.json")
     };
-    let far = "folder:x swh:1:dir #node_modules/far;kind=claimed;claims=far@1.0.0";
+    let far = "folder:x swh:1:dir #node_modules/far;kind=claimed;manager=npm;claims=far@1.0.0";
     let good = [
         pkg("%40s/good", "@s/good"),
         pkg("inner", "bad/node_modules/inner"),
@@ -290,7 +286,7 @@ fn only_a_package_as_published_has_the_registrys_name() {
     let before = rig.members();
     rig.write(&[("node_modules/bad/index.js", "edited")]);
     let after = rig.members();
-    let bad = "folder:x swh:1:dir #node_modules/bad;kind=altered;claims=bad@1.0.0";
+    let bad = "folder:x swh:1:dir #node_modules/bad;kind=altered;manager=npm;claims=bad@1.0.0";
     assert_eq!(
         ends(&after.list),
         [
@@ -390,7 +386,12 @@ fn a_declared_name_stays_a_claim_whatever_it_says() {
         .map(|p| (p.key.as_str(), p.value.as_str()))
         .collect();
     let claims = "x%3Bkind=intact%0A#%25@1%3Bclaims=react@19";
-    assert_eq!(got, [("kind", "unconfirmed"), ("claims", claims)]);
+    let want = [
+        ("kind", "unconfirmed"),
+        ("manager", "npm"),
+        ("claims", claims),
+    ];
+    assert_eq!(got, want);
 }
 
 /// Class: a repository that makes the host run, read or believe something by its configuration.

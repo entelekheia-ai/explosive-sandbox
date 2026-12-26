@@ -26,7 +26,27 @@ pub const MAX_ID_BYTES: usize = 4096;
 /// The version a [`Verification`] is written at; it rises as [`FORMAT_VERSION`] does.
 pub const VERIFICATION_VERSION: u32 = 1;
 
-/// What a comparison of a run with a commit and with npm's signatures answered. Kept beside the journal, whose line for the run is
+/// The most package managers one record speaks of.
+pub const MAX_MANAGERS: usize = 32;
+
+/// The most words a [`VerificationBrief`] has for one manager: there are four steps and two words beside them.
+const MAX_WORDS: usize = 8;
+
+/// Whether `text` can be the name of a package manager, or another short word of a record that is ours and not the project's: a small
+/// letter, then small letters, digits, `.`, `+` or `-`, 32 at most.
+pub fn is_short_word(text: &str) -> bool {
+    let rest = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b".+-".contains(&b);
+    text.len() <= 32 && text.starts_with(|c: char| c.is_ascii_lowercase()) && text.bytes().all(rest)
+}
+
+/// How many packages of each manager have each word: the step that vouches for them, as `signed`; `contradicted`, for those altered or not
+/// the ones their host signed; or `none`, for those that nothing vouches for. A count of zero is left out.
+pub type Vouched = BTreeMap<String, BTreeMap<String, u64>>;
+
+/// What is known of the installed packages of each manager, by its name as a type of Package URL. One that found nothing is not there.
+pub type Packages = BTreeMap<String, PackagesFound>;
+
+/// What a comparison of a run with a commit and with the signatures of its packages answered. Kept beside the journal, whose line for the run is
 /// never written again: a later comparison is another one of these.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -60,9 +80,9 @@ pub struct Verification {
     /// Why the run is not verified.
     #[serde(default)]
     pub reasons: Vec<VerifyReason>,
-    /// How many packages npm signed as they ran.
+    /// What vouches for the packages as they ran, and for how many.
     #[serde(default)]
-    pub signed: u64,
+    pub vouched: Vouched,
     /// How many files nothing vouches for, that leave a run verified and that the summary names.
     #[serde(default)]
     pub excepted: u64,
@@ -105,6 +125,9 @@ pub enum VerifyResult {
 pub struct VerifyReason {
     /// Its name, as `verify` prints it. A later version can have others.
     pub why: String,
+    /// The package manager whose packages were counted; absent for a reason that is of none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager: Option<String>,
     pub count: u64,
     /// The folders and files at the project's root that hold what was counted, ten at most.
     #[serde(rename = "in", default, skip_serializing_if = "Vec::is_empty")]
@@ -130,11 +153,27 @@ pub struct VerificationBrief {
     /// The commit it was compared with; absent when there was none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    /// As [`Verification::vouched`], but for a name or a word that is not [short](is_short_word), and for managers past [`MAX_MANAGERS`]
+    /// and words past the eighth.
+    /// Empty when there is no answer.
+    #[serde(default)]
+    pub vouched: Vouched,
 }
 
 impl From<&Verification> for VerificationBrief {
     fn from(one: &Verification) -> VerificationBrief {
+        let counts = |counts: &BTreeMap<String, u64>| {
+            let ours = counts.iter().filter(|(word, _)| is_short_word(word));
+            let ours = ours.map(|(word, count)| (word.clone(), *count));
+            ours.take(MAX_WORDS).collect()
+        };
+        // The words of a later version can have another meaning, and its answer is none here.
+        let is_answer = one.result != VerifyResult::None;
+        let known = one.vouched.iter();
+        let known = known.filter(|(name, _)| is_answer && is_short_word(name));
+        let known = known.map(|(name, words)| (name.clone(), counts(words)));
         VerificationBrief {
+            vouched: known.take(MAX_MANAGERS).collect(),
             result: one.result,
             at: one.at.clone(),
             offline: one.offline,
@@ -384,10 +423,10 @@ pub struct JournalData {
     /// The project's files as the run started from them; absent when the run ended before it had a working copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<FilesRead>,
-    /// How the installed npm packages compare with the published ones; absent when there is none, or the files were not
-    /// read whole.
+    /// How the installed packages of each manager compare with the published ones, by its name; absent when there is none, or the files
+    /// were not read whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub packages: Option<PackagesFound>,
+    pub packages: Option<Packages>,
     /// What the run did to the files; absent when no command ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<FilesChanged>,
@@ -412,7 +451,7 @@ pub struct FilesRead {
     /// How long it took to hash them, in milliseconds.
     pub hash_ms: u64,
     /// The SWHID of the project's folder, its own `.git` aside. The same files give the same one, whatever is known of
-    /// them; `over` changes too when the project gets a commit, or npm's cache a package. Absent when they were not read
+    /// them; `over` changes too when the project gets a commit, or the cache of a package manager a package. Absent when they were not read
     /// whole, and when the entry has `omitted`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<String>,
@@ -468,9 +507,9 @@ pub enum Incomplete {
     Collision,
 }
 
-/// The installed npm packages of a project. A package is every folder that a `node_modules` holds, what is installed in
-/// it apart. The reference is the archive npm keeps in the user's own cache, as its index says it came from the public
-/// registry: the project's word is not taken for it, but npm's is, and a project can have led npm astray before. Names, versions and paths are text of the project.
+/// The installed packages of a project that are of one manager, what is installed in a package apart. The reference is what that manager
+/// keeps in the user's own cache, as its records there say it was published: the project's word is not taken for it, but the manager's is,
+/// and a project can have led it astray before. Names, versions and paths are text of the project.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PackagesFound {
@@ -482,18 +521,18 @@ pub struct PackagesFound {
     pub unconfirmed: u64,
     /// Those of any kind of which something does not agree about who they are.
     pub doubted: u64,
-    /// What Node can load as a package, or in the place of one, that is no package's folder: a file or a link in a
-    /// `node_modules`, a folder there whose name starts with a dot, or Yarn's table of packages kept elsewhere. There is
-    /// nothing to compare one with.
+    /// What can be loaded as a package, or in the place of one, and is no package's folder, as a file beside the packages. There is nothing
+    /// to compare one with.
     pub loose: u64,
-    /// Links in a `node_modules` that the lockfile has as links to a folder of the project, which has the link's name:
-    /// npm's workspaces.
+    /// Links beside the packages that the lockfile has as links to a folder of the project that is a package of its own, as npm's
+    /// workspaces are.
     pub linked: u64,
-    /// Settings in a `.npmrc` of the project by which npm can have been given another archive than the registry's, by
-    /// name; absent when there is none. That there is none proves nothing: it can have been there when npm ran.
+    /// The settings of the project by which the manager can have been given another archive than the published one, in short words of ours
+    /// for each manager, as `proxy`, and never a value; absent when there is none. That there is none proves nothing: it can have been
+    /// there when the manager ran.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub npmrc: Vec<NpmSetting>,
-    /// The altered ones, at most some 64 KiB with the next lists; absent when the entry has `omitted`.
+    pub settings: Vec<String>,
+    /// The altered ones, at most some 64 KiB with the next lists and those of the other managers; absent when the entry has `omitted`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub altered_list: Option<Vec<PackageAltered>>,
     /// The doubted ones; absent when the entry has `omitted`.
@@ -510,7 +549,7 @@ pub struct PackagesFound {
     pub cut: bool,
 }
 
-/// A link in a `node_modules` to a folder of the project.
+/// A link beside the packages to a folder of the project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PackageLinked {
@@ -518,26 +557,6 @@ pub struct PackageLinked {
     pub path: String,
     /// Its target as it is written, from the folder the link is in.
     pub target: String,
-}
-
-/// A setting of npm by which it can be given another archive than the public registry's.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum NpmSetting {
-    /// Another registry.
-    Registry,
-    /// A proxy, for either protocol.
-    Proxy,
-    /// Certificates are not checked.
-    StrictSsl,
-    /// Certificates are checked against others than the system's.
-    Ca,
-    /// Another file with settings.
-    OtherFile,
-    /// Something in them could not be read: a file over 1 MiB, one of too many, or a key npm makes of something else.
-    Unread,
 }
 
 /// An installed package that is not as it was published.
@@ -610,9 +629,9 @@ pub struct PackageDoubted {
 pub enum PackageDoubt {
     /// The project has a lockfile, and the folder is not in it.
     NotInLockfile,
-    /// The lockfile has it from elsewhere than that name and version at the public registry, or as a link.
+    /// The lockfile has it from elsewhere than that name and version at the public host, or as a link.
     OtherSource,
-    /// The manifest declares another name than the folder's or the lockfile's. An alias npm was asked for does too.
+    /// The manifest declares another name than the folder's or the lockfile's. An alias, as npm can be asked for, does too.
     OtherName,
     /// The manifest declares another version than the lockfile's.
     OtherVersion,
@@ -672,7 +691,7 @@ pub struct Provenance {
     /// The members that fix the project's files; `None` when `files.incomplete` says why there are none.
     pub members: Option<Vec<String>>,
     pub files: FilesRead,
-    pub packages: Option<PackagesFound>,
+    pub packages: Option<Packages>,
     pub changed: Option<FilesChanged>,
 }
 
@@ -792,7 +811,7 @@ impl JournalEntry {
             if let Some(changed) = &mut changed {
                 changed.files = None;
             }
-            if let Some(packages) = &mut packages {
+            for packages in packages.iter_mut().flat_map(BTreeMap::values_mut) {
                 packages.altered_list = None;
                 packages.doubted_list = None;
                 packages.loose_list = None;
@@ -981,6 +1000,40 @@ mod tests {
         }
     }
 
+    /// Class: the lists of a package manager, whichever it is and however many there are.
+    #[test]
+    fn a_secure_entry_has_no_list_of_any_package_manager() {
+        let one = serde_json::json!({
+            "intact": 1, "altered": 1, "unconfirmed": 0, "doubted": 1, "loose": 1, "linked": 1, "cut": true,
+            "settings": ["proxy"],
+            "alteredList": [{"path": "MARK", "published": "MARK", "integrity": "", "count": 0, "differences": []}],
+            "doubtedList": [{"path": "MARK", "why": ["no-name"]}],
+            "looseList": ["MARK"],
+            "linkedList": [{"path": "MARK", "target": "MARK"}],
+        });
+        let run = RunContext::mint(Entry::Cli, None, false);
+        let refused = Verdict::refused(Refusal::unkeyed("x"), None, None);
+        let with = || Provenance {
+            packages: serde_json::from_value(serde_json::json!({"npm": one, "later": one}))
+                .expect("a map by manager"),
+            ..provenance(None)
+        };
+        let plain = JournalEntry::ended(&run, None, refused.clone()).with_provenance(with());
+        let plain = serde_json::to_value(&plain.data).unwrap();
+        assert_eq!(plain["packages"]["later"], one);
+        let secure = JournalEntry::ended_without_text(&run, None, &refused).with_provenance(with());
+        let line = secure.to_line().unwrap();
+        assert!(!line.contains("MARK"), "{line}");
+        let bare = serde_json::json!({
+            "intact": 1, "altered": 1, "unconfirmed": 0, "doubted": 1, "loose": 1, "linked": 1, "settings": ["proxy"],
+        });
+        let data = serde_json::to_value(&secure.data).unwrap();
+        assert_eq!(
+            data["packages"],
+            serde_json::json!({"npm": bare, "later": bare})
+        );
+    }
+
     /// An interruption quotes what a tool of the host printed, so `--secure` replaces it as it does a
     /// refusal's reason; the kind and what was enforced stay.
     #[test]
@@ -1033,7 +1086,7 @@ mod tests {
             refusal: None,
             summary: String::new(),
             reasons: Vec::new(),
-            signed: 0,
+            vouched: Vouched::new(),
             excepted: 0,
         };
         // Newest first, with the place of the one that stands.

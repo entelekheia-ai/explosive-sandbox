@@ -13,8 +13,10 @@ explosive-sandbox verify --run <localName> --repo <project> --commit HEAD
 `--run` takes the `localName` that `status` shows, or the run's identifier. `--repo` is the folder that ran, in a
 checkout with both the commit asked for and the one the project was at. `--commit` takes `HEAD`, a branch, a tag or an
 object name; without it, the commit is the one the run started from. The answer is JSON. Its `summary` opens with the
-reasons, how many of each and where, `reasons` has the same in fields, and the lists have the paths. Its `result`, and
-the exit code, is one of:
+reasons, how many of each and where, `reasons` has the same in fields, and the lists have the paths. What is said of
+packages is under the name of their package manager, which is `npm` for pnpm's too: `packages` and `signatures`, the
+`manager` of a reason, and `vouched`, which counts those that are `signed`, those that are `contradicted`, altered or not
+the signed ones, and those with `none`, nothing to vouch for them. Its `result`, and the exit code, is one of:
 
 | `result` | Exit | |
 |---|---|---|
@@ -31,7 +33,7 @@ the exit code stay those of the run, and the time it takes is not the run's. Ove
 ## Answers that are kept
 
 Answers are kept, by either way of asking, in `journal/verifications.jsonl`: the result, the sentence, the reasons and
-counts, the commit, when, by which version, and whether it was `--offline`. `status` shows one for each run: the last
+counts, `vouched`, the commit, when, by which version, and whether it was `--offline`. `status` shows one for each run: the last
 that found it `verified` or `differs` from its own commit, else the last that could not tell. An answer about another
 commit is kept, and stands for nothing. None shown means that nobody asked, or that the answer was rotated out. Asking
 again adds an answer, and the run's own line is never written again. When the run leaves the journal its answers are
@@ -56,8 +58,8 @@ package is one of three things:
 
 - *signed*: every file is that of the archive npm signed, and there is no other;
 - *different*: `packages-altered` when the run found files that are not those of the archive in npm's cache, with what
-  differs; `packages-not-signed` when they are not those of the signed one. `signatures.otherInCache` counts those
-  that came so from npm's cache. A package that changes itself as it is installed and one changed by `pnpm patch` are
+  differs; `packages-not-signed` when they are not those of the signed one. `signatures.npm.otherInCache` counts
+  those that came so from npm's cache. A package that changes itself as it is installed and one changed by `pnpm patch` are
   different too. `esbuild` is the exception: it puts the program of its package for the machine in the place of a file
   of its own, and is signed when that file is the one in the signed package, which the `summary` names;
 - *without proof*: the `summary` says why, as no signature, no answer, or a package not known to come from the public

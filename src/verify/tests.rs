@@ -7,7 +7,7 @@ use super::*;
 use crate::compose::tests::{Rig, git};
 use crate::context::RunContext;
 use crate::packages::npm::tests::managers;
-use crate::state::{Entry, FilesRead, JournalEntry, PackagesFound, Provenance};
+use crate::state::{Entry, FilesRead, JournalEntry, Provenance};
 use crate::verdict::{Verdict, VerdictKind};
 
 const FILES: &[(&str, &str)] = &[
@@ -32,7 +32,7 @@ fn record_members(rig: &Rig, members: Vec<String>, secure: bool) -> String {
 fn record_with(
     rig: &Rig,
     members: Vec<String>,
-    packages: Option<PackagesFound>,
+    packages: Option<Packages>,
     secure: bool,
 ) -> String {
     let run = RunContext::mint(Entry::Cli, None, secure);
@@ -437,7 +437,7 @@ fn an_altered_package_never_verifies_and_one_not_confirmed_is_told() {
     let run = record(&rig, &[], false);
     let report = check(&rig, &run, "HEAD").unwrap();
     assert_eq!(report.result, Outcome::Differs);
-    let packages = report.packages.unwrap();
+    let packages = &report.packages.unwrap()["npm"];
     assert_eq!(packages["alteredList"][0]["claims"], "a@1.0.0");
     assert_eq!(
         packages["alteredList"][0]["differences"][0]["path"],
@@ -511,7 +511,7 @@ fn a_workspace_is_verified_with_the_commit_it_is_in() {
     std::os::unix::fs::symlink("../w", rig.at("p").join(tree).join("node_modules/w")).unwrap();
     let run = record(&rig, &[], false);
     let report = check(&rig, &run, "HEAD").unwrap();
-    assert_eq!(report.packages.unwrap()["linked"], 2);
+    assert_eq!(report.packages.unwrap()["npm"]["linked"], 2);
     let why: Vec<_> = report.reasons.iter().map(|r| (r.why, r.count)).collect();
     assert_eq!(why, [(Why::OtherFiles, 1)]);
     std::fs::remove_dir_all(rig.at("p/trees")).unwrap();
@@ -620,7 +620,7 @@ fn what_is_said_of_packages_in_another_form_is_refused() {
     let text = std::fs::read_to_string(&path).unwrap();
     for (from, to) in [
         (r#""loose":"#, r#""unloose":"#),
-        (r#""intact":0"#, r#""intact":0,"npmrc":["later"]"#),
+        (r#""intact":0"#, r#""intact":0,"settings":["LATER"]"#),
     ] {
         let other = text.replace(from, to);
         assert_ne!(other, text);
@@ -1039,4 +1039,280 @@ fn a_repository_in_a_form_that_is_not_read_is_told_from_one_with_no_commit() {
             assert!(reason.contains(says), "{form}, packed: {reason}");
         }
     }
+}
+
+const HASH: &str = "00112233445566778899aabbccddeeff00112233";
+
+/// The names of a manager that no record can have.
+fn hostile() -> Vec<String> {
+    let long = "m".repeat(33);
+    let names = [
+        "MARK",
+        "",
+        &long,
+        "npm;kind=intact",
+        "a/b",
+        "../x",
+        "npM",
+        "1a",
+        "-a",
+        "a b",
+        "é",
+        "a%62",
+    ];
+    names.map(str::to_owned).to_vec()
+}
+
+/// A member of each kind of a package at `at`, which `manager` says the manager of.
+fn members_at(at: &str, manager: &str) -> Vec<String> {
+    let kinds = ["intact", "claimed", "unconfirmed", "altered"];
+    let of = |kind| {
+        format!("ref:folder:x;state=swh:1:dir:{HASH}#{at};kind={kind}{manager};claims=x@1.0.0")
+    };
+    kinds.map(of).to_vec()
+}
+
+/// Says `packages` in the line of the last run recorded, which the identifier does not cover.
+fn say_packages(rig: &Rig, packages: serde_json::Value) {
+    let path = rig.at("data/journal/runs.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let last = text.lines().last().unwrap();
+    let mut line: serde_json::Value = serde_json::from_str(last).unwrap();
+    line["data"]["packages"] = packages;
+    std::fs::write(&path, text.replace(last, &line.to_string())).unwrap();
+}
+
+/// What is said of the packages of a manager that has these altered, and one link.
+fn said(altered: u64) -> serde_json::Value {
+    serde_json::json!({
+        "intact": 0, "altered": altered, "unconfirmed": 0, "doubted": 0, "loose": 0, "linked": 1,
+        "linkedList": [{"path": "link", "target": "src"}],
+    })
+}
+
+/// The report of a run, and what is kept of it, as JSON.
+fn told(rig: &Rig, run: &str) -> [serde_json::Value; 2] {
+    let report = check(rig, run, "HEAD").unwrap();
+    let kept = std::fs::read_to_string(rig.at("data/journal/verifications.jsonl")).unwrap();
+    let kept = serde_json::from_str(kept.lines().last().unwrap()).unwrap();
+    [serde_json::to_value(report).unwrap(), kept]
+}
+
+/// A project with one package of npm's that is signed, and the members of a run of it.
+fn with_a_signed_one() -> (Rig, Vec<String>, serde_json::Value) {
+    use crate::packages::npm::tests::Npm;
+    let rig = Rig::new(&[("src/x", "1"), (".gitignore", "node_modules\n")]);
+    let npm = Npm::new(&rig);
+    npm.install("node_modules/a", "a", "1.0.0", &[], true);
+    npm.write_lock();
+    git(&rig.at("p"), &["add", "package-lock.json"]);
+    git(&rig.at("p"), &["commit", "-qm", "lock"]);
+    let (members, packages) = rig.composed(&rig.at("p"), &[]);
+    (rig, members.list, serde_json::to_value(packages).unwrap())
+}
+
+/// Class: a package manager read in the place of another, or not at all. One that is not known here is neither proved nor asked about.
+#[test]
+fn the_packages_of_two_managers_are_told_apart() {
+    use serde_json::json;
+    let (rig, clean, packages) = with_a_signed_one();
+    let run = record_members(&rig, clean.clone(), false);
+    let [report, kept] = told(&rig, &run);
+    assert_eq!(report["result"], "verified", "{report}");
+    let signed = json!({"npm": {"signed": 1}});
+    assert_eq!((&report["vouched"], &kept["vouched"]), (&signed, &signed));
+    assert_eq!(report["signatures"]["npm"]["signed"], 1);
+
+    let mut members = members_at("vendor/x", ";manager=later");
+    members.push(format!(
+        "ref:pkg:later/x@1.0.0;state=swh:1:dir:{HASH};corpus=vendor/x/Later.toml"
+    ));
+    for member in members {
+        let run = record_members(&rig, [clean.clone(), vec![member.clone()]].concat(), false);
+        let [report, kept] = told(&rig, &run);
+        let (result, why, word) = match member.contains("kind=altered") {
+            true => ("differs", "packages-altered", "contradicted"),
+            false => ("unconfirmed", "packages-unproven", "none"),
+        };
+        assert_eq!(report["result"], result, "{member}");
+        let why = json!([{"why": why, "count": 1, "manager": "later"}]);
+        assert_eq!((&report["reasons"], &kept["reasons"]), (&why, &why));
+        let vouched = json!({"npm": {"signed": 1}, "later": {word: 1}});
+        assert_eq!((&report["vouched"], &kept["vouched"]), (&vouched, &vouched));
+        assert_eq!(report["signatures"].get("later"), None);
+        let summary = report["summary"].as_str().unwrap();
+        assert!(summary.contains(" 1 later package "), "{summary}");
+        assert!(!summary.contains("public registry"), "{summary}");
+        // The counts beside the list say nothing for it.
+        say_packages(&rig, json!({"npm": packages["npm"], "later": said(0)}));
+        assert_eq!(told(&rig, &run)[0]["result"], result, "{member}");
+    }
+
+    // The commit has it as it ran, and still nothing is known of one.
+    let src = git(&rig.at("p"), &["rev-parse", "HEAD:src"]);
+    for (manager, result) in [("npm", "verified"), ("later", "unconfirmed")] {
+        let member = members_at("src", &format!(";manager={manager}")).remove(0);
+        let member = member.replace(HASH, &src);
+        let run = record_members(&rig, [clean.clone(), vec![member]].concat(), false);
+        assert_eq!(told(&rig, &run)[0]["result"], result, "{manager}");
+    }
+
+    // One reason for each manager, by its name, and what differs first.
+    let all = [
+        clean,
+        members_at("vendor/y", ";manager=later")[2..].to_vec(),
+        members_at("node_modules/b", ";manager=npm")[2..].to_vec(),
+    ];
+    let mut all = all.concat();
+    for (n, member) in all.iter_mut().enumerate() {
+        *member = member.replace("vendor/y;", &format!("vendor/{n};"));
+        *member = member.replace("node_modules/b;", &format!("node_modules/{n};"));
+    }
+    let run = record_members(&rig, all, false);
+    let [report, _] = told(&rig, &run);
+    let why = json!([
+        {"why": "packages-altered", "count": 1, "manager": "later"},
+        {"why": "packages-altered", "count": 1, "manager": "npm"},
+        {"why": "packages-unproven", "count": 1, "manager": "later"},
+        {"why": "packages-unproven", "count": 1, "manager": "npm"},
+    ]);
+    assert_eq!(report["reasons"], why);
+}
+
+/// Class: a package whose manager is not told, or told by what is no name of one.
+#[test]
+fn a_package_whose_manager_has_no_name_is_refused() {
+    let managers = managers(None, None);
+    let read = |member: &str| read_member(member, false, &managers, &mut Content::default());
+    let named = |name: &str| members_at("d/x", &format!(";manager={name}"));
+    let pkg = |name: &str, file: &str| {
+        format!("ref:pkg:{name}/x@1.0.0;state=swh:1:dir:{HASH};corpus={file}")
+    };
+    for name in ["npm", "later", &"m".repeat(32), "a.b+c-9"] {
+        for member in named(name) {
+            assert!(read(&member).is_some(), "{member}");
+        }
+    }
+    assert!(read(&pkg("npm", "d/package.json")).is_some());
+    assert!(read(&pkg("later", "d/Later.toml")).is_some());
+    let mut bad = members_at("d/x", "");
+    for name in hostile() {
+        bad.extend(named(&name));
+        // There the name ends at the first slash.
+        if name != "a/b" {
+            bad.push(pkg(&name, "d/package.json"));
+        }
+    }
+    // One that its manager does not name a package by, and one of no folder.
+    bad.extend(["d/Cargo.toml", "package.json", "d/xpackage.json"].map(|f| pkg("npm", f)));
+    bad.push(pkg("later", "Later.toml"));
+    for member in bad {
+        assert!(read(&member).is_none(), "{member}");
+    }
+    // In a line it is of a form that is not known.
+    let rig = Rig::new(&[("a", "1")]);
+    let run = record_members(
+        &rig,
+        [vec![rig.head()], members_at("d/x", "")].concat(),
+        false,
+    );
+    assert_eq!(check(&rig, &run, "HEAD").unwrap_err().reason, UNKNOWN_FORM);
+}
+
+/// Class: counts beside the list, which nothing covers, that make an answer better, or break it.
+#[test]
+fn what_is_said_beside_the_list_only_worsens_an_answer() {
+    use serde_json::json;
+    let (rig, clean, packages) = with_a_signed_one();
+    let altered = members_at("vendor/x", ";manager=later").remove(3);
+    let run = record_members(&rig, [clean.clone(), vec![altered]].concat(), false);
+    for said in [
+        json!({"later": said(0)}),
+        json!({}),
+        json!({"npm": said(0)}),
+    ] {
+        say_packages(&rig, said.clone());
+        assert_eq!(told(&rig, &run)[0]["result"], "differs", "{said}");
+    }
+    let run = record_members(&rig, clean.clone(), false);
+    say_packages(&rig, packages);
+    assert_eq!(told(&rig, &run)[0]["result"], "verified");
+    for (manager, altered) in [("npm", 1), ("later", 3), ("later", u64::MAX)] {
+        say_packages(&rig, json!({manager: said(altered), "z": said(0)}));
+        let [report, _] = told(&rig, &run);
+        assert_eq!(report["result"], "differs");
+        let why = json!({"why": "packages-altered", "count": altered, "manager": manager});
+        assert_eq!(report["reasons"][0], why);
+        assert_eq!(report["vouched"][manager]["contradicted"], altered);
+    }
+    // A link that only a manager that is not known here speaks for.
+    let link = crate::repo::hex(&object("blob", b"src").unwrap());
+    let link = format!("ref:folder:x;state=swh:1:cnt:{link}#link;kind=link");
+    let run = record_members(&rig, [clean.clone(), vec![link]].concat(), false);
+    say_packages(&rig, json!({"npm": said(0)}));
+    assert_eq!(told(&rig, &run)[0]["result"], "verified");
+    say_packages(&rig, json!({"later": said(0)}));
+    assert_eq!(told(&rig, &run)[0]["result"], "unconfirmed");
+    // Names that are none, and more of them than there can be.
+    let run = record_members(&rig, clean.clone(), false);
+    for name in hostile() {
+        say_packages(&rig, json!({name.clone(): said(0)}));
+        let refusal = check(&rig, &run, "HEAD").unwrap_err();
+        assert_eq!(refusal.reason, UNKNOWN_FORM, "{name:?}");
+    }
+    let many: serde_json::Map<_, _> = (0..1000).map(|n| (format!("m{n}"), said(1))).collect();
+    say_packages(&rig, many.into());
+    assert!(check(&rig, &run, "HEAD").is_err());
+    let many =
+        (0..1000).flat_map(|n| members_at(&format!("v/{n}"), &format!(";manager=m{n}")).pop());
+    let run = record_members(&rig, clean.into_iter().chain(many).collect(), false);
+    assert!(check(&rig, &run, "HEAD").is_err());
+}
+
+/// The sentence with one manager is as in the tests above; with more, each part says whose it is.
+#[test]
+fn the_sentence_says_whose_the_packages_are_when_there_are_several_managers() {
+    let one = |signed, unproven: &[(Unproven, u64)]| Signatures {
+        signed,
+        unproven: unproven.iter().copied().collect(),
+        ..Default::default()
+    };
+    let says = |result, all: Vec<(&str, Signatures)>, said: &BTreeMap<String, Said>| {
+        let all = all.into_iter().map(|(name, one)| (name.to_owned(), one));
+        let report = Report {
+            result,
+            signatures: all.collect(),
+            ..Default::default()
+        };
+        summary(&report, 0, "", said, 0, false)
+    };
+    let none = BTreeMap::new();
+    for (names, whose) in [
+        (&["npm"][..], "npm"),
+        (&["b", "npm"], "b or npm"),
+        (&["b", "c", "npm"], "b, c or npm"),
+    ] {
+        let all = names.iter().map(|name| (*name, one(1, &[]))).collect();
+        let says = says(Outcome::Verified, all, &none);
+        let first =
+            format!("verified: every file is the commit's or of a package {whose} signed. ");
+        assert!(says.starts_with(&first), "{says}");
+        for name in names {
+            let each = format!(" {name} packages with {name}'s signature: 1.");
+            assert!(says.contains(&each), "{says}");
+        }
+    }
+    let lost = [(Unproven::Unreachable, 2)];
+    let alone = says(Outcome::Unconfirmed, vec![("npm", one(0, &lost))], &none);
+    let want = " Without proof: 2 of which the registry could not be reached. ";
+    assert!(alone.contains(want), "{alone}");
+    let unknown = Said {
+        unknown: 1,
+        ..Default::default()
+    };
+    let said = BTreeMap::from([("later".to_owned(), unknown)]);
+    let both = says(Outcome::Unconfirmed, vec![("npm", one(0, &lost))], &said);
+    let want = " Without proof: of later, 1 of a package manager this version does not know; \
+        of npm, 2 of which the registry could not be reached. ";
+    assert!(both.contains(want), "{both}");
 }

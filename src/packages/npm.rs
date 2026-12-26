@@ -21,7 +21,7 @@ use super::{
     led_to,
 };
 use crate::stage::tree::{Kind, split};
-use crate::state::{Incomplete, NpmSetting, PackageDoubt, PackageLinked};
+use crate::state::{Incomplete, PackageDoubt, PackageLinked};
 use pnpm::Registries;
 use signatures::{
     KEYS, REGISTRY, Registry, came_as, content, is_name, is_version, sha512_of, url_of,
@@ -162,7 +162,7 @@ struct Tree<'a> {
     /// Where pnpm installed from, by the `node_modules` it installed in.
     registries: BTreeMap<String, Registries>,
     /// The settings in the project's `.npmrc` files by which npm can have been given another archive than the registry's.
-    settings: Vec<NpmSetting>,
+    settings: Vec<Setting>,
     /// Whether the project sends npm to another registry: the lockfile can then have the public address for a package of that one.
     npm_elsewhere: bool,
 }
@@ -192,8 +192,7 @@ impl<'a> Tree<'a> {
             }
         }
         let settings = npm_settings(look);
-        let is_elsewhere =
-            |s: &NpmSetting| matches!(s, NpmSetting::Registry | NpmSetting::OtherFile);
+        let is_elsewhere = |s: &Setting| matches!(s, Setting::Registry | Setting::OtherFile);
         Ok(Tree {
             look,
             npm,
@@ -262,15 +261,7 @@ impl Project for Tree<'_> {
     }
 
     fn settings(&self) -> Vec<&'static str> {
-        let word = |setting: &NpmSetting| match setting {
-            NpmSetting::Registry => "registry",
-            NpmSetting::Proxy => "proxy",
-            NpmSetting::StrictSsl => "strict-ssl",
-            NpmSetting::Ca => "ca",
-            NpmSetting::OtherFile => "other-file",
-            NpmSetting::Unread => "unread",
-        };
-        self.settings.iter().map(word).collect()
+        self.settings.iter().map(|setting| setting.word()).collect()
     }
 
     fn claim(&self, folder: &str) -> Claim {
@@ -719,19 +710,50 @@ fn followed(look: &Look, mut path: String) -> Option<String> {
     None
 }
 
+/// A setting of npm by which it can be given another archive than the public registry's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Setting {
+    /// Another registry.
+    Registry,
+    /// A proxy, for either protocol.
+    Proxy,
+    /// Certificates are not checked.
+    StrictSsl,
+    /// Certificates are checked against others than the system's.
+    Ca,
+    /// Another file with settings.
+    OtherFile,
+    /// Something in them could not be read: a file over 1 MiB, one of too many, or a key npm makes of something else.
+    Unread,
+}
+
+impl Setting {
+    /// Its word in the record.
+    fn word(self) -> &'static str {
+        match self {
+            Setting::Registry => "registry",
+            Setting::Proxy => "proxy",
+            Setting::StrictSsl => "strict-ssl",
+            Setting::Ca => "ca",
+            Setting::OtherFile => "other-file",
+            Setting::Unread => "unread",
+        }
+    }
+}
+
 /// The settings of [`Tree::settings`], by name alone: a value can hold a password.
-fn npm_settings(look: &Look) -> Vec<NpmSetting> {
+fn npm_settings(look: &Look) -> Vec<Setting> {
     let is_npmrc = |path: &str| split(path).1.eq_ignore_ascii_case(".npmrc");
     let mut files = look
         .entries()
         .filter(|(path, kind)| is_npmrc(path) && *kind != Kind::Dir && !in_modules(path));
     let mut found = HashSet::new();
     if look.masked().iter().any(|path| is_npmrc(path)) {
-        found.insert(NpmSetting::Unread);
+        found.insert(Setting::Unread);
     }
     for (path, _) in files.by_ref().take(MAX_LOCKS) {
         let Some(text) = look.text(path, MAX_MANIFEST) else {
-            found.insert(NpmSetting::Unread);
+            found.insert(Setting::Unread);
             continue;
         };
         // npm ends a line at a lone CR too, and trims a mark of byte order.
@@ -745,20 +767,20 @@ fn npm_settings(look: &Look) -> Vec<NpmSetting> {
             };
             let value = plain(value);
             let setting = match plain(key).replace('_', "-").as_str() {
-                "registry" if value.trim_end_matches('/') != REGISTRY => NpmSetting::Registry,
-                "proxy" | "http-proxy" | "https-proxy" => NpmSetting::Proxy,
-                "strict-ssl" if value != "true" => NpmSetting::StrictSsl,
-                "ca" | "ca[]" | "cafile" => NpmSetting::Ca,
-                "userconfig" | "globalconfig" => NpmSetting::OtherFile,
+                "registry" if value.trim_end_matches('/') != REGISTRY => Setting::Registry,
+                "proxy" | "http-proxy" | "https-proxy" => Setting::Proxy,
+                "strict-ssl" if value != "true" => Setting::StrictSsl,
+                "ca" | "ca[]" | "cafile" => Setting::Ca,
+                "userconfig" | "globalconfig" => Setting::OtherFile,
                 // A key that npm makes of a variable or of an escape could be any of them.
-                key if key.contains(['$', '\\']) => NpmSetting::Unread,
+                key if key.contains(['$', '\\']) => Setting::Unread,
                 _ => continue,
             };
             found.insert(setting);
         }
     }
     if files.next().is_some() {
-        found.insert(NpmSetting::Unread);
+        found.insert(Setting::Unread);
     }
     let mut found: Vec<_> = found.into_iter().collect();
     found.sort_unstable();

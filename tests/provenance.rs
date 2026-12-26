@@ -288,7 +288,7 @@ fn what_is_known_of_the_packages_does_not_enter_the_verdict() {
     )
     .unwrap();
     assert_eq!(scripts.map(run), before);
-    let packages = &lines(&rig).pop().unwrap()["data"]["packages"];
+    let packages = &lines(&rig).pop().unwrap()["data"]["packages"]["npm"];
     assert_eq!(
         (&packages["unconfirmed"], &packages["doubted"]),
         (&json!(1), &json!(1))

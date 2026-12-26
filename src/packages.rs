@@ -80,7 +80,8 @@ impl std::fmt::Display for Package {
 /// A package manager, as far as it is not like the others. It claims, and the engine compares: nothing here says that a package is as
 /// published. Every path, name and address it gives is looked at again.
 pub(crate) trait Adapter: Sync {
-    /// Its name as a type of Package URL: the members, the record and the answers go by it. No two have one.
+    /// Its name as a type of Package URL: the members, the record and the answers go by it. No two have one, and it is a
+    /// [short word](crate::state::is_short_word), or no record with it is read.
     fn name(&self) -> &'static str;
     /// The file of a package that a member names it by.
     fn manifest(&self) -> &'static str;
@@ -135,7 +136,8 @@ pub(crate) trait Project: Sync {
         packages: &BTreeSet<String>,
         late: &dyn Fn() -> bool,
     ) -> Result<Beside, Incomplete>;
-    /// The settings of the project by which the tool can have been given another archive than the published one: words, never a value.
+    /// The settings of the project by which the tool can have been given another archive than the published one:
+    /// [short words](crate::state::is_short_word), never a value.
     fn settings(&self) -> Vec<&'static str> {
         Vec::new()
     }
@@ -322,11 +324,6 @@ impl Managers {
     /// Each, in the order of the list.
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Manager> {
         self.0.iter()
-    }
-
-    /// The name of the one that is meant where a record names none: the first.
-    pub(crate) fn unnamed(&self) -> &'static str {
-        self.0.first().map_or("", |one| one.adapter.name())
     }
 
     /// [`Adapter::is_own_list`], of any.

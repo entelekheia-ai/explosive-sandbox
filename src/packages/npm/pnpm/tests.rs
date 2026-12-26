@@ -217,7 +217,7 @@ fn the_packages_are_known_where_pnpm_keeps_them_and_the_links_to_them_have_one_m
     );
     let state = || {
         let (members, found) = rig.composed(&p, &[]);
-        let found = found.unwrap();
+        let found = &found.unwrap()["npm"];
         let count = |kind: &str| members.list.iter().filter(|m| m.contains(kind)).count();
         (
             found.loose,

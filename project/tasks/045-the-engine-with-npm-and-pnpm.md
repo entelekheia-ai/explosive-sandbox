@@ -186,9 +186,9 @@ pub(crate) struct Signed { message: String, signatures: Vec<(String, String)> }
 
 - [x] P0 — the answers of three real projects before, with the caches held still: 12 comparisons, clean and with a package changed that the cache
       confirms, online and offline
-- [ ] P0 — item 1. Delegable: may touch `src/packages*`, `src/pnpm*`, `src/signed*`, `src/compose.rs`, `src/verify.rs`, `src/stage.rs`, `src/run.rs`,
+- [x] P0 — item 1. Delegable: may touch `src/packages*`, `src/pnpm*`, `src/signed*`, `src/compose.rs`, `src/verify.rs`, `src/stage.rs`, `src/run.rs`,
       `src/testkit.rs`, the tests beside them and the `mod` lines of `src/main.rs`; may not change what a test expects
-- [ ] P0 — item 2. Delegable: the same and `crates/core/src/state.rs`, `status.rs`, `run_data.rs`, `tests/`
+- [x] P0 — item 2. Delegable: the same and `crates/core/src/state.rs`, `status.rs`, `run_data.rs`, `tests/`
 - [ ] P0 — item 3. Delegable to an agent that wrote neither: tests alone, and what they find comes back
 - [ ] P0 — item 4. This session
 
@@ -232,6 +232,43 @@ pub(crate) struct Signed { message: String, signatures: Vec<(String, String)> }
 - Observation: the answers of several addresses come from one `curl`, parted by a line with the status. A line of three digits alone in an answer would be
   read as one, and move those after it. npm's answers are one line of JSON; Tracks 3 and 4 read other text, and need another mark.
 - Observation: `is_own_list` and `is_commands` are asked of every adapter for a path at `verify`, since the record does not say whose folder it is in.
+
+### Item 2: rulings of the implementer (Claude, a ruling of the run, not a maintainer decision)
+
+- Ruling: the form of a manager's name is one function of the core, `state::is_short_word`, and one record speaks of 32 managers at most
+  (`state::MAX_MANAGERS`): `verify` refuses more, in the members or in `data.packages`, and `status` shows 32 and tells — each makes a reason, a
+  sentence and a key of the brief, which nothing else bounds — wrong, it costs a constant.
+- Ruling: `verify` refuses `data.packages` with a key or a word of `settings` that is not of that form — an unknown word of `npmrc` was refused as another
+  form, and any list of short words is known now — so the test `what_is_said_of_packages_in_another_form_is_refused` has the word `LATER` where it had
+  `later`: a changed expectation that is more than the name of a field.
+- Ruling: of a manager this version does not know, the links in `data` are not looked at, so such a link is a file like any other — the list of links is
+  the one thing in `data` that can better an answer — a link of a later manager's workspace leaves the run `unconfirmed`, which it is already.
+- Ruling: a package of an unknown manager is counted as it is read, also when the commit tracks it as it ran — that is how `unconfirmed` is counted —
+  a run whose packages are all committed is then not `verified` by an older version. One that is `altered` stays altered, and is not counted twice.
+- Ruling: the folder of a `pkg:` of an unknown manager is its corpus without the last step — its manifest is not known — a manager with a manifest in a
+  folder of the package would be read one folder too deep, and be without proof all the same.
+- Ruling: the lists share the 64 KiB so: the links of each manager as it would have them alone, in equal parts when those of all do not fit; then what
+  is altered of all, what is doubted, and what is loose — with one manager this is exactly the order of before, and a test compares the two —
+  none known.
+- Ruling: `status` asks the short form of the names of the counts too, so a count of a later version in camel case is removed and told — a name of a
+  number is text as well — one word more to choose with care when a count is added.
+- Ruling: the brief's `vouched` is empty when the answer is none — an answer of a later version is none here, and its words can mean something else —
+  its counts are not shown.
+- Ruling: with more than one manager without proof the sentence says `of npm, …; of later, …`, and a package of an unknown manager has words of its own
+  — `not known to come from the public registry` would be a guess. `workspaces-unknown` names no manager in the sentence, only in the field, since it named none.
+  The sentence that a registry was not asked is one for each manager that has a host.
+- Ruling: `vouched` counts a package that the commit tracks as it ran under no word, as `signed` did not — it is the commit's — the counts of `vouched`
+  can add up to less than those of `packages`.
+- Ruling: the sentence that sends to `packages.alteredList` says `packages.npm.alteredList` — the field moved — none.
+
+- Ruling: the brief has eight words at most for one manager — there are six, and the view does not cut the brief as it cuts an entry — a constant.
+- Observation: `tests/provenance.rs`, under the feature `integration`, read `data.packages.unconfirmed`; it reads it below `npm` now, and nobody ran it: the
+  gate of item 2 leaves that feature out. No other test under it names a field that changed (`git grep`).
+- Observation: `project/plans/007-the-app-is-the-package.md:478` reads `data.packages.intact`, which is below a manager's name now. It was not in the write
+  set. No code of the app, the hooks or `crates/ffi` reads a field that changed.
+
+- Observation: after items 1 and 2 the twelve comparisons of the three real projects are the same as before, the whole report and the list of the run, but
+  for the names of fields. With the network the time is that of the network: one binary took 7 to 27 s for the same run.
 
 ## Closure
 

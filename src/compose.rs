@@ -289,11 +289,11 @@ impl<'a> Tree<'a> {
             }
             What::Absent => ("none".to_owned(), Some("absent")),
         };
-        build(subject, &state, Some(&encode(path)), kind, None)
+        build(subject, &state, Some(&encode(path)), &[("kind", kind)])
     }
 
     /// The member of the package at `path`. Only one that is as published is named as its host's; any other is a folder of the
-    /// project, with what is known of it and the name its manifest declares.
+    /// project, with what is known of it, its manager and the name its manifest declares.
     fn package(&self, subject: (&str, &str), path: &str, state: &str) -> Option<String> {
         let (found, installed) = self.package_at(path)?;
         let standing = installed.standing.is();
@@ -312,7 +312,12 @@ impl<'a> Tree<'a> {
         let claims = installed.package.as_ref();
         let claims = claims.map(|package| encode(package.to_string().as_bytes()));
         let path = encode(path.as_bytes());
-        build(subject, state, Some(&path), Some(kind), claims.as_deref())
+        let refinements = [
+            ("kind", Some(kind)),
+            ("manager", Some(found.manager)),
+            ("claims", claims.as_deref()),
+        ];
+        build(subject, state, Some(&path), &refinements)
     }
 }
 
@@ -391,7 +396,7 @@ pub(crate) fn compose(
             // Which folder of the commit it is, or two folders of one repository would read alike.
             let inside = inside.as_deref().map(|path| encode(path.as_bytes()));
             let kind = inside.is_some().then_some("base");
-            let base = build(subject, state, inside.as_deref(), kind, None);
+            let base = build(subject, state, inside.as_deref(), &[("kind", kind)]);
             list.insert(0, base.ok_or(Incomplete::Unreadable)?);
         }
         Ok(list)
@@ -443,17 +448,16 @@ fn build(
     (r#type, locator): (&str, &str),
     state: &str,
     path: Option<&str>,
-    kind: Option<&str>,
-    claims: Option<&str>,
+    refinements: &[(&str, Option<&str>)],
 ) -> Option<String> {
     let fragment = path.map(|path| FragmentParts::Full {
         path: path.to_owned(),
-        refinements: [("kind", kind), ("claims", claims)]
-            .into_iter()
+        refinements: refinements
+            .iter()
             .filter_map(|(key, value)| {
                 Some(Pair {
-                    key: key.into(),
-                    value: value?.into(),
+                    key: (*key).into(),
+                    value: (*value)?.into(),
                 })
             })
             .collect(),
