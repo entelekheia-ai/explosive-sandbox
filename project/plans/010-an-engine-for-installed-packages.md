@@ -220,7 +220,7 @@ the code in its new place.
       with no hash give no step; and a run with no commit has none locked. It writes ADR-0007, on the scale, which supersedes what
       ADR-0002 says of npm's signature, and corrects `docs/reference/verify.md`. A security review on the strongest model reads it
       before it merges. Dossier: [046](../tasks/046-the-scale-of-what-vouches.md).
-- [ ] **Track 3 — Cargo.** At the end, a clean clone of a public Rust project with its crates vendored, and cargo told so with
+- [x] **Track 3 — Cargo.** At the end, a clean clone of a public Rust project with its crates vendored, and cargo told so with
       `--config`, is `verified` with the network off as `locked`, and with it as `published`; a crate that is not in cargo's index of crates.io is never
       asked about; one byte changed in a crate, a file more, a file less, another version under the same
       name, a changed `.cargo-checksum.json` and a `Cargo.lock` that is not the commit's are each told; and the battery passes. A security

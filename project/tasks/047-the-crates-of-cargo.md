@@ -16,7 +16,7 @@ vibe-ops-template: task@3
 
 | Field | Value |
 |---|---|
-| Status | In Progress |
+| Status | Done |
 | Created | 2026-12-26 |
 | Author | Danilo Borges |
 | Issue | none; the plan holds the summary |
@@ -94,8 +94,8 @@ With the adapter: all 25 as published, named by the lockfile, and such that may 
 
 - [x] P0 — item 2
 - [x] P0 — item 1, once Plan-009 is known not to write in the two files
-- [ ] P0 — item 3
-- [ ] P0 — item 4
+- [x] P0 — item 3
+- [x] P0 — item 4
 
 ## Surprises & Discoveries
 
@@ -231,6 +231,10 @@ With the adapter: all 25 as published, named by the lockfile, and such that may 
 - Ruling: a lockfile of npm's with its name in other letters gives nobody leave to ask about a package — no name is told that was not before — none.
 - Observation: the trial on a public project, a clone in a folder of its own: 25 crates `locked` with the network off and `published` with it; each change that the plan names is told; its tests ran in the sandbox with
   no network in 10 s. With all crates as published a declaration is written, with `"cargo": {"published": 25}`; with one altered and a command that ends with 0 there is none, since the run `differs`.
+- Observation: the gate on the join with Plan-009, at 9ce5b7c. `cargo test --workspace`: 764 passed, 0 failed. With `--features integration`, without `container_service`: 643 passed, 0 failed, 1 ignored, which is the known escape of the
+  native backend. The Swift tests of the binding pass. Of the app's 110, one failed twice right after a build and passes since: it gives a program 2 s to show, and the system takes from 0.5 s on for the first start of a program just
+  built, and 0 for the next. The tests of the hooks pass, and the core builds for Linux.
+- Observation: the plan's criterion holds: the two commits of the adapter change no file of `src/compose.rs`, `src/verify.rs` or `crates/core/src/state.rs`. What the reviews of it found in the engine and in npm's adapter is in commits of their own.
 
 ## Closure
 
