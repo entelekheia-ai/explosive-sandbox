@@ -14,11 +14,11 @@ use std::collections::BTreeMap;
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use super::openfiles::{ProcError, VmProcess, is_held_by_a_vm};
+use super::openfiles::{ProcError, VmProcess, is_held_by_a_vm, kill_vm};
 use super::{Backend, RunReport};
 use crate::capture::{capped_reader, collect};
 use crate::context::{RunContext, container_name};
@@ -26,7 +26,7 @@ use crate::journal::tell;
 use crate::policy::{ContainerService, Refusal, ResolvedRun};
 use crate::program::{self, Container};
 use crate::spec::{BackendId, DiskMode, NetworkProfile};
-use crate::stage::Stage;
+use crate::stage::{Stage, image};
 use crate::state::Provenance;
 use crate::verdict::{
     Enforced, FilesystemEnforcement, NetworkEnforcement, Observations, RunOutcome, Strength,
@@ -143,7 +143,7 @@ pub fn invocations(
     let env = environment(&run.env)?;
 
     let ceiling = run.limits.memory_mib;
-    let sleep_secs = supervisor_secs(run);
+    let sleep_secs = run.limits.timeout_ms.div_ceil(1000) + SUPERVISOR_SLACK_SECS;
     let s = |v: &str| v.to_owned();
     let exec = |user: Option<&str>| {
         let mut v = vec![s("container"), s("exec")];
@@ -221,11 +221,6 @@ pub fn invocations(
     counters.extend([s(name), s("sh"), s("-c"), counters_script()]);
 
     Ok(vec![start, setup, workload, release, counters])
-}
-
-/// How long the supervisor of `run` lives; its end ends the container.
-fn supervisor_secs(run: &ResolvedRun) -> u64 {
-    run.limits.timeout_ms.div_ceil(1000) + SUPERVISOR_SLACK_SECS
 }
 
 /// The guest working directory for `cwd`, relative to [`GUEST_ROOT`].
@@ -405,8 +400,6 @@ fn setup_refusal(reason: impl Into<String>) -> Refusal {
 
 /// How long the control commands (`start`, `setup`, `release`, `counters`) may take.
 const CONTROL_DEADLINE: Duration = Duration::from_secs(60);
-/// What a VM gets to be gone once its supervisor has ended.
-const END_SLACK: Duration = Duration::from_secs(10);
 /// How long the workload exec gets to end after `cgroup.kill` before the host abandons it.
 const KILL_GRACE: Duration = Duration::from_secs(2);
 /// How often the host looks at the workload and the clock.
@@ -513,7 +506,7 @@ fn ctl(args: &[String], deadline: Duration) -> Result<Done, String> {
     })
 }
 
-/// How long a container that does not stop is asked to before its run is said to outlive the host's stop.
+/// How long a container that does not stop is asked to before the host ends its VM.
 fn stop_deadline() -> Duration {
     #[cfg(test)]
     if STAND_IN.get().is_some() {
@@ -522,120 +515,147 @@ fn stop_deadline() -> Duration {
     Duration::from_secs(20)
 }
 
-/// Ends a container: calls `stop` until it succeeds or `is_up` says the VM is gone, for [`stop_deadline`] and then, less
-/// often, until `until`, when the guest's own clock has ended it. `None` when it ended within the first deadline;
-/// otherwise a sentence that says why it did not and whether it is still up, and `told` was called with one that says
-/// that it is waited for.
+/// How long the containers that dead hosts left are asked to stop, all of them together, before their VMs are ended.
+pub const ORPHANS_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The least one `container stop` is given: it leaves the container 2 s of its own.
+const STOP_LEAST: Duration = Duration::from_secs(3);
+
+/// How a container that `container` could not stop ended.
+struct Outlived {
+    /// A sentence for a person.
+    why: String,
+    /// The VM may still run.
+    up: bool,
+}
+
+/// Ends with `kill` the VM of a container that did not stop for the reason `refused`; `is_up` says whether it is there.
+fn end_by_host(
+    refused: &str,
+    is_up: &dyn Fn() -> bool,
+    kill: &dyn Fn() -> Result<(), String>,
+) -> Outlived {
+    let killed = kill();
+    let up = killed.is_err() && is_up();
+    let end = match &killed {
+        Ok(()) => "and was ended by the host",
+        Err(_) if !up => "and is gone all the same",
+        Err(_) => "nor ended by the host, and may still run",
+    };
+    let mut why = format!("the container could not be stopped by `container` {end}: {refused}");
+    if up && let Err(e) = killed {
+        why = format!("{why}; {e}");
+    }
+    Outlived { why, up }
+}
+
+/// Ends a container: calls `stop`, with the time it may take, until it succeeds or `is_up` says the VM is gone, and
+/// after `first` ends the VM with `kill`. `None` when that was not needed.
 fn end_container(
     first: Duration,
-    until: Instant,
-    stop: &dyn Fn() -> Result<(), String>,
+    stop: &dyn Fn(Duration) -> Result<(), String>,
     is_up: &dyn Fn() -> bool,
-    told: &dyn Fn(&str),
-) -> Option<String> {
-    let start = Instant::now();
-    let mut late = false;
+    kill: &dyn Fn() -> Result<(), String>,
+) -> Option<Outlived> {
+    let end = Instant::now() + first;
     loop {
-        let refused = match stop() {
-            Ok(()) if !late => return None,
-            Ok(()) => {
-                return Some(format!(
-                    "the container could not be stopped before {} s had passed",
-                    start.elapsed().as_secs()
-                ));
-            }
+        let left = end.saturating_duration_since(Instant::now());
+        let refused = match stop(left.max(STOP_LEAST)) {
+            Ok(()) => return None,
             Err(e) => e,
         };
-        let mut wait = Duration::from_millis(if late { 2_000 } else { 500 });
+        let again = Instant::now() + Duration::from_millis(500);
         loop {
             if !is_up() {
-                return late.then(|| {
-                    format!(
-                        "the container could not be stopped and ended by itself after {} s: {refused}",
-                        start.elapsed().as_secs()
-                    )
-                });
+                return None;
             }
-            if !late && start.elapsed() >= first {
-                late = true;
-                let left = until.saturating_duration_since(Instant::now()).as_secs();
-                told(&format!(
-                    "the container could not be stopped, and is waited for up to {left} s: {refused}"
-                ));
+            if Instant::now() >= end {
+                return Some(end_by_host(&refused, is_up, kill));
             }
-            if late && Instant::now() >= until {
-                return Some(format!(
-                    "the container could not be stopped and may still run: {refused}"
-                ));
-            }
-            if wait.is_zero() {
+            if Instant::now() >= again {
                 break;
             }
-            let step = wait.min(Duration::from_millis(100));
-            std::thread::sleep(step);
-            wait -= step;
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 }
 
-/// [`end_container`] for the container `name`, whose clone is in `dir`; what it tells goes to standard error.
-fn end_named_container(name: &str, dir: &Path, until: Instant) -> Option<String> {
-    let stop = || {
-        must_succeed(
-            "stopping the container",
-            ctl(&stop_invocation(name), Duration::from_secs(20)),
-        )
-        .map(drop)
-        .map_err(|r| r.reason)
-    };
-    end_container(
-        stop_deadline(),
-        until,
-        &stop,
-        &|| is_held_by_a_vm(dir),
-        &|why| tell(format!("{name}: {why}")),
+/// Asks `container` once to stop the container `name`, for `deadline` at most. `Err` says why it did not.
+fn ask_to_stop(name: &str, deadline: Duration) -> Result<(), String> {
+    must_succeed(
+        "stopping the container",
+        ctl(&stop_invocation(name), deadline),
     )
+    .map(drop)
+    .map_err(|r| r.reason)
 }
 
-/// Stops the container of the run `run_id`, `es-<run_id>`, whatever state it is in, and says whether it is gone; one that
+/// Ends the container of the run `run_id`, `es-<run_id>`, whatever state it is in, and says whether it is gone; one that
 /// does not exist is. `dir` is the run's directory. For a run whose host died: nothing else enforces its timeout any
-/// more.
-pub fn stop_run_container(run_id: &str, dir: &Path) -> bool {
-    end_named_container(&container_name(run_id), dir, Instant::now()).is_none()
+/// more. It is asked to stop once, until `by`, and not at all after that; then its VM is ended, which standard error
+/// says.
+pub fn stop_run_container(run_id: &str, dir: &Path, by: Instant) -> bool {
+    let name = container_name(run_id);
+    let left = by.saturating_duration_since(Instant::now());
+    let asked = if left.is_zero() {
+        Err("no time was left to ask it".to_owned())
+    } else {
+        ask_to_stop(&name, left)
+    };
+    let Err(refused) = asked else { return true };
+    let is_up = || is_held_by_a_vm(dir);
+    if !is_up() {
+        return true;
+    }
+    let shares = [
+        dir.join("project"),
+        dir.join(image::MOUNT_DIR).join("project"),
+    ];
+    let end = end_by_host(&refused, &is_up, &|| kill_vm(&shares));
+    tell(format!("{name}: {}", end.why));
+    !end.up
 }
 
 /// Stops the run's container when it goes out of scope, on every path out of the run, a panic
 /// included. Stopping a container that is already gone is harmless.
-struct Stopper {
+struct Stopper<'a> {
     name: String,
-    /// The clone the container's VM holds.
-    dir: PathBuf,
-    /// When the guest's own clock has ended the container.
-    until: Instant,
+    /// The stage whose clone the container's VM holds.
+    stage: &'a Stage,
     stopped: bool,
 }
 
-impl Stopper {
-    fn new(name: &str, dir: &Path, until: Instant) -> Stopper {
+impl Stopper<'_> {
+    fn new<'a>(name: &str, stage: &'a Stage) -> Stopper<'a> {
         Stopper {
             name: name.to_owned(),
-            dir: dir.to_owned(),
-            until,
+            stage,
             stopped: false,
         }
     }
 
-    /// Stops it, the first time; the run keeps its slot meanwhile, since the VM keeps its memory. Gives why it could not
-    /// be stopped in time, when it could not.
+    /// Stops it, the first time; the run keeps its slot meanwhile, since the VM keeps its memory. Gives why `container`
+    /// could not, when it could not, and says it on standard error. The stage of a VM that may still run is kept.
     fn stop(&mut self) -> Option<String> {
         if std::mem::replace(&mut self.stopped, true) {
             return None;
         }
-        end_named_container(&self.name, &self.dir, self.until)
+        let dir = self.stage.dir();
+        let end = end_container(
+            stop_deadline(),
+            &|left| ask_to_stop(&self.name, left),
+            &|| is_held_by_a_vm(dir),
+            &|| kill_vm(&[dir.to_owned()]),
+        )?;
+        tell(format!("{}: {}", self.name, end.why));
+        if end.up {
+            self.stage.keep();
+        }
+        Some(end.why)
     }
 }
 
-impl Drop for Stopper {
+impl Drop for Stopper<'_> {
     fn drop(&mut self) {
         self.stop();
     }
@@ -867,16 +887,18 @@ struct Reading {
 ///
 /// A walk is due when the VM's process wrote since the last one began. How much it wrote is not used:
 /// space can be taken with next to nothing written, by reserving it or by writing single bytes far
-/// apart, so a small step of the count does not mean that little was taken. Now and then a reservation
-/// leaves the count still. So a walk is also due when the volume's free space moved, since the last
-/// walk, by more than what the run had left under its ceiling, and after [`DISK_REST`] in any case.
+/// apart, so a small step of the count does not mean that little was taken. A reservation can leave the
+/// count still, and mostly does on a volume whose free space is contiguous. So a walk is also due when the
+/// volume's free space moved, since the last walk, by more than what the run had left under its ceiling:
+/// for reservations there, that is the main guard. In any case one is due after [`DISK_REST`], or after
+/// [`REST_WALKS`] times the last walk when that is longer: 40 s for the longest walk there is.
 /// Free space moves for other programs too: that costs a walk, and never saves one. What they give back
 /// can hide what the run takes, so a move counts the same in both directions.
 ///
-/// Once the kernel does not answer, a walk is due at every poll until the run ends.
+/// A poll that the kernel does not answer makes a walk due, and so does the next one it answers.
 struct Pace {
     limit: u64,
-    /// The last reading; `None` before the first.
+    /// The reading of the last poll; `None` before the first and when the kernel did not answer.
     last: Option<Reading>,
     /// How far free space moved since the last walk began, every step added up.
     moved: u64,
@@ -884,7 +906,6 @@ struct Pace {
     measured: u64,
     /// When the wait since the last walk is over.
     rested: Option<Instant>,
-    unanswered: bool,
 }
 
 impl Pace {
@@ -896,7 +917,6 @@ impl Pace {
             moved: 0,
             measured: 0,
             rested: None,
-            unanswered: false,
         }
     }
 
@@ -906,15 +926,15 @@ impl Pace {
     /// included, since the walk is what tells it.
     fn due(&mut self, now: Instant, reading: Result<Reading, ProcError>) -> bool {
         let Ok(r) = reading else {
-            self.unanswered = true;
+            // Compared with the reading before, moves of free space that cancel out would not be seen.
+            self.last = None;
             return true;
         };
         let wrote = self.last.is_none_or(|l| l.written != r.written);
         let step = self.last.map_or(0, |l| l.free.abs_diff(r.free));
         self.moved = self.moved.saturating_add(step);
         self.last = Some(r);
-        let due = self.unanswered
-            || wrote
+        let due = wrote
             || self.measured.saturating_add(self.moved) > self.limit
             || self.rested.is_some_and(|at| now >= at);
         if due {
@@ -1384,7 +1404,7 @@ fn interruption(lost: Option<String>, vm_gone: bool, counters: Option<&str>) -> 
 
 /// A container that is up, with the workload waiting at the gate: everything needed to let it go and to
 /// see it to its end.
-struct Gated<'a> {
+struct Gated<'a, 's> {
     run: &'a ResolvedRun,
     stage: &'a Stage,
     inv: &'a [Vec<String>],
@@ -1396,10 +1416,10 @@ struct Gated<'a> {
     vm: VmProcess,
     /// The clone's size before the workload.
     baseline: Usage,
-    stopper: &'a mut Stopper,
+    stopper: &'a mut Stopper<'s>,
 }
 
-impl Gated<'_> {
+impl Gated<'_, '_> {
     /// Opens the gate, follows the workload to its end, reads what it left and stops the container.
     ///
     /// Refuses only when the release says it never opened the gate, having found no process of the
@@ -1573,19 +1593,8 @@ impl ContainerBackend {
         let container = installed_container().map_err(setup_refusal)?;
         self.signed_by_apple
             .get_or_init(|| container.signed_by_apple);
-        // The end of the guest's own clock, which starts when the container does.
-        let end = || Instant::now() + Duration::from_secs(supervisor_secs(run)) + END_SLACK;
-        let mut stopper = Stopper::new(name, stage.dir(), end() + CONTROL_DEADLINE);
-        let ran = start_and_release(
-            run,
-            stage,
-            name,
-            inv,
-            on_start,
-            baseline,
-            &mut stopper,
-            &end,
-        );
+        let mut stopper = Stopper::new(name, stage);
+        let ran = start_and_release(run, stage, name, inv, on_start, baseline, &mut stopper);
         match (ran, stopper.stop()) {
             (Err(mut refusal), Some(why)) => {
                 refusal.reason = format!("{}; {why}", refusal.reason);
@@ -1596,9 +1605,7 @@ impl ContainerBackend {
     }
 }
 
-/// Starts the container `name` for `run` and sees the run to its end. `end` says when a container that started now is
-/// ended by its own clock.
-#[allow(clippy::too_many_arguments)]
+/// Starts the container `name` for `run` and sees the run to its end.
 fn start_and_release(
     run: &ResolvedRun,
     stage: &Stage,
@@ -1607,11 +1614,9 @@ fn start_and_release(
     on_start: &dyn Fn(),
     baseline: Usage,
     stopper: &mut Stopper,
-    end: &dyn Fn() -> Instant,
 ) -> Result<RunReport, Refusal> {
     let started = Instant::now();
     start_run_container(ctl(&inv[START], CONTROL_DEADLINE))?;
-    stopper.until = end();
     // Before anything runs: the process that holds the share is what counts the files the guest
     // unlinks while open. Not finding exactly one leaves the ceiling unenforceable: refuse.
     let vm = VmProcess::find(stage.dir()).map_err(|e| {
@@ -1667,36 +1672,54 @@ mod tests {
         }
     }
 
-    /// Class: a container that cannot be stopped, by when it ends. `up` is for how many milliseconds it lives.
+    /// Class: a container by whether it stops, for how many milliseconds it lives, and whether the host can end it.
     #[test]
-    fn a_container_that_cannot_be_stopped_is_waited_for_until_its_own_clock_ends_it() {
+    fn a_container_that_cannot_be_stopped_is_ended_by_the_host_after_the_deadline() {
         let ms = Duration::from_millis;
-        let end = |stops: bool, up: u64| {
-            let (start, said) = (Instant::now(), std::cell::RefCell::new(Vec::new()));
-            let stop = || match stops {
+        let end = |stops: bool, up: u64, dies: bool| {
+            let start = Instant::now();
+            let killed = std::cell::Cell::new(false);
+            let stop = |_| match stops {
                 true => Ok(()),
                 false => Err("why".to_owned()),
             };
-            let is_up = || start.elapsed() < ms(up);
-            let told = |why: &str| said.borrow_mut().push(why.to_owned());
-            let why = end_container(ms(300), start + ms(1_200), &stop, &is_up, &told);
-            assert!(start.elapsed() < ms(5_000));
-            (why, said.into_inner().len(), start.elapsed() >= ms(1_200))
+            let is_up = || start.elapsed() < ms(up) && !(killed.get() && dies);
+            let kill = || {
+                assert!(start.elapsed() >= ms(300), "the VM was ended at once");
+                killed.set(true);
+                match dies {
+                    true => Ok(()),
+                    false => Err("not this one".to_owned()),
+                }
+            };
+            let end = end_container(ms(300), &stop, &is_up, &kill);
+            assert!(start.elapsed() < ms(3_000));
+            (end.map(|e| (e.why, e.up)), killed.get())
         };
-        assert_eq!(end(true, 60_000), (None, 0, false));
+        assert_eq!(end(true, 60_000, true), (None, false));
         // Gone, or going in time: nothing to say.
-        assert_eq!(end(false, 0), (None, 0, false));
-        assert_eq!(end(false, 150), (None, 0, false));
-        let (why, told, _) = end(false, 800);
-        let why = why.unwrap();
+        assert_eq!(end(false, 0, true), (None, false));
+        assert_eq!(end(false, 150, true), (None, false));
+        let (ended, _) = end(false, 60_000, true);
+        let (why, up) = ended.unwrap();
         assert!(
-            why.contains("ended by itself") && why.contains("why"),
+            why.contains("ended by the host: why") && !up && !why.contains("may still run"),
             "{why}"
         );
-        assert_eq!(told, 1);
-        let (why, told, waited) = end(false, 60_000);
-        assert!(why.unwrap().contains("may still run"));
-        assert_eq!((told, waited), (1, true));
+        let (ended, _) = end(false, 60_000, false);
+        let (why, up) = ended.unwrap();
+        assert!(
+            why.contains("may still run: why; not this one") && up,
+            "{why}"
+        );
+    }
+
+    /// The host ends no VM, and the container went on its own after the deadline: it is not said to run.
+    #[test]
+    fn a_vm_that_went_away_by_itself_is_not_said_to_run() {
+        let end = end_by_host("why", &|| false, &|| Err("no VM".into()));
+        assert!(!end.up);
+        assert!(end.why.contains("gone all the same: why"), "{}", end.why);
     }
 
     #[test]
@@ -2429,7 +2452,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_in_which_nothing_moves_is_walked_every_ten_seconds() {
+    fn a_run_in_which_nothing_moves_and_a_walk_is_quick_is_walked_every_ten_seconds() {
         let said = polls(QUICK, &vec![Ok((7, 500)); 250]);
         let walks: Vec<_> = (0..250).filter(|i| said[*i]).collect();
         assert_eq!(walks, [0, 100, 200]);
@@ -2443,18 +2466,22 @@ mod tests {
         assert_eq!(walks, [0, 400]);
     }
 
-    /// The old way, and to the end: an answer that comes back does not say what was missed.
+    /// The answer that comes back does not say what was missed: it walks once more, and the next need not.
     #[test]
-    fn without_an_answer_every_poll_walks_from_then_on() {
+    fn a_poll_without_an_answer_walks_and_so_does_the_next_answer() {
         let (ok, none) = (Ok((7, 500)), Err(ProcError::Failed("no answer".into())));
         assert_eq!(
             polls(
                 QUICK,
                 &[ok.clone(), ok.clone(), none.clone(), ok.clone(), ok.clone()]
             ),
-            [true, false, true, true, true]
+            [true, false, true, true, false]
         );
-        assert_eq!(polls(QUICK, &[none, ok.clone(), ok]), [true, true, true]);
+        assert_eq!(
+            polls(QUICK, &[none.clone(), ok.clone(), ok]),
+            [true, true, false]
+        );
+        assert_eq!(polls(QUICK, &vec![none; 5]), [true; 5]);
     }
 
     #[test]
@@ -3598,6 +3625,64 @@ done; sleep 4; echo tried $?",
         no_containers_left();
     }
 
+    /// A real container behind a `container` whose `stop` always fails. It runs in a process of its own, where
+    /// the stand-in is `container` for everything.
+    #[test]
+    fn container_whose_stop_fails_is_ended_by_the_host() {
+        const RIG: &str = "ES_STOP_FAILS_RIG";
+        let run = spec(&["sh", "-c", "echo hi; sleep 50"], None, 256, 2_000);
+        if let Some(rig) = std::env::var_os(RIG).map(PathBuf::from) {
+            STAND_IN.set(rig.join("container")).unwrap();
+            let v = go(&rig.join("work"), &run, "unstoppable", &[]);
+            std::fs::write(rig.join("verdict"), serde_json::to_vec(&v).unwrap()).unwrap();
+            let name = MINE.with(|m| m.borrow()[0].clone());
+            std::fs::write(rig.join("name"), name).unwrap();
+            return;
+        }
+        if !available() {
+            return;
+        }
+        let (_t, work, _) = rig();
+        let rig = work.parent().unwrap();
+        let script = format!(
+            "#!/bin/sh\n[ \"$1\" != stop ] || {{ echo 'no stop today' >&2; exit 1; }}\nexec '{}' \"$@\"\n",
+            installed_container().unwrap().path.display()
+        );
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(rig.join("container"), script).unwrap();
+        std::fs::set_permissions(
+            rig.join("container"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg(format!(
+                "{module}::container_whose_stop_fails_is_ended_by_the_host"
+            ))
+            .env(RIG, rig)
+            .output()
+            .unwrap();
+        let told = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{told}");
+        let name = std::fs::read_to_string(rig.join("name")).unwrap();
+        MINE.with(|m| m.borrow_mut().push(name));
+        let v: Verdict =
+            serde_json::from_slice(&std::fs::read(rig.join("verdict")).unwrap()).unwrap();
+        assert_eq!(v.verdict, VerdictKind::Timeout, "{v:?}");
+        assert_eq!(v.stdout, "hi\n");
+        assert_eq!(v.enforced.unwrap().memory, Strength::Hard);
+        let why = v.interruption.unwrap();
+        for said in [&why, &*told] {
+            assert!(said.contains("ended by the host"), "{said}");
+            assert!(said.contains("no stop today"), "{said}");
+        }
+        assert!(v.duration_ms < 30_000, "{} ms", v.duration_ms);
+        assert_eq!(crate::stage::names_in(&work).unwrap(), [""; 0]);
+        no_containers_left();
+    }
+
     #[test]
     fn container_stopper_removes_the_container_when_dropped_by_a_panic() {
         if !available() {
@@ -3626,7 +3711,9 @@ done; sleep 4; echo tried $?",
         );
         let n = name.clone();
         let panicked = std::panic::catch_unwind(move || {
-            let _guard = Stopper::new(&n, Path::new("/nonexistent"), Instant::now());
+            let t = tempfile::tempdir().unwrap();
+            let stage = Stage::create(t.path(), "guard", None, &BTreeMap::new(), None).unwrap();
+            let _guard = Stopper::new(&n, &stage);
             panic!("the run panics");
         });
         assert!(panicked.is_err());

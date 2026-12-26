@@ -18,6 +18,9 @@ const VM_EXECUTABLE: &str = "com.apple.Virtualization.VirtualMachine";
 /// How long a VM process whose descriptors cannot be listed gets to turn out to be exiting.
 const EXIT_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// How long a VM process gets to be gone after its SIGKILL.
+const KILL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// `PROC_PIDFDVNODEPATHINFO` of `<sys/proc_info.h>`.
 const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
 /// `MAXPATHLEN`.
@@ -123,18 +126,7 @@ impl VmProcess {
             std::fs::canonicalize(clone).map_err(|e| format!("canonicalising the clone: {e}"))?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let mut hits = Vec::new();
-            for pid in list_pids()? {
-                if !is_own_vm(pid) {
-                    continue;
-                }
-                // A VM process that exits while we look, or that this user cannot inspect, cannot be
-                // the one holding our clone.
-                let Ok(files) = vnode_fds(pid) else { continue };
-                if files.iter().any(|f| !f.regular && f.path == clone) {
-                    hits.push(pid);
-                }
-            }
+            let hits = serving(std::slice::from_ref(&clone))?;
             match hits[..] {
                 [pid] => return Ok(VmProcess { pid, clone }),
                 [] if std::time::Instant::now() < deadline => {
@@ -172,7 +164,8 @@ impl VmProcess {
     ///
     /// It says that something was written, never how much space was taken: a reservation of any size
     /// (`fallocate`), or one byte written far past the end of a file, moves it by the file system's
-    /// records alone, and now and then a reservation does not move it.
+    /// records alone. A reservation can leave it still, and mostly does on a volume whose free space is
+    /// contiguous: 17 of 20 did, of 400 MiB each.
     ///
     /// `Err(ProcError::Gone)` when the process is gone or its pid now belongs to another program,
     /// `Err(ProcError::Failed)` when the kernel does not answer for one that is there.
@@ -205,6 +198,59 @@ fn logical_writes(pid: libc::c_int) -> Result<u64, ProcError> {
     } else {
         ProcError::Failed(format!("proc_pid_rusage of pid {pid}: {e}"))
     })
+}
+
+/// The VM processes of this user that serve one of `shares`, which are canonical: each holds a descriptor on that very
+/// directory.
+fn serving(shares: &[PathBuf]) -> Result<Vec<libc::c_int>, String> {
+    let mut pids = list_pids()?;
+    pids.retain(|pid| serves(*pid, shares));
+    Ok(pids)
+}
+
+/// Whether `pid` is one of [`serving`]. One that exits while we look, or that this user cannot inspect, is not.
+fn serves(pid: libc::c_int, shares: &[PathBuf]) -> bool {
+    is_own_vm(pid)
+        && vnode_fds(pid)
+            .is_ok_and(|files| files.iter().any(|f| !f.regular && shares.contains(&f.path)))
+}
+
+/// Ends the VM process of this user that serves one of `shares`, the places where one run's clone can be, with SIGKILL,
+/// and waits for it to be gone.
+///
+/// `Err` says why there was no signal (no such process or several, or one that was no longer it when looked at again
+/// right before), or that the signal failed, or that the process is there [`KILL_WAIT`] after it.
+pub fn kill_vm(shares: &[PathBuf]) -> Result<(), String> {
+    let shares: Vec<PathBuf> = shares
+        .iter()
+        .filter_map(|s| std::fs::canonicalize(s).ok())
+        .collect();
+    let hits = serving(&shares)?;
+    let [pid] = hits[..] else {
+        return Err(format!(
+            "{} VM processes hold the run's directory, and only a single one is ended",
+            hits.len()
+        ));
+    };
+    // The pid may have been given to another process since.
+    if !serves(pid, &shares) {
+        return Err(format!("pid {pid} is no longer the run's VM"));
+    }
+    // SAFETY: `kill` has no memory effects; `pid` is positive, so it names one process.
+    if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(format!("ending the VM, pid {pid}: {e}"));
+    }
+    let deadline = std::time::Instant::now() + KILL_WAIT;
+    while is_own_vm(pid) {
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "the VM, pid {pid}, is there {KILL_WAIT:?} after SIGKILL"
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Ok(())
 }
 
 /// Whether a VM process of this user holds a file or a folder in `dir`, or `dir` itself: the container that shares it is
@@ -501,30 +547,16 @@ mod tests {
         drop(f);
     }
 
-    /// Real `libproc`: this test process's own count moves when it writes, and also when it only
-    /// reserves space, by far less than what it reserved.
+    /// Real `libproc`: this test process's own count moves when it writes.
     #[test]
-    fn the_count_moves_for_a_write_and_for_a_reservation() {
+    fn the_count_moves_for_a_write() {
         use std::io::Write;
-        use std::os::fd::AsRawFd;
         let pid = std::process::id() as libc::c_int;
-        let mut f = tempfile::tempfile().unwrap();
         let start = logical_writes(pid).unwrap();
+        let mut f = tempfile::tempfile().unwrap();
         f.write_all(&vec![1u8; 4 << 20]).unwrap();
         let written = logical_writes(pid).unwrap();
         assert!(written >= start + (4 << 20), "{start} then {written}");
-
-        let mut store = libc::fstore_t {
-            fst_flags: libc::F_ALLOCATEALL,
-            fst_posmode: libc::F_PEOFPOSMODE,
-            fst_offset: 0,
-            fst_length: 32 << 20,
-            fst_bytesalloc: 0,
-        };
-        // SAFETY: `f` is open and `store` is a live `fstore_t`.
-        let rc = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_PREALLOCATE, &mut store) };
-        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
-        assert!(logical_writes(pid).unwrap() > written);
     }
 
     #[test]
@@ -556,6 +588,18 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(list_or_gone(|| true, failed), failed());
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// This process holds the directory, and is no VM: it gets no signal.
+    #[test]
+    fn a_directory_that_no_vm_serves_has_nobody_ended() {
+        let d = tempfile::tempdir().unwrap();
+        let _held = std::fs::File::open(d.path()).unwrap();
+        let share = d.path().to_owned();
+        for shares in [vec![], vec![share.join("gone")], vec![share]] {
+            let e = kill_vm(&shares).unwrap_err();
+            assert!(e.starts_with("0 VM processes"), "{e}");
+        }
     }
 
     #[test]
