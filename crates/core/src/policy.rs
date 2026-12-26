@@ -125,7 +125,7 @@ pub struct Policy {
     /// written before the key existed: `refuse`.
     #[serde(default)]
     pub container_service: ContainerService,
-    /// Whether a comparison of a run may ask npm's public registry about its packages, which tells it their names and versions. Written only when it is not `allow`: a version that does not know the key refuses every run of a policy that has it.
+    /// Whether a comparison of a run may ask the public registries of its packages, npm's and crates.io, about them, which tells these their names and versions. Written only when it is not `allow`: a version that does not know the key refuses every run of a policy that has it.
     #[serde(default, skip_serializing_if = "VerifyNetwork::is_default")]
     pub verify_network: VerifyNetwork,
     /// The weakest disk enforcement a run may get: a spec may ask for `hard` under a `soft` floor,
@@ -146,7 +146,7 @@ pub enum ContainerService {
     Start,
 }
 
-/// Whether a comparison may use the network. One that may not is made all the same, with what npm's cache and the commit's lockfile say.
+/// Whether a comparison may use the network. One that may not is made all the same, with what the caches of this machine and the commit's lockfile say.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum VerifyNetwork {

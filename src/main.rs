@@ -90,8 +90,8 @@ enum Command {
         /// Keep no text of the run in the journal, only sizes; the printed verdict is complete.
         #[arg(long)]
         secure: bool,
-        /// When the run has ended, compare what it started from with its own commit, and its packages with npm's signatures
-        /// and the hashes of the commit's lockfile, print the answer as a second line, as `verify` does, and keep it.
+        /// When the run has ended, compare what it started from with its own commit, and its packages with npm's signatures,
+        /// what crates.io says and the hashes of the commit's lockfile, print the answer as a second line, as `verify` does, and keep it.
         /// Neither the verdict nor the exit code changes.
         #[arg(long)]
         verify: bool,
@@ -116,8 +116,9 @@ enum Command {
     },
     /// Compare the files a recorded run started from with a git commit, running no git, and print a report as JSON. The
     /// exit code is 0 when it is verified, 1 when something differs, 2 when there is no answer, and 3 when nothing differs
-    /// but something is not known to be the commit's, or of a package that something vouches for. Asks npm's public registry for the
-    /// signatures and the archives that npm's cache does not have; the archives are read and thrown away.
+    /// but something is not known to be the commit's, or of a package that something vouches for. Asks npm's public registry and
+    /// crates.io about the packages known to come from there, for signatures, hashes and the archives that this machine does not have;
+    /// the archives are read and thrown away.
     Verify {
         /// The run: its local name, as `status` shows it, or its identifier.
         #[arg(long)]
@@ -130,7 +131,7 @@ enum Command {
         #[arg(long)]
         commit: Option<String>,
         /// Ask no registry: the names of the packages stay on this machine. A package is then vouched for by a signature
-        /// in npm's cache, or by the hash in the commit's lockfile when npm's cache has its archive.
+        /// in npm's cache, or by the hash in the commit's lockfile when the cache of its package manager has the archive.
         #[arg(long)]
         offline: bool,
     },
