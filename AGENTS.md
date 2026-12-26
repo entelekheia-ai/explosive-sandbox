@@ -14,7 +14,8 @@ shaped for Linux and Windows later.
 | What a run started from: the hashes of its files, the commit and what differs from it | `src/stage/tree.rs`, `src/repo.rs`, `src/packages.rs`, `src/pnpm.rs` and `src/compose.rs`, compared with a commit in `src/verify.rs` and with npm's signatures in `src/signed.rs`, the one place that uses the network; the fields are `FilesRead` and `FilesChanged` in `crates/core/src/state.rs`, and why is [ADR-0002](project/adr/0002-the-commit-and-what-differs-from-it.md) |
 | The status document: the queue and the last runs as one view, and what of an entry it leaves out | `crates/core/src/status.rs` |
 | One run by its name, with its command and what it printed, which the status leaves out | `crates/core/src/run_data.rs` |
-| What is portable and what is macOS's | `crates/core` builds with no Darwin-only API and names no backend; stages, launchers, `container`, `setup`, the CLI and the MCP server are in `src/` |
+| What is portable and what is macOS's | `crates/core` builds with no Darwin-only API and names no backend; stages, launchers, the runs of `container`, `setup`, the CLI and the MCP server are in `src/` |
+| Where `container` is started from, that its signature is valid, and whether it is Apple's | `crates/core/src/program.rs`; `hooks/register.ts` has the same two places, since it runs without the binary |
 | What the macOS app calls of the core, and the shape it gets it in | `crates/ffi/src/`, the one crate that knows UniFFI; the Swift source and the XCFramework under `crates/ffi/swift/generated/` are built from it, never edited or committed |
 | What the macOS app knows and decides: reading the state, untrusted text, its link, the notice, Orchard | the library `SandboxKit` of the Swift package `apps/macos/SandboxKit`; its library `SandboxUI` draws, and the app target in `apps/macos/App` only wires |
 | Decisions | [`project/adr/`](project/adr/) |

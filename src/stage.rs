@@ -542,6 +542,7 @@ impl Stage {
             members: members.map(|m| m.list.clone()),
             packages: packages_found(&contents.packages),
             changed: self.changes.get().cloned(),
+            container_signed_by_apple: None,
         })
     }
 

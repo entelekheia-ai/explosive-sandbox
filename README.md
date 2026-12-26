@@ -192,7 +192,7 @@ ended.
 ## Requirements
 
 - macOS on Apple silicon.
-- Apple `container`, for the default backend.
+- Apple `container`, for the default backend, from [Apple's installer](https://github.com/apple/container/releases) or Homebrew.
 
 ## License
 

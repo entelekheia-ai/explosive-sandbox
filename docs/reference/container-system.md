@@ -21,6 +21,17 @@ about 15 MB stays in `~/Library/Application Support/com.apple.container/kernels/
 the system runs, every run on that backend is `refused`: naming `containerService` when the system is
 stopped, and `setup` when the kernel or the image is missing.
 
+## Which `container` is started
+
+`container` is started from where it is installed: `/usr/local/bin/container`, where Apple's installer puts it, else
+`/opt/homebrew/bin/container`, where Homebrew does. `PATH` is not consulted. Its signature must be valid; that is checked
+before the first use, and again when the file has changed. A run is `refused`, naming `setup`, and `setup` reports a failed
+step, when neither place has it or when the signature of the one found is not valid.
+
+Homebrew builds `container` from source, so its signature is valid but not Apple's, and says only that the file is as it
+was built. It is used all the same: `setup` prints which file is used and whether Apple signed it, and the
+[journal](journal.md) says so of each run. The plugin and the macOS app start `container` by the same rule.
+
 ## In Claude Code
 
 When a run is refused with a refusal naming `containerService` — the container system is stopped and

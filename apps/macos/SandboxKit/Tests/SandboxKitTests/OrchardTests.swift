@@ -82,26 +82,19 @@ import XCTest
 }
 
 final class ContainerProgramTests: XCTestCase {
-  func testItIsLookedForInThePathAndThenInFixedPlaces() throws {
+  func testItIsTheOneTheCoreGivesWhateverThePathSays() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
-    defer { try? FileManager.default.removeItem(atPath: root) }
-    for (place, mode) in [("first", 0o644), ("second", 0o755), ("fixed", 0o755)] {
-      try FileManager.default.createDirectory(atPath: "\(root)/\(place)", withIntermediateDirectories: true)
-      FileManager.default.createFile(
-        atPath: "\(root)/\(place)/container", contents: Data(), attributes: [.posixPermissions: mode])
+    try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+    let path = String(cString: getenv("PATH"))
+    defer {
+      setenv("PATH", path, 1)
+      try? FileManager.default.removeItem(atPath: root)
     }
-    try FileManager.default.createDirectory(atPath: "\(root)/dir/container", withIntermediateDirectories: true)
-    let fixed = ["\(root)/fixed/container"]
-    XCTAssertEqual(
-      ContainerProgram.find(path: "\(root)/dir:\(root)/first:\(root)/second", fixed: fixed), "\(root)/second/container")
-    XCTAssertEqual(ContainerProgram.find(path: "\(root)/none", fixed: fixed), fixed[0])
-    XCTAssertEqual(ContainerProgram.find(path: nil, fixed: fixed), fixed[0])
-    XCTAssertNil(ContainerProgram.find(path: "\(root)/first", fixed: []))
-    // A directory that is not absolute is one of the working directory.
-    let here = FileManager.default.currentDirectoryPath
-    defer { FileManager.default.changeCurrentDirectoryPath(here) }
-    FileManager.default.changeCurrentDirectoryPath(root)
-    XCTAssertNil(ContainerProgram.find(path: "second::.", fixed: []))
+    FileManager.default.createFile(
+      atPath: "\(root)/container", contents: Data("#!/bin/sh\n".utf8), attributes: [.posixPermissions: 0o755])
+    setenv("PATH", "\(root):\(path)", 1)
+    XCTAssertEqual(ContainerProgram.installed(), try? containerProgram())
+    XCTAssertNotEqual(ContainerProgram.installed(), "\(root)/container")
   }
 
   private func shell(_ script: String, within seconds: TimeInterval = 5, atMost: Int = 1 << 20) -> String? {

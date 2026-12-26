@@ -2,14 +2,16 @@
 //! The core as the macOS app calls it, through UniFFI.
 //!
 //! Every function but [`is_run_name`] and [`data_dir`] blocks: on the disk, and [`status`] and [`run`] on the
-//! locks of the queue and the journal too. The doc comments are copied into the Swift source.
+//! locks of the queue and the journal too, [`container_program`] on the check of a signature. The doc comments are copied into the Swift source.
 
 mod entry;
 mod run;
 
 use std::path::Path;
 
-use explosive_sandbox_core::{context, data, document, policy, run_data, status as core_status};
+use explosive_sandbox_core::{
+    context, data, document, policy, program, run_data, status as core_status,
+};
 
 pub use entry::{Enforcement, Entry, Omitted};
 pub use run::{ChangedFile, Run, RunText};
@@ -119,6 +121,21 @@ pub fn data_dir() -> Result<String, CoreError> {
             key: Some("setup".into()),
             reason: format!("the data directory {} is not UTF-8", path.display()),
         })
+}
+
+/// The absolute path of `container`, looked for only where Apple's installer and Homebrew put it. Its signature is checked
+/// before the first answer, and again when the file has changed.
+///
+/// Refuses with key `setup` when there is none, when the signature of the one found is not valid, and when that could not
+/// be told. Blocks for ten seconds at most.
+#[uniffi::export]
+pub fn container_program() -> Result<String, CoreError> {
+    let program = program::container()?;
+    Ok(program
+        .path
+        .to_str()
+        .expect("the places are UTF-8")
+        .to_owned())
 }
 
 /// The status of the data directory `data_dir`, with at most `recent` runs that ended.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, test } from 'claude-code/testing'
-import { isStoppedSystem, QUESTION, RUN_TOOL, START_ARGV } from './register'
+import { isStoppedSystem, PLACES, QUESTION, RUN_TOOL, START_ARGS } from './register'
 
 const verdict = (v: object) => JSON.stringify(v)
 const stopped = verdict({ verdict: 'refused', refusal: { key: 'containerService', reason: 'stopped' } })
@@ -15,7 +15,7 @@ test('only a refusal keyed containerService is a stopped system', async () => {
 })
 
 test('a yes may install the kernel, and the question says so', async () => {
-  expect(START_ARGV).toEqual(['container', 'system', 'start', '--enable-kernel-install'])
+  expect(START_ARGS).toEqual(['system', 'start', '--enable-kernel-install'])
   expect(QUESTION.includes('680 MB')).toBe(true)
 })
 
@@ -48,8 +48,14 @@ test('with nobody to answer, the refusal stands and nothing is started', async (
   expect(calls).toBe(1)
 })
 
-function harness(on: any, answer: string, exitCode: number) {
-  const seen = { started: [] as string[][], calls: 0, asked: [] as string[] }
+/** `signature` is what codesign ends with, and `'throws'` a check that cannot run; `installed` is what exists. */
+function harness(on: any, answer: string, exitCode: number, signature: number | 'throws' = 0, installed = PLACES) {
+  const seen = { started: [] as string[][], checked: [] as string[][], calls: 0, asked: [] as string[], toasts: [] as string[] }
+  on('fs.exists', (_: unknown, e: any) => ({ value: installed.includes(e.path) }))
+  on('ui.toast', (_: unknown, e: any) => {
+    seen.toasts.push(JSON.stringify(e))
+    return { value: undefined }
+  })
   // $.ui.ask is a tool.call of AskUserQuestion; the person's pick is its `answers`.
   on('tool.call', { tool: 'AskUserQuestion' }, (_: unknown, e: any) => {
     const question = e.questions[0].question
@@ -57,6 +63,11 @@ function harness(on: any, answer: string, exitCode: number) {
     return { result: { questions: e.questions, answers: { [question]: answer } } }
   })
   on('process.run', (_: unknown, e: any) => {
+    if (e.argv[0] === '/usr/bin/codesign') {
+      seen.checked.push([...e.argv])
+      if (signature === 'throws') throw new Error('no answer')
+      return { value: { exitCode: signature, stdout: '', stderr: '' } }
+    }
     seen.started.push([...e.argv])
     return { value: { exitCode, stdout: '', stderr: '' } }
   })
@@ -71,7 +82,8 @@ test('a yes starts the system with the kernel install and runs once more', async
   const seen = harness(on, 'Start it', 0)
   const got = await $.tool.call({ tool: RUN_TOOL, argv: ['true'] })
   expect(JSON.parse(String(got.result)).verdict).toBe('exited')
-  expect(seen.started).toEqual([['container', 'system', 'start', '--enable-kernel-install']])
+  expect(seen.checked).toEqual([['/usr/bin/codesign', '--verify', '--strict', PLACES[0]]])
+  expect(seen.started).toEqual([[PLACES[0], 'system', 'start', '--enable-kernel-install']])
   expect(seen.calls).toBe(2)
   expect(seen.asked).toEqual([QUESTION])
 })
@@ -91,3 +103,26 @@ test('a start that fails leaves the refusal and does not run again', async ($, o
   expect(seen.started.length).toBe(1)
   expect(seen.calls).toBe(1)
 })
+
+test('container is taken from the second place when the first has none', async ($, on) => {
+  const seen = harness(on, 'Start it', 0, 0, PLACES.slice(1))
+  await $.tool.call({ tool: RUN_TOOL, argv: ['true'] })
+  expect(seen.started.map(argv => argv[0])).toEqual([PLACES[1]])
+})
+
+for (const [what, signature, installed, why] of [
+  ['with a signature that is not valid', 1, PLACES, 'is not valid'],
+  ['whose check does not end', 143, PLACES, 'could not be found valid'],
+  ['whose check cannot run', 'throws', PLACES, 'could not be found valid'],
+  ['that is not installed', 0, [], PLACES[1]],
+] as const) {
+  test(`a container ${what} is not started, the refusal stands, and a toast says why`, async ($, on) => {
+    const seen = harness(on, 'Start it', 0, signature, [...installed])
+    const got = await $.tool.call({ tool: RUN_TOOL, argv: ['true'] })
+    expect(isStoppedSystem(got)).toBe(true)
+    expect(seen.started).toEqual([])
+    expect(seen.calls).toBe(1)
+    expect(seen.toasts.length).toBe(1)
+    expect(seen.toasts[0].includes(why)).toBe(true)
+  })
+}

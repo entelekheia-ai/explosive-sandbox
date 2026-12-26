@@ -2,9 +2,8 @@
 //! The whole of [`ContainerBackend::run`] against a fake `container`: what a run becomes when the
 //! container, its counters or the host's client goes away under it.
 //!
-//! The backend finds `container` through `PATH`, so each run happens in a process of its own: this test
-//! binary again, on [`the_run_itself`], with a `PATH` whose first directory holds the fake and whose
-//! others hold no `container` at all. No test changes its own environment. The VM is a copy of this
+//! The fake stands in for `container` in a whole process, so each run happens in one of its own: this test
+//! binary again, on [`the_run_itself`]. The VM is a copy of this
 //! binary under the VM's name, holding the clone open, which is all `VmProcess::find` looks for: a
 //! script would show its interpreter's path, and a copied system tool is killed at start.
 
@@ -100,6 +99,7 @@ fn the_run_itself() {
     let Some(rig) = std::env::var_os(RIG).map(PathBuf::from) else {
         return;
     };
+    STAND_IN.set(rig.join("container")).unwrap();
     let run = spec(
         std::env::var("ES_FAKE_TIMEOUT_MS")
             .unwrap()
@@ -137,23 +137,14 @@ fn the_vm_itself() {
 fn run_case(case: &str, timeout_ms: u64) -> Verdict {
     let t = tempfile::tempdir().unwrap();
     let rig = std::fs::canonicalize(t.path()).unwrap();
-    let bin = rig.join("bin");
-    std::fs::create_dir(&bin).unwrap();
-    std::fs::write(bin.join("container"), FAKE).unwrap();
-    std::fs::set_permissions(
-        bin.join("container"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
-    for system in ["/usr/bin/container", "/bin/container"] {
-        assert!(!Path::new(system).exists(), "{system} would be reachable");
-    }
+    let fake = rig.join("container");
+    std::fs::write(&fake, FAKE).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     let me = std::env::current_exe().unwrap();
     std::fs::copy(&me, rig.join("com.apple.Virtualization.VirtualMachine")).unwrap();
 
     let out = Command::new(&me)
         .args(["--exact", &test_path("the_run_itself")])
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env(RIG, &rig)
         .env("ES_FAKE_CASE", case)
         .env("ES_FAKE_TIMEOUT_MS", timeout_ms.to_string())

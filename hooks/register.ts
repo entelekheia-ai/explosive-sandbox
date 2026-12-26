@@ -5,7 +5,7 @@
 // start it and run the same call once more; on no, or when the start fails, the refusal stands.
 // Nothing here changes the policy: it runs what the person would type in a terminal, after they
 // said yes.
-import type { Register } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 import { registerPane } from './pane'
 
 /** The one tool whose refusal this mod answers. */
@@ -32,8 +32,27 @@ export const QUESTION =
   "Apple's container system is stopped, so the sandbox refused the run. Start it and run again? " +
   'If no Linux kernel is installed yet, starting it downloads one (about 680 MB).'
 
-/** The start command: the person was told about the kernel, so a missing one is installed. */
-export const START_ARGV = ['container', 'system', 'start', '--enable-kernel-install']
+/** Where Apple's installer and Homebrew put `container`, the only places it is taken from: `PLACES` of `crates/core/src/program.rs`. */
+export const PLACES = ['/usr/local/bin/container', '/opt/homebrew/bin/container']
+
+/** The arguments of the start: the person was told about the kernel, so a missing one is installed. */
+export const START_ARGS = ['system', 'start', '--enable-kernel-install']
+
+/** `container` with a valid signature, from the first of `PLACES` that has one, or why there is none to start. */
+async function container($: EngineInterface): Promise<{ program: string } | { why: string }> {
+  try {
+    let program: string | undefined
+    for (const place of PLACES) if (!program && (await $.fs.exists(place))) program = place
+    if (!program) return { why: `there is no container at ${PLACES.join(' or ')}: install it with Apple's installer or Homebrew` }
+    const check = ['/usr/bin/codesign', '--verify', '--strict', program]
+    const { exitCode } = await $.process.run(check, { timeoutMs: 10_000 })
+    if (exitCode === 0) return { program }
+    if (exitCode === 1) return { why: `the signature of ${program} is not valid: install it again with Apple's installer or Homebrew` }
+  } catch {
+    // Said below.
+  }
+  return { why: 'the signature of container could not be found valid' }
+}
 
 export const register: Register = on => {
   registerPane(on)
@@ -50,7 +69,12 @@ export const register: Register = on => {
     }
     if (answer !== START) return first
 
-    const started = await $.process.run(START_ARGV, { timeoutMs: 600_000 })
+    const found = await container($)
+    if ('why' in found) {
+      $.ui.toast(`container system start: ${found.why}`)
+      return first
+    }
+    const started = await $.process.run([found.program, ...START_ARGS], { timeoutMs: 600_000 })
     if (started.exitCode !== 0) {
       const said = (started.stderr || started.stdout).trim().slice(0, 200)
       $.ui.toast(`container system start failed (exit ${started.exitCode})${said ? `: ${said}` : ''}`)

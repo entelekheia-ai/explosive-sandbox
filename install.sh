@@ -15,7 +15,7 @@
 #                                   checksum of the latest release; a release tag predates its checksum)
 set -eu
 
-[ "$(uname -s)" = Darwin ] || {
+[ "$(/usr/bin/uname -s)" = Darwin ] || {
   echo "install.sh: explosive-sandbox runs on macOS only" >&2
   exit 1
 }
@@ -25,23 +25,23 @@ REF=${REF:-main}
 PREFIX=${EXPLOSIVE_SANDBOX_PREFIX:-$HOME/.local/share/explosive-sandbox}
 BIN_DIR=${EXPLOSIVE_SANDBOX_BIN_DIR:-$HOME/.local/bin}
 
-mkdir -p "$PREFIX/bin" "$BIN_DIR"
+/bin/mkdir -p "$PREFIX/bin" "$BIN_DIR"
 
 # Piped into sh, $0 is the shell's name, and a file of that name in the working directory (a hostile
 # project, say) must not turn the pipe into a local install: only a script run as install.sh reads its
 # own checkout.
-src=$(dirname "$0")
-if [ "$(basename "$0")" = install.sh ] && [ -f "$0" ] &&
+src=$(/usr/bin/dirname "$0")
+if [ "$(/usr/bin/basename "$0")" = install.sh ] && [ -f "$0" ] &&
   [ -f "$src/bin/explosive-sandbox" ] && [ -f "$src/bin/release.sha256" ]; then
-  cp "$src/bin/explosive-sandbox" "$src/bin/release.sha256" "$PREFIX/bin/"
+  /bin/cp "$src/bin/explosive-sandbox" "$src/bin/release.sha256" "$PREFIX/bin/"
 else
   raw="https://raw.githubusercontent.com/$REPO/$REF/bin"
   for f in explosive-sandbox release.sha256; do
-    curl --fail --silent --show-error --location --proto '=https' --output "$PREFIX/bin/$f" "$raw/$f"
+    /usr/bin/curl --fail --silent --show-error --location --proto '=https' --output "$PREFIX/bin/$f" "$raw/$f"
   done
 fi
-chmod 0755 "$PREFIX/bin/explosive-sandbox"
-ln -sf "$PREFIX/bin/explosive-sandbox" "$BIN_DIR/explosive-sandbox"
+/bin/chmod 0755 "$PREFIX/bin/explosive-sandbox"
+/bin/ln -sf "$PREFIX/bin/explosive-sandbox" "$BIN_DIR/explosive-sandbox"
 echo "installed: $BIN_DIR/explosive-sandbox -> $PREFIX/bin/explosive-sandbox"
 
 case ":$PATH:" in

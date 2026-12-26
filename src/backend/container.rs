@@ -22,6 +22,7 @@ use super::{Backend, RunReport};
 use crate::capture::{capped_reader, collect};
 use crate::context::{RunContext, container_name};
 use crate::policy::{ContainerService, Refusal, ResolvedRun};
+use crate::program::{self, Container};
 use crate::spec::{BackendId, DiskMode, NetworkProfile};
 use crate::stage::Stage;
 use crate::state::Provenance;
@@ -412,10 +413,46 @@ struct Done {
     stderr: String,
 }
 
-/// Runs `args` to completion, killing it at `deadline`. `Err` says what stopped it from running.
+/// What a test process starts in place of `container`, for all of its threads, once it is set.
+#[cfg(test)]
+pub(crate) static STAND_IN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// The `container` this process starts. `Err` is the reason of the refusal of [`program::container`].
+pub fn installed_container() -> Result<Container, String> {
+    #[cfg(test)]
+    if let Some(stand_in) = STAND_IN.get() {
+        return Ok(Container {
+            path: stand_in.clone(),
+            signed_by_apple: false,
+        });
+    }
+    program::container().map_err(|r| r.reason)
+}
+
+/// `container`, to be given its arguments; every start of it on the host is one of these. `Err` as in
+/// [`installed_container`].
+pub fn container_command() -> Result<Command, String> {
+    installed_container().map(|c| Command::new(c.path))
+}
+
+/// The command of `invocation`, whose first word is `container`.
+fn command_of(invocation: &[String]) -> Result<Command, String> {
+    // A test can put a shell in the place of one step of a run.
+    #[cfg(test)]
+    if invocation[0] != "container" {
+        let mut command = Command::new(&invocation[0]);
+        command.args(&invocation[1..]);
+        return Ok(command);
+    }
+    let mut command = container_command()?;
+    command.args(&invocation[1..]);
+    Ok(command)
+}
+
+/// Runs `args`, an invocation of `container`, to completion, killing it at `deadline`. `Err` says what stopped it
+/// from running.
 fn ctl(args: &[String], deadline: Duration) -> Result<Done, String> {
-    let mut child = Command::new(&args[0])
-        .args(&args[1..])
+    let mut child = command_of(args)?
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -514,6 +551,8 @@ pub struct ContainerBackend {
     service: ContainerService,
     /// The label that names the run's project, as [`invocations`] takes it.
     project: Option<String>,
+    /// Whether Apple signed the `container` that started a run; not set before one was.
+    signed_by_apple: std::sync::OnceLock<bool>,
 }
 
 /// How often the host measures the clone while the workload runs. The overshoot of a soft bound is
@@ -855,6 +894,7 @@ impl ContainerBackend {
             image: image.into(),
             service: ContainerService::Refuse,
             project: None,
+            signed_by_apple: std::sync::OnceLock::new(),
         }
     }
 
@@ -1229,7 +1269,10 @@ impl Backend for ContainerBackend {
     type Stage = Stage;
 
     fn provenance(&self, stage: &Stage) -> Option<Provenance> {
-        stage.provenance()
+        Some(Provenance {
+            container_signed_by_apple: self.signed_by_apple.get().copied(),
+            ..stage.provenance()?
+        })
     }
 
     fn id(&self) -> BackendId {
@@ -1302,6 +1345,9 @@ impl ContainerBackend {
         }
         let started = Instant::now();
         let stopper = Stopper::new(name);
+        let container = installed_container().map_err(setup_refusal)?;
+        self.signed_by_apple
+            .get_or_init(|| container.signed_by_apple);
 
         start_run_container(ctl(&inv[START], CONTROL_DEADLINE))?;
         // Before anything runs: the process that holds the share is what counts the files the guest
@@ -1314,8 +1360,8 @@ impl ContainerBackend {
         })?;
         must_succeed("preparing the cgroups", ctl(&inv[SETUP], CONTROL_DEADLINE))?;
 
-        let child = Command::new(&inv[WORKLOAD][0])
-            .args(&inv[WORKLOAD][1..])
+        let child = command_of(&inv[WORKLOAD])
+            .map_err(setup_refusal)?
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -2957,7 +3003,10 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
             |inv, _| {
                 // The release returns, and a moment later the client this run started is killed; its
                 // arguments name this run's container, so it can be no other.
-                let client = format!("^container exec --user .* {} sh -c read", inv[SETUP][2]);
+                let client = format!(
+                    "^/[^ ]*/container exec --user .* {} sh -c read",
+                    inv[SETUP][2]
+                );
                 let release = inv[RELEASE].clone();
                 inv[RELEASE] = [
                 "sh",
