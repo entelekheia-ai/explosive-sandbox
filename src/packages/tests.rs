@@ -29,8 +29,12 @@ pub(crate) struct Made {
     packages: Vec<&'static str>,
     nested: Option<&'static str>,
     beside: Says<Beside>,
+    ask: Says<Result<Package, NotAsked>>,
+    /// The path of a file that is in no archive, which it says the tool adds.
+    adds: Option<&'static str>,
     reference: Says<Option<Reference>>,
     pub(crate) host: Option<&'static dyn Host>,
+    pub(crate) swap: Option<&'static Swap>,
 }
 
 impl Made {
@@ -45,8 +49,11 @@ impl Made {
             packages: packages.to_vec(),
             nested: None,
             beside: Box::new(Beside::default),
+            ask: Box::new(|| Err(NotAsked::NoEvidence)),
+            adds: None,
             reference: Box::new(|| None),
             host: None,
+            swap: None,
         }
     }
 }
@@ -69,7 +76,7 @@ impl Adapter for Made {
         Vec::new()
     }
     fn is_package(&self, package: &Package) -> bool {
-        package.name == "a"
+        package.name.starts_with('a')
     }
     fn tops(&self, _: &Look) -> Vec<String> {
         self.tops.iter().map(|top| (*top).to_owned()).collect()
@@ -93,7 +100,13 @@ impl Adapter for Made {
         }
         let sums = archive::File::made(sums.as_bytes()).unwrap();
         files.insert("sums".to_owned(), sums);
+        if let Some(path) = self.adds {
+            files.insert(path.to_owned(), archive::File::made(b"x").unwrap());
+        }
         vec![Layout(files)]
+    }
+    fn swap(&self) -> Option<&'static Swap> {
+        self.swap
     }
     fn host(&self) -> Option<&dyn Host> {
         self.host
@@ -117,7 +130,7 @@ impl Project for &Made {
         Claim {
             declared: Some(package()),
             lockfile: None,
-            ask: Err(NotAsked::NoEvidence),
+            ask: (self.ask)(),
             doubts: Vec::new(),
             reference: (self.reference)(),
         }
@@ -557,37 +570,200 @@ fn an_archive_is_compared_as_the_adapter_says_the_tool_leaves_it() {
     assert_eq!(judge("kept/a", hash), (Compared::Altered, differ));
 }
 
-/// Class: a name as long as the project makes it. What a manifest declares is bounded, and what a reference is of is not: an adapter whose
-/// `is_package` forgets it puts all of it into the list of the run, which has a bound for all its members.
+/// A project with the package `top/a` as `Made` leaves it, and the reference of its archive, which is in the stage.
+fn kept() -> (Rig, impl Fn(Package) -> Reference + Copy + Send + Sync) {
+    let bytes = archive(&[("a/x", tar::EntryType::Regular, 0o644, b"1")]);
+    let hash = Hash::Sha256(Sha256::digest(&bytes).into());
+    let sum: [u8; 32] = Sha256::digest("1").into();
+    let rig = Rig::new(&[("src", "1")]);
+    rig.write(&[
+        ("top/a/x", "1"),
+        ("top/a/sums", &format!("{hash:?}\nx {sum:?}\n")),
+    ]);
+    std::fs::write(rig.at("p/kept"), &bytes).unwrap();
+    let of = move |package| Reference::Archive {
+        package,
+        at: Place::Stage("kept".to_owned()),
+        hash,
+        integrity: "i".to_owned(),
+    };
+    (rig, of)
+}
+
+/// Class: a name as long as the project makes it, or that is none, in what an adapter says a package is. One that forgets a bound puts all of
+/// it into the list of the run, which has a bound for all its members, or into an address.
 #[test]
-#[ignore = "a defect of the engine: `compare::installed` does not bound the package of a reference by `MAX_CLAIM`"]
 fn the_engine_bounds_the_name_of_a_package() {
     let rig = Rig::new(&[("x", "1")]);
     let head = git(&rig.at("p"), &["rev-parse", "HEAD"]);
     let name = id_of(&head).unwrap();
-    let kept = rig.at("p/.git/objects").join(&head[..2]).join(&head[2..]);
+    let kept_at = rig.at("p/.git/objects").join(&head[..2]).join(&head[2..]);
     std::fs::create_dir_all(rig.at("cache")).unwrap();
-    std::fs::copy(kept, rig.at("cache/commit")).unwrap();
+    std::fs::copy(kept_at, rig.at("cache/commit")).unwrap();
     std::fs::remove_dir_all(rig.at("p/.git")).unwrap();
     rig.write(&[("top/a/x", "1")]);
-    let made = Made {
-        reference: Box::new(move || {
-            Some(Reference::Commit {
-                package: Package {
-                    version: "1".repeat(10_000),
-                    ..package()
-                },
-                object: Place::Cache(0, "commit".to_owned()),
-                name,
-            })
-        }),
-        ..Made::new("made", &["top"], &["top/a"])
+    let by_commit = move |package| Reference::Commit {
+        package,
+        object: Place::Cache(0, "commit".to_owned()),
+        name,
     };
-    let one = found(&rig, vec![made]).remove(0).packages.remove("top/a");
-    let one = one.unwrap();
-    assert_eq!(one.standing.is(), Compared::Unconfirmed);
-    assert!(
-        one.package
-            .is_none_or(|p| p.version.len() <= compare::MAX_CLAIM)
+    let (by_archive, reference) = kept();
+    let judge = |rig: &Rig, ask, reference: Option<Reference>| {
+        let reference = std::sync::Mutex::new(reference);
+        let made = Made {
+            ask: Box::new(move || Result::clone(&ask)),
+            reference: Box::new(move || reference.lock().unwrap().take()),
+            ..Made::new("made", &["top"], &["top/a"])
+        };
+        let one = found(rig, vec![made]).remove(0).packages.remove("top/a");
+        one.unwrap()
+    };
+    let with = |version: &str| Package {
+        version: version.to_owned(),
+        ..package()
+    };
+    let longest = with(&"1".repeat(compare::MAX_CLAIM));
+    for good in [package(), longest] {
+        let none = Err(NotAsked::NoEvidence);
+        for (rig, reference) in [
+            (&rig, by_commit(good.clone())),
+            (&by_archive, reference(good.clone())),
+        ] {
+            let one = judge(rig, none.clone(), Some(reference));
+            assert_eq!(one.standing.is(), Compared::Intact);
+        }
+        let one = judge(&rig, Ok(good.clone()), None);
+        assert_eq!(one.standing.is(), Compared::Claimed);
+        assert_eq!(one.package, Some(good));
+    }
+    let other = |name: String| Package { name, ..package() };
+    for bad in [
+        with(&"1".repeat(compare::MAX_CLAIM + 1)),
+        with(&"1".repeat(10_000)),
+        other("b".to_owned()),
+    ] {
+        let none = Err(NotAsked::NoEvidence);
+        let all = [
+            judge(&rig, none.clone(), Some(by_commit(bad.clone()))),
+            judge(&by_archive, none, Some(reference(bad.clone()))),
+            judge(&rig, Ok(bad), None),
+        ];
+        for (n, one) in all.into_iter().enumerate() {
+            assert_eq!(one.standing.is(), Compared::Unconfirmed, "{n}");
+            assert_eq!(one.package, Some(package()), "{n}");
+        }
+    }
+}
+
+/// Class: a file that a tool is said to make outside the folder of its package.
+#[test]
+fn a_layout_with_a_path_that_is_not_plain_confirms_nothing() {
+    let (rig, reference) = kept();
+    let judge = |adds| {
+        let made = Made {
+            adds,
+            reference: Box::new(move || Some(reference(package()))),
+            ..Made::new("made", &["top"], &["top/a"])
+        };
+        let one = found(&rig, vec![made]).remove(0).packages.remove("top/a");
+        one.unwrap().standing.is()
+    };
+    assert_eq!(judge(None), Compared::Intact);
+    assert_eq!(judge(Some("more")), Compared::Altered);
+    for bad in ["../x", "/x", "a//b", "./x", "a/../x", "", "a\0b"] {
+        assert_eq!(judge(Some(bad)), Compared::Unconfirmed, "{bad:?}");
+    }
+}
+
+/// Class: the name of a package told to a host that may not be asked about it. That it is as its archive is no leave to ask.
+#[test]
+fn a_package_that_may_not_be_asked_about_never_has_its_hosts_name() {
+    let (rig, reference) = kept();
+    let members = |ask: Result<Package, NotAsked>| {
+        let made = Made {
+            ask: Box::new(move || ask.clone()),
+            reference: Box::new(move || Some(reference(package()))),
+            ..Made::new("made", &["top"], &["top/a"])
+        };
+        let made: &'static dyn Adapter = Box::leak(Box::new(made));
+        let managers = Managers::new([(made, vec![])]);
+        let none = BTreeMap::new();
+        let p = rig.at("p");
+        let stage = Held::create(&rig.at("w"), "r", Some(&p), &none, None).unwrap();
+        stage.hash(&managers, &|| false);
+        let list = &stage
+            .members(("folder", "x"), Some(&p), &|| false)
+            .unwrap()
+            .list;
+        let found = &stage.provenance().unwrap().packages.unwrap()["made"];
+        assert_eq!((found.intact, found.unconfirmed), (1, 0));
+        let own = list.iter().find(|m| m.contains("top/a")).unwrap();
+        own.replace(
+            own.split("swh:1:dir:").nth(1).unwrap().get(..40).unwrap(),
+            "HASH",
+        )
+    };
+    assert_eq!(
+        members(Ok(package())),
+        "ref:pkg:made/a@1.0.0;state=swh:1:dir:HASH;corpus=top/a/Made.toml"
+    );
+    let unasked =
+        "ref:folder:x;state=swh:1:dir:HASH#top/a;kind=unasked;manager=made;claims=a@1.0.0";
+    for why in [NotAsked::NoEvidence, NotAsked::Elsewhere, NotAsked::NoName] {
+        assert_eq!(members(Err(why)), unasked, "{why:?}");
+    }
+    // Nor is it when the host may be asked about another.
+    let other = Package {
+        version: "2.0.0".to_owned(),
+        ..package()
+    };
+    assert_eq!(members(Ok(other)), unasked);
+}
+
+/// Class: what one manager calls its own work, told as another's.
+#[test]
+fn the_links_beside_the_packages_are_those_of_a_manager() {
+    let rig = Rig::new(&[("src", "1"), ("deep/y", "1")]);
+    for path in ["one/a/x", "two/a/x", "deep/one/a/x"] {
+        rig.write(&[(path, "1")]);
+        let folder = rig.at("p").join(path);
+        let folder = folder.parent().unwrap().parent().unwrap();
+        std::os::unix::fs::symlink("a", folder.join("link")).unwrap();
+    }
+    let made = |name, tops: &[&'static str], packages: &[&'static str], links: &'static [&str]| {
+        let beside = move || Beside {
+            placed: links.iter().map(|path| (*path).to_owned()).collect(),
+            ..Beside::default()
+        };
+        let made = Made {
+            beside: Box::new(beside),
+            ..Made::new(name, tops, packages)
+        };
+        let made: &'static dyn Adapter = Box::leak(Box::new(made));
+        (made, vec![])
+    };
+    let managers = Managers::new([
+        made(
+            "first",
+            &["one", "deep/one"],
+            &["one/a", "deep/one/a"],
+            &["one/link", "deep/one/link"],
+        ),
+        made("second", &["two"], &["two/a"], &["two/link"]),
+    ]);
+    let (none, p) = (BTreeMap::new(), rig.at("p"));
+    let stage = Held::create(&rig.at("w"), "r", Some(&p), &none, None).unwrap();
+    stage.hash(&managers, &|| false);
+    let members = stage.members(("folder", "x"), Some(&p), &|| false).unwrap();
+    let links = members.list.iter().filter(|m| m.contains("kind=links"));
+    let mut links: Vec<_> = links.map(|m| m.split_once('#').unwrap().1).collect();
+    links.sort_unstable();
+    assert_eq!(
+        links,
+        [
+            "deep/one;kind=links;manager=first",
+            "one;kind=links;manager=first",
+            "two;kind=links;manager=second",
+        ]
     );
 }

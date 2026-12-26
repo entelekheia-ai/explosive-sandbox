@@ -17,7 +17,7 @@ use crate::repo::{Mode, NoCommit, Repo, TreeEntry, hex};
 use crate::signed::{self, Asked, Proved, Unproven};
 use crate::stage::tree::{Id, Kind, object, split};
 use crate::state::{
-    FORMAT_VERSION, MAX_MANAGERS, PackageAltered, Packages, PackagesFound, StoredEntry,
+    FORMAT_VERSION, MAX_MANAGERS, MAX_WORDS, PackageAltered, Packages, PackagesFound, StoredEntry,
     VERIFICATION_VERSION, Verification, VerifyPlace, VerifyReason, VerifyResult, Vouched,
     is_short_word,
 };
@@ -229,12 +229,14 @@ enum Had {
 type Counts = BTreeMap<String, u64>;
 
 /// How many packages of a manager the members have, of those no signature can speak for.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Said {
     /// Those that were altered.
     altered: u64,
     /// Those that nothing confirms.
     unconfirmed: u64,
+    /// Those that are as their archive, are not the commit's, and that no host may be asked about.
+    unasked: u64,
     /// Those of a manager this version does not know, whatever else is said of them.
     unknown: u64,
 }
@@ -251,6 +253,8 @@ struct Content {
     /// The packages that a signature can speak for, by their folder: those that were as the user's cache had them, and those it had
     /// nothing of that their host may be asked about.
     named: BTreeMap<Vec<u8>, Asked>,
+    /// The manager of each package that no host may be asked about, though it was as its archive, by its folder.
+    unasked: BTreeMap<Vec<u8>, String>,
     /// The files that were let through for what they are.
     tolerated: BTreeSet<Vec<u8>>,
     /// What replaces the commit's, or is all there is, by path.
@@ -494,9 +498,11 @@ fn compare(
     let linked = known().flat_map(|(_, p)| p.linked_list.iter().flatten());
     let linked = linked.map(|link| link.path.clone().into_bytes()).collect();
     let mut unknown = BTreeMap::new();
+    let mut unasked = Counts::new();
     let mut to_prove = Vec::new();
     let mut compare = Compare {
         unknown: &mut unknown,
+        unasked: &mut unasked,
         linked: &linked,
         to_prove: &mut to_prove,
         repo: &repo,
@@ -517,13 +523,14 @@ fn compare(
     // A folder can stand for packages in the list, and the counts are not under the identifier.
     let altered = packages.iter().map(|(name, p)| (name.clone(), p.altered));
     let mut altered: Counts = altered.collect();
-    for (name, said) in &content.said {
+    let mut said = content.said.clone();
+    for (name, said) in &said {
         let count = altered.entry(name.clone()).or_default();
         *count = said.altered.max(*count);
     }
     let mut links = Counts::new();
     for (name, packages) in known() {
-        let unknown = compare.links(target, packages);
+        let unknown = compare.links(target, base, packages);
         let unknown = unknown.map_err(|e| unread("a folder of the repository", e))?;
         links.insert(name.clone(), unknown);
     }
@@ -563,8 +570,12 @@ fn compare(
     let (signed, other) = (of(|one| one.signed), of(|one| one.other.count));
     // Those in a folder that is one member are counted with that folder.
     let mut unproven = of(|one| one.unproven_paths.count);
-    for (name, said) in &content.said {
-        *unproven.entry(name.clone()).or_default() += said.unconfirmed + said.unknown;
+    for (name, count) in unasked {
+        said.entry(name).or_default().unasked = count;
+    }
+    for (name, said) in &said {
+        let all = said.unconfirmed + said.unasked + said.unknown;
+        *unproven.entry(name.clone()).or_default() += all;
     }
     for (word, counts) in [
         ("signed", &signed),
@@ -624,7 +635,7 @@ fn compare(
         &report,
         unknown.len(),
         &excepted,
-        &content.said,
+        &said,
         doubted.fold(0, u64::saturating_add),
         coarse,
     );
@@ -761,6 +772,10 @@ fn summary(
                 "not known to come from the public registry",
             ),
             (
+                said.unasked,
+                "as its archive has it, which no host may be asked about",
+            ),
+            (
                 said.unknown,
                 "of a package manager this version does not know",
             ),
@@ -844,13 +859,16 @@ fn excepted(paths: &Paths, content: &Content, managers: &Managers) -> String {
 }
 
 /// The counts of packages in `entry` by manager, none when it has none. An error when a name or a setting is no
-/// [short word](is_short_word), and when there are over [`MAX_MANAGERS`]: no run is recorded so.
+/// [short word](is_short_word), and when there are over [`MAX_MANAGERS`], or over [`MAX_WORDS`] settings for one: no run is recorded so.
 fn packages_of(entry: &StoredEntry) -> Result<Packages, Refusal> {
     let packages = entry.data.get("packages").cloned();
     let packages = packages.map_or(Ok(Packages::new()), serde_json::from_value);
     let is_known = |packages: &Packages| {
         let mut words = packages.values().flat_map(|found| &found.settings);
         packages.len() <= MAX_MANAGERS
+            && packages
+                .values()
+                .all(|found| found.settings.len() <= MAX_WORDS)
             && packages.keys().all(|name| is_short_word(name))
             && words.all(|word| is_short_word(word))
     };
@@ -945,9 +963,21 @@ fn package_of(named: &str) -> Option<Package> {
 }
 
 impl Content {
+    /// Adds what `manager` is said to have put beside its packages. It is looked at as the run starts, by what is known of the manager, so
+    /// that of one that is not known here is without proof. `None` when `manager` is no name of one.
+    fn add_links(&mut self, managers: &Managers, manager: &str) -> Option<()> {
+        if !is_short_word(manager) {
+            return None;
+        }
+        if managers.get(manager).is_none() {
+            self.said.entry(manager.to_owned()).or_default().unknown += 1;
+        }
+        Some(())
+    }
+
     /// Adds the package at `path`, whose files have the hash `id`, which `manager` is said to have and to be as `standing` says. Only one of a
-    /// manager that is known is ever proved or asked about. `None` when `manager` is no name of one, and for a package that is to be asked
-    /// about and has no name.
+    /// manager that is known is ever proved or asked about, and none that is `unasked`. `None` when `manager` is no name of one, and for a
+    /// package that is as its archive, or that is to be asked about, and has no name.
     fn add_package(
         &mut self,
         managers: &Managers,
@@ -965,6 +995,10 @@ impl Content {
             ("altered", _) => said.altered += 1,
             (_, None) => said.unknown += 1,
             ("unconfirmed", _) => said.unconfirmed += 1,
+            ("unasked", _) => {
+                package?;
+                self.unasked.insert(path.to_vec(), manager.to_owned());
+            }
             (_, Some(manager)) => {
                 let one = Asked {
                     manager: manager.adapter().name(),
@@ -978,7 +1012,8 @@ impl Content {
     }
 }
 
-/// Adds what `member` says to `content`; `None` when it has another form than the composition writes.
+/// Adds what `member` says to `content`; `None` when it has another form than the composition writes. So is one with a word more: a later version
+/// can say there what makes the answer worse.
 fn read_member(
     member: &str,
     first: bool,
@@ -991,8 +1026,15 @@ fn read_member(
         found.map(|q| q.value.as_str())
     };
     let state = qualifier("state")?;
+    let is_named = member.starts_with("ref:pkg:");
+    let is_known = |key: &str| key == "state" || is_named && key == "corpus";
+    let mut keys = parsed.qualifiers.iter().map(|q| &q.key);
+    if !keys.all(|key| is_known(key)) || is_named && parsed.fragment.is_some() {
+        return None;
+    }
     let id = |form: &str| crate::repo::id_of(state.strip_prefix(form)?);
-    let (path, had) = if let Some(file) = qualifier("corpus") {
+    let (path, had) = if is_named {
+        let file = qualifier("corpus")?;
         let (manager, named) = member.strip_prefix("ref:pkg:")?.split_once('/')?;
         let path = match managers.get(manager) {
             Some(manager) => {
@@ -1014,7 +1056,20 @@ fn read_member(
             let found = fragment.refinements.iter().find(|r| r.key == key);
             found.map(|r| r.value.as_str())
         };
-        let had = match refinement("kind") {
+        let kind = refinement("kind");
+        let known: &[&str] = match kind {
+            None => &[],
+            Some("links") => &["kind", "manager"],
+            Some("intact" | "unasked" | "claimed" | "altered" | "unconfirmed") => {
+                &["kind", "manager", "claims"]
+            }
+            Some(_) => &["kind"],
+        };
+        let mut keys = fragment.refinements.iter().map(|r| &r.key[..]);
+        if !keys.all(|key| known.contains(&key)) {
+            return None;
+        }
+        let had = match kind {
             None => Had::At(Mode::File { exec: false }, id("swh:1:cnt:")?),
             Some("exec") => Had::At(Mode::File { exec: true }, id("swh:1:cnt:")?),
             Some("link") => Had::At(Mode::Link, id("swh:1:cnt:")?),
@@ -1023,11 +1078,14 @@ fn read_member(
                 Had::At(Mode::File { exec: false }, id("swh:1:cnt:")?)
             }
             Some("dir") => Had::At(Mode::Dir, id("swh:1:dir:")?),
-            Some("links") => return id("swh:1:dir:").map(|_| ()),
-            Some(standing @ ("intact" | "claimed" | "altered" | "unconfirmed")) => {
+            Some("links") => {
+                id("swh:1:dir:")?;
+                return content.add_links(managers, refinement("manager")?);
+            }
+            Some(standing @ ("intact" | "unasked" | "claimed" | "altered" | "unconfirmed")) => {
                 let content_id = id("swh:1:dir:")?;
                 let manager = refinement("manager")?;
-                let package = if matches!(standing, "intact" | "claimed") {
+                let package = if matches!(standing, "intact" | "unasked" | "claimed") {
                     let named = String::from_utf8(decode(refinement("claims")?)?).ok()?;
                     Some(package_of(&named)?)
                 } else {
@@ -1081,6 +1139,8 @@ struct Compare<'a> {
     /// How many of the untracked are not known to be anyone's, neither a published package nor a package manager's own, by the first
     /// step of their path.
     unknown: &'a mut BTreeMap<Vec<u8>, u64>,
+    /// How many of [`Content::unasked`] are not the commit's own, by their manager.
+    unasked: &'a mut Counts,
     /// The links the run took for ones to a workspace.
     linked: &'a BTreeSet<Vec<u8>>,
     /// The packages that are not the commit's own, by their folder.
@@ -1145,6 +1205,9 @@ impl Compare<'_> {
                             self.report.untracked.add(&path);
                             if let Some(one) = self.content.named.get(&path) {
                                 self.to_prove.push((path.clone(), one.clone()));
+                            }
+                            if let Some(manager) = self.content.unasked.get(&path) {
+                                *self.unasked.entry(manager.clone()).or_default() += 1;
                             }
                         }
                     }
@@ -1211,8 +1274,14 @@ impl Compare<'_> {
 
     /// How many of the links of `packages`, but for those in a folder that is one member, are not known to lead to a folder
     /// the commit tracks: the target is not the
-    /// one the list of files has, or it was recorded apart, or it is not in the tree `target`.
-    fn links(&mut self, target: Id, packages: &PackagesFound) -> Result<u64, NoCommit> {
+    /// one the list of files has, nor, without a member, the one in the tree `base` of the run's own commit; or it was recorded apart, or it is
+    /// not in the tree `target`.
+    fn links(
+        &mut self,
+        target: Id,
+        base: Option<Id>,
+        packages: &PackagesFound,
+    ) -> Result<u64, NoCommit> {
         let mut known = 0;
         for link in packages.linked_list.iter().flatten() {
             let written = object("blob", link.target.as_bytes()).ok();
@@ -1232,10 +1301,18 @@ impl Compare<'_> {
                 known += 1;
                 continue;
             }
-            // One with no member of its own is the commit's.
-            let at = self.content.at.get(link.path.as_bytes());
-            let is_it =
-                written.is_some_and(|id| at.is_none_or(|had| *had == Had::At(Mode::Link, id)));
+            let had = match (self.content.at.get(link.path.as_bytes()), self.content.root) {
+                (Some(had), _) => Some(*had),
+                // The one hash of all that ran is that of another tree, which may not be there to read: it differs already.
+                (None, Some(root)) if root != target => written.map(|id| Had::At(Mode::Link, id)),
+                // One with no member of its own is as in the commit it ran at.
+                (None, root) => match root.or(base) {
+                    Some(tree) => self.at(tree, &link.path)?,
+                    None => None,
+                }
+                .map(|(mode, id)| Had::At(mode, id)),
+            };
+            let is_it = written.is_some_and(|id| had == Some(Had::At(Mode::Link, id)));
             let Some(to) = led_to(&link.path, &link.target).filter(|_| is_it) else {
                 continue;
             };
@@ -1251,16 +1328,26 @@ impl Compare<'_> {
     }
 
     /// Whether `path` is a folder in the tree `tree`.
-    fn is_folder(&mut self, mut tree: Id, path: &str) -> Result<bool, NoCommit> {
+    fn is_folder(&mut self, tree: Id, path: &str) -> Result<bool, NoCommit> {
+        let at = self.at(tree, path)?;
+        Ok(at.is_some_and(|(mode, _)| mode == Mode::Dir))
+    }
+
+    /// What the tree `tree` has at `path`; `None` when it has nothing there.
+    fn at(&mut self, tree: Id, path: &str) -> Result<Option<(Mode, Id)>, NoCommit> {
+        let mut at = (Mode::Dir, tree);
         for step in path.split('/') {
-            let entry = self.read(tree)?;
-            let below = entry.into_iter().find(|e| e.name == step.as_bytes());
-            let Some(below) = below.filter(|e| e.mode == Mode::Dir) else {
-                return Ok(false);
+            if at.0 != Mode::Dir {
+                return Ok(None);
+            }
+            let below = self.read(at.1)?.into_iter();
+            let mut below = below.filter(|e| e.name == step.as_bytes());
+            let Some(below) = below.next() else {
+                return Ok(None);
             };
-            tree = below.id;
+            at = (below.mode, below.id);
         }
-        Ok(true)
+        Ok(Some(at))
     }
 
     /// The paths recorded apart that start with `prefix`.

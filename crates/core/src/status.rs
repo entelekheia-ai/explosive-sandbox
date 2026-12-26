@@ -14,7 +14,7 @@ use crate::journal;
 use crate::policy::{Policy, Refusal};
 use crate::queue::{self, QueueError};
 use crate::state::{
-    MAX_ID_BYTES, MAX_MANAGERS, Omitted, StoredEntry, Verification, VerificationBrief,
+    MAX_ID_BYTES, MAX_MANAGERS, MAX_WORDS, Omitted, StoredEntry, Verification, VerificationBrief,
     is_short_word,
 };
 
@@ -234,8 +234,8 @@ pub(crate) fn ended(mut entry: StoredEntry, taken_at: &Timestamp) -> StatusEntry
     }
 }
 
-/// Leaves in `packages`, by the name of a manager, numbers, booleans and the words of its `settings`, each under a
-/// [short](is_short_word) name, and says whether anything else than the lists was there. A name of any other form can be the project's.
+/// Leaves in `packages`, by the name of a manager, numbers, booleans and the first [`MAX_WORDS`] words of its `settings`, each under a
+/// [short](is_short_word) name, for the first [`MAX_MANAGERS`], and says whether anything else than the lists was there. A name of any other form can be the project's.
 fn bare_packages(packages: &mut Value) -> bool {
     let Some(managers) = packages.as_object_mut() else {
         return !std::mem::take(packages).is_null();
@@ -259,6 +259,7 @@ fn bare_packages(packages: &mut Value) -> bool {
                 Value::Array(words) if name == "settings" => {
                     let all = words.len();
                     words.retain(|word| word.as_str().is_some_and(is_short_word));
+                    words.truncate(MAX_WORDS);
                     unknown |= words.len() < all;
                     true
                 }
@@ -940,6 +941,11 @@ mod tests {
         let many: serde_json::Map<_, _> =
             (0..100).map(|n| (format!("m{n}"), one.clone())).collect();
         let longest = "n".repeat(32);
+        let words = |count| (0..count).map(|n| format!("w{n}")).collect::<Vec<_>>();
+        let managers = |count| -> Value {
+            let all = words(count).into_iter().map(|name| (name, one.clone()));
+            all.collect::<serde_json::Map<_, _>>().into()
+        };
         // What the entry has, what is shown of it, and whether that is told.
         let mut cases = vec![
             (
@@ -978,6 +984,24 @@ mod tests {
                 json!({"npm": {"settings": ["ca"]}}),
                 true,
             ),
+            // Eight at most, by those that are words.
+            (
+                json!({"npm": {"settings": words(8)}}),
+                json!({"npm": {"settings": words(8)}}),
+                false,
+            ),
+            (
+                json!({"npm": {"settings": words(9)}, "later": {"settings": words(20)}}),
+                json!({"npm": {"settings": words(8)}, "later": {"settings": words(8)}}),
+                true,
+            ),
+            (
+                json!({"npm": {"settings": ([vec!["MARK".to_owned()], words(8)].concat())}}),
+                json!({"npm": {"settings": words(8)}}),
+                true,
+            ),
+            (managers(8), managers(8), false),
+            (managers(9), managers(8), true),
             // The form without managers.
             (
                 json!({"intact": 3, "altered": 1, "npmrc": ["proxy"]}),
@@ -1014,7 +1038,7 @@ mod tests {
             assert!(shown.clipped, "{has}");
             let shown = shown.envelope.unwrap().data["packages"].clone();
             assert!(!shown.to_string().contains("MARK"));
-            assert!(shown.as_object().is_none_or(|all| all.len() <= 32));
+            assert!(shown.as_object().is_none_or(|all| all.len() <= 8));
         }
     }
 

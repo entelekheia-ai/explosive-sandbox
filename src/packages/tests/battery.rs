@@ -10,7 +10,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use serde_json::{Value, json};
 
 use super::commits::Commits;
-use super::crates::Crates;
+use super::crates::{CRATES, HOSTED, TOP};
 use super::npms::Npms;
 use super::*;
 use crate::context::RunContext;
@@ -23,7 +23,7 @@ use crate::verify::{Offline, With, verify};
 fn tools() -> Vec<&'static dyn Tool> {
     vec![
         &Npms, //
-        &Crates, &Commits,
+        &CRATES, &Commits,
     ]
 }
 
@@ -322,8 +322,19 @@ impl World {
         );
     }
 
-    /// Records a run and asks about it.
+    /// Records a run and asks about it, with a registry of npm's that signs what the cache has.
     fn run(&self, masks: &[&str], offline: bool) -> Told {
+        let npm = self.rig.at("npm");
+        let honest = crate::signed::tests::honest(&npm);
+        let network = crate::signed::Network {
+            ask: &honest,
+            fetch: &|_| None,
+        };
+        self.run_over(masks, if offline { None } else { Some(network) })
+    }
+
+    /// The same, over `network`.
+    fn run_over(&self, masks: &[&str], network: Option<crate::signed::Network>) -> Told {
         let masks: Vec<_> = masks.iter().map(|m| (*m).to_owned()).collect();
         let (none, p) = (BTreeMap::new(), self.rig.at("p"));
         let work = self.rig.at("w");
@@ -334,17 +345,9 @@ impl World {
             .expect("it is composed");
         let id = record(&self.rig, stage.provenance().unwrap());
         let data = self.rig.at("data");
-        let npm = self.rig.at("npm");
-        let honest = crate::signed::tests::honest(&npm);
         let with = With {
             managers: &self.managers,
-            network: match offline {
-                true => Err(Offline::Requested),
-                false => Ok(crate::signed::Network {
-                    ask: &honest,
-                    fetch: &|_| None,
-                }),
-            },
+            network: network.ok_or(Offline::Requested),
             stop: &|| false,
         };
         // A run whose list is not read would be one that is not verified too.
@@ -774,7 +777,7 @@ fn npm_passes_the_battery() {
 
 #[test]
 fn an_adapter_shaped_as_cargos_passes_the_battery() {
-    battery(&Crates);
+    battery(&CRATES);
 }
 
 #[test]
@@ -810,6 +813,74 @@ fn a_reference_that_can_be_read_two_ways_confirms_nothing() {
         let told = world.run(&[], false);
         told.check("hostile references", tool, Want::Unproven(count as u64));
     }
+}
+
+/// Class: the name of a package told to a host that may not be asked about it. Its manager has a public host, and nothing says that this one came
+/// from there.
+#[test]
+fn a_package_with_no_leave_to_ask_is_asked_about_by_no_path() {
+    let (world, at) = clean(&HOSTED, &[&HOSTED, &Npms]);
+    let run = || {
+        let network = crate::signed::Network {
+            ask: &|urls| {
+                let urls: Vec<_> = urls.iter().map(|url| url.as_str()).collect();
+                panic!("asked {urls:?}")
+            },
+            fetch: &|url| panic!("fetched {}", url.as_str()),
+        };
+        world.run_over(&[], Some(network))
+    };
+    let says = |told: &Told, what: &str| {
+        let summary = told.report["summary"].as_str().unwrap().to_owned();
+        assert!(summary.contains(what), "{summary}");
+    };
+    let told = run();
+    told.check("as its archive", &HOSTED, Want::Clean(1));
+    says(
+        &told,
+        " Without proof: 1 as its archive has it, which no host may be asked about. ",
+    );
+    let members = told.line["sets"]["over"].to_string();
+    let want = "#vendor/zebra;kind=unasked;manager=crates;claims=zebra@1.0.0\"";
+    assert!(members.contains(want), "{members}");
+    assert!(!members.contains("ref:pkg:"), "{members}");
+    // Nor is it said that a host was not asked, which is so with the network too.
+    let told = world.run(&[], true);
+    told.check("offline", &HOSTED, Want::Clean(1));
+    assert_eq!(told.report.get("offlineBecause"), None);
+
+    // The file that it takes from another: whether that one is as signed is for the host to say.
+    let giver = release(&HOSTED, named("quagga", "1.0.0"), "2");
+    let good = release(&HOSTED, named("zebra", "1.0.0"), "1");
+    let from = format!("{TOP}/quagga");
+    let hashes = [&good, &giver].map(|one| world.publish(&HOSTED, &one.package, &HOSTED.pack(one)));
+    let [good_hash, giver_hash] = hashes;
+    let all = [
+        (&at[..], &good.package, good_hash),
+        (&from[..], &giver.package, giver_hash),
+    ];
+    world.lock(&HOSTED, HOSTED.lock(), &all);
+    world.install(&HOSTED, &from, &giver);
+    world.write(&format!("{at}/lib/okapi"), &Body::File("2".into()));
+    let told = run();
+    assert_eq!(told.report["result"], "unconfirmed", "{}", told.report);
+    assert_eq!(told.report["vouched"], json!({"crates": {"none": 2}}));
+    let packages = &told.line["data"]["packages"]["crates"];
+    let count = |name: &str| packages[name].as_u64().unwrap();
+    assert_eq!(
+        ["intact", "altered", "unconfirmed"].map(count),
+        [1, 0, 1],
+        "{packages}"
+    );
+
+    // One that the commit has as it ran is the commit's, though another file there is not.
+    world.write(&format!("{at}/lib/okapi"), &Body::File("1".into()));
+    world.track(TOP);
+    world.write(&format!("{TOP}/heron"), &Body::File("1".into()));
+    let told = run();
+    assert_eq!(told.report["vouched"], json!({}), "{}", told.report);
+    let why = json!([{"why": "other-files", "count": 1, "in": [{"path": TOP, "count": 1}]}]);
+    assert_eq!(told.report["reasons"], why);
 }
 
 /// Class: files that two managers speak for, or none. A package in the folder of another is that one's, whatever the lockfile and the cache of its

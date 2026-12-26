@@ -9,12 +9,52 @@ use sha2::{Digest, Sha256};
 
 use super::battery::{Body, Release, Tool, hostile_archives, packed};
 use super::*;
+use crate::packages::address::Address;
 
-const TOP: &str = "vendor";
+pub(super) const TOP: &str = "vendor";
 const LOCK: &str = "Cargo.lock";
 const SUMS: &str = ".cargo-checksum.json";
 
-pub(super) struct Crates;
+/// As it is in the battery, or with a public host and a file that one crate takes from another. No claim of it says that a host may be asked.
+pub(super) struct Crates {
+    is_hosted: bool,
+}
+
+pub(super) static CRATES: Crates = Crates { is_hosted: false };
+pub(super) static HOSTED: Crates = Crates { is_hosted: true };
+
+/// A public host, which has a word on every crate and signs none.
+struct Public;
+
+impl Host for Public {
+    fn keys(&self) -> &[(&str, &str)] {
+        &[]
+    }
+    fn word_at(&self, package: &Package) -> Address {
+        Address {
+            host: "public.example".to_owned(),
+            path: format!("/{}", package.name),
+        }
+    }
+    fn archive_at(&self, package: &Package) -> Address {
+        self.word_at(package)
+    }
+    fn message(&self, package: &Package, _: &Hash) -> String {
+        package.to_string()
+    }
+    fn word(&self, _: &Package, _: &str) -> Option<Word> {
+        None
+    }
+    fn cached_word(&self, _: &Files, _: &Package) -> Option<Word> {
+        None
+    }
+    fn cached_archive(&self, _: &Hash) -> Option<Place> {
+        None
+    }
+    fn cached_as(&self, _: &Files, _: &Package) -> Option<Hash> {
+        None
+    }
+}
 
 impl Adapter for Crates {
     fn name(&self) -> &'static str {
@@ -56,6 +96,17 @@ impl Adapter for Crates {
             archive::File::made(sums.as_bytes()).unwrap(),
         );
         vec![Layout(files)]
+    }
+    fn swap(&self) -> Option<&'static Swap> {
+        const SWAP: Swap = Swap {
+            name: "zebra",
+            path: "lib/okapi",
+            from: "quagga",
+        };
+        self.is_hosted.then_some(&SWAP)
+    }
+    fn host(&self) -> Option<&dyn Host> {
+        self.is_hosted.then_some(&Public)
     }
 }
 
@@ -105,6 +156,9 @@ impl Project for Vendored<'_> {
     }
     fn holds(&self, path: &str) -> bool {
         split(path).1 == TOP
+    }
+    fn named<'b>(&self, folder: &'b str) -> Option<&'b str> {
+        Some(split(folder).1)
     }
     fn beside(
         &self,
@@ -160,7 +214,10 @@ fn bytes_of(hex: &str) -> Option<[u8; 32]> {
 
 impl Tool for Crates {
     fn adapter(&self) -> &'static dyn Adapter {
-        &Crates
+        match self.is_hosted {
+            true => &HOSTED,
+            false => &CRATES,
+        }
     }
     fn top(&self) -> &'static str {
         TOP

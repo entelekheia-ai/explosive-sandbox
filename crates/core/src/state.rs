@@ -27,10 +27,11 @@ pub const MAX_ID_BYTES: usize = 4096;
 pub const VERIFICATION_VERSION: u32 = 1;
 
 /// The most package managers one record speaks of.
-pub const MAX_MANAGERS: usize = 32;
+pub const MAX_MANAGERS: usize = 8;
 
-/// The most words a [`VerificationBrief`] has for one manager: there are four steps and two words beside them.
-const MAX_WORDS: usize = 8;
+/// The most words one record has of one kind for one manager: its [`settings`](PackagesFound::settings), and what [`Vouched`] counts by, of which
+/// there are four steps and two words beside them.
+pub const MAX_WORDS: usize = 8;
 
 /// Whether `text` can be the name of a package manager, or another short word of a record that is ours and not the project's: a small
 /// letter, then small letters, digits, `.`, `+` or `-`, 32 at most.

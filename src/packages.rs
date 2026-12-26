@@ -27,7 +27,7 @@ use crate::stage::tree::{Entries, Id, Kind, in_git, split};
 use crate::state::{Incomplete, PackageDoubt, PackageLinked};
 use address::Address;
 use archive::{Archive, Wants};
-use cache::{Files, is_plain};
+use cache::Files;
 use compare::Installed;
 
 /// Every package manager that is known. This is the one place that names them all.
@@ -137,7 +137,7 @@ pub(crate) trait Project: Sync {
         late: &dyn Fn() -> bool,
     ) -> Result<Beside, Incomplete>;
     /// The settings of the project by which the tool can have been given another archive than the published one:
-    /// [short words](crate::state::is_short_word), never a value.
+    /// [short words](crate::state::is_short_word), never a value, and at most [eight](crate::state::MAX_WORDS), or no record with them is read.
     fn settings(&self) -> Vec<&'static str> {
         Vec::new()
     }
@@ -153,7 +153,8 @@ pub(crate) struct Claim {
     /// What the lockfile says it is.
     pub lockfile: Option<Package>,
     /// The package as its host may be asked about it, or why it may not: the evidence that the package manager of this machine asked
-    /// that host for it before is read here, as the run starts.
+    /// that host for it before is read here, as the run starts. It holds for one that is as its `reference` too, which is asked about only
+    /// when it is this package.
     pub ask: Result<Package, NotAsked>,
     /// What does not agree about who it is.
     pub doubts: Vec<PackageDoubt>,
@@ -240,6 +241,9 @@ pub(crate) trait Host: Sync {
     fn word_at(&self, package: &Package) -> Address;
     /// Where the archive is.
     fn archive_at(&self, package: &Package) -> Address;
+    /// What it signs of a version, for the archive with the hash `hash`: all of `package` and of `hash` is in it, or a signature over another
+    /// counts for this one.
+    fn message(&self, package: &Package, hash: &Hash) -> String;
     /// Its word on `package`, of the answer; `None` when the answer has none, or is about another.
     fn word(&self, package: &Package, answer: &str) -> Option<Word>;
     /// Its word as a cache has it. It counts only by a signature.
@@ -253,19 +257,19 @@ pub(crate) trait Host: Sync {
 /// What a host says of a version.
 #[derive(Debug, Clone)]
 pub(crate) struct Word {
-    /// The hash of the archive; `None` when it names none that is known here.
-    pub reference: Option<Hash>,
-    /// What is signed, and has to say that hash.
+    /// The hash of the archive; for one of a kind that is not known here, what is signed of it, which proves nothing and tells a signature
+    /// that does not hold.
+    pub reference: Result<Hash, String>,
+    /// `None` when it signed nothing.
     pub signed: Option<Signed>,
     /// Whether the host has withdrawn the version. It is still what was published.
     #[expect(dead_code, reason = "npm says it of none, crates.io does")]
     pub withdrawn: bool,
 }
 
-/// A text that a host signed.
+/// The signatures of a host. What they are over is [`Host::message`], and not for the word to say.
 #[derive(Debug, Clone)]
 pub(crate) struct Signed {
-    pub message: String,
     /// Each with the identifier of its key.
     pub signatures: Vec<(String, String)>,
 }
@@ -455,13 +459,19 @@ impl<'a> Look<'a> {
         self.manager.files()
     }
 
+    /// Whether one of the adapter's caches has a file of at most `most` bytes at `place`. What it holds is not looked at.
+    pub(crate) fn is_cached(&self, place: &Place, most: u64) -> bool {
+        self.manager.cached(place, most).is_some()
+    }
+
     /// Whether the time is out: what is found then is thrown away.
     pub(crate) fn is_late(&self) -> bool {
         (self.late)()
     }
 
     fn open(&self, path: &str) -> Option<File> {
-        let is_there = is_plain(path) && is_seen(path, self.others);
+        // An entry is plain, and none is too long: the stage is walked step by step.
+        let is_there = self.entries.contains_key(path);
         is_there.then(|| (self.stage.open)(path)).flatten()
     }
 

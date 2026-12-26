@@ -1065,7 +1065,7 @@ fn hostile() -> Vec<String> {
 
 /// A member of each kind of a package at `at`, which `manager` says the manager of.
 fn members_at(at: &str, manager: &str) -> Vec<String> {
-    let kinds = ["intact", "claimed", "unconfirmed", "altered"];
+    let kinds = ["intact", "unasked", "claimed", "unconfirmed", "altered"];
     let of = |kind| {
         format!("ref:folder:x;state=swh:1:dir:{HASH}#{at};kind={kind}{manager};claims=x@1.0.0")
     };
@@ -1160,8 +1160,8 @@ fn the_packages_of_two_managers_are_told_apart() {
     // One reason for each manager, by its name, and what differs first.
     let all = [
         clean,
-        members_at("vendor/y", ";manager=later")[2..].to_vec(),
-        members_at("node_modules/b", ";manager=npm")[2..].to_vec(),
+        members_at("vendor/y", ";manager=later")[3..].to_vec(),
+        members_at("node_modules/b", ";manager=npm")[3..].to_vec(),
     ];
     let mut all = all.concat();
     for (n, member) in all.iter_mut().enumerate() {
@@ -1219,12 +1219,167 @@ fn a_package_whose_manager_has_no_name_is_refused() {
     assert_eq!(check(&rig, &run, "HEAD").unwrap_err().reason, UNKNOWN_FORM);
 }
 
+/// Class: a link that is said to lead into the project, and that the run had otherwise. What is said of it beside the list counts only as the
+/// list or the run's own commit has it.
+#[test]
+fn a_link_leads_where_the_list_or_the_runs_commit_says() {
+    use serde_json::json;
+    let rig = Rig::new(&[("src/x", "1"), ("d/y", "1")]);
+    let link = |target: &str, path: &str| {
+        std::os::unix::fs::symlink(target, rig.at("p").join(path)).unwrap();
+    };
+    link("/etc", "out");
+    link("src", "in");
+    link("../src", "d/in");
+    rig.commit();
+    let run = record_members(&rig, vec![rig.head()], false);
+    let own = git(&rig.at("p"), &["rev-parse", "HEAD"]);
+    let whole = git(&rig.at("p"), &["rev-parse", "HEAD^{tree}"]);
+    for path in ["out", "in", "d/in"] {
+        std::fs::remove_file(rig.at("p").join(path)).unwrap();
+    }
+    rig.commit();
+    let says = |all: &[(&str, &str)]| {
+        let all = all.iter();
+        let list: Vec<_> = all
+            .map(|(path, target)| json!({"path": path, "target": target}))
+            .collect();
+        let mut said = said(0);
+        said["linked"] = json!(list.len());
+        said["linkedList"] = json!(list);
+        say_packages(&rig, json!({"npm": said}));
+    };
+    let result = |run: &str, commit: &str| check(&rig, run, commit).unwrap().result;
+    let good = [("in", "src"), ("d/in", "../src")];
+    let bad = [("in", "src"), ("d/in", "../src"), ("out", "src")];
+    says(&good);
+    assert_eq!(result(&run, &own), Outcome::Verified);
+    // What the later commit does not have is a link to a folder it has, and one that leads out of the project.
+    for all in [&good[..], &bad] {
+        says(all);
+        assert_eq!(result(&run, "HEAD"), Outcome::Unconfirmed, "{all:?}");
+    }
+    let report = |all: &[(&str, &str)]| {
+        says(all);
+        let report = check(&rig, &run, "HEAD").unwrap();
+        let why = report.reasons.iter().map(|r| (r.why, r.count));
+        why.collect::<Vec<_>>()
+    };
+    assert_eq!(report(&good), [(Why::OtherFiles, 1)]);
+    assert_eq!(report(&bad), [(Why::WorkspacesUnknown, 1)]);
+    let none = [bad[0], bad[1], bad[2], ("gone", "src"), ("d", "src")];
+    assert_eq!(report(&none), [(Why::WorkspacesUnknown, 3)]);
+
+    // A run whose one member is the hash of all of it.
+    let root = format!("ref:folder:x;state=swh:1:dir:{whole}");
+    let run = record_members(&rig, vec![root], false);
+    says(&good);
+    assert_eq!(result(&run, &own), Outcome::Verified);
+    says(&[("out", "src")]);
+    assert_eq!(result(&run, &own), Outcome::Unconfirmed);
+    // Of another tree, which the repository may not have, nothing more is told than that it differs.
+    let root = format!("ref:folder:x;state=swh:1:dir:{HASH}");
+    let run = record_members(&rig, vec![root], false);
+    says(&bad);
+    let report = check(&rig, &run, &own).unwrap();
+    let why: Vec<_> = report.reasons.iter().map(|r| (r.why, r.count)).collect();
+    assert_eq!(why, [(Why::FoldersDiffer, 1)]);
+}
+
+/// A member of the links that `manager` is said to have put in the folder `at`.
+fn links_at(at: &str, manager: &str) -> String {
+    format!("ref:folder:x;state=swh:1:dir:{HASH}#{at};kind=links{manager}")
+}
+
+/// Class: files that only a manager which is not known here speaks for. What it calls its own work is not judged by this version.
+#[test]
+fn the_links_of_a_manager_that_is_not_known_are_without_proof() {
+    use serde_json::json;
+    let (rig, clean, _) = with_a_signed_one();
+    let with = |more: Vec<String>| {
+        let run = record_members(&rig, [clean.clone(), more].concat(), false);
+        told(&rig, &run)
+    };
+    let [report, _] = with(vec![links_at("vendor", ";manager=npm")]);
+    assert_eq!(report["result"], "verified", "{report}");
+    let [report, kept] = with(vec![links_at("vendor", ";manager=later")]);
+    assert_eq!(report["result"], "unconfirmed", "{report}");
+    let why = json!([{"why": "packages-unproven", "count": 1, "manager": "later"}]);
+    assert_eq!((&report["reasons"], &kept["reasons"]), (&why, &why));
+    let vouched = json!({"npm": {"signed": 1}, "later": {"none": 1}});
+    assert_eq!(report["vouched"], vouched);
+}
+
+/// Class: a word that a later version adds to say what makes an answer worse, passed over by this one.
+#[test]
+fn a_member_with_a_word_that_is_not_known_is_refused() {
+    let managers = managers(None, None);
+    let read = |member: &str, first| {
+        read_member(member, first, &managers, &mut Content::default()).is_some()
+    };
+    let file = |end: &str| format!("ref:folder:x;state=swh:1:cnt:{HASH}#d/x{end}");
+    let dir = |end: &str| format!("ref:folder:x;state=swh:1:dir:{HASH}{end}");
+    let pkg = format!("ref:pkg:npm/x@1.0.0;state=swh:1:dir:{HASH};corpus=d/package.json");
+    let git = |end: &str| format!("ref:folder:x;state=git:{HASH}{end}");
+    let absent = "ref:folder:x;state=none#d/x;kind=absent".to_owned();
+    let mut good: Vec<_> = ["", ";kind=exec", ";kind=link", ";kind=tolerated"]
+        .map(|end| (file(end), false))
+        .into();
+    good.extend([
+        (absent, false),
+        (dir("#d;kind=dir"), false),
+        (links_at("d", ";manager=npm"), false),
+        (pkg.clone(), false),
+        (dir(""), true),
+        (git(""), true),
+        (git("#d;kind=base"), true),
+    ]);
+    good.extend(
+        members_at("d/x", ";manager=npm")
+            .into_iter()
+            .map(|m| (m, false)),
+    );
+    for (member, first) in good {
+        assert!(read(&member, first), "{member}");
+        let (subject, fragment) = match member.split_once('#') {
+            Some((subject, fragment)) => (subject, format!("#{fragment}")),
+            None => (&member[..], String::new()),
+        };
+        for later in ["later=yes", "lang=en", "vet=no"] {
+            let qualifier = format!("{subject};{later}{fragment}");
+            assert!(!read(&qualifier, first), "{qualifier}");
+            if !fragment.is_empty() {
+                let refinement = format!("{member};{later}");
+                assert!(!read(&refinement, first), "{refinement}");
+            }
+        }
+    }
+    for bad in [
+        // Of another kind than the one that has it.
+        file(";manager=npm"),
+        file(";kind=exec;claims=x@1.0.0"),
+        dir("#d;kind=dir;manager=npm"),
+        links_at("d", ";manager=npm;claims=x@1.0.0"),
+        // A name of a host's that says something more of itself.
+        format!("{pkg}#y"),
+        format!("{pkg}#y;kind=altered"),
+        format!("{pkg}#y;kind=altered;manager=npm"),
+        format!("ref:pkg:npm/x@1.0.0;state=swh:1:dir:{HASH}#d;kind=dir"),
+        // Links of nobody, or of what is no name of a manager.
+        links_at("d", ""),
+        links_at("d", ";manager=MARK"),
+        links_at("d", ";manager=a/b"),
+    ] {
+        assert!(!read(&bad, false), "{bad}");
+    }
+}
+
 /// Class: counts beside the list, which nothing covers, that make an answer better, or break it.
 #[test]
 fn what_is_said_beside_the_list_only_worsens_an_answer() {
     use serde_json::json;
     let (rig, clean, packages) = with_a_signed_one();
-    let altered = members_at("vendor/x", ";manager=later").remove(3);
+    let altered = members_at("vendor/x", ";manager=later").remove(4);
     let run = record_members(&rig, [clean.clone(), vec![altered]].concat(), false);
     for said in [
         json!({"later": said(0)}),
@@ -1265,8 +1420,28 @@ fn what_is_said_beside_the_list_only_worsens_an_answer() {
     assert!(check(&rig, &run, "HEAD").is_err());
     let many =
         (0..1000).flat_map(|n| members_at(&format!("v/{n}"), &format!(";manager=m{n}")).pop());
-    let run = record_members(&rig, clean.into_iter().chain(many).collect(), false);
+    let run = record_members(&rig, clean.iter().cloned().chain(many).collect(), false);
     assert!(check(&rig, &run, "HEAD").is_err());
+
+    // Eight managers at most, by the members and beside them, and eight settings for one.
+    let is_read = |run: &str| check(&rig, run, "HEAD").is_ok();
+    for (count, read) in [(8, true), (9, false)] {
+        let named = |n| format!("m{n}");
+        let each = (0..count).flat_map(|n| members_at(&format!("v/{n}"), ";manager=m").pop());
+        let each = each
+            .enumerate()
+            .map(|(n, m)| m.replace("=m;", &format!("={};", named(n))));
+        let run = record_members(&rig, [vec![rig.head()], each.collect()].concat(), false);
+        assert_eq!(is_read(&run), read, "{count} by the members");
+        let run = record_members(&rig, clean.clone(), false);
+        let all: serde_json::Map<_, _> = (0..count).map(|n| (named(n), said(0))).collect();
+        say_packages(&rig, all.into());
+        assert_eq!(is_read(&run), read, "{count} beside them");
+        let mut one = said(0);
+        one["settings"] = json!((0..count).map(named).collect::<Vec<_>>());
+        say_packages(&rig, json!({"npm": one}));
+        assert_eq!(is_read(&run), read, "{count} settings");
+    }
 }
 
 /// The sentence with one manager is as in the tests above; with more, each part says whose it is.

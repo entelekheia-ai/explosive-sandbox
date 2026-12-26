@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use super::archive::{Archive, File, Wants};
+use super::archive::{Archive, File, MAX_ARCHIVE, Wants};
 use super::compare::MAX_CLAIM;
 use super::{
     Adapter, Beside, Claim, Host, Layout, Look, NotAsked, Package, Place, Project, Reference, Swap,
@@ -291,13 +291,6 @@ impl Project for Tree<'_> {
         let public = from_registry
             .filter(|_| !self.npm_elsewhere)
             .map(|s| &s.package);
-        let by_pnpm = || declared.as_ref().filter(|p| self.is_pnpms(folder, p));
-        let ask = match public.or_else(by_pnpm) {
-            Some(p) if is_name(&p.name) && is_version(&p.version) => Ok(p.clone()),
-            Some(_) => Err(NotAsked::NoName),
-            None if is_elsewhere => Err(NotAsked::Elsewhere),
-            None => Err(NotAsked::NoEvidence),
-        };
         let reference = from_registry.and_then(|source| {
             let hash = sha512_of(&source.integrity)?;
             let given = came_as(&self.look.files(), &source.url);
@@ -309,6 +302,21 @@ impl Project for Tree<'_> {
                 integrity: source.integrity.clone(),
             })
         });
+        let by_pnpm = || declared.as_ref().filter(|p| self.is_pnpms(folder, p));
+        // npm's own index says that the archive came from the public registry: it was asked before, whatever the settings say now. Only with
+        // the archive there: without it the package is not known to be that one.
+        let by_npm = || match &reference {
+            Some(Reference::Archive { package, at, .. }) => {
+                self.look.is_cached(at, MAX_ARCHIVE).then_some(package)
+            }
+            _ => None,
+        };
+        let ask = match public.or_else(by_npm).or_else(by_pnpm) {
+            Some(p) if is_name(&p.name) && is_version(&p.version) => Ok(p.clone()),
+            Some(_) => Err(NotAsked::NoName),
+            None if is_elsewhere => Err(NotAsked::Elsewhere),
+            None => Err(NotAsked::NoEvidence),
+        };
         Claim {
             declared,
             lockfile: source.map(|source| source.package),

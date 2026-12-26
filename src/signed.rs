@@ -138,22 +138,26 @@ impl Asked {
     }
 }
 
-/// The hash that `word` says, when it is signed by one of `keys`.
-fn signed_hash(word: &Word, keys: &[(&str, &str)]) -> Result<Hash, Unproven> {
+/// The hash that `word` says the archive of `package` has, when `host` signed this package with that hash by one of its keys.
+fn signed_hash(host: &dyn Host, package: &Package, word: &Word) -> Result<Hash, Unproven> {
     let signed = word.signed.as_ref().ok_or(Unproven::NoSignature)?;
+    let message = match &word.reference {
+        Ok(hash) => host.message(package, hash),
+        Err(text) => text.clone(),
+    };
     let mut why = Unproven::NoSignature;
     for (id, sig) in signed.signatures.iter().take(MAX_SIGNATURES) {
-        let Some((_, key)) = keys.iter().find(|(known, _)| known == id) else {
+        let Some((_, key)) = host.keys().iter().find(|(known, _)| known == id) else {
             why = why.max(Unproven::UnknownKey);
             continue;
         };
         let holds = || {
             let key = VerifyingKey::from_public_key_der(&STANDARD.decode(key).ok()?).ok()?;
             let sig = Signature::from_der(&STANDARD.decode(sig).ok()?).ok()?;
-            key.verify(signed.message.as_bytes(), &sig).ok()
+            key.verify(message.as_bytes(), &sig).ok()
         };
         if holds().is_some() {
-            return word.reference.ok_or(Unproven::NoSignature);
+            return word.reference.clone().map_err(|_| Unproven::NoSignature);
         }
         why = Unproven::BadSignature;
     }
@@ -180,7 +184,7 @@ pub(crate) fn prove(
         }
         let (manager, host) = host_of(managers, one)?;
         let word = host.cached_word(&manager.files(), &one.package)?;
-        signed_hash(&word, host.keys()).ok()
+        signed_hash(host, &one.package, &word).ok()
     });
     // By their manager, as the names are.
     let mut open: Vec<(&Asked, &dyn Host, Url)> = Vec::new();
@@ -230,7 +234,7 @@ pub(crate) fn prove(
         for ((one, host, _), answer) in open.iter().zip(answers) {
             let hash = match answer {
                 Answer::Text(text) => match host.word(&one.package, &text) {
-                    Some(word) => signed_hash(&word, host.keys()),
+                    Some(word) => signed_hash(*host, &one.package, &word),
                     None => Err(Unproven::NoSignature),
                 },
                 Answer::None => Err(Unproven::NoSignature),

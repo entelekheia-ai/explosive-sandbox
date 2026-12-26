@@ -303,6 +303,43 @@ pub(crate) struct Signed { message: String, signatures: Vec<(String, String)> }
 - Deferred minor: an altered package in a folder that is one member is told by the counts of the record alone, which the identifier does not cover. It was so
   before; `docs/reference/verify.md` says it.
 
+### Corrections after the reviews: rulings of the implementer (Claude, a ruling of the run, not a maintainer decision)
+
+These go before the contract above and the rulings of items 1 and 2: `Host::message` gives the text that is signed, and `Signed` has signatures alone; a
+package as its archive that no host may be asked about is `kind=unasked;manager=…;claims=…`; `kind=links` has `manager=…`; a record speaks of 8 managers
+at most, with 8 settings for each.
+
+- Ruling: npm says that a package may be asked about where it gives a reference only while the archive is in npm's cache (`Look::is_cached`) — with
+  another registry in `.npmrc`, a leave wherever there is a reference would turn a package whose archive is gone from `unconfirmed` to `claimed`, and
+  its name would go to npm; a test holds both — one corner is left: an archive in the cache with other bytes than its hash, under such a `.npmrc`, is
+  `claimed` and not `unconfirmed`.
+- Ruling: a package that is as its reference is named as its host's only when `ask` is that very package, not when it is another — a leave is for one
+  name and version — none known; npm gives its reference's own.
+- Ruling: whether a package may be asked about is a field of `Installed` beside its `Standing`, and the counts of the record still have it as `intact` —
+  it was compared, and is as its archive — a reader of the counts alone does not see that nobody can vouch for it.
+- Ruling: a package whose one difference is the file it takes from another, and that may not be asked about, is `unconfirmed`, with what differs in the
+  record — only its host can tell whether that file is the right one, so `altered` would say more than is known — no real adapter has the case.
+- Ruling: an `unasked` package that the commit has as it ran is the commit's, and is not counted as without proof, as for one as published — when any
+  other file in the folder differs, each committed crate has a member — none known.
+- Ruling: `Word::reference` is a `Result<Hash, String>`, whose text is what is signed of a hash of a kind that is not known — npm's text is made again
+  from a SHA-512 byte for byte, since `sha512_of` reads only the padded base64 with nothing in its last bits, and a test holds it; for any other
+  `integrity` there is no hash to make the text from, and a signature over it is `bad-signature` when it does not hold and `no-signature` when it does,
+  as before — that text can never make a package `signed`: `signed_hash` gives a hash only from the message the engine asked for.
+- Ruling: `Host::message` has to put all of the package and of the hash in the text, and the engine does not check that it does — it cannot be told from
+  one text — an adapter that leaves one out is wrong; a test of each host's `message` is the guard, and npm's has it.
+- Ruling: a member may have only the keys of its own kind, not any key that some kind has — a list of all known keys would pass over `manager` on a file —
+  a later version cannot add a word to any member without an older one refusing the run.
+- Ruling: a `ref:pkg:` member always has a `corpus`, and no fragment — a run's own subject is `folder` or `unknown` (`crates/core/src/context.rs`,
+  `project_parts`), so no member of a file starts so — a subject of the type `pkg` would need this rule changed.
+- Ruling: the links of a manager that is not known count as one without proof for each folder, among its packages — there is no word for them alone — the
+  number in the sentence is of folders and packages together.
+- Ruling: for a run whose one member is the hash of all of it, a link is looked up in that tree when it is the commit's, and is believed when it is
+  not — the tree may not be in the repository, and the run differs already — none known.
+- Ruling: one constant of the core, `state::MAX_WORDS`, bounds the settings and the words of `vouched` — both are eight words for one manager — wrong, it
+  costs a second constant.
+- Observation: with a package that takes its file from one that may not be asked about, `verify` says `packages-not-signed`: the giver is not among those
+  asked about, as one that is `unconfirmed` is not. npm cannot have it for a giver that is as its archive.
+
 ## Closure
 
 - [ ] Run `/vibe-ops:close-task` — do not just delete this file. Stays unchecked until closure actually

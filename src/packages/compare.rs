@@ -50,6 +50,8 @@ pub(crate) struct Installed {
     pub standing: Standing,
     /// What the package is, by its host, when it is as published or can be asked about; what its manifest says when not.
     pub package: Option<Package>,
+    /// Whether its host may be asked about `package`: that it is as its archive is no leave to.
+    pub may_be_asked: bool,
     pub altered: Option<PackageAltered>,
     pub doubted: Option<PackageDoubted>,
 }
@@ -64,6 +66,7 @@ pub(super) fn installed(
     let adapter = look.manager.adapter;
     let claim = project.claim(folder);
     let is_short = |p: &Package| p.name.len() <= MAX_CLAIM && p.version.len() <= MAX_CLAIM;
+    let is_package = |p: &Package| is_short(p) && adapter.is_package(p);
     let declared = claim.declared.filter(is_short);
     let by_lockfile = claim.lockfile.map(|package| package.to_string());
     let doubted = (!claim.doubts.is_empty()).then(|| PackageDoubted {
@@ -72,9 +75,10 @@ pub(super) fn installed(
         lockfile: by_lockfile.filter(|text| text.len() <= 2 * MAX_CLAIM),
         why: claim.doubts,
     });
-    let ask = claim.ask.ok().filter(|p| adapter.is_package(p));
+    let ask = claim.ask.ok().filter(is_package);
     let of = |standing, package: Option<Package>, altered| Installed {
         standing: Standing(standing),
+        may_be_asked: ask.is_some() && ask == package,
         package,
         altered,
         doubted: doubted.clone(),
@@ -89,7 +93,7 @@ pub(super) fn installed(
             at,
             hash,
             integrity,
-        }) if adapter.is_package(&package) => {
+        }) if is_package(&package) => {
             let file = look.at(&at, MAX_ARCHIVE);
             let found = file.and_then(|file| Published::read(adapter, file, &hash, look.late));
             if look.is_late() {
@@ -104,7 +108,7 @@ pub(super) fn installed(
             package,
             object,
             name,
-        }) if adapter.is_package(&package) => {
+        }) if is_package(&package) => {
             let tree = look
                 .at(&object, MAX_ARCHIVE)
                 .and_then(|file| tree_of(file, &name));
@@ -133,7 +137,11 @@ pub(super) fn installed(
     };
     // What differs is told all the same.
     Ok(match is_swap {
-        true => of(Compared::Claimed, Some(package), Some(altered)),
+        true if ask.as_ref() == Some(&package) => {
+            of(Compared::Claimed, Some(package), Some(altered))
+        }
+        // Nobody can tell.
+        true => of(Compared::Unconfirmed, declared.clone(), Some(altered)),
         false => of(Compared::Altered, declared.clone(), Some(altered)),
     })
 }

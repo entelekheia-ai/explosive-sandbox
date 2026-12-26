@@ -9,12 +9,15 @@ use std::path::Path;
 use super::Proved as Proof;
 use super::*;
 use crate::compose::tests::Rig;
-use crate::packages::npm::NPM;
+use crate::packages::address::Address;
+use crate::packages::cache::Files;
 use crate::packages::npm::signatures::{
     Dist, REGISTRY, Record, Signature as Signed, came_as, url_of,
 };
 use crate::packages::npm::tests::{archive, content_of, integrity, managers};
-use crate::packages::{Adapter, npm::signatures::sha512_of};
+use crate::packages::npm::{NPM, Npm};
+use crate::packages::tests::Made;
+use crate::packages::{Adapter, Place, npm::signatures::sha512_of};
 
 /// What the registry said of `react@19.0.0` on 2026-12-23.
 const REACT: &str = r#"{"name": "react", "version": "19.0.0", "dist": {"integrity": "sha512-V8AVnmPIICiWpGfm6GLzCR/W5FXLchHop40W4nXBmdlEceh16rCN8O8LNWm5bh5XUX91fh7KpA+W0TgMKmgTpQ==", "signatures": [{"sig": "MEUCIQD6MgQp7aoIJifs55bSi1ltm8adajf82MUSHQnuhdKnoAIgBon/T6FHtXQHG33bRopiZQcqVdQwZW1+KDGJhWKlF/U=", "keyid": "SHA256:jl3bwswu80PjjokCgh0o2w5c2U4LhQAE57gj9cz1kzA"}]}}"#;
@@ -91,8 +94,8 @@ fn prove(
     }))
 }
 
-fn signed_hash(package: &Package, dist: &Dist, keys: &[(&str, &str)]) -> Result<Hash, Unproven> {
-    super::signed_hash(&dist.clone().word(package), keys)
+fn signed_hash(package: &Package, dist: &Dist, host: &dyn Host) -> Result<Hash, Unproven> {
+    super::signed_hash(host, package, &dist.clone().word(package))
 }
 
 fn signer() -> SigningKey {
@@ -173,19 +176,19 @@ fn the_signature_npm_gave_holds_for_that_name_version_and_hash_alone() {
     let react = package("react", "19.0.0");
     let integrity = record.dist.integrity.clone().unwrap();
     assert_eq!(
-        signed_hash(&react, &record.dist, NPM.host().unwrap().keys()),
+        signed_hash(&react, &record.dist, NPM.host().unwrap()),
         Ok(sha512_of(&integrity).unwrap())
     );
     for other in [package("react", "19.0.1"), package("reactt", "19.0.0")] {
         assert_eq!(
-            signed_hash(&other, &record.dist, NPM.host().unwrap().keys()),
+            signed_hash(&other, &record.dist, NPM.host().unwrap()),
             Err(Unproven::BadSignature)
         );
     }
     let spoilt = |spoil: fn(&mut Dist)| {
         let mut dist = record.dist.clone();
         spoil(&mut dist);
-        signed_hash(&react, &dist, NPM.host().unwrap().keys()).unwrap_err()
+        signed_hash(&react, &dist, NPM.host().unwrap()).unwrap_err()
     };
     let swap = |dist: &mut Dist| dist.integrity = Some(super::tests::integrity(b"x"));
     assert_eq!(spoilt(swap), Unproven::BadSignature);
@@ -199,6 +202,37 @@ fn the_signature_npm_gave_holds_for_that_name_version_and_hash_alone() {
         spoilt(|d| d.signatures[0].sig = "eA==".into()),
         Unproven::BadSignature
     );
+}
+
+/// The registry signs the hash as it writes it. That text is made again from the hash that was read of it, and one that is not read proves
+/// nothing, but a signature over it that does not hold is told all the same.
+#[test]
+fn the_text_npm_signed_is_that_of_the_hash_and_of_no_other_way_to_write_it() {
+    let a = package("a", "1.0.0");
+    let whole = integrity(b"x");
+    let npm = NPM.host().unwrap();
+    let made = Npm::signed_by(keys());
+    let text = npm.message(&a, &sha512_of(&whole).unwrap());
+    assert_eq!(text, format!("a@1.0.0:{whole}"));
+    // The last letter before the padding has four bits that say nothing, and here they are not zero.
+    let last = whole.trim_end_matches('=').len() - 1;
+    let next = char::from(whole.as_bytes()[last] + 1);
+    let loose = format!("{}{next}==", &whole[..last]);
+    let all = [
+        "sha1-9H3xFfzKDJlYLxxH3uCCvpPbC+w=".to_owned(),
+        format!("{whole} {}", integrity(b"y")),
+        format!(" {whole}"),
+        whole.trim_end_matches('=').to_owned(),
+        loose,
+        String::new(),
+    ];
+    for integrity in all {
+        let mut dist = record_of(&a, &integrity).dist;
+        let says = |dist: &Dist| signed_hash(&a, dist, made.host().unwrap());
+        assert_eq!(says(&dist), Err(Unproven::NoSignature), "{integrity:?}");
+        dist.signatures[0].sig = record_of(&a, "other").dist.signatures[0].sig.clone();
+        assert_eq!(says(&dist), Err(Unproven::BadSignature), "{integrity:?}");
+    }
 }
 
 #[test]
@@ -602,10 +636,6 @@ fn each_archive_is_fetched_once_and_nothing_when_it_was_stopped() {
 /// Class: the name of a package told to a host that is not its own.
 #[test]
 fn each_host_is_asked_about_its_own_packages_alone() {
-    use crate::packages::address::Address;
-    use crate::packages::cache::Files;
-    use crate::packages::tests::Made;
-    use crate::packages::{Host, Place};
     /// One that signs nothing, at the host it has for a name.
     struct Other(&'static str);
     impl Host for Other {
@@ -621,9 +651,12 @@ fn each_host_is_asked_about_its_own_packages_alone() {
         fn archive_at(&self, package: &Package) -> Address {
             self.word_at(package)
         }
+        fn message(&self, package: &Package, _: &Hash) -> String {
+            package.to_string()
+        }
         fn word(&self, _: &Package, _: &str) -> Option<Word> {
             Some(Word {
-                reference: Some(Hash::Sha256([0; 32])),
+                reference: Ok(Hash::Sha256([0; 32])),
                 signed: None,
                 withdrawn: false,
             })
@@ -677,4 +710,139 @@ fn each_host_is_asked_about_its_own_packages_alone() {
         ["https://other.example/a"],
     ];
     assert_eq!(asked, want);
+}
+
+/// A host that has for a package the archive with the hash that `of` gives, and signs the text that it gives.
+struct Signs<F>(F);
+
+impl<F: Fn(&Package) -> (Hash, String) + Sync> Host for Signs<F> {
+    fn keys(&self) -> &[(&str, &str)] {
+        keys()
+    }
+    fn word_at(&self, package: &Package) -> Address {
+        Address {
+            host: "made.example".to_owned(),
+            path: format!("/{}", package.name),
+        }
+    }
+    fn archive_at(&self, package: &Package) -> Address {
+        self.word_at(package)
+    }
+    fn message(&self, package: &Package, hash: &Hash) -> String {
+        NPM.host().unwrap().message(package, hash)
+    }
+    fn word(&self, package: &Package, _: &str) -> Option<Word> {
+        let (hash, signs) = self.0(package);
+        let sig: Signature = signer().sign(signs.as_bytes());
+        Some(Word {
+            reference: Ok(hash),
+            signed: Some(crate::packages::Signed {
+                signatures: vec![(KEY.to_owned(), STANDARD.encode(sig.to_der()))],
+            }),
+            withdrawn: false,
+        })
+    }
+    fn cached_word(&self, _: &Files, _: &Package) -> Option<Word> {
+        None
+    }
+    fn cached_archive(&self, _: &Hash) -> Option<Place> {
+        None
+    }
+    fn cached_as(&self, _: &Files, _: &Package) -> Option<Hash> {
+        None
+    }
+}
+
+/// Class: a signature that holds, over something else than the package and the archive it is given for.
+#[test]
+fn a_signature_over_another_text_or_hash_proves_nothing() {
+    let bytes = archive(&[("a/x", tar::EntryType::Regular, 0o644, b"1")]);
+    let hash = sha512_of(&integrity(&bytes)).unwrap();
+    let judge = |signs: String| {
+        let mut made = Made::new("made", &[], &[]);
+        made.host = Some(Box::leak(Box::new(Signs(move |_: &Package| {
+            (hash, signs.clone())
+        }))));
+        let made: &'static dyn Adapter = Box::leak(Box::new(made));
+        let read = Published::read(made, &bytes[..], &hash, &|| false).unwrap();
+        let one = Asked {
+            manager: "made",
+            package: package("a", "1.0.0"),
+            id: read.contents()[0],
+        };
+        let network = Network {
+            ask: &|urls| urls.iter().map(|_| Answer::Text(String::new())).collect(),
+            fetch: &|_| Some(Box::new(std::io::Cursor::new(bytes.clone()))),
+        };
+        let all = Managers::new([(made, vec![])]);
+        super::prove(&[one], &all, Some(network), &|| false)[0].is()
+    };
+    let good = format!("a@1.0.0:{}", integrity(&bytes));
+    assert_eq!(judge(good), Proof::Signed);
+    for other in [
+        String::new(),
+        "something else entirely".to_owned(),
+        format!("a@1.0.0:{}", integrity(b"another")),
+        format!("a@2.0.0:{}", integrity(&bytes)),
+        format!("b@1.0.0:{}", integrity(&bytes)),
+        integrity(&bytes),
+    ] {
+        let proof = judge(other.clone());
+        assert_eq!(proof, Proof::Unproven(Unproven::BadSignature), "{other:?}");
+    }
+}
+
+/// Class: a file excused by a package of another manager, whose names are not this one's.
+#[test]
+fn a_file_is_taken_only_from_a_package_of_the_same_manager() {
+    use crate::packages::Swap;
+    const SWAP: Swap = Swap {
+        name: "a",
+        path: "x",
+        from: "a-",
+    };
+    let of = |text: &[u8]| archive(&[("a/x", tar::EntryType::Regular, 0o644, text)]);
+    let all = [("a", of(b"1")), ("a-b", of(b"2"))];
+    let [takes, gives] = all.clone().map(|(_, bytes)| bytes);
+    let hash = |bytes: &[u8]| sha512_of(&integrity(bytes)).unwrap();
+    let hashes = [hash(&takes), hash(&gives)];
+    let made = |name| -> &'static dyn Adapter {
+        let mut made = Made::new(name, &[], &[]);
+        made.swap = Some(&SWAP);
+        made.host = Some(Box::leak(Box::new(Signs(move |package: &Package| {
+            let hash = hashes[usize::from(package.name == "a-b")];
+            (hash, NPM.host().unwrap().message(package, &hash))
+        }))));
+        Box::leak(Box::new(made))
+    };
+    let managers = Managers::new([(made("one"), vec![]), (made("two"), vec![])]);
+    let read = |bytes: &[u8]| {
+        let adapter = managers.get("one").unwrap().adapter();
+        Published::read(adapter, bytes, &hash(bytes), &|| false).unwrap()
+    };
+    let given = read(&gives).to_give(&SWAP).unwrap();
+    let installed = read(&takes).swapped(&SWAP, &given)[0];
+    let network = Network {
+        ask: &|urls| urls.iter().map(|_| Answer::Text(String::new())).collect(),
+        fetch: &|url| {
+            let is = |(name, _): &&(&str, Vec<u8>)| url.as_str().ends_with(&format!("/{name}"));
+            let (_, bytes) = all.iter().find(is)?;
+            Some(Box::new(std::io::Cursor::new(bytes.clone())))
+        },
+    };
+    let judge = |manager| {
+        let one = |manager, name, id| Asked {
+            manager,
+            package: package(name, "1.0.0"),
+            id,
+        };
+        let packages = [
+            one("one", "a", installed),
+            one(manager, "a-b", read(&gives).contents()[0]),
+        ];
+        let proofs = super::prove(&packages, &managers, Some(network), &|| false);
+        [proofs[0].is(), proofs[1].is()]
+    };
+    assert_eq!(judge("one"), [Proof::SignedWith(1), Proof::Signed]);
+    assert_eq!(judge("two"), [Proof::Other, Proof::Signed]);
 }

@@ -822,6 +822,29 @@ fn the_settings_that_lead_npm_elsewhere_are_named_without_their_values() {
     assert_eq!(of("userconfig=/SECRET"), ["other-file"]);
 }
 
+/// Class: a file of the project that is there and is not read, by how far down it is. A path of the stage can be longer than one that the
+/// system takes at once.
+#[test]
+fn a_setting_counts_however_long_its_path_is() {
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    npm.install("node_modules/a", "a", "1.0.0", &index(), false);
+    npm.write_lock();
+    let make = r#"for n in $(seq 21); do mkdir "$1" && cd -P "$1" || exit 1; done; echo "registry=https://x" > .npmrc"#;
+    let made = std::process::Command::new("/bin/sh")
+        .args(["-c", make, "sh", &"d".repeat(200)])
+        .current_dir(rig.at("p"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let found = npm.found();
+    assert_eq!(found.settings, ["registry"]);
+    let (members, _) = rig.composed(&rig.at("p"), &[]);
+    let own = |m: &&String| m.contains("node_modules/a");
+    let own = members.list.iter().find(own).unwrap();
+    assert!(own.contains(";kind=unconfirmed;"), "{own}");
+}
+
 /// Class: a small archive, lockfile or link that costs the host much more than its size.
 #[test]
 fn what_a_name_costs_is_bounded() {
@@ -1024,6 +1047,29 @@ fn a_file_esbuild_takes_from_its_own_packages_is_left_to_the_signatures() {
     npm.install_files("node_modules/other", "other", "1.0.0", &other);
     rig.write(&[("node_modules/other/bin/esbuild", "native")]);
     assert_eq!(counts(&npm.found()), [1, 1, 0, 0]);
+}
+
+/// What is as npm's cache has it from the public registry keeps its name, whatever the settings say now; what the cache cannot confirm does not.
+#[test]
+fn what_the_cache_has_of_the_public_registry_is_named_under_another_one_too() {
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    npm.install("node_modules/a", "a", "1.0.0", &index(), true);
+    npm.write_lock();
+    let member = || {
+        let (members, _) = rig.composed(&rig.at("p"), &[]);
+        let own = |m: &&String| m.contains("node_modules/a");
+        members.list.iter().find(own).unwrap().clone()
+    };
+    let is_named = |member: &str| member.starts_with("ref:pkg:npm/a@1.0.0;");
+    assert!(is_named(&member()));
+    rig.write(&[(".npmrc", "registry=https://x\n")]);
+    assert!(is_named(&member()), "{}", member());
+    // The index still says that the public registry gave it.
+    std::fs::remove_dir_all(rig.at("npm/_cacache/content-v2")).unwrap();
+    assert!(member().contains(";kind=unconfirmed;"), "{}", member());
+    std::fs::remove_file(rig.at("p/.npmrc")).unwrap();
+    assert!(member().contains(";kind=claimed;"), "{}", member());
 }
 
 /// Class: the name of a private package told to the public registry.

@@ -56,6 +56,11 @@ impl Host for Registry {
         address(path_of(package).replace('+', "%2b"))
     }
 
+    /// The hash is signed as it is written, and [`sha512_of`] reads one that is written in this one way alone.
+    fn message(&self, package: &Package, hash: &Hash) -> String {
+        signed_text(package, &integrity_of(hash))
+    }
+
     fn word(&self, package: &Package, answer: &str) -> Option<Word> {
         let record: Record = serde_json::from_str(answer).ok()?;
         let is_it = record.name == package.name && record.version == package.version;
@@ -106,22 +111,26 @@ pub(crate) struct Signature {
 }
 
 impl Dist {
-    /// What it says of `package`: the signature is over the hash as it is written.
+    /// What it says of `package`.
     pub(crate) fn word(self, package: &Package) -> Word {
-        let signed = self.integrity.as_ref().map(|integrity| Signed {
-            message: format!("{package}:{integrity}"),
+        let signed = self.integrity.is_some().then(|| Signed {
             signatures: self
                 .signatures
                 .into_iter()
                 .map(|one| (one.keyid, one.sig))
                 .collect(),
         });
+        let integrity = self.integrity.unwrap_or_default();
         Word {
-            reference: self.integrity.as_deref().and_then(sha512_of),
+            reference: sha512_of(&integrity).ok_or_else(|| signed_text(package, &integrity)),
             signed,
             withdrawn: false,
         }
     }
+}
+
+fn signed_text(package: &Package, integrity: &str) -> String {
+    format!("{package}:{integrity}")
 }
 
 /// The registry's word on `package` in npm's cache, which has it for all versions of a package at once.
@@ -255,7 +264,17 @@ pub(super) fn sharded(folder: &str, hash: &[u8]) -> String {
     )
 }
 
-/// The hash in an `integrity` of one SHA-512.
+/// `hash` as an `integrity` has it.
+fn integrity_of(hash: &Hash) -> String {
+    use base64::Engine;
+    let text = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    match hash {
+        Hash::Sha512(hash) => format!("sha512-{}", text(hash)),
+        Hash::Sha256(hash) => format!("sha256-{}", text(hash)),
+    }
+}
+
+/// The hash in an `integrity` of one SHA-512, written as [`integrity_of`] writes it: with its padding, and nothing in the bits that are left.
 pub(crate) fn sha512_of(integrity: &str) -> Option<Hash> {
     use base64::Engine;
     let text = integrity.strip_prefix("sha512-")?;

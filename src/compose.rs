@@ -46,8 +46,8 @@ enum What {
     Package(Id),
     /// A file that is let through wherever it is.
     Tolerated(Id),
-    /// What a package manager put beside its packages in a folder of them and below it, as a folder that has nothing else.
-    Links(Id),
+    /// What the package manager with this name put beside its packages in a folder of them and below it, as a folder that has nothing else.
+    Links(Id, &'static str),
     Absent,
 }
 
@@ -60,6 +60,9 @@ struct Base {
 
 /// A path from the project's root, as the bytes git has it in, and what is there.
 type Difference = (Vec<u8>, What);
+
+/// Files by their path in a folder, as [`folder_of`] takes them.
+type Files = Vec<(String, Kind, Id)>;
 
 /// The content of a stage, folder by folder.
 struct Tree<'a> {
@@ -180,18 +183,20 @@ impl<'a> Tree<'a> {
 
     /// One difference for the links noted below each outermost folder of packages.
     fn links(&self, out: &mut Vec<Difference>) {
-        let mut tops: BTreeMap<String, Vec<(String, Kind, Id)>> = BTreeMap::new();
+        // Each is of one manager alone.
+        let mut tops: BTreeMap<(String, &'static str), Files> = BTreeMap::new();
         for path in self.folded.take() {
-            let top = self.found.iter().find_map(|found| found.top_of(&path));
+            let mut each = self.found.iter();
+            let top = each.find_map(|found| Some((found.top_of(&path)?, found.manager)));
             let what = self.ids.get(&path).zip(self.entries.get(&path));
-            if let Some((top, (id, entry))) = top.zip(what) {
+            if let Some(((top, manager), (id, entry))) = top.zip(what) {
                 let one = (path[top.len() + 1..].to_owned(), entry.kind, *id);
-                tops.entry(top.to_owned()).or_default().push(one);
+                tops.entry((top.to_owned(), manager)).or_default().push(one);
             }
         }
-        for (top, links) in tops {
+        for ((top, manager), links) in tops {
             if let Some(id) = folder_of(links.into_iter()) {
-                out.push((top.into_bytes(), What::Links(id)));
+                out.push((top.into_bytes(), What::Links(id, manager)));
             }
         }
     }
@@ -264,7 +269,7 @@ impl<'a> Tree<'a> {
         // The member of a folder covers what is installed in the package there, and the links in it.
         let order = |what: &What| match what {
             What::Package(_) => 1,
-            What::Links(_) => 2,
+            What::Links(..) => 2,
             _ => 0,
         };
         differences.sort_by(|a, b| (&a.0, order(&a.1)).cmp(&(&b.0, order(&b.1))));
@@ -273,6 +278,7 @@ impl<'a> Tree<'a> {
 
     /// The member of a difference; `None` when the scheme refuses it.
     fn member(&self, subject: (&str, &str), (path, what): &Difference) -> Option<String> {
+        let mut by = None;
         let (state, kind) = match what {
             What::File { id, exec } => (
                 swhid(Kind::File { exec: *exec }, id),
@@ -281,7 +287,10 @@ impl<'a> Tree<'a> {
             What::Link(id) => (swhid(Kind::Link, id), Some("link")),
             What::Tolerated(id) => (swhid(Kind::File { exec: false }, id), Some("tolerated")),
             What::Dir(id) => (swhid(Kind::Dir, id), Some("dir")),
-            What::Links(id) => (swhid(Kind::Dir, id), Some("links")),
+            What::Links(id, manager) => {
+                by = Some(*manager);
+                (swhid(Kind::Dir, id), Some("links"))
+            }
             What::Package(id) => {
                 let state = swhid(Kind::Dir, id);
                 let path = std::str::from_utf8(path).ok()?;
@@ -289,22 +298,25 @@ impl<'a> Tree<'a> {
             }
             What::Absent => ("none".to_owned(), Some("absent")),
         };
-        build(subject, &state, Some(&encode(path)), &[("kind", kind)])
+        let refinements = [("kind", kind), ("manager", by)];
+        build(subject, &state, Some(&encode(path)), &refinements)
     }
 
-    /// The member of the package at `path`. Only one that is as published is named as its host's; any other is a folder of the
-    /// project, with what is known of it, its manager and the name its manifest declares.
+    /// The member of the package at `path`. Only one that is as published, and that its host may be asked about, is named as its host's; any
+    /// other is a folder of the project, with what is known of it, its manager and the name its manifest declares.
     fn package(&self, subject: (&str, &str), path: &str, state: &str) -> Option<String> {
         let (found, installed) = self.package_at(path)?;
         let standing = installed.standing.is();
-        if standing == Compared::Intact
+        let is_named = standing == Compared::Intact && installed.may_be_asked;
+        if is_named
             && let Some(package) = &installed.package
             && let Some(member) = package_member(found, path, state, package)
         {
             return Some(member);
         }
         let kind = match standing {
-            Compared::Intact => "intact",
+            Compared::Intact if is_named => "intact",
+            Compared::Intact => "unasked",
             Compared::Altered => "altered",
             Compared::Claimed => "claimed",
             Compared::Unconfirmed => "unconfirmed",
