@@ -75,12 +75,12 @@ commit asked for tracks and a test file was at differs.
 Each installed package has the highest step of this scale that was proved, and the first line counts them, as in
 `verified, packages: 117 npm signed, 25 npm locked, their signatures not asked: …`:
 
-| Step | It means | npm, pnpm |
-|---|---|---|
-| `signed` | its registry published this under that name, by a signature | yes |
-| `published` | its registry says, asked now, that this is what it has under that name | the signature comes with the same answer |
-| `git-commit` | this is what a repository has at the commit that the lockfile names | they install none |
-| `locked` | a lockfile of the project's commit has this archive's hash for this package | yes |
+| Step | It means | npm, pnpm | cargo |
+|---|---|---|---|
+| `signed` | its registry published this under that name, by a signature | yes | crates.io signs nothing |
+| `published` | its registry says, asked now, that this is what it has under that name | the signature comes with the same answer | yes |
+| `git-commit` | this is what a repository has at the commit that the lockfile names | they install none | a crate from git has no step |
+| `locked` | a lockfile of the project's commit has this archive's hash for this package | yes | yes |
 
 Any step leaves a run `verified`, unless something contradicts the package. `vouched` has two words more: `contradicted`, for one
 that was altered or that its registry signed another of, which makes the run `differs` whatever else vouches; and
@@ -89,20 +89,24 @@ that was altered or that its registry signed another of, which makes the run `di
 **No step says that a package is safe.** `signed` says that it is the registry's, and `locked` only that the project's commit
 names it: nobody outside the project vouches for that one, and a project can name a bad one.
 
+**`published`** is what a registry that signs nothing says as `verify` asks it: the hash of the archive it has under that name and version. A package that is not that
+archive makes the run `differs`, whatever the lockfile says. An earlier answer in a cache counts for nothing. A version that the registry
+has withdrawn is still what it published: it keeps its step, and the `summary` and `signatures.<manager>.withdrawn` say so.
+
 **`locked`** is proved as the run starts: every file of the package is that of the archive with the lockfile's hash, which has to be in
-npm's cache on this machine. `verify` then looks whether that lockfile is, to the last byte, the one the commit has. A run with no
-commit has none locked. The lockfile stands in only for a registry that nobody asked or that did not answer: when npm was
-asked and has no signature for a package, refuses, or gives a signature that does not hold or is by a key this version does
+the cache of its package manager on this machine. `verify` then looks whether that lockfile is, to the last byte, the one the commit has. A run with no
+commit has none locked. The lockfile stands in only for a registry that nobody asked or that did not answer: when one was
+asked and has no such version, refuses, gives an answer too large to be read (16 MiB, and 256 MiB for all), has no signature though it signs, or gives a signature that does not hold or is by a key this version does
 not know, it does not make up for that. Nor does it when npm's cache has such a signature.
 
-The lockfile is the nearest one above the package's outermost `node_modules`. It names nothing when
+The lockfile is the nearest one above the outermost folder that holds the package: a `node_modules`, or the folder of vendored crates. It names nothing when
 
 - it is not tracked, was changed, is a link, or is inside a package;
 - there is an `npm-shrinkwrap.json` beside it, or a lockfile further up in the project that says another thing of the package, cannot be read, or
   has the lockfile's folder as a workspace, as npm and pnpm write it;
 - its entry for the package has no SHA-512, or an address in git or a folder;
 - it is pnpm's, is not beside the packages and does not have their folder among its `importers`, or does not have the package among its `snapshots`;
-- it is not in the form that npm or pnpm writes: a folder or a key is there twice, or a text could be taken for an entry.
+- it is not in the form that its package manager writes: a folder or a key is there twice, or a text could be taken for an entry.
 
 Packages that came inside another's archive and those that pnpm patches are not named by it either.
 
@@ -110,7 +114,7 @@ Packages that came inside another's archive and those that pnpm patches are not 
 `package.json` and the version of the package manager can make it pass over a lockfile. So an old lockfile left in the commit still names its packages for its
 own folder. Delete one that is no longer used.
 
-`outsideLockfile` counts the signed packages that the commit's lockfile does not name. They are npm's, and not what the commit
+`outsideLockfile` counts the signed and the published packages that the commit's lockfile does not name. They are their registry's, and not what the commit
 asked for. It changes no result.
 
 ### npm and pnpm
@@ -140,16 +144,47 @@ registry, and compares its files with those the run had.
 Names and versions are what the packages declare. A workspace is as good as its folder in the commit, and as
 the [test files](#test-files) in it when that folder is `.explosive-sandbox`.
 
+### cargo
+
+Crates are compared when they are in the project's folder, as `cargo vendor` puts them. cargo keeps them elsewhere by default, where a run
+offline does not find them. Put them there, and tell cargo so with `--config`, which leaves no file in the project:
+
+```sh
+cargo vendor --locked vendor
+cargo test --frozen --config 'source.crates-io.replace-with="vendored-sources"' --config 'source.vendored-sources.directory="vendor"'
+```
+
+The first is for your machine, and the second for the `argv` of the run. A `.cargo/config.toml` in the place of `--config` is a file of the project like any other: commit it, or the
+run is `unconfirmed`.
+
+A folder that holds one with a `.cargo-checksum.json` is one of crates, whatever its name. Each crate is compared with its `.crate` in cargo's cache on this machine, whose hash has to be the one in
+`Cargo.lock`. `cargo vendor` leaves some files out and adds that list of checksums: `verify` makes the list anew from the archive and believes nothing in the one that is there. What
+versions 1.37 to 1.96 of cargo write is known.
+
+- A crate from git, from a path or with no `checksum` in the lockfile has no step.
+- With the network a crate of crates.io is `published`, and without it `locked`. One from another registry is `locked`, and nobody is asked about it.
+- The compiler and what is in the image are not looked at.
+
+Where the folders of two package managers lie in each other, a package belongs to the manager of the outermost package it is in.
+
 ## What is asked of the network
 
-Runs ask nothing. `verify` asks `registry.npmjs.org`, and no other, for the signatures and the archives that npm's
-cache does not have. An archive is read and thrown away: nothing is installed, kept or run. This tells npm the names
-and versions of those packages. It asks only about packages known to come from there:
+Runs ask nothing. `verify` asks these registries, and no other:
+
+| | For | It is told |
+|---|---|---|
+| `registry.npmjs.org` | the signatures and the archives that npm's cache does not have | the names and versions of those packages |
+| `index.crates.io` | the hash of each version, always | the names of the crates |
+| `static.crates.io` | an archive that cargo's cache does not have | the names and versions of those crates |
+
+An archive is read and thrown away: nothing is installed, kept or run. A registry is asked only about packages known to come from there:
 
 - by npm, when its lockfile has that address for the package, and no `.npmrc` of the project sets another registry, names another file of
   settings, was masked or cannot be read; and also then when npm's cache has the archive as that registry's;
 - by pnpm, when `node_modules/.modules.yaml` names the public registry for it, which versions to 11.22 write at each
-  install, or when pnpm's cache on this machine has the public registry's own word on the same archive.
+  install, or when pnpm's cache on this machine has the public registry's own word on the same archive;
+- by cargo, when `Cargo.lock` has it from crates.io **and** cargo's own index of `index.crates.io` on this machine has that name and version, so that cargo asked for it before. A mirror has an index of its own, which is no
+  evidence.
 
 Any other could be private, and is told to no one. Two cases escape: a private package installed by pnpm to 11.22 before its
 registry was taken out of the settings, and a registry of yours, set outside the project, that gives npm public addresses

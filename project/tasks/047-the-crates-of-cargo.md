@@ -158,6 +158,21 @@ With the adapter: all 25 as published, named by the lockfile, and such that may 
 - Observation: 4,000 made-up trees of two managers: each file has one member, and with all of it in the commit a run `differs` exactly when one manager alone calls a package altered. The second pass
   costs as much as the two alone: 1,000,000 entries with 200,000 packages of each took 11.6 s in a debug build.
 
+### The reviews
+
+- Reviewed: df721e8 and 7b5916a, with the security lens, on the strongest model, by two agents that wrote none of it. The engine: ready with fixes, four. The adapter: not ready, eight. No
+  step that is not due in either, and no text read as an entry in 60,000 files.
+- Ruling: **that an altered crate of the commit is not told is a limit, and not a false `verified`, where the commit itself makes it no crate that its lockfile governs.** The run then had the commit's files,
+  and says so — who writes the commit can make of any dependency files of the project, by moving it, by another name or by taking its hash out, and cargo itself builds such a one from a path — so an
+  altered package is told where the commit's lockfile names it for its folder, and `docs/reference/verify.md` says that — cost if wrong: a reader takes `every file is the commit's` for more than it is.
+- Ruling: by that, three findings are limits: crates right in the project's root; a nearer `Cargo.lock` that names nothing while cargo goes by an outer one; and a `Cargo.lock` that cargo would not have
+  written so, with CRLF for one.
+- Ruling: the others are mended: an outer crate counts by its archive's hash; the archive is the one with the lockfile's hash, from whichever registry; a crate that neither its manifest nor its folder names
+  is taken for the lockfile's entry with the hash that its own list has, which cargo holds against the lockfile; names in any letter case; only the index of `sparse+https://index.crates.io/` is evidence; the
+  layouts of an archive are made one at a time.
+- Ruling: a package with nothing to compare it with gives way to every package of another manager in it, or at its folder, that was compared or may be asked about, altered or not — one planted file kept npm
+  from being asked about a package it had signed otherwise — it widens the ruling on item 1.
+
 ## Closure
 
 - [ ] Run `/vibe-ops:close-task` — do not just delete this file. Stays unchecked until closure actually

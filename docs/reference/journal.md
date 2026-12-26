@@ -12,7 +12,7 @@ redacted: a password on a command line or a token a program prints is stored as 
 A line holds the run's identifier and start and end times, the entrance (`cli` or `mcp`), the command
 (`argv`), the project's path, the limits the spec asked for, and the whole verdict: `stdout`, `stderr`,
 the paths and contents of changed files, and the reason of a refusal. It says which files the run started
-from too: the commit the project is at and what differs from it, each with its hash, which installed npm packages are
+from too: the commit the project is at and what differs from it, each with its hash, which installed packages are
 as they were published, and the names and hashes of the files the run
 created, changed or deleted. For a run in a container it says whether Apple signed the `container` program that ran it
 (`containerSignedByApple`). Nothing signs it, and it does not cover the project's own `.git`, whose hash is apart.
