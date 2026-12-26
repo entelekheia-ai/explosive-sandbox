@@ -149,7 +149,7 @@ were `verified`, and that a command which prints failures and ends with 0 passes
 - `projectFolder` is there only when the project is a folder inside the repository, as a package of a monorepo, and says which. `about`, `reading` and
   it are the only free texts, and the reference warns not to describe in them the method, nor a flaw that is not fixed.
 - `packages` has how many packages each step of Plan-010's scale vouches for, by package manager. `excepted` is how many files were let through with
-  nothing to vouch for them, and `testFiles` how many test files there were. Each is there only when there is something to count, and none has a path.
+  nothing to vouch for them, `testFiles` how many test files there were, and `outsideLockfile` how many of the packages no lockfile of the commit names. Each is there only when there is something to count, and none has a path.
 - `by` is the version that wrote it, and the form follows from it: `check` says that it does not know the form of a version later than its own.
 - `enforced` is the verdict's, whole. On `macos-native` it says `best-effort` for the file system, and a reader has to see it.
 
@@ -180,14 +180,16 @@ As a run ends, all of that is at hand. For a run already made the journal has th
 digest, what the policy filled in, and a hash of the spec. `save` takes the spec with `--spec`, and refuses it when the hash is
 another. Without it the declaration is written all the same, and the record says that it holds no spec and no text of a test file.
 
-The record is written before the declaration, only for a run that gets one, and is not rotated. So the reference page no longer says
+The record is written before the declaration, only for a run that gets one, and is not rotated. The declaration is a part of what the hash covers. Past 1 GiB in
+`certificates/` there is no new declaration, and nothing is saved where `secure` is on. So the reference page no longer says
 that deleting `journal/` erases what is stored.
 
 `certificate check <file> --repo <dir>`, and a tool that does the same over MCP, says whether the declaration is well formed, whether
 the repository has its commit, and, on the machine that has the record, whether the record is still the one it names. Everything in
 the file can be someone else's: it is read with a bound and without following a link, the digest that names a folder must be 64
-hexadecimal digits, and text is printed with its control characters escaped. Without the record, the answer is that nothing of the
-test could be checked, never that the declaration is good.
+hexadecimal digits, and text is printed with its control characters escaped. A file that is not to the last byte as it was
+written is never good, since a field can be hidden by a name twice or by layout alone. Without the record, the answer is that nothing of the
+test could be checked, never that the declaration is good. Over MCP the repository, and the project of the run, have to be admitted by the policy.
 
 ### What it proves
 
@@ -238,7 +240,7 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
       run with test files on a project that has the folder; and an untracked file of the project is never covered by a test file beside
       it. It writes ADR-0005 and corrects `README.md` and `docs/reference/verify.md`. A security review on the strongest model reads it
       before it merges.
-- [ ] **Track 2 — The declaration.** ([051](../tasks/051-the-form-of-the-declaration.md), [052](../tasks/052-the-record-and-the-writing.md), [053](../tasks/053-asking-for-a-declaration.md)) The parameter on both entrances, `certificate save`, the public form, the private record, `certificate check`, the
+- [x] **Track 2 — The declaration.** ([051](../tasks/051-the-form-of-the-declaration.md), [052](../tasks/052-the-record-and-the-writing.md), [053](../tasks/053-asking-for-a-declaration.md)) The parameter on both entrances, `certificate save`, the public form, the private record, `certificate check`, the
       reference page, and `verify` as a tool. At the end, one run over MCP leaves the declaration, and the same on the command line; a command that fails, files
       that differ and packages without proof leave none, and say why; a run made before
       gets one by its name, and is refused with a spec that is not its own; a declaration of a run made to have a distinct text in the command,

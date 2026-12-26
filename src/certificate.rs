@@ -124,23 +124,30 @@ pub fn may_have(run: &str) -> bool {
     entry.is_ok_and(|entry| entry.is_some_and(|entry| passed(&entry).is_ok()))
 }
 
-/// Refuses to compare the run `run` of this process's journal with the repository of `repo`, a canonical folder, unless `repo` is the project
-/// that ran, or its repository has the commit the run started from at that folder. Else who may name one repository would learn, by
-/// commits of its own making, what files a run of another project had.
-pub fn is_of(run: &str, repo: &Path) -> Result<(), Refusal> {
+/// Refuses what a client asks about the run `run` of this process's journal by the repository of `repo`, a canonical folder. `policy` has to admit the
+/// project that ran, by its path when it is gone. And `repo` has to be that project, or its repository to have the commit the run started from
+/// at that folder. Else who may name one repository would learn, by a clone and commits of its own making, what files a run of
+/// another project had, those that were never committed too.
+pub fn is_of(run: &str, repo: &Path, policy: &Policy) -> Result<(), Refusal> {
     let data = data::canonical(&data::data_dir()?);
     let entry = journal::find(&data, run)
         .map_err(|e| Refusal::unkeyed(format!("cannot read the journal: {e}")))?;
     let Some(entry) = entry else {
         return Ok(());
     };
-    let project = entry
-        .data
-        .get("project")
-        .and_then(|project| project.as_str());
-    let project = project.and_then(|project| std::fs::canonicalize(project).ok());
-    if project.as_deref() == Some(repo) {
-        return Ok(());
+    let ran = entry.data.get("project").and_then(|ran| ran.as_str());
+    if let Some(ran) = ran.map(Path::new) {
+        let now = std::fs::canonicalize(ran);
+        if !policy.admits_project(now.as_deref().unwrap_or(ran)) {
+            return Err(Refusal::keyed(
+                "projectPaths",
+                "the run was of a project that is not under `projectPaths`",
+            ));
+        }
+        // A path that is a link by now can lead to another folder than it did.
+        if ran == repo && now.is_ok_and(|now| now == ran) {
+            return Ok(());
+        }
     }
     verify::has_run_commit(&entry, repo).map(|_| ())
 }
@@ -299,7 +306,7 @@ pub fn before(
 /// What a check of a declaration came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// The record is here and is the one the declaration names, unchanged, and the repository has the commit.
+    /// The file is as it was written, the record is here and is the one it names, unchanged, and the repository has the commit.
     Agrees,
     /// The record here is not the one the declaration names, or is not whole.
     Contradicted,
@@ -423,7 +430,7 @@ pub fn check_named(
 
 /// The answer about the declaration in `file`, which the caller opened by the name `name`.
 fn checked(data: &Path, file: io::Result<File>, name: Option<&str>, repo: &Path) -> Checked {
-    let declaration = match read_declaration(file) {
+    let (declaration, as_written) = match read_declaration(file) {
         Ok(declaration) => declaration,
         Err(why) => {
             return Checked {
@@ -440,7 +447,11 @@ fn checked(data: &Path, file: io::Result<File>, name: Option<&str>, repo: &Path)
         Ok(id) if repo::hex(&id) == declaration.commit => CommitFound::There,
         _ => CommitFound::Absent,
     };
-    let record = record_of(&data::canonical(data), &declaration);
+    // The same content in another layout can hide a field from a person: far to the right, or under another spelling.
+    let record = match record_of(&data::canonical(data), &declaration) {
+        RecordFound::Agrees if !as_written => RecordFound::Differs,
+        record => record,
+    };
     let outcome = match (record, commit) {
         (RecordFound::Differs, _) => Outcome::Contradicted,
         (RecordFound::Agrees, CommitFound::There) => Outcome::Agrees,
@@ -451,7 +462,7 @@ fn checked(data: &Path, file: io::Result<File>, name: Option<&str>, repo: &Path)
             "the record on this machine is the one the declaration names, unchanged"
         }
         RecordFound::Differs => {
-            "the record on this machine with the name the declaration gives is of another declaration, or was changed"
+            "the record on this machine is of another declaration, or the file or the record was changed since it was written"
         }
         RecordFound::Absent => {
             "the record is not on this machine, so what the declaration says could not be checked"
@@ -464,6 +475,10 @@ fn checked(data: &Path, file: io::Result<File>, name: Option<&str>, repo: &Path)
         CommitFound::There => "the repository has the commit",
         _ => "the commit was not found in the repository, so it could not be checked",
     };
+    let of_layout = match as_written {
+        true => "",
+        false => "; the file is not laid out as the program writes it, so read all of it with care",
+    };
     // The name has a day and a commit too, and who lists the folder reads only that.
     let of_name = match declaration.file_name().as_deref() == name {
         true => "",
@@ -473,7 +488,7 @@ fn checked(data: &Path, file: io::Result<File>, name: Option<&str>, repo: &Path)
         outcome,
         commit,
         record,
-        summary: format!("{of_record}; {of_commit}{of_name}"),
+        summary: format!("{of_record}; {of_commit}{of_name}{of_layout}"),
     }
 }
 
@@ -771,15 +786,18 @@ fn open_at(dir: &OwnedFd, name: &str, flags: libc::c_int) -> io::Result<OwnedFd>
     own(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) })
 }
 
-/// The declaration in `file`; else why there is none to check.
-fn read_declaration(file: io::Result<File>) -> Result<Declaration, String> {
+/// The declaration in `file`, and whether the file is as [`in_file`] writes it, but for the ends of its lines, which git can change; else why
+/// there is none to check.
+fn read_declaration(file: io::Result<File>) -> Result<(Declaration, bool), String> {
     let bytes = file
         .and_then(|file| read_bounded(file, MAX_BYTES))
         .map_err(|_| {
             format!("the file cannot be read as a declaration: it has to be a regular file, not a link, of at most {MAX_BYTES} bytes")
         })?;
     let text = String::from_utf8(bytes).map_err(|_| "it is no declaration: it is no text")?;
-    Declaration::parse(&text, VERSION).map_err(|refusal| refusal.reason)
+    let declaration = Declaration::parse(&text, VERSION).map_err(|refusal| refusal.reason)?;
+    let as_written = text.replace("\r\n", "\n").as_bytes() == in_file(&declaration);
+    Ok((declaration, as_written))
 }
 
 /// Compares `declaration` with the record its digest names under `data`.

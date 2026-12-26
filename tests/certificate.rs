@@ -800,6 +800,44 @@ mod with_runs {
         }
     }
 
+    /// A clone has the commit of the run, and says nothing of the files that were never committed. The project itself has to be admitted.
+    #[test]
+    fn a_clone_does_not_open_a_run_of_a_project_that_is_not_admitted() {
+        let w = World::native();
+        let zone = w.rig.root.join("zone");
+        std::fs::create_dir(&zone).unwrap();
+        let project = w.repo("private", &[("a", "1")]);
+        std::fs::write(project.join("zqSECRETname"), "4711").unwrap();
+        w.run(&spec(&project, "true"), &[]);
+        let run = last_run(&w);
+        git(&zone, &["clone", "-q", project.to_str().unwrap(), "mine"]);
+        let mine = zone.join("mine");
+        let asked = json!({"run": run, "repo": mine, "about": ABOUT, "reading": READING});
+        let mut verify = asked.clone();
+        for name in ["about", "reading"] {
+            verify.as_object_mut().unwrap().remove(name);
+        }
+        let mut client = w.mcp();
+        // Admitted, the clone will do.
+        let open = client.call("sandbox_verify", &verify);
+        assert_eq!(open["result"], "unconfirmed", "{open}");
+        w.admit(&zone);
+        for gone in [false, true] {
+            if gone {
+                std::fs::rename(&project, w.rig.root.join("moved")).unwrap();
+            }
+            for (tool, asked) in [
+                ("sandbox_verify", &verify),
+                ("sandbox_certificate_save", &asked),
+            ] {
+                let answer = client.call(tool, asked);
+                assert_eq!(answer["refusal"]["key"], "projectPaths", "{tool}: {answer}");
+                assert!(!answer.to_string().contains("zqSECRET"), "{tool}: {answer}");
+            }
+        }
+        client.finish();
+    }
+
     /// A client that may name one repository learns nothing by it of a run of another project.
     #[test]
     fn a_run_is_compared_over_mcp_with_its_own_project_or_its_own_commit_alone() {

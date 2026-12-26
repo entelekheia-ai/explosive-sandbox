@@ -642,6 +642,63 @@ fn there_is_room_for_a_record_until_all_have_so_many_bytes() {
     assert!(!has_room(&folder(&w), size + 1).unwrap());
 }
 
+/// Class: the same content written so that a person reads another. Only the file as it was written agrees.
+#[test]
+fn a_file_laid_out_in_another_way_is_not_said_to_be_good() {
+    let w = world();
+    let declared = w.declared();
+    let text = std::fs::read_to_string(&declared.path).unwrap();
+    let with = |text: &str| {
+        std::fs::write(&declared.path, text).unwrap();
+        w.check(&declared.path)
+    };
+    let value: Value = serde_json::from_str(&text).unwrap();
+    let enforced = value["enforced"].as_object().unwrap();
+    let words: Vec<_> = ["memory", "network", "filesystem", "pids", "disk", "tree"]
+        .map(|w| &enforced[w])
+        .into();
+    let mut unnamed = value.clone();
+    unnamed["enforced"] = json!(words);
+    for other in [
+        text.replace("\"disk\": ", &format!("\"disk\": {}", " ".repeat(5000))),
+        text.replace("  \"by\"", &format!("{}  \"by\"", "\n".repeat(3000))),
+        text.replace("parser", "p\\u0061rser"),
+        text.replace("{\n  \"commit\"", "{\n  \"testFiles\": 0,\n  \"commit\""),
+        serde_json::to_string_pretty(&unnamed).unwrap(),
+        value.to_string(),
+        format!("{text}\n"),
+        text.replace('\n', "\r"),
+    ] {
+        assert_ne!(other, text);
+        let checked = with(&other);
+        assert_ne!(checked.exit_code(), 0, "{other}");
+    }
+    assert_eq!(with(&text).exit_code(), 0);
+    assert_eq!(with(&text.replace('\n', "\r\n")).exit_code(), 0);
+}
+
+/// The records of other runs use up the room, and the next one is told which folder to look at.
+#[test]
+fn no_declaration_is_written_when_there_is_no_room_for_its_record() {
+    let w = world();
+    let run = w.record(PASSED);
+    let full = w.rig.at("data/certificates/full");
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700).create(&full).unwrap();
+    // It takes no room on the disk.
+    let part = File::create(full.join("run.json")).unwrap();
+    part.set_len(MAX_RECORDS).unwrap();
+    let why = w.declare(&run).unwrap_err().reason;
+    assert!(
+        why.contains("1024 MiB") && why.contains("certificates"),
+        "{why}"
+    );
+    assert_eq!(w.records(), ["full"]);
+    assert!(!w.rig.at("p/.explosive-sandbox").exists());
+    part.set_len(MAX_RECORDS - 1).unwrap();
+    w.declare(&run).unwrap();
+}
+
 /// Who lists the folder reads a day and a commit in each name.
 #[test]
 fn a_file_with_another_name_than_its_own_is_told() {

@@ -12,7 +12,7 @@ repository, and keeps the full record on your machine. How the test was made sta
 | For a run already made | `explosive-sandbox certificate save --run <run> --repo <project> --about "…" --reading "…" [--spec <file>]` |
 | The same, over MCP | `sandbox_certificate_save` with `run`, `repo`, `about`, `reading` and `spec` |
 
-Over MCP every `repo` is an absolute path under the policy's `projectPaths`.
+Over MCP every `repo` is an absolute path under the policy's `projectPaths`, and so must be the project of the run.
 
 `about` is what was tested, in at most 200 characters. `reading` is what you concluded from the run, in at most 1000. Neither has a line break
 or another character that is not seen as it is, such as one that changes the direction of the text.
@@ -99,12 +99,13 @@ Over MCP it is `sandbox_certificate_check`, with the file's name in `.explosive-
 
 | Exit | `result` | |
 |---|---|---|
-| 0 | `agrees` | the repository has the commit, and the record on this machine is the one named, unchanged |
-| 1 | `contradicted` | the record on this machine is of another declaration, or was changed |
+| 0 | `agrees` | the repository has the commit, and the record on this machine is the one named, and neither it nor the file was changed |
+| 1 | `contradicted` | the record on this machine is of another declaration, or it or the file was changed |
 | 2 | `noDeclaration` | the file is no declaration, or a later version wrote it |
 | 3 | `unchecked` | the form is right, and the record or the commit is not here, or the data directory is not yours alone: the answer says what could not be checked |
 
-`agrees` says that nobody changed the declaration nor the record since they were made. It does not say what is in the record: read `run.json` and `verification.json` for that, above all when the
+`agrees` says that nobody changed the declaration nor the record since they were made. The file has to be as the program wrote it, to the last space: one that a formatter wrote again is
+`contradicted`, since a field can be hidden by layout alone. It does not say what is in the record: read `run.json` and `verification.json` for that, above all when the
 record is someone else's. The `summary` tells when the file has another name than it was written with.
 
 ## What it does not show

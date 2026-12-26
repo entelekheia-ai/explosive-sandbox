@@ -444,8 +444,8 @@ impl Sandbox {
         let value = blocking(move || {
             let _place = place;
             let cancelled = || cancel.is_cancelled();
-            let repo = admitted(&args.repo).and_then(|(_, repo)| {
-                certificate::is_of(&args.run, &repo)?;
+            let repo = admitted(&args.repo).and_then(|(policy, repo)| {
+                certificate::is_of(&args.run, &repo, &policy)?;
                 Ok(repo)
             });
             match repo {
@@ -481,8 +481,12 @@ impl Sandbox {
         let value = blocking(move || {
             let _place = place;
             let cancelled = || cancel.is_cancelled();
-            let repo = match admitted(&args.repo) {
-                Ok((_, repo)) => repo,
+            let repo = admitted(&args.repo).and_then(|(policy, repo)| {
+                certificate::is_of(&args.run, &repo, &policy)?;
+                Ok(repo)
+            });
+            let repo = match repo {
+                Ok(repo) => repo,
                 Err(refusal) => return status::refused(&refusal),
             };
             let request = Request {

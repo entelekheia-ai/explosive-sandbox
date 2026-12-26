@@ -96,7 +96,7 @@ The three texts of `src/main.rs` that Plan-010 left wrong go in with this: `run 
 - [x] Items 1 to 3, by one implementer behind the gate
 - [x] Item 4, in the main loop, and in the reference each field and each step of the scale, and the warning that `about`,
       `reading` and `projectFolder` are public and not the place for the method nor for a flaw that is not fixed
-- [ ] The security review over the whole track, its triage in the main loop, and the acceptance observed here
+- [x] The security review over the whole track, its triage in the main loop, and the acceptance observed here
 
 ## Surprises & Discoveries
 
@@ -127,3 +127,11 @@ The three texts of `src/main.rs` that Plan-010 left wrong go in with this: `run 
 - Deferred minor: a program killed as it writes a declaration can leave a cut file, which `check` calls no declaration.
 - Reviewed: 96543ff..154dcdf, with the security lens, on the strongest model, in two parts: what the public file gives away and claims, and what can be made to happen on the host. One BLOCKER, seven
   SHOULD-FIX, all mended; of the notes, two are deferred.
+- Observation: with names twice refused, a field could still be hidden from a person by layout: five thousand columns to the right, or as a list with no names. `agrees` now needs the file as the program writes
+  it, but for the ends of its lines. So a released layout cannot change without the version that reads the older one.
+- Observation: a clone of a project that the policy does not admit has the run's commit, and opened a run of that project over MCP, with the names of files never committed. The project of the run has to be admitted
+  too, for `sandbox_verify` and for `sandbox_certificate_save`.
+- Ruling: a project that is gone from the disk is judged by the path in the journal — cost if wrong: a run named through a link, whose project is gone, is refused over MCP.
+- Reviewed: 154dcdf..808a3b0, the fixes alone, with the security lens, on the strongest model. No BLOCKER; two SHOULD-FIX and one note mended.
+- Observation: the acceptance was observed through the built command on `apple-container`: `exit 3` gave no declaration and exit 4; the same project with a test file gave one with exit 0, and `git status -uall` had it and
+  `.explosive-sandbox/README.md` alone; `check` gave 0 there and 3 with another data directory. The rest of it is in `tests/certificate.rs`, over both entrances.
