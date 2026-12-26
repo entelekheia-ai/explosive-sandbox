@@ -1012,7 +1012,12 @@ impl Setting {
         let key = key.split([';', '#']).next().unwrap_or_default();
         let key = key.replace(is_sign, "").to_ascii_lowercase();
         let key = key.replace('_', "-");
-        // Of a value nothing is left out but around it: with a sign in it, it is another.
+        // npm cuts a comment out of a value with no quotes and no escape. Nothing else is left out of one but around it: with a sign in it, it is
+        // another.
+        let value = match value.contains(['"', '\'', '\\']) {
+            true => value,
+            false => value.split([';', '#']).next().unwrap_or_default(),
+        };
         let value = value.trim_matches(is_blank).trim_matches(['"', '\'']);
         let value = value.to_ascii_lowercase();
         match &key[..] {

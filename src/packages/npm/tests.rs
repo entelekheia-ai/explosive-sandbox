@@ -846,6 +846,20 @@ fn the_settings_that_lead_npm_elsewhere_are_named_without_their_values() {
     let harmless = "; registry=x\n//registry.npmjs.org/:_authToken=SECRET\nsave-exact=true\n\
         registry=https://registry.npmjs.org/\nstrict-ssl=true\n@s:registry=https://SECRET\n";
     assert_eq!(of(harmless), [""; 0]);
+    // npm cuts a comment out of a value, but for one between quotes and one behind an escape.
+    let public = "https://registry.npmjs.org";
+    for end in ["/ # ours", ";ours", " ;x\nstrict-ssl=true # yes"] {
+        assert_eq!(of(&format!("registry={public}{end}")), [""; 0], "{end}");
+    }
+    for value in [
+        format!("\"{public};@SECRET/\""),
+        format!("'{public}#@SECRET/'"),
+        format!("{public}\\;@SECRET/"),
+        format!("{public}@SECRET/;x"),
+        format!("# {public}"),
+    ] {
+        assert_eq!(of(&format!("registry={value}")), ["registry"], "{value}");
+    }
     assert_eq!(of("https-proxy = http://u:SECRET@h\r\n"), ["proxy"]);
     let all = "\"strict-ssl\" = false\nPROXY=SECRET\nregistry=https://SECRET\ncafile=/SECRET\nca[]=SECRET";
     assert_eq!(of(all), ["registry", "proxy", "strict-ssl", "ca"]);

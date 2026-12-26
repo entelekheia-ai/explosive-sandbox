@@ -81,8 +81,8 @@ The lockfile is the nearest one above the package's outermost `node_modules`. It
 - there is an `npm-shrinkwrap.json` beside it, or a lockfile further up in the project that says another thing of the package, cannot be read, or
   has the lockfile's folder as a workspace;
 - its entry for the package has no SHA-512, or an address in git or a folder;
-- it is pnpm's and does not have the folder among its `importers`, or the package among its `snapshots`;
-- it has a line or a key that npm or pnpm would not write.
+- it is pnpm's, is not beside the packages and does not have their folder among its `importers`, or does not have the package among its `snapshots`;
+- it is not in the form that npm or pnpm writes: a folder or a key is there twice, or a text could be taken for an entry.
 
 Packages that came inside another's archive and those that pnpm patches are not named by it either.
 
@@ -108,11 +108,13 @@ registry, and compares its files with those the run had.
 - *Without a step*, `packages-unproven`, the `summary` says why, as no signature or no answer and no archive at hand. An empty folder that
   a package was not published with is a path that is nobody's, where its archive was not at hand as the run started.
 - A package **from another registry**, or of a project whose `.npmrc` sets one, names another file of settings, was masked or cannot be read, can be `locked`. Nobody is asked about it, with the network or
-  without, since its name can be private. The first line says so: `25 npm locked, their registry not asked, since the project's .npmrc sets another`, or `no
-  host may be asked about them`. npm's signatures that are in its cache on this machine already are held against it, and so is what npm said of the same package at the same public address
-  in another folder. If there is none, and npm signed another package under that name and version, this does not find it.
+  without, since its name can be private; only one whose archive npm's cache has as the public registry's is asked about all the same. A registry for one scope,
+  `@scope:registry`, does not count as another. The first line says so: `25 npm locked, their registry not asked, since the project's .npmrc sets another`, or `no
+  host may be asked about them`. npm's signatures that are in its cache on this machine already are held against it, and so is what npm signed, asked about the same package in another folder, where the
+  lockfile has the same public address for both. If there is none, and npm signed another package under that name and version, this does not find it.
 - pnpm keeps files and no archives. Its packages are `signed` with the network, and without it `locked` only when npm's cache has
   the archive.
+- An `esbuild` from npm whose package for the machine comes from another registry is `differs`: nobody can say whose the program in it is.
 - Packages of yarn and bun have a step only where a `package-lock.json` or a `pnpm-lock.yaml` names them.
 
 Names and versions are what the packages declare. A workspace is as good as its folder in the commit.
@@ -124,7 +126,7 @@ cache does not have. An archive is read and thrown away: nothing is installed, k
 and versions of those packages. It asks only about packages known to come from there:
 
 - by npm, when its lockfile has that address for the package, and no `.npmrc` of the project sets another registry, names another file of
-  settings, was masked or cannot be read;
+  settings, was masked or cannot be read; and also then when npm's cache has the archive as that registry's;
 - by pnpm, when `node_modules/.modules.yaml` names the public registry for it, which versions to 11.22 write at each
   install, or when pnpm's cache on this machine has the public registry's own word on the same archive.
 
