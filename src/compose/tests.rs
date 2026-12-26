@@ -8,9 +8,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::packages::tests::Npm;
+use crate::packages::npm::tests::{Npm, managers};
 use crate::stage::Stage;
-use crate::state::PackagesFound;
+use crate::state::Packages;
 
 pub(crate) struct Rig {
     _temp: tempfile::TempDir,
@@ -68,20 +68,13 @@ impl Rig {
     }
 
     /// The members of a stage of `project`, and what is said of its packages.
-    pub(crate) fn composed(
-        &self,
-        project: &Path,
-        masks: &[&str],
-    ) -> (Members, Option<PackagesFound>) {
+    pub(crate) fn composed(&self, project: &Path, masks: &[&str]) -> (Members, Option<Packages>) {
         let masks: Vec<_> = masks.iter().map(|m| (*m).to_owned()).collect();
         let none = BTreeMap::new();
         let work = self.at("w");
         let stage = Stage::create_masked(&work, "r", Some(project), &none, None, &masks).unwrap();
         stage.hash(
-            crate::packages::Caches {
-                npm: Some(&self.at("npm")),
-                pnpm: Some(&self.at("pnpm")),
-            },
+            &managers(Some(&self.at("npm")), Some(&self.at("pnpm"))),
             &|| false,
         );
         let members = stage
@@ -269,9 +262,11 @@ fn only_a_package_as_published_has_the_registrys_name() {
     npm.write_lock();
     let clean = ends(&rig.members().list);
     let pkg = |name: &str, at: &str| {
-        format!("pkg:npm/{name}@1.0.0 swh:1:dir ;corpus=node_modules/{at}/package.json")
+        format!(
+            "pkg:npm/{name}@1.0.0 swh:1:dir ;corpus=node_modules/{at}/package.json;lock=package-lock.json"
+        )
     };
-    let far = "folder:x swh:1:dir #node_modules/far;kind=claimed;claims=far@1.0.0";
+    let far = "folder:x swh:1:dir #node_modules/far;kind=claimed;manager=npm;claims=far@1.0.0;lock=package-lock.json";
     let good = [
         pkg("%40s/good", "@s/good"),
         pkg("inner", "bad/node_modules/inner"),
@@ -293,7 +288,7 @@ fn only_a_package_as_published_has_the_registrys_name() {
     let before = rig.members();
     rig.write(&[("node_modules/bad/index.js", "edited")]);
     let after = rig.members();
-    let bad = "folder:x swh:1:dir #node_modules/bad;kind=altered;claims=bad@1.0.0";
+    let bad = "folder:x swh:1:dir #node_modules/bad;kind=altered;manager=npm;claims=bad@1.0.0";
     assert_eq!(
         ends(&after.list),
         [
@@ -304,18 +299,16 @@ fn only_a_package_as_published_has_the_registrys_name() {
         ]
     );
     // What is installed in a package is no part of its hash, and has a member of its own.
-    let inner = "corpus=node_modules/bad/node_modules/inner/package.json";
+    let inner = "corpus=node_modules/bad/node_modules/inner/package.json;lock=package-lock.json";
     assert_eq!(hash(&before, inner), hash(&after, inner));
-    let bad_before = hash(&before, "corpus=node_modules/bad/package.json");
+    let of_bad = "corpus=node_modules/bad/package.json;lock=package-lock.json";
+    let bad_before = hash(&before, of_bad);
     rig.write(&[
         ("node_modules/bad/index.js", "// bad"),
         ("node_modules/bad/node_modules/loose.js", "x"),
     ]);
     let again = rig.members();
-    assert_eq!(
-        hash(&again, "corpus=node_modules/bad/package.json"),
-        bad_before
-    );
+    assert_eq!(hash(&again, of_bad), bad_before);
     assert!(
         again
             .list
@@ -355,10 +348,7 @@ fn the_same_files_have_one_tree_whatever_is_known_of_them() {
         )
         .unwrap();
         stage.hash(
-            crate::packages::Caches {
-                npm: Some(&rig.at("npm")),
-                pnpm: Some(&rig.at("pnpm")),
-            },
+            &managers(Some(&rig.at("npm")), Some(&rig.at("pnpm"))),
             &|| false,
         );
         let members = stage.members(("folder", "x"), Some(&rig.at("p")), &|| false);
@@ -396,7 +386,12 @@ fn a_declared_name_stays_a_claim_whatever_it_says() {
         .map(|p| (p.key.as_str(), p.value.as_str()))
         .collect();
     let claims = "x%3Bkind=intact%0A#%25@1%3Bclaims=react@19";
-    assert_eq!(got, [("kind", "unconfirmed"), ("claims", claims)]);
+    let want = [
+        ("kind", "unconfirmed"),
+        ("manager", "npm"),
+        ("claims", claims),
+    ];
+    assert_eq!(got, want);
 }
 
 /// Class: a repository that makes the host run, read or believe something by its configuration.
@@ -613,7 +608,7 @@ fn a_list_that_is_late_is_none() {
     rig.write(&[("a", "1")]);
     let project = rig.at("p");
     let stage = Stage::create(&rig.at("w"), "r", Some(&project), &BTreeMap::new(), None).unwrap();
-    let contents = stage.hash(crate::packages::Caches::default(), &|| false);
+    let contents = stage.hash(&managers(None, None), &|| false);
     let compose = |late: &dyn Fn() -> bool| {
         let none = Err(NoCommit::NoRepository);
         super::compose(("folder", "x"), stage.entries(), contents, none, late)
@@ -628,7 +623,7 @@ fn a_repository_that_is_too_slow_gives_no_list() {
     let rig = Rig::new(&[("a", "1")]);
     let project = rig.at("p");
     let stage = Stage::create(&rig.at("w"), "r", Some(&project), &BTreeMap::new(), None).unwrap();
-    let contents = stage.hash(crate::packages::Caches::default(), &|| false);
+    let contents = stage.hash(&managers(None, None), &|| false);
     let slow = Repo::of(&project, Duration::ZERO);
     let entries = stage.entries();
     let got = super::compose(("folder", "x"), entries, contents, slow, &|| false);
@@ -641,7 +636,7 @@ fn a_stage_that_was_slow_to_hash_still_has_its_members() {
     let rig = Rig::new(&[("a", "1")]);
     let project = rig.at("p");
     let stage = Stage::create(&rig.at("w"), "r", Some(&project), &BTreeMap::new(), None).unwrap();
-    stage.hash(crate::packages::Caches::default(), &|| false);
+    stage.hash(&managers(None, None), &|| false);
     std::thread::sleep(crate::repo::BUDGET + Duration::from_millis(200));
     let members = stage.members(("folder", "x"), Some(&project), &|| false);
     assert_eq!(members.unwrap().list, [rig.head()]);
@@ -783,4 +778,96 @@ fn every_path_gives_a_member_of_its_own_that_reads_back() {
             }
         }
     }
+}
+
+/// Class: the path of a lockfile that ends the word it is in, or reads as another. What the scheme does not take in the name of a package is
+/// written as a folder's.
+#[test]
+fn the_path_of_a_lockfile_comes_back_as_it_is() {
+    for (folder, is_named) in [
+        ("plain", true),
+        ("with a space", true),
+        ("\u{e9}t\u{e9} \u{2028}", true),
+        ("%", false),
+        ("100%3B", false),
+        ("a;lock=b", false),
+        ("a#b", false),
+        ("a\nb", false),
+        ("a;b/%3B/\u{85}", false),
+    ] {
+        let rig = Rig::new(&[("x", "1")]);
+        let npm = Npm::new(&rig);
+        npm.install("node_modules/a", "a", "1.0.0", &[], true);
+        npm.write_lock();
+        let to = rig.at("p").join(folder);
+        std::fs::create_dir_all(&to).unwrap();
+        for name in ["node_modules", "package-lock.json"] {
+            std::fs::rename(rig.at("p").join(name), to.join(name)).unwrap();
+        }
+        // Or all of the folder is one member.
+        git(&to, &["add", "package-lock.json"]);
+        git(&to, &["commit", "-qm", "lock"]);
+        let members = rig.differences();
+        let own: Vec<_> = members.iter().filter(|m| m.contains("lock=")).collect();
+        let [own] = own[..] else {
+            panic!("{members:?}")
+        };
+        assert_eq!(own.starts_with("ref:pkg:npm/a@1.0.0;"), is_named, "{own}");
+        let parsed = ref_id::parse(own).unwrap();
+        let found = match &parsed.fragment {
+            Some(fragment) => {
+                assert!(own.contains(";kind=intact;manager=npm;"), "{own}");
+                fragment.refinements.last().unwrap()
+            }
+            None => parsed.qualifiers.last().unwrap(),
+        };
+        let path = format!("{folder}/package-lock.json");
+        assert_eq!(found.key, "lock");
+        assert_eq!(decode(&found.value).as_deref(), Some(path.as_bytes()));
+    }
+}
+
+/// Each member says the lockfile that names the package, whatever else is known of it, and an altered one says none. One that nobody may be asked about says
+/// besides when that lockfile has it at its host's address.
+#[test]
+fn a_member_has_the_lockfile_that_names_the_package() {
+    let rig = Rig::new(&[("x", "1")]);
+    let npm = Npm::new(&rig);
+    let evil = [("index.js".to_owned(), "x".to_owned())];
+    npm.install("node_modules/a", "a", "1.0.0", &evil, true);
+    npm.write_lock();
+    let member = || {
+        let members = rig.differences();
+        let own = members.iter().find(|m| m.contains("node_modules/a"));
+        let own = own.unwrap().split_once("swh:1:dir:").unwrap();
+        format!("{}{}", own.0, &own.1[40..])
+    };
+    let folder = |kind: &str, end: &str| {
+        format!("ref:folder:x;state=#node_modules/a;kind={kind};manager=npm;claims=a@1.0.0{end}")
+    };
+    let lock = ";lock=package-lock.json";
+    let pkg = format!("ref:pkg:npm/a@1.0.0;state=;corpus=node_modules/a/package.json{lock}");
+    assert_eq!(member(), pkg);
+    // npm's index says that the registry gave it another.
+    let url = "https://registry.npmjs.org/a/-/a-1.0.0.tgz";
+    npm.cache(url, b"another");
+    assert_eq!(member(), folder("intact", lock));
+    // The project sends npm elsewhere, so nothing says that the public registry was asked for it.
+    rig.write(&[(".npmrc", "registry=https://x\n")]);
+    let at_host = &format!("{lock};address=host");
+    assert_eq!(member(), folder("unasked", at_host));
+    rig.write(&[("node_modules/a/index.js", "y")]);
+    assert_eq!(member(), folder("altered", ""));
+    std::fs::remove_dir_all(rig.at("npm")).unwrap();
+    assert_eq!(member(), folder("unconfirmed", at_host));
+    std::fs::remove_file(rig.at("p/.npmrc")).unwrap();
+    assert_eq!(member(), folder("claimed", lock));
+    // The lockfile names another version.
+    let own = r#"{"name":"a","version":"2.0.0"}"#;
+    rig.write(&[
+        ("node_modules/a/package.json", own),
+        (".npmrc", "registry=https://x\n"),
+    ]);
+    let other = folder("unconfirmed", "").replace("a@1.0.0", "a@2.0.0");
+    assert_eq!(member(), other);
 }

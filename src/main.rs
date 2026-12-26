@@ -5,7 +5,6 @@ mod backend;
 mod compose;
 mod mcp;
 mod packages;
-mod pnpm;
 mod repo;
 mod run;
 mod setup;

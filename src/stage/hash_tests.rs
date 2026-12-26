@@ -49,7 +49,7 @@ impl Rig {
     fn hash<'a>(&self, stage: &'a Stage) -> (&'a Contents, usize) {
         let before = reads();
         (
-            stage.hash(crate::packages::Caches::default(), NEVER),
+            stage.hash(&crate::packages::npm::tests::managers(None, None), NEVER),
             reads() - before,
         )
     }
@@ -168,7 +168,11 @@ fn every_file_is_read_at_every_run_and_only_once_when_the_run_leaves_it() {
 fn a_part_that_was_not_read_leaves_no_hash_above_it() {
     let rig = Rig::new(&[("a", "1"), ("d/b", "2")]);
     let stage = rig.stage(&[]);
-    let late = stage.hash_now(crate::packages::Caches::default(), NEVER, Duration::ZERO);
+    let late = stage.hash_now(
+        &crate::packages::npm::tests::managers(None, None),
+        NEVER,
+        Duration::ZERO,
+    );
     assert_eq!(late.gap, Some(Gap::OutOfTime));
     assert!(!late.ids.contains_key(""));
     drop(stage);
@@ -177,7 +181,11 @@ fn a_part_that_was_not_read_leaves_no_hash_above_it() {
     let shut = |path: &str| {
         let stage = rig.stage(&[]);
         std::fs::set_permissions(stage.dir().join(path), PermissionsExt::from_mode(0o000)).unwrap();
-        stage.hash_now(crate::packages::Caches::default(), NEVER, tree::BUDGET)
+        stage.hash_now(
+            &crate::packages::npm::tests::managers(None, None),
+            NEVER,
+            tree::BUDGET,
+        )
     };
     rig.write("d/c", "new");
     let unread = shut("d/c");
@@ -376,4 +384,89 @@ fn a_large_repository_takes_nothing_from_the_projects_listing() {
     // And too large a project says so of itself, whatever its repository.
     let gaps = tree::walk_within(&root, (1, 100), &mut |_, _, _, _| ());
     assert_eq!(gaps.project, Some(Gap::TooMany));
+}
+
+/// Class: the packages of one manager, or what is said of them, that leave no room for those of another. `verify` goes by the links.
+#[test]
+fn the_lists_of_a_manager_leave_room_for_the_links_of_the_others() {
+    use crate::state::{PackageDoubt, PackageDoubted, PackageLinked};
+    let rig = Rig::new(&[("node_modules/a/package.json", "{}")]);
+    let stage = rig.stage(&[]);
+    let one = rig.hash(&stage).0.packages[0].packages["node_modules/a"].clone();
+    let links = |count: usize| {
+        let link = |n| PackageLinked {
+            path: format!("node_modules/{n:06}"),
+            target: "../w".to_owned(),
+        };
+        (0..count).map(link).collect::<Vec<_>>()
+    };
+    let with = |manager, doubted: usize, linked: usize| {
+        let mut found = packages::Found::default();
+        found.manager = manager;
+        found.linked = links(linked);
+        for n in 0..doubted {
+            let path = format!("d/{n:06}");
+            let mut one = one.clone();
+            one.doubted = Some(PackageDoubted {
+                path: path.clone(),
+                claims: None,
+                lockfile: None,
+                why: vec![PackageDoubt::NoName],
+            });
+            found.packages.insert(path, one);
+        }
+        found
+    };
+    let said = |found: &[packages::Found]| serde_json::to_value(packages_found(found)).unwrap();
+    let count = |said: &serde_json::Value, list: &str| said[list].as_array().unwrap().len();
+    let size = |said: &serde_json::Value| {
+        let lists = ["alteredList", "doubtedList", "looseList", "linkedList"];
+        let lists = lists.map(|list| said[list].to_string().len());
+        lists.iter().sum::<usize>()
+    };
+    // The first has too much of either, and the other is whole.
+    for (doubted, linked) in [(5000, 0), (0, 5000), (5000, 5000)] {
+        for flip in [false, true] {
+            let mut found = vec![with("a", doubted, linked), with("b", 1, 100)];
+            if flip {
+                found.reverse();
+            }
+            let all = said(&found);
+            let (a, b) = (&all["a"], &all["b"]);
+            assert_eq!(count(b, "linkedList"), 100, "{doubted} {linked} {flip}");
+            assert_eq!(a["cut"], true);
+            assert!(size(a) + size(b) <= MAX_PACKAGES + 16);
+            assert!(size(a) + size(b) > MAX_PACKAGES - 512);
+        }
+    }
+    // Alone, a list goes before the next: what is altered, what is doubted, the links, and what is loose.
+    let alone = &said(&[with("a", 5000, 100)])["a"];
+    assert_eq!(count(alone, "linkedList"), 0);
+    // And it is exactly what one budget taken in that order gives, whichever list runs into the end of it.
+    for (doubted, linked, loose) in [(900, 100, 9), (700, 5000, 9), (10, 1140, 900), (1, 2, 3)] {
+        let mut one = with("a", doubted, linked);
+        // Of many sizes, so that a short one still fits after a long one that does not.
+        for (n, link) in one.linked.iter_mut().enumerate() {
+            link.target = "../w".repeat(1 + n * 7 % 11);
+        }
+        for (n, one) in one.packages.values_mut().enumerate() {
+            let doubted = one.doubted.as_mut().unwrap();
+            doubted.claims = Some("c".repeat(n * 5 % 13));
+        }
+        one.loose = (0..loose).map(|n| "l".repeat(n * 3 % 17)).collect();
+        let mut left = MAX_PACKAGES;
+        let all = one.packages.values().map(|p| p.doubted.clone().unwrap());
+        let (all, cut) = packages::fit(all.collect(), &mut left);
+        let (links, cut_links) = packages::fit(one.linked.clone(), &mut left);
+        let (loose, cut_last) = packages::fit(one.loose.clone(), &mut left);
+        let found = packages_found(&[one]).unwrap().remove("a").unwrap();
+        assert_eq!(found.doubted_list, Some(all));
+        assert_eq!(found.linked_list, Some(links));
+        assert_eq!(found.loose_list, Some(loose));
+        assert_eq!(found.cut, cut || cut_links || cut_last);
+    }
+    // Who has nothing is not there.
+    assert_eq!(said(&[with("a", 0, 0)]), serde_json::Value::Null);
+    let only = said(&[with("a", 0, 0), with("b", 0, 1)]);
+    assert_eq!(only.as_object().unwrap().len(), 1);
 }

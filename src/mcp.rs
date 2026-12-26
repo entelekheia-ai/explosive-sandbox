@@ -71,7 +71,7 @@ impl schemars::JsonSchema for RunArgs {
         let verify = serde_json::json!({
             "type": "boolean",
             "default": false,
-            "description": "Once the run has ended, compare the files it started from with the commit the project was at and its npm packages with npm's signatures, and return the answer beside the verdict, as `verification`. This sends the names and versions of the project's npm packages to npm's public registry, unless the user's policy keeps it offline, and can take minutes. The verdict does not change.",
+            "description": "Once the run has ended, compare the files it started from with the commit the project was at and its installed packages with npm's signatures and the hashes of the commit's lockfile, and return the answer beside the verdict, as `verification`. This sends the names and versions of the project's npm packages to npm's public registry, unless the user's policy keeps it offline, and can take minutes. The verdict does not change.",
         });
         let properties = schema.ensure_object().get_mut("properties");
         if let Some(properties) = properties.and_then(|p| p.as_object_mut()) {

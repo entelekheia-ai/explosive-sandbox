@@ -25,10 +25,13 @@ use std::time::{Duration, Instant};
 use crate::compose::{self, Members};
 use crate::dirs::{list_names, own};
 pub(crate) use crate::dirs::{names_in, open_dir};
-use crate::packages::{self, Standing};
+use crate::packages::compare::Compared;
+use crate::packages::{self, Managers};
 use crate::policy::Refusal;
 use crate::repo::{self, NoCommit, Repo, hex};
-use crate::state::{ChangeKind, FileChange, FilesChanged, FilesRead, PackagesFound, Provenance};
+use crate::state::{
+    ChangeKind, FileChange, FilesChanged, FilesRead, Packages, PackagesFound, Provenance,
+};
 use crate::verdict::ChangedFile;
 
 pub(crate) mod image;
@@ -74,8 +77,8 @@ pub struct Stage {
 /// The hashes of what a stage held before its run.
 #[derive(Debug, Default)]
 pub(crate) struct Contents {
-    /// The installed packages, as they compare with what was published, and what stands beside them.
-    pub packages: packages::Found,
+    /// The installed packages of each manager, as they compare with what was published, and what stands beside them.
+    pub packages: Vec<packages::Found>,
     /// The files that are let through wherever they are ([`packages::is_tolerated`]).
     pub tolerated: HashSet<String>,
     /// By path, of every file, symlink and folder that has one. The root's, under the empty path, does not
@@ -92,7 +95,7 @@ pub(crate) struct Contents {
 
 /// How long composing the members of a stage may take.
 const COMPOSING: Duration = Duration::from_secs(5);
-/// The most bytes the lists of [`PackagesFound`] have together as JSON.
+/// The most bytes the lists of [`Packages`] have together as JSON.
 const MAX_PACKAGES: usize = 64 * 1024;
 /// The most bytes [`FilesChanged::files`] has as JSON.
 const MAX_CHANGES: usize = 64 * 1024;
@@ -137,39 +140,91 @@ impl Changes {
     }
 }
 
-/// What the journal says of `packages`; `None` when there is none.
-fn packages_found(found: &packages::Found) -> Option<PackagesFound> {
-    let packages::Found {
-        packages,
-        loose,
-        linked,
-        npmrc,
-        placed: _,
-    } = found;
-    let count = |standing| packages.values().filter(|p| p.standing == standing).count() as u64;
+/// What the journal says of the packages of each manager that has any, by its name; `None` when there is none.
+///
+/// The lists of all share [`MAX_PACKAGES`]. `verify` goes by the links, so the other lists of a manager can take the room of its own links
+/// and not that of another's: each has as many as it would have alone, as far as the links of all fit, in equal parts.
+fn packages_found(found: &[packages::Found]) -> Option<Packages> {
+    let is_any = |one: &&packages::Found| {
+        !(one.packages.is_empty() && one.loose.is_empty() && one.linked.is_empty())
+    };
+    let mut all: Vec<_> = found
+        .iter()
+        .filter(is_any)
+        .map(|one| (one, counted(one)))
+        .collect();
+    let altered = |one: &packages::Found| -> Vec<_> {
+        let each = one.packages.values();
+        each.filter_map(|p| p.altered.clone()).collect()
+    };
+    let doubted = |one: &packages::Found| -> Vec<_> {
+        let each = one.packages.values();
+        each.filter_map(|p| p.doubted.clone()).collect()
+    };
+    // The links of each as it would have them alone, and the bytes they take.
+    let mut links: Vec<_> = all
+        .iter_mut()
+        .map(|(one, said)| {
+            let mut left = MAX_PACKAGES;
+            packages::fit(altered(one), &mut left);
+            packages::fit(doubted(one), &mut left);
+            let before = left;
+            let links = kept(one.linked.clone(), &mut left, said);
+            (before - left, links, said)
+        })
+        .collect();
+    // Who needs least first, so that what it leaves goes to the others.
+    links.sort_by_key(|(size, ..)| *size);
     let mut left = MAX_PACKAGES;
-    let altered = packages.values().filter_map(|p| p.altered.clone());
-    let (altered, cut) = packages::fit(altered.collect(), &mut left);
-    let doubted = packages.values().filter_map(|p| p.doubted.clone());
-    let (doubted, cut_too) = packages::fit(doubted.collect(), &mut left);
-    // What `verify` needs to follow the links goes before what is only shown.
-    let (linked_list, cut_links) = packages::fit(linked.clone(), &mut left);
-    let (loose_list, cut_last) = packages::fit(loose.clone(), &mut left);
-    let any = !packages.is_empty() || !loose.is_empty() || !linked.is_empty();
-    any.then(|| PackagesFound {
-        intact: count(Standing::Intact),
-        altered: count(Standing::Altered),
-        unconfirmed: count(Standing::Unconfirmed) + count(Standing::Claimed),
-        doubted: packages.values().filter(|p| p.doubted.is_some()).count() as u64,
-        loose: loose.len() as u64,
-        altered_list: Some(altered),
-        doubted_list: Some(doubted),
-        loose_list: Some(loose_list),
-        linked: linked.len() as u64,
-        linked_list: Some(linked_list),
-        npmrc: npmrc.clone(),
-        cut: cut || cut_too || cut_last || cut_links,
-    })
+    let mut waiting = links.len();
+    for (_, links, said) in links {
+        let mut part = left / waiting;
+        left -= part;
+        said.linked_list = kept(links.unwrap_or_default(), &mut part, said);
+        left += part;
+        waiting -= 1;
+    }
+    for (one, said) in &mut all {
+        said.altered_list = kept(altered(one), &mut left, said);
+    }
+    for (one, said) in &mut all {
+        said.doubted_list = kept(doubted(one), &mut left, said);
+    }
+    for (one, said) in &mut all {
+        said.loose_list = kept(one.loose.clone(), &mut left, said);
+    }
+    let all = all.into_iter();
+    let all: Packages = all
+        .map(|(one, said)| (one.manager.to_owned(), said))
+        .collect();
+    Some(all).filter(|all| !all.is_empty())
+}
+
+/// The counts of `one`, with no list.
+fn counted(one: &packages::Found) -> PackagesFound {
+    let all = || one.packages.values();
+    let count = |is| all().filter(|p| p.standing.is() == is).count() as u64;
+    PackagesFound {
+        intact: count(Compared::Intact),
+        altered: count(Compared::Altered),
+        unconfirmed: count(Compared::Unconfirmed) + count(Compared::Claimed),
+        doubted: all().filter(|p| p.doubted.is_some()).count() as u64,
+        loose: one.loose.len() as u64,
+        linked: one.linked.len() as u64,
+        settings: one.settings.iter().map(|word| (*word).to_owned()).collect(),
+        ..Default::default()
+    }
+}
+
+/// [`packages::fit`] for a list of `said`, which says when any was cut.
+fn kept<T: serde::Serialize>(
+    items: Vec<T>,
+    left: &mut usize,
+    said: &mut PackagesFound,
+) -> Option<Vec<T>> {
+    let (kept, cut) = packages::fit(items, left);
+    said.cut |= cut;
+    Some(kept)
 }
 
 /// The bytes `text` takes as JSON, its quotes included.
@@ -417,20 +472,20 @@ impl Stage {
     /// Reads and hashes what the stage holds, once, before its run: a second call gives what the first read. Nothing is
     /// kept for another run, since a program that has a file mapped can change it and leave no trace in what the system
     /// says of it. Gives up after [`tree::BUDGET`] or when cancelled.
-    pub(crate) fn hash(&self, caches: packages::Caches, cancelled: &dyn Fn() -> bool) -> &Contents {
+    pub(crate) fn hash(&self, managers: &Managers, cancelled: &dyn Fn() -> bool) -> &Contents {
         self.read
-            .get_or_init(|| self.hash_now(caches, cancelled, tree::BUDGET))
+            .get_or_init(|| self.hash_now(managers, cancelled, tree::BUDGET))
     }
 
     fn hash_now(
         &self,
-        caches: packages::Caches,
+        managers: &Managers,
         cancelled: &dyn Fn() -> bool,
         budget: Duration,
     ) -> Contents {
         let started = Instant::now();
         let mut gaps = self.unlisted;
-        let mut packages = packages::Found::default();
+        let mut packages = Vec::new();
         let late = || started.elapsed() >= budget || cancelled();
         let tolerated: HashSet<String> = self
             .before
@@ -465,10 +520,10 @@ impl Stage {
                 ids: &ids,
                 masked: &self.masked,
                 tolerated: &tolerated,
-                text: &|path, most| self.text(path, most),
+                open: &|path| self.open(path),
                 target: &|path| self.target(path),
             };
-            match packages::inspect(&stage, caches, &|| started.elapsed() >= budget, cancelled) {
+            match packages::inspect(&stage, managers, &|| started.elapsed() >= budget, cancelled) {
                 Ok(found) => packages = found,
                 Err(gap) => gaps.add("", gap),
             }
@@ -545,13 +600,12 @@ impl Stage {
         })
     }
 
-    /// The text of the file at `path` in `project/`, following no link; `None` when it is not one of at most `most` bytes.
-    fn text(&self, path: &str, most: u64) -> Option<String> {
+    /// Opens the regular file at `path` in `project/`, following no link.
+    fn open(&self, path: &str) -> Option<File> {
         let parts = components(path).ok()?;
         let (name, dirs) = parts.split_last()?;
         let dir = descend(&self.project_fd().ok()?, dirs, false).ok()?;
-        let (bytes, cut) = read_at(&dir, name, most)?;
-        String::from_utf8(bytes).ok().filter(|_| !cut)
+        open_regular(&dir, name)
     }
 
     /// The first bytes of the file at `path` in `project/`, as many as [`packages::is_tolerated`] looks at.

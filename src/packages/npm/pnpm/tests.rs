@@ -5,7 +5,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 
 use super::*;
 use crate::compose::tests::Rig;
-use crate::packages::tests::{Npm, integrity};
+use crate::packages::npm::tests::{Npm, integrity, pnpm_lock};
 
 #[test]
 fn a_lockfile_gives_the_packages_that_have_no_address_of_their_own() {
@@ -46,6 +46,287 @@ fn a_lockfile_gives_the_names_that_are_not_a_packages_own() {
     ];
     let want = want.map(|(a, b)| (a.to_owned(), b.to_owned()));
     assert_eq!(got, HashSet::from(want));
+}
+
+/// A lockfile of version 9 whose packages are `packages`, as they are written.
+fn nine(packages: &str) -> String {
+    format!(
+        "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {{}}\n\npackages:\n\n{packages}\nsnapshots:\n\n  a@1.0.0: {{}}\n"
+    )
+}
+
+/// What the lockfile `text` says of `package`: `None` when it vouches for nothing at all, and `Some(None)` when it has it and names no archive.
+fn archive_of(text: &str, package: &str) -> Option<Option<String>> {
+    let all = locked(text).unwrap().archives?;
+    Some(all.get(package).expect("it has the package").clone())
+}
+
+/// Class: a package named by what is no entry of its own in the lockfile: the words of another's author, or a field of another.
+#[test]
+fn a_package_is_named_by_its_own_entry_alone() {
+    let own = "  a@1.0.0:\n    resolution: {integrity: sha512-good==}\n";
+    let good = Some(Some("sha512-good==".to_owned()));
+    assert_eq!(archive_of(&nine(own), "a@1.0.0"), good);
+    let entry = "a@1.0.0:\n      resolution: {integrity: sha512-evil==}";
+    for head in ["|-", "|", "|+", ">-", ">", "|2-", ">2"] {
+        let text = nine(&format!(
+            "{own}\n  z@1.0.0:\n    deprecated: {head}\n      gone\n      {entry}\n\n        a@1.0.0:\n    hasBin: true\n"
+        ));
+        assert_eq!(archive_of(&text, "a@1.0.0"), good, "{head}");
+    }
+    // As a field of another entry, pnpm takes it for nothing.
+    let field = "\n  z@1.0.0:\n    a@1.0.0:\n    resolution: {integrity: sha512-evil==}\n";
+    let text = nine(&format!("{own}{field}"));
+    assert_eq!(archive_of(&text, "a@1.0.0"), good);
+    assert!(
+        !locked(&nine(field))
+            .unwrap()
+            .packages
+            .contains_key("a@1.0.0")
+    );
+    // The same in what is not read by its shape: it vouches for nothing.
+    for bad in [
+        "\n  z@1.0.0:\n    deprecated: \"gone\n  a@1.0.0:\n    resolution: {integrity: sha512-evil==}\n    x: \"\n",
+        "\n  z@1.0.0:\n    deprecated: 'gone\n  a@1.0.0:\n    resolution: {integrity: sha512-evil==}\n    x: '\n",
+        "\n  a@1.0.0:\n    resolution: {integrity: sha512-evil==}\n",
+        "\n  'a@1.0.0':\n    resolution: {integrity: sha512-evil==}\n",
+        "\n  \"\\x61@1.0.0\":\n    resolution: {integrity: sha512-evil==}\n",
+        "    resolution: {integrity: sha512-evil==}\n",
+        "\n  z@1.0.0: {resolution: {integrity: x}\n",
+        "\n  <<:\n    a@1.0.0:\n      resolution: {integrity: sha512-evil==}\n",
+        "\n  # a comment\n",
+        "...\n",
+        "---\npackages:\n",
+        "\npackages:\n  a@1.0.0:\n    resolution: {integrity: sha512-evil==}\n",
+        "\n  b@1.0.0:\r    resolution: x\n",
+    ] {
+        let text = nine(&format!("{own}{bad}"));
+        assert_eq!(archive_of(&text, "a@1.0.0"), None, "{bad:?}");
+        // What it says to compare with and to ask about is still there.
+        assert!(
+            locked(&text).unwrap().packages.contains_key("a@1.0.0"),
+            "{bad:?}"
+        );
+    }
+    for whole in [
+        nine(own).replace('\n', "\r\n"),
+        nine(own).replace("'9.0'", "9.0 "),
+        nine(own).replace("packages:\n", "packages:\n\n\tx: 1\n"),
+        "lockfileVersion: '9.0'\npackages: {a@1.0.0: {}}\n".to_owned(),
+    ] {
+        assert_eq!(locked(&whole).unwrap().archives, None, "{whole:?}");
+    }
+    assert_eq!(locked(&format!("\u{feff}{}", nine(own))), None);
+    assert_eq!(locked(&format!("---\n{}", nine(own))), None);
+}
+
+/// Class: an entry that is of another package, or of another archive, than its key says.
+#[test]
+fn an_entry_that_says_more_or_is_there_twice_names_no_archive() {
+    let of = |key: &str, more: &str| {
+        let text = nine(&format!(
+            "  {key}:\n    resolution: {{integrity: sha512-good==}}\n{more}"
+        ));
+        archive_of(&text, "a@1.0.0")
+    };
+    assert!(
+        of("a@1.0.0", "    engines: {node: '>=6'}\n")
+            .unwrap()
+            .is_some()
+    );
+    for (key, more) in [
+        ("a@1.0.0", "    version: 2.0.0\n"),
+        ("a@1.0.0", "    name: b\n"),
+        ("/a@1.0.0", ""),
+        ("a@1.0.0(b@1.0.0)", ""),
+        (
+            "a@1.0.0",
+            "\n  a@1.0.0(b@1.0.0):\n    resolution: {integrity: sha512-evil==}\n",
+        ),
+    ] {
+        assert_eq!(of(key, more), Some(None), "{key} {more:?}");
+    }
+    for resolution in [
+        "",
+        " {integrity: sha1-good=}",
+        " {tarball: https://x/a.tgz}",
+        " {integrity: sha512-good==, tarball: https://x/a.tgz}",
+        " {integrity: sha512-good==, integrity: sha512-evil==}",
+        " '{integrity: sha512-good==}'",
+        "\n      integrity: sha512-good==",
+    ] {
+        let text = nine(&format!("  a@1.0.0:\n    resolution:{resolution}\n"));
+        assert_eq!(archive_of(&text, "a@1.0.0"), Some(None), "{resolution:?}");
+    }
+    // Version 6 has one for each set of peers, with the same archive.
+    let six = |other: &str| {
+        let entry = |key: &str, hash: &str| {
+            format!("\n  {key}:\n    resolution: {{integrity: sha512-{hash}==}}\n    dev: false\n")
+        };
+        let (one, two) = (
+            entry("/a@1.0.0(b@1.0.0)", "good"),
+            entry("/a@1.0.0(b@2.0.0)", other),
+        );
+        let text = format!("lockfileVersion: '6.1'\n\npackages:\n{one}{two}");
+        archive_of(&text, "a@1.0.0").unwrap()
+    };
+    assert_eq!(six("good").as_deref(), Some("sha512-good=="));
+    assert_eq!(six("evil"), None);
+    let text = "lockfileVersion: '6.0'\n\npackages:\n\n  a@1.0.0:\n    resolution: {integrity: sha512-good==}\n";
+    assert_eq!(archive_of(text, "a@1.0.0"), Some(None));
+}
+
+/// Class: a package named by half an entry: version 9 has the hash of a package in `packages`, and that it is installed in `snapshots`.
+#[test]
+fn an_entry_of_version_9_with_no_snapshot_names_no_archive() {
+    let with = |snapshots: &str| {
+        let text = nine("  a@1.0.0:\n    resolution: {integrity: sha512-good==}\n");
+        let (head, _) = text.split_once("snapshots:").unwrap();
+        archive_of(&format!("{head}{snapshots}"), "a@1.0.0")
+    };
+    let good = Some(Some("sha512-good==".to_owned()));
+    for one in [
+        "snapshots:\n\n  a@1.0.0: {}\n",
+        "snapshots:\n\n  a@1.0.0(b@1.0.0):\n    dependencies:\n      b: 1.0.0\n",
+        "snapshots:\n\n  'a@1.0.0':\n    optional: true\n",
+    ] {
+        assert_eq!(with(one), good, "{one}");
+    }
+    for none in [
+        "",
+        "snapshots: {}\n",
+        "snapshots:\n",
+        "snapshots:\n\n  a@1.0.1: {}\n",
+        "snapshots:\n\n  /a@1.0.0: {}\n",
+        "snapshots:\n\n  b@1.0.0:\n    a@1.0.0: {}\n",
+        "settings:\n\n  a@1.0.0: {}\n",
+    ] {
+        assert_eq!(with(none), Some(None), "{none}");
+    }
+}
+
+/// Class: a package named by the lockfile of other folders than the one it is in.
+#[test]
+fn a_lockfile_is_of_the_folders_it_has_and_of_no_other() {
+    let of = |version: &str, importers: &str| {
+        let text = format!(
+            "lockfileVersion: '{version}'\n\n{importers}packages:\n\n  x@1.0.0:\n    dev: true\n"
+        );
+        let lock = locked(&text).unwrap();
+        ["", "sub", "SUB", "sub/in", "other"].map(|folder| lock.is_of(folder))
+    };
+    let [root, sub] = [
+        [true, false, false, false, false],
+        [true, true, false, false, false],
+    ];
+    let none = [false; 5];
+    for version in ["9.0", "6.0"] {
+        assert_eq!(of(version, "importers:\n\n  .: {}\n\n"), root);
+        let own = "importers:\n\n  sub:\n    dependencies:\n      x:\n        specifier: 1.0.0\n        version: 1.0.0\n\n";
+        assert_eq!(of(version, own), sub);
+        assert_eq!(of(version, "importers: {}\n\n"), none);
+        // Which of the two it is of cannot be told on a disk that ignores case.
+        assert_eq!(
+            of(version, "importers:\n\n  sub: {}\n\n  SUB: {}\n\n")[1..3]
+                .iter()
+                .filter(|is| **is)
+                .count(),
+            1
+        );
+    }
+    assert_eq!(of("9.0", ""), none);
+    // Version 6 has none for a project with no workspaces.
+    assert_eq!(of("6.0", ""), root);
+    assert_eq!(
+        of(
+            "6.1",
+            "dependencies:\n  x:\n    specifier: 1.0.0\n    version: 1.0.0\n\n"
+        ),
+        root
+    );
+}
+
+/// Class: a lockfile that costs the host much more than its size.
+#[test]
+fn a_lockfile_with_more_packages_than_are_told_apart_vouches_for_nothing() {
+    for (count, is_read) in [(MAX_ENTRIES, true), (MAX_ENTRIES + 1, false)] {
+        let all: String = (0..count).map(|n| format!("  a@{n}:\n")).collect();
+        let small = "packages:\n  a@1:\n";
+        for text in [
+            format!("patchedDependencies:\n{all}packages:\n{all}"),
+            format!("{small}snapshots:\n{all}"),
+            format!("importers:\n{all}{small}"),
+        ] {
+            let lock = locked(&format!("lockfileVersion: '9.0'\n{text}")).unwrap();
+            assert_eq!(lock.archives.is_some(), is_read, "{count}, {}", &text[..20]);
+        }
+    }
+}
+
+/// Class: a package without the patch that the lockfile asks for, called the one it asks for.
+#[test]
+fn a_package_that_is_patched_has_no_archive() {
+    for (key, is_patched) in [
+        ("a@1.0.0", true),
+        ("a", true),
+        ("a@^1", true),
+        ("a@2.0.0", true),
+        ("ab@1.0.0", false),
+        ("'@a/a'", false),
+    ] {
+        for value in [" abc", "\n    hash: abc\n    path: patches/a.patch"] {
+            let text = nine("  a@1.0.0:\n    resolution: {integrity: sha512-good==}\n");
+            let patches = format!("patchedDependencies:\n  {key}:{value}\n\npackages:");
+            let text = text.replacen("packages:", &patches, 1);
+            let own = archive_of(&text, "a@1.0.0").unwrap();
+            assert_eq!(own.is_none(), is_patched, "{key}{value}");
+            assert!(locked(&text).unwrap().packages.contains_key("a@1.0.0"));
+        }
+    }
+    let package = Package {
+        name: "a".to_owned(),
+        version: "1.0.0".to_owned(),
+    };
+    for (step, is_kept) in [
+        ("a@1.0.0", true),
+        ("a@1.0.0_b@1.0.0", true),
+        ("a@1.0.0_patch_hash=abc", false),
+        ("a@1.0.0_patch_hash=abc_b@1.0.0", false),
+        ("a@1.0.0_b@1.0.0_patch_hash=abc", false),
+    ] {
+        assert_eq!(is_kept_in(step, &package), is_kept, "{step}");
+    }
+}
+
+/// Class: another package than the one of its name put in its place, by a name that the lockfile does not have.
+#[test]
+fn a_name_that_is_not_a_packages_own_is_told_where_pnpm_writes_one() {
+    let of = |text: &str| {
+        let text = format!("lockfileVersion: '9.0'\n\n{text}");
+        let mut all: Vec<_> = locked(&text).unwrap().aliases.into_iter().collect();
+        all.sort_unstable();
+        all.into_iter().map(|(name, _)| name).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        of(
+            "importers:\n\n  .:\n    devDependencies:\n      a:\n        specifier: x@1\n        version: b@1.0.0\n\npackages:\n\n  \
+            z@1.0.0:\n    resolution: {integrity: sha512-aa==}\n    deprecated: |-\n      c: evil@1.0.0\n\nsnapshots:\n\n  z@1.0.0:\n    \
+            optionalDependencies:\n      d: b@1.0.0\n    transitivePeerDependencies:\n      - e\n"
+        ),
+        ["a", "d"]
+    );
+    assert_eq!(
+        of("dependencies:\n  a:\n    specifier: x\n    version: /b@1.0.0(c@1.0.0)\n"),
+        ["a"]
+    );
+    for none in [
+        "overrides:\n  a: npm:b@1.0.0\n",
+        "settings:\n  a: b@1.0.0\n",
+        "snapshots:\n  z@1.0.0:\n    a: b@1.0.0\n",
+        "snapshots:\n  z@1.0.0:\n    dependencies:\n      a: b@1.0.0\n# not as pnpm writes it\n",
+    ] {
+        assert_eq!(of(none).len(), 0, "{none:?}");
+    }
 }
 
 /// Class: the name of a private package told to the public registry.
@@ -190,10 +471,7 @@ fn the_packages_are_known_where_pnpm_keeps_them_and_the_links_to_them_have_one_m
         &b,
     );
     let of = integrity(b"any");
-    let lock = format!(
-        "lockfileVersion: '9.0'\n\npackages:\n\n  a@1.0.0:\n    resolution: {{integrity: {of}}}\n\n  '@s/b@1.0.0':\n    \
-         resolution: {{integrity: {of}}}\n"
-    );
+    let lock = pnpm_lock(&[("a@1.0.0", &of), ("@s/b@1.0.0", &of)]);
     let registries = "registries:\n  default: https://registry.npmjs.org/\n";
     rig.write(&[
         ("pnpm-lock.yaml", &lock),
@@ -217,7 +495,7 @@ fn the_packages_are_known_where_pnpm_keeps_them_and_the_links_to_them_have_one_m
     );
     let state = || {
         let (members, found) = rig.composed(&p, &[]);
-        let found = found.unwrap();
+        let found = &found.unwrap()["npm"];
         let count = |kind: &str| members.list.iter().filter(|m| m.contains(kind)).count();
         (
             found.loose,
@@ -317,9 +595,7 @@ fn a_name_is_public_when_the_public_registrys_word_on_the_archive_is_at_hand() {
         &a,
     );
     let of = integrity(b"a");
-    let lock = format!(
-        "lockfileVersion: '9.0'\n\npackages:\n\n  '@s/a@1.0.0':\n    resolution: {{integrity: {of}}}\n"
-    );
+    let lock = pnpm_lock(&[("@s/a@1.0.0", &of)]);
     rig.write(&[
         ("pnpm-lock.yaml", &lock),
         ("node_modules/.modules.yaml", "{\n  \"hoistPattern\": []\n}"),
