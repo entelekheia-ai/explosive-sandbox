@@ -166,7 +166,8 @@ nothing in that folder is believed.
 
 What is beside the packages is the harder part: the clones' own `.git`, the bare repositories, a state file and a link. Git and SwiftPM
 read settings from some of them. Each is recognised exactly or stays an unknown file, and the track begins by measuring which of them an
-offline build needs. A library often does not commit its `Package.resolved`, and its packages then have no step.
+offline build needs. The bare repositories are not among them: a build with the network not asked worked after they were deleted. The
+commit's object can then come from SwiftPM's own cache on this machine. A library often does not commit its `Package.resolved`, and its packages then have no step.
 
 ### Python
 
