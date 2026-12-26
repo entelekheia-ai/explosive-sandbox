@@ -214,7 +214,7 @@ the code in its new place.
       `differs`, which none does today; the status shows the counts and no name; a second adapter, made up in the tests and shaped as
       cargo, is added in one module and one line; and the battery of hostile cases passes on both. A security review on the strongest
       model reads it before it merges. Dossier: [045](../tasks/045-the-engine-with-npm-and-pnpm.md).
-- [ ] **Track 2 — The scale.** `locked`, for npm. At the end, a project whose lockfile is the commit's is `verified` with the network off,
+- [x] **Track 2 — The scale.** `locked`, for npm. At the end, a project whose lockfile is the commit's is `verified` with the network off,
       and its first line says that no signature was asked; the package of Track 1 that npm contradicts is still `differs`, and with the
       network off is never called signed; a lockfile that is not the commit's, one inside a package, one in another folder and an entry
       with no hash give no step; and a run with no commit has none locked. It writes ADR-0007, on the scale, which supersedes what

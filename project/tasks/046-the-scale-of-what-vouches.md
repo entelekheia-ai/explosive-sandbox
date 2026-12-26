@@ -16,7 +16,7 @@ vibe-ops-template: task@3
 
 | Field | Value |
 |---|---|
-| Status | In Progress |
+| Status | Done |
 | Created | 2026-12-26 |
 | Author | Danilo Borges |
 | Issue | none; the plan holds the summary |
@@ -103,7 +103,7 @@ the network had found. So, among the answers about the run's own commit: the new
 
 - [x] P0 — items 1 and 2
 - [x] P0 — item 3, with two findings open
-- [ ] P0 — item 4
+- [x] P0 — item 4
 
 ## Surprises & Discoveries
 
@@ -316,6 +316,16 @@ the network had found. So, among the answers about the run's own commit: the new
 - Measured: a run composed over a `package-lock.json` of 32 MiB, peak memory of the whole test, debug build. A list in `inBundle`, `bundleDependencies` or `hasShrinkwrap`: 657 to 658 MB before,
   121 MB after, which is what the same bytes take in a field that is not read. The four fields that are texts hold their text once, and are as before: 254 MB for a `name` or a `version` of 32 MiB, of
   which a claim makes some copies, and 154 MB for `resolved` and `integrity`.
+- Reviewed: 8cd811a..6bb5821, with the security lens, on the strongest model, by a fourth agent, with what counts as a finding said before: ready with fixes, all made in
+  d141be2. No step that is not due, no name told, no cost without bound.
+- Ruling: an `esbuild` from npm whose package for the machine is from another registry stays `differs`, and `docs/reference/verify.md` says so — to call it unknown would
+  let a folder with such a name hide a change — cost if wrong: a right project with that mixture differs with the network on.
+- Observation: the acceptance, on the last build. A clean clone of a real project installed by `npm ci` with a cache of its own, 176 packages: with the network off
+  `verified, packages: 176 npm locked, their signatures not asked`; with it `176 npm signed`; a byte more in a package `differs`, 1 contradicted and 175 locked; a
+  lockfile that is not the commit's `differs`, with no step for any. The status keeps the answer that asked before a later one that did not.
+- Observation: `cargo test --workspace`: 568 passed, 0 failed, 0 ignored. With `--features integration`, without `container_service`: 443 passed; two that measure the free
+  space of the whole disk failed as another session built, and pass alone. The Swift tests of the binding and of the app pass, and the core builds for Linux. The three
+  real projects of dossier 045 have the answers they had with the network; with it off 8, 75 and 2 more of their packages have a step.
 
 ## Closure
 
