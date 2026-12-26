@@ -83,7 +83,7 @@ pub(crate) trait Adapter: Sync {
     fn is_commands(&self, _folder: &str) -> bool { false }
     /// The one file of a package that is taken from another as it is installed.
     fn swap(&self) -> Option<&'static Swap> { None }
-    /// Who signs its packages.
+    /// Who can be asked about its packages, whether it signs them or not.
     fn host(&self) -> Option<&dyn Host> { None }
 }
 
@@ -103,7 +103,9 @@ pub(crate) trait Project: Sync {
 pub(crate) struct Claim {
     pub declared: Option<Package>,          // by its manifest
     pub lockfile: Option<Package>,          // by the lockfile
-    pub public: Option<Package>,            // known to be from the host that signs, and so may be told to it
+    /// The package as its host may be asked about it, or why it may not: the evidence that the package manager of this machine
+    /// asked that host for it before is read here, as the run starts.
+    pub ask: Result<Package, NotAsked>,
     pub doubts: Vec<PackageDoubt>,
     pub reference: Option<Reference>,
 }
@@ -115,29 +117,42 @@ pub(crate) enum Hash { Sha512([u8; 64]), Sha256([u8; 32]) }
 /// A file the engine opens: in the stage, or below the nth of `Adapter::caches`.
 pub(crate) enum Place { Stage(String), Cache(usize, String) }
 
+/// Why no host is asked about a package.
+pub(crate) enum NotAsked { NoEvidence, Elsewhere, NoName }
+
 pub(crate) trait Host: Sync {
-    fn name(&self) -> &'static str;                             // `registry.npmjs.org`: every address is of it
+    /// The keys it signs with; none for a host that does not sign.
     fn keys(&self) -> &[(&str, &str)];
-    fn word_address(&self, package: &Package) -> String;
-    fn archive_address(&self, package: &Package) -> String;
-    fn word(&self, package: &Package, json: …) -> Option<Word>;     // of an answer
+    /// Where its word on a package is, and the archive.
+    fn word_at(&self, package: &Package) -> Address;
+    fn archive_at(&self, package: &Package) -> Address;
+    /// Its word, of the answer: JSON for npm, and other text for others.
+    fn word(&self, package: &Package, answer: …) -> Option<Word>;
     fn cached_word(&self, caches: &Files, package: &Package) -> Option<Word>;
     fn cached_archive(&self, caches: &Files, hash: &Hash) -> Option<Place>;
     fn cached_as(&self, caches: &Files, package: &Package) -> Option<Hash>;
 }
-pub(crate) struct Word { hash: Hash, message: String, signatures: Vec<(String, String)> }
+/// An address over HTTPS. The host can be another for each package, as for git's hosts.
+pub(crate) struct Address { host: String, path: String }
+/// What a host says of a version.
+pub(crate) struct Word { reference: Hash, signed: Option<Signed>, withdrawn: bool }
+pub(crate) struct Signed { message: String, signatures: Vec<(String, String)> }
 ```
 
 - **An adapter gives no answer.** `Standing` and `Proof` are made in the engine alone, their constructors private to it by the module.
   An adapter opens no file, follows no path and starts no process: `Look` and `Files` give it text within a bound.
 - **All it returns is checked again.** A folder is one of the stage, below one of its own `tops`, and in none of another adapter's; a `Place` has
-  no `..`, no empty step and does not start with a slash; an address is `https://` and the host's name and has only plain characters; a
-  package's name is `is_package` before it is in an address or a sentence.
+  no `..`, no empty step and does not start with a slash; an address has a plain host's name, no port and no user, and
+  only plain characters; a package's name is `is_package` before it is in an address or a sentence.
 - **A package belongs to the adapter of the outermost top that holds it.** Tops are gathered from all, one that is in another's is dropped,
   and one that two name is the first adapter's. So what a vendored crate has in a `node_modules` is the crate's, and the other way round.
 - **An archive** gives for each file its path, git's hash, whether it is executable and for whom, its first bytes, and what the adapter asked
   for: its SHA-256, its hash with the first line's `\r` taken off, or its text when it is one of a few named and small. A `Layout` can drop and
   rename files and add one made of bytes, which the engine hashes.
+- **A cache gives no step.** It is where an archive is taken from, once hashed, and the evidence that a host may be asked. Only a signature by a
+  key held here makes a cached word count; one with none has to be asked again.
+- **The entries of a stage come to the engine at one place**, where what is another adapter's, and git's, is left out. A later plan leaves out
+  one more folder there.
 - **The list of the adapters is a parameter**, `Managers`, with the caches of each: the stage and `verify` take it, and only the user's entry
   points build the real one. Nothing for tests is in the real list.
 - The one place that names all adapters is one array in `src/packages.rs`.
@@ -146,7 +161,8 @@ pub(crate) struct Word { hash: Hash, message: String, signatures: Vec<(String, S
 ### The record
 
 - `data.packages` is a map from the manager's name to what `PackagesFound` has today, with `npmrc` renamed to `settings`, a list of short words
-  the adapter gives. `Verification.signed` becomes `vouched`: by manager, then by step, a count (`{"npm": {"signed": 3}}`).
+  the adapter gives. `Verification.signed` becomes `vouched`: by manager, then by step, a count (`{"npm": {"signed": 3}}`), with those that are contradicted and those
+  without a step beside the steps. The status's short form of an answer has it too.
 - `VerifyReason` and a reason of the report get `manager`, absent for one that is of no manager. `packages-altered`, `packages-not-signed`,
   `packages-unproven` and `workspaces-unknown` have it, one reason for each manager. The sentences say the manager's name as they say npm's today.
 - The report's `signatures` is by manager too.
