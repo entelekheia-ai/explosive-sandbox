@@ -147,9 +147,8 @@ publishes it.
 
 The release profile is `opt-level = "z"` with the crates that hash and inflate at `3`, fat LTO, one codegen unit
 and stripped symbols. `panic` stays `unwind`: with `abort` a panic would leave a virtual machine running and no
-line in the journal, and in the app it would close the app. The package should be some 17 MB, where the app and
-the binary are 47 today. That is an estimate: 9 MB of executable, 5.6 of icon catalogue and 2.6 of Sparkle. The
-catalogue is the next thing to shrink.
+line in the journal, and in the app it would close the app. The package is 12 MB after Track 1, where the app
+and the binary were 47: 6.4 MB of executable and 5.6 of icon catalogue. Sparkle adds 2.6.
 
 Rust's runtime ignores `SIGPIPE` before `main`, and here Swift owns `main`: the library's function does it
 itself, or a closed pipe would kill a run in the middle of its cleaning.
@@ -398,7 +397,7 @@ out, and the aim is 25 MB with no window open.
 | The app | 46 MB | 25 MB, the aim |
 | Host memory of a run that does nothing | some 230 MB of virtual machine, 7 to 21 of runtime, 25 of its process | the same |
 | Processor of a run that does nothing, this project | half a core | 5% of a core at most |
-| On disk | 47 MB | some 17 MB, estimated |
+| On disk | 47 MB | 12 MB, and 2.6 more with Sparkle |
 
 ### Connecting to Claude Code
 
@@ -553,10 +552,11 @@ not touched: the public marketplace serves it from the default branch. Track 2 m
 folder of its own, from a copy of those files, and Track 7 puts the notice in the place of the old one.
 
 - [x] **Track 1 — One executable.** ([dossier](../tasks/055-one-executable.md)) The binary's library, the two
-  modes, the release profile, the bundle's layout, the core's one search for `container`, a smaller icon
-  catalogue. At the end, the command inside the bundle passes the binary's integration tests; it starts within 5
-  ms of the plain binary; a run whose reader closed its pipe still cleans up; the app opens as before; the
-  bundle is for Apple silicon only; and its size is recorded.
+  modes, the release profile, the bundle's layout, the core's one search for `container`; the icon's catalogue
+  was to shrink, and Xcode has no way to do it that keeps the drawing. At the end, the command inside the bundle
+  passes the binary's integration tests; it starts within 5 ms of the plain binary; a run whose reader closed
+  its pipe still cleans up; the app opens as before; the bundle is for Apple silicon only; and its size is
+  recorded.
 - [x] **Track 2 — A process per run, that ends well.** ([dossier](../tasks/056-a-process-per-run.md)) The
   signals, the end of the parent, `--entry`, `stop`, the MCP server that starts a process per run, the app's
   plugin with the tools in its hooks module, and both sides of "Asking the person": in the core, `never` for the
@@ -791,6 +791,12 @@ track either settles its items or says why not.
   Rationale: a project can put a program of that name in the `PATH`, by a relative folder or by the one `npm
   run` adds.
   Date / Author: 2026-12-26 / the coordinating session
+
+- Decision: the app needs macOS 26 or later.
+  Rationale: the maintainer's ruling. Apple's `container` is made for it. The reason given with the question,
+  3.1 MB less in the icon's catalogue, did not hold: Xcode 27.3 puts the flat drawings in for macOS 26 too, and
+  no option of its compiler leaves them out. The maintainer was told.
+  Date / Author: 2026-12-26 / Danilo Borges, relayed by the coordinating session
 
 - Decision: an adversarial review of this plan, asked by the maintainer, found no blocker, eight major points
   and four minor ones. All were checked and all are taken into the text: the options that the notice would hide,

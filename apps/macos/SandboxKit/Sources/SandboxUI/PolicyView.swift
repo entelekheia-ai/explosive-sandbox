@@ -202,7 +202,7 @@ public struct PolicyView: View {
       }
     }
     .formStyle(.grouped)
-    .onChange(of: focused) { isSuggesting = $0 == .images }
+    .onChange(of: focused) { isSuggesting = focused == .images }
   }
 
   private var isPending: Bool { pending.values.contains { !$0.text.trimmed.isEmpty } }

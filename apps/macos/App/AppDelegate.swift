@@ -188,7 +188,7 @@ private struct HistoryRoot: View {
     )
     .task(id: OrchardQuestion(isSeen: isSeen, state: queue.state)) { await orchard.ask(queue.state, isSeen: isSeen) }
     .task(id: isSeen) { if isSeen { await watch(container, policy) } }
-    .onChange(of: run.selection) { _ in orchard.forgetNote() }
+    .onChange(of: run.selection) { orchard.forgetNote() }
   }
 }
 

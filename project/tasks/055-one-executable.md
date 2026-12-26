@@ -69,8 +69,9 @@ Gate: `cargo test --workspace`; `cargo test --features integration` but for `tes
   (`du -sh`, `ls -l`). The plan had estimated 9 for the executable. Sparkle comes with Track 7.
 - Observation: the app started and never looked at has a footprint of 17 MB (`footprint`, six seconds after its start, over an
   empty data directory). The 46 MB of the plan are of an app whose menu or windows had been opened. For Track 6.
-- Ruling: the icon's catalogue stays as it is — the flat drawings go only with a deployment target of macOS 26, which is the
-  maintainer's to say, and its layers are the drawing — cost if wrong: 3.1 MB in the download.
+- Observation: the flat drawings are in the catalogue for a deployment target of macOS 26 as for 13, 5,639,352 bytes both
+  (`actool`, Xcode 27.3), also with `--standalone-icon-behavior none`. The claim that a later target drops them was not tried before
+  it was given to the maintainer. The catalogue stays as it is.
 - Ruling: the search for `container` moved out of Swift, with its test — two searches could find two programs — cost if wrong: a
   change of the search needs the framework built again.
 - Ruling: when `container` is nowhere, the command fails with the fixed path and is not looked up by its name — a relative

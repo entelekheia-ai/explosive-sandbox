@@ -104,7 +104,7 @@ struct RunView: View {
       Divider()
       content.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         // The next run's files are others, whose places say nothing of this one's.
-        .onChange(of: entry.id) { _ in file = nil }
+        .onChange(of: entry.id) { file = nil }
     }
   }
 

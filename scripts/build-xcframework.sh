@@ -14,7 +14,7 @@ OUT=crates/ffi/swift/generated
 LIB=libexplosive_sandbox_ffi.a
 
 # Set, it also reaches the proc macros, which rustc then cannot load. Rust's own floor for the target is
-# older than the macOS 13 of the Swift package.
+# older than the macOS 26 of the Swift package.
 unset MACOSX_DEPLOYMENT_TARGET
 
 cargo build --release --locked -p explosive-sandbox-ffi --lib --target-dir target \

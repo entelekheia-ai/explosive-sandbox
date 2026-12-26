@@ -115,7 +115,7 @@ public struct HistoryView: View {
           }
           .listStyle(.inset)
           .accessibilityLabel(Text(verbatim: "Runs"))
-          .onChange(of: selection) { name in
+          .onChange(of: selection) { _, name in
             reach(name, scroll)
             if name != chosenInList { chosenInList = nil }
           }
