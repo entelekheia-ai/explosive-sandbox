@@ -16,7 +16,7 @@ vibe-ops-template: task@3
 
 | Field | Value |
 |---|---|
-| Status | In Progress |
+| Status | Done |
 | Created | 2026-12-26 |
 | Author | Danilo Borges |
 | Issue | none; the plan holds the summary |
@@ -190,7 +190,7 @@ pub(crate) struct Signed { message: String, signatures: Vec<(String, String)> }
       `src/testkit.rs`, the tests beside them and the `mod` lines of `src/main.rs`; may not change what a test expects
 - [x] P0 — item 2. Delegable: the same and `crates/core/src/state.rs`, `status.rs`, `run_data.rs`, `tests/`
 - [x] P0 — item 3. Delegable to an agent that wrote neither: tests alone, and what they find comes back
-- [ ] P0 — item 4. This session
+- [x] P0 — item 4. This session
 
 ## Surprises & Discoveries
 
@@ -339,6 +339,11 @@ at most, with 8 settings for each.
   costs a second constant.
 - Observation: with a package that takes its file from one that may not be asked about, `verify` says `packages-not-signed`: the giver is not among those
   asked about, as one that is `unconfirmed` is not. npm cannot have it for a giver that is as its archive.
+- Observation: the acceptance, at the end. `cargo test --workspace`: 502 passed, 0 failed, 1 ignored, which is Track 2's. With `--features integration`, without
+  `container_service`: all pass, but for two that failed as other work used the disk and pass alone (`container_a_gigabyte_into_work_under_128_mib…`,
+  `the_next_container_stage_detaches_a_dead_runs_image`); neither is in a file this track changed. The Swift tests of the binding and of the app pass. The
+  twelve comparisons are as before in the whole report, but for the names of fields; hashing took 1.7 to 2.2 s before and after on the largest, and an offline
+  comparison 0.2 s.
 
 ## Closure
 

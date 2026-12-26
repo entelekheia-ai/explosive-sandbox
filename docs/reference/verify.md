@@ -117,3 +117,5 @@ them, which `verify` cannot open: such a run is `unconfirmed`, and the `summary`
 
 - The project's own `.git` is not covered, although the run could read it.
 - Nothing signs the record.
+- In a folder that is recorded as one, a package that was altered is told by the run's counts alone, and the run's identifier
+  does not cover those. The identifier covers the folder's hash.

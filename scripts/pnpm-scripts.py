@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Prints the hashes `src/pnpm.rs` knows pnpm's scripts by, from the scripts in the files given.
+"""Prints the hashes `src/packages/npm/pnpm.rs` knows pnpm's scripts by, from the scripts in the files given.
 
 Install a package with a command and one with a program with the pnpm to add, then give their files in `node_modules/.bin`.
-A script is hashed with its folders, its target and its last comment taken out, as `template` in `src/pnpm.rs` does.
+A script is hashed with its folders, its target and its last comment taken out, as `template` in `src/packages/npm/pnpm.rs` does.
 """
 import hashlib
 import re

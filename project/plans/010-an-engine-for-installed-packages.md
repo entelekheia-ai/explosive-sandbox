@@ -208,7 +208,7 @@ nothing. Track 4 needs a bare repository to be read in `src/repo.rs`, which Plan
 Plan-007's Track 3 mends a doubt in `src/packages.rs`, and Plan-008's Track 4 splits the type of a hash: both come after Track 2 and find
 the code in its new place.
 
-- [ ] **Track 1 — The engine, with npm and pnpm.** Code moves, and fields get their names by package manager. At the end, the tests of npm
+- [x] **Track 1 — The engine, with npm and pnpm.** Code moves, and fields get their names by package manager. At the end, the tests of npm
       and pnpm pass with their expectations changed in the names of fields alone; the same three real projects give the same answers and
       counts before and after, online and offline, in no more time; a test holds a package that npm's signature contradicts to
       `differs`, which none does today; the status shows the counts and no name; a second adapter, made up in the tests and shaped as
