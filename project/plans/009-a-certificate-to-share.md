@@ -132,12 +132,12 @@ repository:
   "testedAt": "2026-12-25",
   "about": "Hostile input against the four implementations",
   "ended": { "kind": "ok", "exitCode": 0 },
-  "filesMatchCommit": { "result": "verified", "excepted": 1, "packages": { "npm": { "signed": 117 } } },
+  "filesMatchCommit": { "result": "verified", "excepted": 1, "packages": { "npm": { "signed": 117 }, "cargo": { "locked": 25 } } },
   "testFiles": 0,
   "enforced": { "memory": "hard", "network": "blocked", "filesystem": "hard", "disk": "soft" },
   "by": "explosive-sandbox 0.3.0",
   "record": "sha256:…",
-  "reading": "Written by who ran the test; nothing signs it. Exit code 0 means that the command ended with 0. Only the project's files and its npm packages were compared: not its .git, nor what came with the system image."
+  "reading": "Written by who ran the test; nothing signs it. Exit code 0 means that the command ended with 0. Only the project's files and the packages counted here were compared: not its .git, nor what came with the system image."
 }
 ```
 
@@ -145,7 +145,8 @@ repository:
 - `projectFolder` is there only when the project is a folder inside the repository, as a package of a monorepo, and says which. With
   `about`, it is the only free text.
 - `ended` is how the command ended. A command that prints failures and exits with 0 is `ok`, and `reading` tells the reader.
-- `filesMatchCommit` is the answer of `verify`, with how many files were let through. Never a path. It is not called `verified`, since a
+- `filesMatchCommit` is the answer of `verify`, with how many files were let through, and how many packages each step of Plan-010's
+  scale vouches for. Never a path. It is not called `verified`, since a
   reader would take that for the project.
 - `enforced` is the verdict's, whole. On `macos-native` it says `best-effort` for the file system, and a reader has to see it.
 

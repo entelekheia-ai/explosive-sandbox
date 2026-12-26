@@ -40,7 +40,8 @@ uses them. Rust's crates come next, then Python's wheels. The next one should co
 2. No adapter can make a run `verified` by itself: it says what to compare and with what, and the engine compares.
 3. The answers for npm and pnpm are those of before, proved by the tests they have today.
 4. The crates of a Rust project are compared with the archives its `Cargo.lock` names, with no network.
-5. Every count says from which package manager, and what vouched: a signature of the registry, or the commit's own lockfile.
+5. Every count says from which package manager, and what vouched, on one scale: the host's signature, the host's word, a commit of a git
+   repository, or the project's own lockfile.
 
 ## Scope
 
@@ -73,7 +74,7 @@ and `src/verify.rs` name npm in their own rules and sentences. Read for what is 
 | Reference | opens and hashes, within bounds | where the user's cache keeps the archive, and the hash the lockfile has for it |
 | Unpack | reads the archive as a stream: size, count, depth and names bounded, nothing written | which kind of archive, and which first folder is dropped |
 | Compare | every file by hash, none missing and none more | what the tool writes beside a package or changes in it, recognised one by one |
-| Vouch | decides `signed`, `locked` or without proof | who signs, with which keys, and what may be asked of which address |
+| Vouch | proves a step of the scale and gives the highest | which steps there are, with which keys, and what may be asked of which address |
 
 ```mermaid
 flowchart LR
@@ -83,9 +84,11 @@ flowchart LR
     A3["Python"] --> E
     E --> C["Compare with the archive"]
     C --> V{"What vouches?"}
-    V -- "the registry's signature" --> G["signed"]
+    V -- "the host's signature" --> G["signed"]
+    V -- "the host's word" --> P["published"]
+    V -- "a commit of a repository" --> K["git-commit"]
     V -- "a hash in the commit's lockfile" --> L["locked"]
-    V -- "neither" --> N["without proof"]
+    V -- "none" --> N["without proof"]
 ```
 
 An adapter is a Rust trait with no access of its own to the disk or the network. It is given the texts it asks for, already bounded, and
@@ -93,22 +96,30 @@ gives back claims: this folder says it is this package, this is its archive. All
 so the engine checks each path, name and hash again. A package that two adapters claim is refused to both, and counts as files of the
 project.
 
-### Signed and locked
+### A scale of what vouches
 
-npm's registry signs each version. Neither crates.io nor its index is signed, and PyPI has signed statements for some files only. But
-`Cargo.lock` and `uv.lock` have the SHA-256 of each archive, and are files of the commit. So a second answer is possible, and it is a
-strong one:
+Package managers differ in what they give to check a package by, so each package gets a step of one scale, the highest that was
+proved:
 
-| | Means | Needs |
-|---|---|---|
-| signed | this is what the registry published under that name | a signature, from npm's cache or the network |
-| locked | this is the very archive that the commit asked for | a lockfile that is the commit's, and the archive in the user's cache |
+| Step | Means | Proved by | npm, pnpm | cargo | Python |
+|---|---|---|---|---|---|
+| `signed` | the host published this under that name | a signature of the host, with a key held here | yes | no | for some files |
+| `published` | the host says that this is what it has under that name | its answer over HTTPS, now | not needed | yes | yes |
+| `git-commit` | this is what a repository has at the commit that the lockfile names | the commit's tree, hashed again | later | yes | later |
+| `locked` | this is the archive that the project's commit asked for | a hash in a lockfile that is the commit's | yes | yes | yes |
+| none | nothing vouches for it | | | | |
 
-"Locked" holds only when the lockfile in the run is the one in the commit. It fixes the content as well as a tracked file does. It does
-not say that the archive is what a registry shows under that name: a commit can point elsewhere. The answer keeps the two apart, and never calls the second one signed.
+`git-commit` and `locked` fix the content as well as a tracked file does, and hold only when the lockfile in the run is the one in
+the project's commit. They do not say what a host shows under that name: a commit can point elsewhere. The two above them add that. `published`
+rests on the host's word at that moment, and leaves no proof that can be checked again without it.
 
-`package-lock.json` and `pnpm-lock.yaml` have such hashes too. Whether that is enough for npm when there is no signature is an open
-question below.
+A run is `verified` when every package has a step, whichever it is, since the files are then those the commit fixes. The first line and
+the fields give the count of each step for each package manager, and the lowest one, so nobody takes a locked package for a signed one:
+`verified, packages: 117 npm signed, 25 cargo locked`. A package with none leaves the run `unconfirmed`, and one that is not what its
+step says it is makes it `differs`. A step is never inferred from another, and with the network off the answer says which could not be
+asked.
+
+This lets `verify` answer with the network off for a project whose lockfile has the hashes, npm's included, which today it cannot.
 
 ### The record and the answers
 
@@ -123,7 +134,9 @@ By default cargo keeps crates in the user's folder, outside the project, where t
 inside, by `cargo vendor` or a `CARGO_HOME` in the project. The adapter reads a folder of vendored crates and the `registry/src` of
 such a `CARGO_HOME`. Each crate is compared with its `.crate`, from cargo's own cache on this machine, whose hash has to be that of
 `Cargo.lock`. The hashes that `cargo vendor` writes beside each crate are the project's word, and are not believed. What it leaves out
-or adds, against the archive, is measured before the adapter is written. A crate from a git address or a path has no archive, and is without proof.
+or adds, against the archive, is measured before the adapter is written. A crate from a
+git address has its commit in `Cargo.lock`, and is compared with the tree of that commit in cargo's own copy of the repository, by the
+reader this repository has. One from a path is a folder of the project.
 
 ### Python
 
@@ -141,7 +154,7 @@ Track 2 comes after Plan-009's Track 2 and before its trial on ref-id, whose Rus
       the tests of npm and pnpm pass with their expectations changed only in the names of fields; the same project gives the same counts
       before and after, on three real ones, in no more time; no file outside the adapters names npm but for text and tests; a second
       adapter, made up in the tests, is added in one module and one line; and the battery of hostile cases passes on both. It writes
-      ADR-0007, on what vouches for a package. A security review on the strongest model reads it before it merges.
+      ADR-0007, on the scale, which supersedes what ADR-0002 says of npm's signature. A security review on the strongest model reads it before it merges.
 - [ ] **Track 2 — Cargo.** At the end, a clean clone of a public Rust project with its crates vendored is `verified` with the network off;
       one byte changed in a crate, a file more, a file less, another version under the same name and a `Cargo.lock` that is not the
       commit's are each told; and the battery passes. A security review on the strongest model reads it before it merges.
@@ -168,6 +181,11 @@ Track 2 comes after Plan-009's Track 2 and before its trial on ref-id, whose Rus
   Rationale: the maintainer's ruling: others should be easy to add.
   Date / Author: 2026-12-25 / Danilo Borges
 
+- Decision: each package has a step of a scale that says what vouches for it, and any step leaves a run `verified`.
+  Rationale: the maintainer's ruling, asked whether a lockfile's hash is enough: some package managers sign, so that the package can be
+  told to be the host's, others come from a commit in git, and the answer should say which.
+  Date / Author: 2026-12-26 / Danilo Borges
+
 - Decision: adapters are compiled in, and compare nothing themselves.
   Rationale: an adapter reads what a hostile project wrote. If it gave the answer, each new one could open a way to be `verified`, and
   each would need its own bounds.
@@ -178,7 +196,7 @@ Track 2 comes after Plan-009's Track 2 and before its trial on ref-id, whose Rus
   forms to read.
   Date / Author: 2026-12-25 / the coordinating session, revertible by the maintainer
 
-- Decision: implementation goes to subagents by track, behind the repository's gate; the trait, what `locked` means and the triage of
+- Decision: implementation goes to subagents by track, behind the repository's gate; the trait, the scale and the triage of
   reviews stay with the session that runs the plan.
   Rationale: they are the promises every later adapter rests on.
   Date / Author: 2026-12-25 / the coordinating session, revertible by the maintainer
@@ -190,13 +208,6 @@ Nothing yet.
 <!-- ===== END LIVING SECTIONS ===== -->
 
 ---
-
-## Open questions
-
-- **Is a run `verified` when its npm packages are only locked?** (a) Yes, and the first line says how many were signed and how many
-  locked: `verify` then works with the network off, and all package managers follow one rule. (b) No: where a registry signs, its
-  signature is needed, as today. Recommended: (a). What `verified` promises is that the files are the commit's, and the commit names
-  each archive by its hash.
 
 ## Related
 
