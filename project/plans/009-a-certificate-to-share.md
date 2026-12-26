@@ -47,7 +47,8 @@ tell the project under test from the files that test it, which today it mixes.
 ### In scope
 
 - Test files in a place of their own, told apart in the record and in the answer of `verify`.
-- The `certificate` parameter of a run, `certificate check`, the public form, and the private copy.
+- The `certificate` parameter of a run, `certificate save` for a run already made, `certificate check`, the public form, and the
+  private copy.
 - `verify` of a run already made, over MCP.
 - A first real use, on ref-id.
 
@@ -60,15 +61,16 @@ tell the project under test from the files that test it, which today it mixes.
   that a certain program wrote it, and the user holds that program.
 - **Proof for a stranger that the test ran.** Nothing here gives it; see "What it proves".
 - **The app.** Its certificate screen is Plan-007's Track 6.
-- **A declaration of a run already made.** It is made again with the parameter. Doing it later would need the spec and the test
-  files a second time, and a comparison with what ran.
 - **A configuration file in the tested repository.** The project under test may be hostile, and would then decide what is written on
   the host. When to ask, and with which sentence, is a line of the script that asks for the run.
 - **A gate that asks for a declaration,** in a commit hook or in CI. It reads the file and needs nothing from here. It waits for what
   the trial shows of the form.
-- **A check of the dependencies of Rust, Swift and Python.** `verify` compares two things: the project's files with the commit, and
-  installed npm packages with npm's signatures. It knows no other registry, so a declaration says "npm packages" and never
-  "dependencies".
+- **A check of the dependencies of Rust and Python.** `verify` compares two things: the project's files with the commit, whatever their
+  language, and installed npm packages with npm's signatures. Neither crates.io nor its index is signed, and PyPI has signed
+  statements for some files only. But `Cargo.lock` and `uv.lock` are in the commit and have the SHA-256 of each archive, so "these are
+  the dependencies the commit names" can be checked without a network, where the packages are in the project's folder and not in the
+  image. That is a plan of its own. The declaration counts packages by where they come from, so that others can be added, and until
+  then says "npm packages" and never "dependencies".
 
 ## Design
 
@@ -105,7 +107,10 @@ MCP is the main way agents use the sandbox, so what a run can be asked is asked 
 | MCP | `sandbox_run` with `"certificate": {"about": "Hostile input against the four implementations"}` |
 | Command line | `run --spec <file> --certificate "Hostile input against the four implementations"` |
 
-It asks for `verify` too, against the run's own commit. The declaration is written only when both hold: the command ended with 0,
+A run already made has the same, by its name: `certificate save --run <run> --repo <dir> --about "<sentence>"`, and a tool of that name
+over MCP. Everything below holds for both.
+
+It asks for `verify` too, against the run's own commit, or takes the answer that is kept. The declaration is written only when both hold: the command ended with 0,
 and the files are `verified`. Nobody has to be there to confirm, and a failure is never published by mistake, before its fix. In
 any other case nothing is written, and the answer says which of the two failed. `run` exits with 0 whatever the verdict, so with
 `--certificate` it has an exit code of its own when there is no declaration, and a script can stop. Over MCP the answer has
@@ -131,7 +136,7 @@ repository:
   "testedAt": "2026-12-25",
   "about": "Hostile input against the four implementations",
   "ended": { "kind": "ok", "exitCode": 0 },
-  "filesMatchCommit": { "result": "verified", "signedNpmPackages": 117, "excepted": 1 },
+  "filesMatchCommit": { "result": "verified", "excepted": 1, "packages": { "npm": { "signed": 117 } } },
   "testFiles": 0,
   "enforced": { "memory": "hard", "network": "blocked", "filesystem": "hard", "disk": "soft" },
   "by": "explosive-sandbox 0.3.0",
@@ -167,8 +172,12 @@ has the names and not the values, which can be secrets. `record` in the declarat
 each with its length. The random number is there because a command is short: without it, whoever suspects one could confirm it by
 the hash.
 
-It is written before the declaration, only for a run that gets one, and is not rotated. So the reference page no longer says that
-deleting `journal/` erases what is stored.
+As a run ends, all of that is at hand. For a run already made the journal has the line alone, so the entry gains the image's name and
+digest, what the policy filled in, and a hash of the spec. `save` takes the spec with `--spec`, and refuses it when the hash is
+another. Without it the declaration is written all the same, and the record says that it holds no spec and no text of a test file.
+
+The record is written before the declaration, only for a run that gets one, and is not rotated. So the reference page no longer says
+that deleting `journal/` erases what is stored.
 
 `certificate check <file> --repo <dir>`, and a tool that does the same over MCP, says whether the declaration is well formed, whether
 the repository has its commit, and, on the machine that has the record, whether the record is still the one it names. Everything in
@@ -224,9 +233,10 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
       run with test files on a project that has the folder; and an untracked file of the project is never covered by a test file beside
       it. It writes ADR-0005 and corrects `README.md` and `docs/reference/verify.md`. A security review on the strongest model reads it
       before it merges.
-- [ ] **Track 2 — The declaration.** The parameter on both entrances, the public form, the private record, `certificate check`, the
+- [ ] **Track 2 — The declaration.** The parameter on both entrances, `certificate save`, the public form, the private record, `certificate check`, the
       reference page, and `verify` as a tool. At the end, one run over MCP leaves the declaration, and the same on the command line; a command that fails, files
-      that differ and packages without proof leave none, and say why; a declaration of a run made to have a distinct text in the command,
+      that differ and packages without proof leave none, and say why; a run made before
+      gets one by its name, and is refused with a spec that is not its own; a declaration of a run made to have a distinct text in the command,
       the output, the image, the environment, each path and each test file has none of them; a `.explosive-sandbox` or a `journal` in it
       that is a link, a file or a pipe is refused; the record outlives the journal and one changed byte of it fails `check`; and a forged
       declaration is never answered as good. It writes ADR-0006, on the public form and what it does not prove, and corrects `AGENTS.md`
@@ -279,11 +289,19 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
   The first design kept it from MCP and had a command to give after the run.
   Date / Author: 2026-12-25 / Danilo Borges
 
-- Decision: there is no command to declare a run already made, and no configuration file in the tested repository.
-  Rationale: with the parameter, the spec and the test files are at hand as the run ends, and nothing has to be given twice and
-  compared. A file in the repository would let the project under test decide what is written on the host; the maintainer leaned to
-  tooling too.
+- Decision: no configuration file in the tested repository.
+  Rationale: it would let the project under test decide what is written on the host; the maintainer leaned to tooling too.
   Date / Author: 2026-12-25 / the coordinating session, revertible by the maintainer
+
+- Decision: `certificate save` stays, for a run already made, beside the parameter.
+  Rationale: the coordinating session had taken it out as no longer needed, which the maintainer had not asked for: the remark was
+  about the folder.
+  Date / Author: 2026-12-25 / Danilo Borges
+
+- Decision: the check of Rust's and Python's dependencies is to be done, in a plan of its own.
+  Rationale: the maintainer wants it, perhaps before this plan. ref-id has 25 crates and no dependency of Swift or of Python at run
+  time.
+  Date / Author: 2026-12-25 / Danilo Borges
 
 - Decision: no exception for `.explosive-sandbox/` in `verify`, and the digest of the test files is not published.
   Rationale: a committed declaration is a file of the commit, and an exception would be a place to hide a file. The hash of a known
