@@ -16,7 +16,7 @@ vibe-ops-template: task@3
 
 | Field | Value |
 |---|---|
-| Status | Planned |
+| Status | In Progress |
 | Created | 2026-12-26 |
 | Author | Danilo Borges |
 | Issue | none; the plan holds the summary |
@@ -56,17 +56,24 @@ free text of who asks, required, of 1 to 1000 characters, with the bounds of `ab
 
 ### 2. What the journal's line gains — P0
 
-**What:** the image's name and digest, what the policy filled in (limits, network, masks), and the hash of the spec.
-**Change:** the digest is `configuration.descriptor.digest` of `container image inspect`, asked before the run and again after it. The hash is
-SHA-256 over the spec as it was parsed, in one fixed form, so that MCP and the command line give the same one, with the names of the
-environment's variables and not their values. A secure run gets none of the three. The status leaves them out.
+**What:** three members of `JournalData`, each optional and set through `Provenance`, so that a run which ended before it had a stage has none:
+
+| Member | |
+|---|---|
+| `image` | `{ name, digest }` of a container run: the name as it was resolved, and `configuration.descriptor.digest` of `container image inspect <name>` |
+| `filled` | what the policy filled in: `network`, the whole `limits` ([`ResolvedLimits`]) and `masks` |
+| `specHash` | `sha256:` and 64 digits, of the spec as it was parsed |
+
+**Change:** the digest is asked as the stage is made and again after the run, with a deadline of a few seconds and no failure of the run: `digest` is there only when both
+answers are the same. The hash is over `serde_json` bytes of the `RunSpec` with the value of each environment variable empty, so MCP and the command line give the same one. `with_provenance` leaves the
+three out of a secure entry. `status::ended` removes the three, and `clipped` does not say so, as with `sets`.
 
 ## Implementation order
 
-- [ ] The merge of Track 1, and this file read again: `Verification` has here `signed` and `excepted` alone, and Plan-010's Track 2 keeps in it the counts by
+- [x] The merge of Track 1, and this file read again: `Verification` has here `signed` and `excepted` alone, and Plan-010's Track 2 keeps in it the counts by
       manager and step, of `signed`, `published`, `git-commit` and `locked`
-- [ ] A package whose version its host has withdrawn is still vouched for: the declaration says how many, if the answer of `verify` counts them
-- [ ] The form as types, committed as the contract of 052 and 053, in the main loop
+- [x] A package whose version its host has withdrawn: no answer of `verify` counts them today, so the form has no field for it
+- [x] The form as types, committed as the contract of 052 and 053, in the main loop: `crates/core/src/certificate.rs`
 - [ ] Item 2, by one implementer behind the gate
 
 ## Surprises & Discoveries
@@ -80,3 +87,10 @@ environment's variables and not their values. A secure run gets none of the thre
   without a digest.
 - Ruling: the form is told by the version in `by`, so a change of the form always comes with a new version, and `check` reads the form of each version released
   before it — cost if wrong: two builds of one version with two forms, which only the trial can have.
+- Observation: asking `container` for an image's digest takes 0.04 s, five times over.
+- Ruling: the declaration has `outsideLockfile` when there is something to count — else a signed package that the commit does not name would be taken for one it asked
+  for — cost if wrong: a field more.
+- Ruling: `about` and `reading` have no line break and no character that is not seen as it is, those that change the direction of the text or take no room among them —
+  cost if wrong: an emoji made of several characters is refused.
+- Ruling: a version that adds a field to the spec gives another hash for the same text, and `save --spec` then refuses the spec of a run of before — cost if wrong: that record has no
+  spec.

@@ -16,7 +16,7 @@ vibe-ops-template: task@3
 
 | Field | Value |
 |---|---|
-| Status | Planned |
+| Status | In Progress |
 | Created | 2026-12-26 |
 | Author | Danilo Borges |
 | Issue | none; the plan holds the summary |
@@ -46,9 +46,16 @@ Owns: a new `src/certificate.rs` and its tests; `src/repo.rs` for the root of th
 ### 1. The record — P0
 
 **What:** `certificates/<digest>/` in the data directory, for the user alone, made whole under another name and then renamed.
-**Change:** the digest is SHA-256 over a line that names the form, then each part in a fixed order with a byte that says whether it is there and its
-length in 8 bytes: the declaration without `record`, the journal's line, the answer of `verify`, the spec, what the policy filled in, the image,
-and the 128 random bits.
+**Change:** the digest is SHA-256 over the line `explosive-sandbox record 1\n`, then each part in this order: a byte that is 1 when the part is there and 0 when it is not, and for one that is there
+its length in 8 bytes, the high one first, and its bytes. The journal's line has what the policy filled in and the image, so they are no parts of their own.
+
+| Part | File | |
+|---|---|---|
+| the declaration | `declaration.json` | `Declaration::covered` |
+| the run | `run.json` | the journal's line as `serde_json` writes the entry that was read |
+| the answer | `verification.json` | the kept `Verification` it rests on |
+| the spec | `spec.json` | with the test files, and the environment's values empty; absent when it is not at hand |
+| the random bits | `random` | 16 bytes of the system's |
 
 ### 2. The writing — P0
 
@@ -58,18 +65,34 @@ and the 128 random bits.
 again each time, also with a kept answer, and must have the run's commit and the same folder in it.
 
 The folder's `README.md` is written after the declaration, by the same rules, when no name there is `readme.md` in any letter case, a link or a folder
-included. Its text is a constant with the version's address.
+included. Its text is `src/certificate/page.md`, with the version in the place of `{version}`.
 
 ### 3. The check — P0
 
 **What:** the file is read with a bound and without following a link; the form, the commit and the record are answered apart.
 **Change:** with the record at hand its digest is computed again, and each field of the declaration is compared with the one in it. Exit code 0 only
-when the record is there and agrees, 1 when something contradicts, 2 when the file is no declaration or one of a later version, and 3 when the record is not on this machine, with
-the sentence that nothing of the test could be checked.
+when the record is there and agrees and the repository has the commit, 1 when something contradicts, 2 when the file is no declaration or one of a later version, and 3 when the record is not on this machine or the commit is not in the repository, with
+the sentence that says what could not be checked.
+
+## Design
+
+`src/certificate.rs` has four functions, over a data directory that is given, and no global state. An implementer that finds one of these wrong against the code stops and says so.
+
+1. `declare(data, run, project, request, spec, policy, ask, cancelled) -> Result<Declared, Refusal>`, for a run in the journal. In this order: `Request::check`; `check_private`; the entry, by `journal::find`;
+   `certificate::passed`; the hash of `spec`, when one is given, against `specHash`, which has to be there; the repository's root, which is the canonical `project` without `Checkout::inside`,
+   under `projectPaths`; the answer; `Declaration::of`; `cancelled()`; the record; the declaration; the page. `Declared` has the path of the file, the digest, and why the page was not written, if it was not.
+2. **The answer** is the one that stands by `Verification::standing` when it is `verified` about the run's own commit, and else `ask()`, which makes one and keeps it; one that stands and `differs` is the end. With a kept
+   answer the repository is still opened: `verify.rs` gives one function that says whether it has the commit the entry started from, at the same folder, and nothing is written without that.
+3. `before(spec, request, secure, policy) -> Result<(), Refusal>`, asked before a run: the request; a secure run; no project; the root not admitted; no commit at `HEAD`, or none that
+   has the folder; and `.explosive-sandbox` or its `journal` there as anything but a folder. It writes nothing.
+4. `check(data, file, repo) -> Checked`, with the four results and exit codes of item 3 above, the summary in a sentence of ours, and no text of the file.
+
+Paths are walked from the root's descriptor with `openat`, `O_NOFOLLOW` and `O_DIRECTORY`, one step at a time. New folders in the repository are 0755 and files 0644; the record's are 0700
+and 0600. `Policy` gets one public function that says whether a path is under `projectPaths`, used by the check of today too.
 
 ## Implementation order
 
-- [ ] The contract of 051 is committed
+- [x] The contract of 051 is committed
 - [ ] Red tests: the first declaration makes the `README.md`, the second leaves its bytes and its times, one of the project's, `readme.md` and a link stay as they are; a link, a file and a pipe in the place of each folder; an existing file; one changed byte in each part of the record; each field of a declaration
       changed with `record` kept; a digest that is a path; a file over the bound; control characters in each text
 - [ ] Items 1 to 3, by one implementer behind the gate

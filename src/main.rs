@@ -156,6 +156,7 @@ enum Document {
     QueueEntry,
     JournalEntry,
     Status,
+    Declaration,
 }
 
 impl From<Document> for document::Document {
@@ -167,6 +168,7 @@ impl From<Document> for document::Document {
             Document::QueueEntry => Self::QueueEntry,
             Document::JournalEntry => Self::JournalEntry,
             Document::Status => Self::Status,
+            Document::Declaration => Self::Declaration,
         }
     }
 }
