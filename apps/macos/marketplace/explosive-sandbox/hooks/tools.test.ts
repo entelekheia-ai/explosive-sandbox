@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, test } from 'claude-code/testing'
-import { ALLOW, argumentsOf, KERNEL_QUESTION, NETWORK_QUESTION, OFFLINE, RUN, runArguments, START, startArguments, startFor, START_QUESTION, START_WITH_KERNEL, STATUS, understand, VALIDATE } from './tools'
+import { ALLOW, argumentsOf, KERNEL_QUESTION, networkQuestion, OFFLINE, RUN, runArguments, START, startArguments, startFor, START_QUESTION, START_WITH_KERNEL, STATUS, understand, VALIDATE } from './tools'
 
 const ok = { verdict: 'ok', exitCode: 0 }
 const stopped = { verdict: 'refused', refusal: { key: 'containerService', reason: 'stopped' } }
@@ -19,7 +19,8 @@ function engine(on: any, verdicts: object[], asks: string[] | undefined, answers
   })
   on('process.run', (_: unknown, e: any) => {
     const answer = (stdout: string, exitCode = 0) => ({ value: { exitCode, stdout, stderr: '' } })
-    if (e.argv[0] === 'container') {
+    if (e.argv[1] === 'tools') return answer(JSON.stringify({ tools: [], watch: [], container: '/opt/container' }))
+    if (e.argv[1] === 'system') {
       seen.started.push([...e.argv])
       return answer('')
     }
@@ -87,7 +88,8 @@ test('the network is asked for before the run, and only a yes approves it', asyn
   expect(await approved()).toBe(false)
   // Nobody there.
   expect(await approved()).toBe(false)
-  expect(seen.questions).toEqual([NETWORK_QUESTION, NETWORK_QUESTION, NETWORK_QUESTION])
+  const question = networkQuestion(undefined)
+  expect(seen.questions).toEqual([question, question, question])
 })
 
 test('nothing is asked that the policy decides, and all is when it cannot be told', async ($, on) => {
@@ -99,8 +101,9 @@ test('nothing is asked that the policy decides, and all is when it cannot be tol
 
 test('a policy that cannot be told is asked about', async ($, on) => {
   const seen = engine(on, [ok], undefined, [ALLOW])
-  await call($, RUN, { argv: ['true'], verify: true })
-  expect(seen.questions).toEqual([NETWORK_QUESTION])
+  await call($, RUN, { argv: ['true'], verify: true, project: '/work/private\u202e\n' })
+  expect(seen.questions).toEqual([networkQuestion('/work/private')])
+  expect(seen.questions[0]).toContain('/work/private with npm')
 })
 
 test('a stopped system is started on a yes without the kernel, which is a question of its own', async ($, on) => {
@@ -108,8 +111,8 @@ test('a stopped system is started on a yes without the kernel, which is a questi
   expect(await call($, RUN, { argv: ['true'] })).toEqual(ok)
   expect(seen.questions).toEqual([START_QUESTION, KERNEL_QUESTION])
   expect(seen.started).toEqual([
-    ['container', 'system', 'start', '--disable-kernel-install'],
-    ['container', 'system', 'start', '--enable-kernel-install'],
+    ['/opt/container', 'system', 'start', '--disable-kernel-install'],
+    ['/opt/container', 'system', 'start', '--enable-kernel-install'],
   ])
   expect(seen.runs.length).toBe(3)
 })
@@ -148,5 +151,7 @@ test('a verdict is told from what is none, and a start from what needs none', as
   expect(understand('{"verdict":"ok"}\n')).toEqual({ verdict: 'ok' })
   for (const odd of ['', 'x', '{}', 'null', '{"ok":false}']) expect(understand(odd)).toBe(undefined)
   expect([ok, stopped, noKernel, { verdict: 'refused', refusal: { key: 'setup', reason: 'no image' } }, { verdict: 'refused' }].map(startFor)).toEqual([undefined, 'system', 'kernel', undefined, undefined])
-  expect(startArguments('system').includes('--enable-kernel-install')).toBe(false)
+  expect(startArguments('/x/container', 'system')).toEqual(['/x/container', 'system', 'start', '--disable-kernel-install'])
+  // Never by a name, which a folder of the project in the PATH could answer.
+  for (const odd of ['container', './container', null, undefined]) expect(startArguments(odd, 'system')).toBe(undefined)
 })

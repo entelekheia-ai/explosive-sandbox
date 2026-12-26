@@ -51,6 +51,11 @@ where
 {
     let enforced = backend.enforced(run);
     let refused = |r: Refusal| Ended::from(Verdict::refused(r, Some(backend.id()), Some(enforced)));
+    // What failed because the run was being stopped says that first.
+    let said = |r: Refusal| match stop() {
+        Some(who) => who.refusal_of(r),
+        None => r,
+    };
     // Before the queue and the stage: a backend that cannot run must not wait, take the native lock,
     // or clone a project.
     if let Err(r) = backend.probe() {
@@ -79,7 +84,7 @@ where
     }
     let (stage, lock_ms) = match make_stage(&context.local_name) {
         Ok(got) => got,
-        Err(r) => return refused(stop().map_or(r, Stop::refusal)),
+        Err(r) => return refused(said(r)),
     };
     let ended = if let Some(who) = stop() {
         refused(who.refusal())
@@ -98,7 +103,7 @@ where
                 } = report;
                 Verdict::finished(&observations, backend.id(), enforced, outcome).into()
             }
-            Err(r) => refused(stop().map_or(r, Stop::refusal)),
+            Err(r) => refused(said(r)),
         }
     };
     Ended {

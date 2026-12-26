@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Where a run's command is on disk while the run waits, while it holds its slot and after it ended, for
-//! every way of asking `--secure`. The runs go through the built binary with a fake `container` first in its
-//! `PATH`: starting the container takes as long as the test wants, and then fails.
+//! every way of asking `--secure`. The runs go through the built binary with a fake `container`: starting the container takes as long as the test wants, and then fails.
 
 mod common;
 
@@ -129,11 +128,10 @@ fn start(rig: &Rig, way: &Way) -> Running {
     if let Some(secure) = way.spec {
         spec["secure"] = json!(secure);
     }
-    let path = format!("{}:/usr/bin:/bin", rig.root.join("bin").display());
     let mut child = rig
         .cmd()
         .args(way.args)
-        .env("PATH", path)
+        .env(common::FAKE_CONTAINER, rig.root.join("bin/container"))
         .env("ES_FAKE_RIG", &rig.root)
         .envs(way.env.iter().copied())
         .stdin(Stdio::piped())
@@ -225,6 +223,9 @@ fn status(rig: &Rig) -> Value {
 /// in none at all when the run asked for `--secure`, and the status shows it only once the run ended.
 #[test]
 fn a_command_is_only_in_the_file_of_its_run_and_nowhere_when_secure() {
+    if !common::takes_a_fake() {
+        return;
+    }
     std::thread::scope(|s| {
         for (i, way) in WAYS.iter().enumerate() {
             s.spawn(move || {
@@ -284,6 +285,9 @@ fn a_command_is_only_in_the_file_of_its_run_and_nowhere_when_secure() {
 /// same and at most a second late, and the slot is free.
 #[test]
 fn a_queue_lock_held_by_another_process_delays_the_end_by_a_second_at_most() {
+    if !common::takes_a_fake() {
+        return;
+    }
     let rig = rig();
     let mut run = start(&rig, &WAYS[0]);
     wait_for("the container starts", || rig.root.join("up").exists());
@@ -309,6 +313,9 @@ fn a_queue_lock_held_by_another_process_delays_the_end_by_a_second_at_most() {
 
 #[test]
 fn a_run_whose_reader_has_gone_cleans_up_and_exits_by_itself() {
+    if !common::takes_a_fake() {
+        return;
+    }
     let rig = rig();
     let mut run = start(&rig, &WAYS[0]);
     wait_for("the container to be started", || {

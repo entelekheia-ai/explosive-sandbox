@@ -44,6 +44,15 @@ impl Stop {
     pub fn refusal(self) -> Refusal {
         Refusal::unkeyed(format!("stopped before its command ran: {}", self.who()))
     }
+
+    /// [`refusal`](Self::refusal) of a run that `failed` while it was being stopped, which it keeps: that can say what is left of it.
+    pub fn refusal_of(self, failed: Refusal) -> Refusal {
+        let own = self.refusal();
+        match failed.reason.starts_with(&own.reason) {
+            true => failed,
+            false => Refusal::unkeyed(format!("{}; {}", own.reason, failed.reason)),
+        }
+    }
 }
 
 /// The caller of a backend's run, as the run sees it. A closure is one that only wants to know of the start.

@@ -22,6 +22,8 @@ use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -187,6 +189,11 @@ impl std::fmt::Display for QueueError {
 }
 
 impl std::error::Error for QueueError {}
+
+/// Where the runs that wait have their files, in the queue directory `queue`.
+pub fn waiting_dir(queue: &Path) -> PathBuf {
+    queue.join(WAITING_DIR)
+}
 
 /// Opens the queue directory without following a symlink and requires it to belong to this user
 /// with no group or other access: a directory anyone else can write to would let them swap a slot
@@ -426,20 +433,55 @@ fn lock_in_turn(file: File, gives_up: &dyn Fn() -> bool) -> std::io::Result<Opti
         Err(TryLockError::Error(e)) => return Err(e),
         Err(TryLockError::WouldBlock) => {}
     }
+    // Whoever holds the lock has already kept a thread of this process waiting for as long as it was worth. No second one is left
+    // behind, or a reader that asks again and again would gather them.
+    if GIVEN_UP.load(Ordering::Acquire) > 0 {
+        while !gives_up() {
+            if lock_within(&file, false, FIRST_SLEEP)? {
+                return Ok(Some(Locked(file)));
+            }
+        }
+        return Ok(None);
+    }
     // The system's own wait has no limit, so a thread waits. One given up on goes on until it has its turn, and lets go of it at
-    // once: what it sends to nobody is dropped.
+    // once.
+    let wait = Arc::new(AtomicU8::new(WAITING));
     let (turn, taken) = std::sync::mpsc::channel();
+    let its = Arc::clone(&wait);
     std::thread::Builder::new().spawn(move || {
-        let _ = turn.send(file.lock().map(|()| Locked(file)));
+        let locked = file.lock().map(|()| Locked(file));
+        if its.swap(TAKEN, Ordering::AcqRel) == WAITING {
+            let _ = turn.send(locked);
+        } else {
+            drop(locked);
+            GIVEN_UP.fetch_sub(1, Ordering::AcqRel);
+        }
     })?;
     loop {
         match taken.recv_timeout(FIRST_SLEEP) {
             Ok(locked) => return locked.map(Some),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !gives_up() => {}
-            Err(_) => return Ok(None),
+            Err(_) if !gives_up() => {}
+            Err(_) => {
+                GIVEN_UP.fetch_add(1, Ordering::AcqRel);
+                if wait.swap(LEFT_ALONE, Ordering::AcqRel) == WAITING {
+                    return Ok(None);
+                }
+                // Its turn came just now, and what it has is on its way.
+                GIVEN_UP.fetch_sub(1, Ordering::AcqRel);
+                let locked = taken.recv().map_err(std::io::Error::other)?;
+                return locked.map(Some);
+            }
         }
     }
 }
+
+/// How many threads of this process wait for a lock that nobody here wants any more.
+static GIVEN_UP: AtomicUsize = AtomicUsize::new(0);
+
+/// A thread's wait for a lock: nobody has decided it yet, its turn came, or it was given up on.
+const WAITING: u8 = 0;
+const TAKEN: u8 = 1;
+const LEFT_ALONE: u8 = 2;
 
 /// What became of a request to signal the process of a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -748,7 +790,17 @@ mod tests {
         let gone = q.acquire_unless(&entry(1), None, &unwanted);
         assert!(matches!(gone, Err(QueueError::Cancelled)));
         assert!(at.elapsed() < Duration::from_secs(2));
+        // One reader that comes back leaves no more threads than the first did.
+        let left = GIVEN_UP.load(Ordering::Acquire);
+        assert!(left > 0);
+        assert!(matches!(snapshot(&path), Err(QueueError::Busy)));
+        assert_eq!(GIVEN_UP.load(Ordering::Acquire), left);
         suspended.unlock().unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while GIVEN_UP.load(Ordering::Acquire) > 0 {
+            assert!(Instant::now() < end, "a thread kept waiting");
+            sleep(FIRST_SLEEP);
+        }
         let (_slot, _) = q
             .acquire(&entry(1), Some(Instant::now() + Duration::from_secs(5)))
             .unwrap();

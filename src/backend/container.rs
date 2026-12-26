@@ -15,6 +15,8 @@ use std::os::fd::FromRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::openfiles::{ProcError, VmProcess};
@@ -412,10 +414,10 @@ struct Done {
     stderr: String,
 }
 
-/// A `container` command with no arguments yet. When it is nowhere the command fails to start, with the error of a file that
-/// is not there: it is never looked up by its name, which a relative directory of `PATH` could answer.
+/// A `container` command with no arguments yet. When it is in neither place the command fails to start, with the error of a file
+/// that is not there: it is never looked up by its name (see [`crate::program`]).
 pub(crate) fn container_command() -> Command {
-    let found = crate::program::container().unwrap_or_else(|| "/usr/local/bin/container".into());
+    let found = crate::program::container().unwrap_or_else(|| crate::program::PLACES[0].into());
     let mut command = Command::new(found);
     // The name a person sees in a list of processes, whatever the place it was found in.
     command.arg0("container");
@@ -473,34 +475,51 @@ fn ctl(args: &[String], deadline: Duration) -> Result<Done, String> {
     })
 }
 
-/// Stops the container of the run `run_id`, `es-<run_id>`, whatever state it is in; one that does not
-/// exist is no error. For a run whose host died: nothing else enforces its timeout any more.
-pub fn stop_run_container(run_id: &str) {
-    let _ = ctl(
-        &stop_invocation(&container_name(run_id)),
-        Duration::from_secs(20),
-    );
+/// Stops the container of the run `run_id`, `es-<run_id>`, whatever state it is in, and says whether it is known to be gone, as one
+/// that does not exist is. For a run whose host died: nothing else enforces its timeout any more.
+pub fn stop_run_container(run_id: &str) -> bool {
+    end_container(&container_name(run_id))
+}
+
+/// Stops the container `name` and says whether it was seen to end.
+fn end_container(name: &str) -> bool {
+    let done = |args: &[String], deadline| ctl(args, deadline).ok().filter(|d| d.status.success());
+    if done(&stop_invocation(name), Duration::from_secs(20)).is_some() {
+        return true;
+    }
+    // The stop also fails for one that is gone.
+    let list = ["container", "list", "--quiet"].map(str::to_owned);
+    done(&list, Duration::from_secs(5)).is_some_and(|d| !d.stdout.lines().any(|l| l.trim() == name))
 }
 
 /// Stops the run's container when it goes out of scope, on every path out of the run, a panic
 /// included. Stopping a container that is already gone is harmless.
 struct Stopper {
     name: String,
-    stopped: bool,
+    /// Whether the container was seen to end, once it was stopped.
+    ended: Option<bool>,
+    /// Set when it was not.
+    left: Arc<AtomicBool>,
 }
 
 impl Stopper {
-    fn new(name: &str) -> Stopper {
+    fn new(name: &str, left: &Arc<AtomicBool>) -> Stopper {
         Stopper {
             name: name.to_owned(),
-            stopped: false,
+            ended: None,
+            left: Arc::clone(left),
         }
     }
 
-    fn stop(&mut self) {
-        if !std::mem::replace(&mut self.stopped, true) {
-            let _ = ctl(&stop_invocation(&self.name), Duration::from_secs(20));
-        }
+    /// Stops the container, the first time, and says whether it was seen to end.
+    fn stop(&mut self) -> bool {
+        *self.ended.get_or_insert_with(|| {
+            let ended = end_container(&self.name);
+            if !ended {
+                self.left.store(true, Ordering::Relaxed);
+            }
+            ended
+        })
     }
 }
 
@@ -533,6 +552,8 @@ fn image_listed(listing: &str, image: &str) -> bool {
 pub struct ContainerBackend {
     image: String,
     service: ContainerService,
+    /// Whether a container this backend started could not be seen to end.
+    left: Arc<AtomicBool>,
     /// The label that names the run's project, as [`invocations`] takes it.
     project: Option<String>,
 }
@@ -875,8 +896,14 @@ impl ContainerBackend {
         ContainerBackend {
             image: image.into(),
             service: ContainerService::Refuse,
+            left: Arc::default(),
             project: None,
         }
+    }
+
+    /// Whether a container this backend started may still be there: its stop failed, and it was not seen to be gone.
+    pub fn left_container(&self) -> bool {
+        self.left.load(Ordering::Relaxed)
     }
 
     /// The same backend, labelling the container with the project of `run`.
@@ -898,6 +925,13 @@ impl ContainerBackend {
     /// network fetch the user did not ask for.
     fn check(image: &str, service: ContainerService) -> Result<(), Refusal> {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        if crate::program::container().is_none() {
+            let [installer, homebrew] = crate::program::PLACES;
+            return Err(setup_refusal(format!(
+                "Apple's `container` is neither {installer} nor {homebrew}. No other place is looked at, the PATH included, since a \
+                 project can put a program of its own there"
+            )));
+        }
         if !system_running()? {
             if service != ContainerService::Start {
                 return Err(stopped_refusal());
@@ -1132,19 +1166,8 @@ fn watch(
     }
 }
 
-/// The `interruption` of a run that `who` stopped, after the stop of its container `name`: it also says when `container` still lists
-/// that one, or does not answer, since the next run's sweep is then what ends it.
-fn said_to_stop(who: Stop, name: &str) -> String {
-    let listed = ctl(
-        &["container", "list", "--quiet"].map(str::to_owned),
-        Duration::from_secs(5),
-    );
-    let says = who.interruption();
-    match listed {
-        Ok(done) if done.status.success() && !done.stdout.lines().any(|l| l.trim() == name) => says,
-        _ => format!("{says}; its container could not be seen to end"),
-    }
-}
+/// Said of a run whose container may still be there: the next run's sweep is then what ends it.
+const LEFT: &str = "its container could not be seen to end";
 
 /// The sentence for a run the host did not see to its end; `None` when it saw all of it. `lost` is what
 /// went wrong while the command ran, `vm_gone` whether the VM ended before the host stopped it, and
@@ -1239,10 +1262,11 @@ impl Gated<'_> {
         .and_then(|d| parse_counters(&d.stdout));
         disk.settle(dir, disk_limit);
         let vm_gone = disk.vm_gone();
-        self.stopper.stop();
+        let ended = self.stopper.stop();
         let lost = match watched.stopped {
             // The end of its client is part of the stop, and says nothing more.
-            Some(who) => Some(said_to_stop(who, self.name)),
+            Some(who) if ended => Some(who.interruption()),
+            Some(who) => Some(format!("{}; {LEFT}", who.interruption())),
             None => watched.lost,
         };
         let (disk_peak, disk_limit_hit) = disk.finish(dir, disk_limit);
@@ -1336,6 +1360,13 @@ impl Backend for ContainerBackend {
         let name = container_name(&id);
         let inv = invocations(run, &name, stage.dir(), self.project.as_deref())?;
         self.run_invocations(run, stage, &name, &inv, caller)
+            .map_err(|refusal| match self.left_container() {
+                true => Refusal {
+                    reason: format!("{}; {LEFT}", refusal.reason),
+                    ..refusal
+                },
+                false => refusal,
+            })
     }
 }
 
@@ -1362,7 +1393,7 @@ impl ContainerBackend {
             return Err(who.refusal());
         }
         let started = Instant::now();
-        let stopper = Stopper::new(name);
+        let stopper = Stopper::new(name, &self.left);
 
         start_run_container(ctl(&inv[START], CONTROL_DEADLINE))?;
         // Before anything runs: the process that holds the share is what counts the files the guest
@@ -3163,7 +3194,7 @@ done; sleep 4; echo tried $?",
         );
         let n = name.clone();
         let panicked = std::panic::catch_unwind(move || {
-            let _guard = Stopper::new(&n);
+            let _guard = Stopper::new(&n, &Arc::default());
             panic!("the run panics");
         });
         assert!(panicked.is_err());

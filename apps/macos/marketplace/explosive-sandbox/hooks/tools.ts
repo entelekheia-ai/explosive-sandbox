@@ -3,6 +3,7 @@
 // The sandbox's three tools. Each call starts the app's program, which ends with it: a run is a process of its own, and an interrupted
 // call sends that process, and no other, a signal to end its run. What needs a person's word is asked here.
 import type { EngineInterface, On } from 'claude-code'
+import { plain } from './pane'
 import { GONE, offer, program, read } from './program'
 
 export const RUN = 'mcp__explosive-sandbox__sandbox_run'
@@ -29,9 +30,14 @@ export const START = 'Start it'
 export const START_WITH_KERNEL = 'Start it and download the kernel'
 export const NOT_NOW = 'Not now'
 
-export const NETWORK_QUESTION =
-  "This run asks to check its npm packages with npm. That sends their names and versions to registry.npmjs.org, and downloads from there " +
-  'the archives that are missing here. Allow it?'
+/** The model chooses the folder, so the question says which one it is. */
+export function networkQuestion(project: unknown): string {
+  const whose = plain(project, 200)
+  return (
+    `This run asks to check the npm packages of ${whose || 'the files it was given'} with npm. That sends their names and versions to ` +
+    'registry.npmjs.org, and downloads from there the archives that are missing here. Allow it?'
+  )
+}
 export const START_QUESTION = "Apple's container system is stopped, so the sandbox refused the run. Start it and run again?"
 export const KERNEL_QUESTION =
   "Apple's container system has no Linux kernel yet, so no container can run. Start it and download the kernel, about 680 MB?"
@@ -103,10 +109,14 @@ export function startFor(verdict: Record<string, any>): 'system' | 'kernel' | un
   return verdict.refusal?.key === 'setup' && typeof reason === 'string' && /default kernel/.test(reason) ? 'kernel' : undefined
 }
 
-export const startArguments = (what: 'system' | 'kernel') => [
-  ...['container', 'system', 'start'],
-  what === 'kernel' ? '--enable-kernel-install' : '--disable-kernel-install',
-]
+/**
+ * The start of the container system by the program at `container`, a whole path. A name would be looked up in the `PATH`, where a folder that
+ * is not a whole path is one of the project's, and the project could answer.
+ */
+export function startArguments(container: unknown, what: 'system' | 'kernel'): string[] | undefined {
+  if (typeof container !== 'string' || !container.startsWith('/')) return undefined
+  return [container, 'system', 'start', what === 'kernel' ? '--enable-kernel-install' : '--disable-kernel-install']
+}
 
 /** Asks to start the container system, and starts it on a yes. */
 async function starts($: EngineInterface, what: 'system' | 'kernel'): Promise<boolean> {
@@ -114,7 +124,9 @@ async function starts($: EngineInterface, what: 'system' | 'kernel'): Promise<bo
   if (!(await agrees($, question, yes, NOT_NOW))) return false
   let why = ''
   try {
-    const started = await $.process.run(startArguments(what), { timeoutMs: 600_000 })
+    const argv = startArguments((await offer($))?.container, what)
+    if (!argv) throw new Error('`container` is not installed')
+    const started = await $.process.run(argv, { timeoutMs: 600_000 })
     if (started.exitCode === 0) return true
     why = (started.stderr || started.stdout).trim().slice(0, 200)
   } catch (e) {
@@ -147,7 +159,7 @@ export function registerTools(on: On, options: { isSecure: boolean }): void {
       const asked = { isSecure: options.isSecure, verify: verify === true, isApproved: false }
       // Before the run, which then holds no slot while the person thinks.
       if (asked.verify && (await needs($, spec)).includes('verifyNetwork')) {
-        asked.isApproved = await agrees($, NETWORK_QUESTION, ALLOW, OFFLINE)
+        asked.isApproved = await agrees($, networkQuestion(rest.project), ALLOW, OFFLINE)
       }
       let verdict = await run($, spec, asked)
       // Twice at most: a stopped system can also turn out to have no kernel.

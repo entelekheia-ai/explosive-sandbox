@@ -18,8 +18,14 @@ case "$1 $2" in
 "image ls") printf 'NAME TAG DIGEST\nalpine latest abc\n' ;;
 "run -d")
   : > "$ES_FAKE_RIG/up"
+  while [ "$1" != --name ]; do shift; done
+  echo "$2" >> "$ES_FAKE_RIG/running"
   until [ -e "$ES_FAKE_RIG/gate" ]; do sleep 0.02; done
   exit 0 ;;
+"stop --time")
+  [ -e "$ES_FAKE_RIG/nostop" ] && exit 1
+  sed -i '' "/^$4\$/d" "$ES_FAKE_RIG/running" ;;
+"list --quiet") cat "$ES_FAKE_RIG/running" ;;
 esac
 "#;
 
@@ -106,13 +112,12 @@ fn run(rig: &Rig, spec: &Value) -> Command {
     let file = rig.root.join(format!("spec-{}.json", left_in(&rig.root)));
     std::fs::write(&file, spec.to_string()).unwrap();
     let mut c = rig.cmd();
-    let path = format!(
-        "{}:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin",
-        rig.root.join("bin").display()
-    );
+    let fake = rig.root.join("bin/container");
+    if fake.exists() {
+        c.env(common::FAKE_CONTAINER, fake);
+    }
     c.args(["run", "--spec"])
         .arg(file)
-        .env("PATH", path)
         .env("ES_FAKE_RIG", &rig.root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped());
@@ -126,6 +131,9 @@ fn quick() -> Value {
 /// Class: every signal that asks. The container was being started, so nothing ran.
 #[test]
 fn a_run_stopped_before_its_command_is_refused_recorded_and_cleaned() {
+    if !common::takes_a_fake() {
+        return;
+    }
     for (sent, who) in [
         ("-TERM", "its caller interrupted it"),
         ("-INT", "its caller interrupted it"),
@@ -150,8 +158,70 @@ fn a_run_stopped_before_its_command_is_refused_recorded_and_cleaned() {
     }
 }
 
+/// Class: a container that its run could not see end. The run says so, and its name stays until a later run has ended it.
+#[test]
+fn a_container_that_does_not_stop_is_said_and_ended_by_a_later_run() {
+    if !common::takes_a_fake() {
+        return;
+    }
+    let rig = fake_rig(1);
+    let running = || std::fs::read_to_string(rig.root.join("running")).unwrap_or_default();
+    std::fs::write(rig.root.join("nostop"), "").unwrap();
+    let mut child = Running(run(&rig, &quick()).spawn().unwrap());
+    wait_for("the container to be started", || running().contains("es-r"));
+    signal(child.0.id(), "-TERM");
+    std::fs::write(rig.root.join("gate"), "").unwrap();
+    child.0.wait().unwrap();
+    let verdict = recorded(&rig);
+    assert_eq!(verdict["verdict"], "refused");
+    let reason = verdict["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("its caller interrupted it"), "{reason}");
+    assert!(reason.contains("could not be seen to end"), "{reason}");
+    let first = running();
+    let stages = rig.data.join("work/container");
+    assert_eq!(left_in(&stages), 1, "the name by which it is found");
+
+    // The next cannot end it either, and leaves it to be found again.
+    run(&rig, &quick()).spawn().unwrap().wait().unwrap();
+    assert!(running().contains(&first));
+    std::fs::remove_file(rig.root.join("nostop")).unwrap();
+    run(&rig, &quick()).spawn().unwrap().wait().unwrap();
+    assert_eq!(running(), "", "every one was ended");
+    assert_eq!(left_in(&stages), 0);
+}
+
+/// `nohup` starts a process for which a closed terminal does nothing, and it stays so.
+#[test]
+fn a_signal_that_was_ignored_from_the_start_ends_no_run() {
+    if !common::takes_a_fake() {
+        return;
+    }
+    let rig = fake_rig(1);
+    let command = run(&rig, &quick());
+    let mut nohup = Command::new("/bin/sh");
+    nohup
+        .args(["-c", "trap '' HUP INT; exec \"$@\"", "sh"])
+        .arg(command.get_program())
+        .args(command.get_args())
+        .envs(command.get_envs().filter_map(|(k, v)| Some((k, v?))))
+        .stdout(Stdio::null());
+    let mut child = Running(nohup.spawn().unwrap());
+    wait_for("the container to be started", || {
+        rig.root.join("up").exists()
+    });
+    signal(child.0.id(), "-HUP");
+    signal(child.0.id(), "-INT");
+    std::fs::write(rig.root.join("gate"), "").unwrap();
+    child.0.wait().unwrap();
+    let reason = recorded(&rig)["refusal"]["reason"].to_string();
+    assert!(!reason.contains("interrupted"), "{reason}");
+}
+
 #[test]
 fn stop_takes_a_waiting_run_out_of_the_queue_and_leaves_the_one_at_work() {
+    if !common::takes_a_fake() {
+        return;
+    }
     let rig = fake_rig(1);
     let mut first = Running(run(&rig, &quick()).spawn().unwrap());
     wait_for("the container to be started", || {
@@ -174,6 +244,9 @@ fn stop_takes_a_waiting_run_out_of_the_queue_and_leaves_the_one_at_work() {
 /// A process that is suspended cannot answer. It is not killed, and the command says that it did not stop.
 #[test]
 fn stop_never_kills_a_run_that_does_not_answer() {
+    if !common::takes_a_fake() {
+        return;
+    }
     let rig = fake_rig(1);
     let mut child = Running(run(&rig, &quick()).spawn().unwrap());
     wait_for("the container to be started", || {
@@ -210,10 +283,16 @@ fn holders(rig: &Rig) -> Vec<(String, u32)> {
 /// ends.
 #[test]
 fn nothing_that_ends_one_run_of_a_server_touches_another() {
+    if !common::takes_a_fake() {
+        return;
+    }
     let rig = fake_rig(4);
-    let path = format!("{}:/usr/bin:/bin", rig.root.join("bin").display());
     let root = rig.root.to_str().unwrap().to_owned();
-    let env = [("PATH", path.as_str()), ("ES_FAKE_RIG", root.as_str())];
+    let fake = format!("{root}/bin/container");
+    let env = [
+        (common::FAKE_CONTAINER, fake.as_str()),
+        ("ES_FAKE_RIG", root.as_str()),
+    ];
     let mut client = common::McpClient::start_with(&rig.data, &env, Stdio::inherit());
     let mut calls = Vec::new();
     for n in 1..=4 {

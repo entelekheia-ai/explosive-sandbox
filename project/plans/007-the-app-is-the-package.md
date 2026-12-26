@@ -154,9 +154,10 @@ catalogue is the next thing to shrink.
 Rust's runtime ignores `SIGPIPE` before `main`, and here Swift owns `main`: the library's function does it
 itself, or a closed pipe would kill a run in the middle of its cleaning.
 
-`current_exe`, with its links resolved, gives the place of the launchers, so `setup` needs no `--launchers`. The
-command looks for `container` in `PATH` and then in the fixed places `ContainerProgram.swift` has today, and
-both sides use the core's one function: an app opened from the Finder has no shell's `PATH`.
+`current_exe`, with its links resolved, gives the place of the launchers, so `setup` needs no `--launchers`.
+`container` is taken from the two places its installers put it, `/usr/local/bin` and `/opt/homebrew/bin`, by one
+function of the core that the command, the app and the plugin use. The `PATH` is not asked: `npm run` puts a
+project's own folder of programs first in it, and what is found there would run on the host.
 
 ### The tools in Claude Code
 
@@ -556,22 +557,22 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
   catalogue. At the end, the command inside the bundle passes the binary's integration tests; it starts within 5
   ms of the plain binary; a run whose reader closed its pipe still cleans up; the app opens as before; the
   bundle is for Apple silicon only; and its size is recorded.
-- [ ] **Track 2 — A process per run, that ends well.** The signals, the end of the parent, `--entry`, `stop`,
-      the MCP server that starts a process per run, the app's plugin with the tools in its hooks module, and
-      both sides of "Asking the person": in the core, `never` for the container system, `ask` for an absent
-      `verifyNetwork`, what `validate` says needs a yes and `--network-approved`; in the module, the one
-      function that asks. At the end, on each backend, an interrupted run ends as `interrupted` with its output
-      and a line in the journal, its virtual machine or processes gone; Escape in an interactive session and
-      killing Claude Code do the same, and touch no run of another session; of four runs, killing one process
-      leaves three; `stop` refuses a run of 0.2.0 or 0.3.0, a name that is not alive and a pid whose start is
-      not the entry's; it ends one that waits as `refused`; and it fails, killing nothing, when the process is
-      suspended; with `secure` on, no text of a run is in the queue or the journal; each choice of "Asking the
-      person" does what its table says, in a session, in `claude -p`, over MCP and on the command line; no
-      answer but the one that names the kernel downloads it; a model that sends the approval as an argument gets
-      none, in Claude Code and over MCP;  a run killed outright leaves the pane within ten seconds; and with a
-      session and its pane open and no run, no process of the product exists. It writes ADR-0003: no process at
-      rest, one for each run, which executable the module starts and what vouches for it. A security review on
-      the strongest model reads it before it merges.
+- [x] **Track 2 — A process per run, that ends well.** ([dossier](../tasks/056-a-process-per-run.md)) The
+  signals, the end of the parent, `--entry`, `stop`, the MCP server that starts a process per run, the app's
+  plugin with the tools in its hooks module, and both sides of "Asking the person": in the core, `never` for the
+  container system, `ask` for an absent `verifyNetwork`, what `validate` says needs a yes and
+  `--network-approved`; in the module, the one function that asks. At the end, on each backend, an interrupted
+  run ends as `interrupted` with its output and a line in the journal, its virtual machine or processes gone;
+  Escape in an interactive session and killing Claude Code do the same, and touch no run of another session; of
+  four runs, killing one process leaves three; `stop` refuses a run of 0.2.0 or 0.3.0, a name that is not alive
+  and a pid whose start is not the entry's; it ends one that waits as `refused`; and it fails, killing nothing,
+  when the process is suspended; with `secure` on, no text of a run is in the queue or the journal; each choice
+  of "Asking the person" does what its table says, in a session, in `claude -p`, over MCP and on the command
+  line; no answer but the one that names the kernel downloads it; a model that sends the approval as an argument
+  gets none, in Claude Code and over MCP;  a run killed outright leaves the pane within ten seconds; and with a
+  session and its pane open and no run, no process of the product exists. It writes ADR-0003: no process at
+  rest, one for each run, which executable the module starts and what vouches for it. A security review on the
+  strongest model reads it before it merges.
 - [ ] **Track 3 — What a run costs.** The trash and its limit, the single probe, the journal read from its end,
       and the doubt that is missing on a link to another version. The disk watch is fixed before this plan
       starts, by the rule under "The cost of a run". At the end, on a project of some 17,000 files, a run
@@ -784,6 +785,12 @@ track either settles its items or says why not.
   Rationale: the loops that act on a stop turn every 10 to 50 ms already, and a client ended by the same Ctrl-C
   as its run was a race for each call.
   Date / Author: 2026-12-26 / the session running this plan
+
+- Decision: `container` comes from two fixed places and never from the `PATH`. By the coordinating session,
+  revertible by the maintainer.
+  Rationale: a project can put a program of that name in the `PATH`, by a relative folder or by the one `npm
+  run` adds.
+  Date / Author: 2026-12-26 / the coordinating session
 
 - Decision: an adversarial review of this plan, asked by the maintainer, found no blocker, eight major points
   and four minor ones. All were checked and all are taken into the text: the options that the notice would hide,

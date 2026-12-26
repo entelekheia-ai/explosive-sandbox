@@ -416,10 +416,15 @@ pub fn command() -> u8 {
         Command::Tools => {
             let watch = data::data_dir().map(|data| {
                 let data = data::canonical(&data);
-                [data::queue_dir(&data), data::journal_dir(&data)]
+                let queue = data::queue_dir(&data);
+                [queue::waiting_dir(&queue), queue, data::journal_dir(&data)]
             });
-            let out =
-                serde_json::json!({ "tools": mcp::tools(), "watch": watch.unwrap_or_default() });
+            let out = serde_json::json!({
+                "tools": mcp::tools(),
+                "watch": watch.unwrap_or_default(),
+                // Only a path that is text: the plugin starts what this names.
+                "container": program::container().and_then(|p| p.into_os_string().into_string().ok()),
+            });
             if print_line(&out.to_string()) { 0 } else { 1 }
         }
         Command::Mcp { secure } => {

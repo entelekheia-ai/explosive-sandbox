@@ -25,7 +25,7 @@ extern "C" fn asked_by_signal(signal: libc::c_int) {
     let _ = ASKED.compare_exchange(0, who, Ordering::Relaxed, Ordering::Relaxed);
 }
 
-/// From here on a signal that would end this process asks it to end its run instead: [`asked`] says so. With `with_parent`, so
+/// From here on a signal that would end this process, and is not ignored, asks it to end its run instead: [`asked`] says so. With `with_parent`, so
 /// does the end of the process that started this one. Call it before the run is in the queue, whose entry says that its owner takes
 /// the signal.
 pub fn take_requests(with_parent: bool) {
@@ -35,8 +35,16 @@ pub fn take_requests(with_parent: bool) {
         action.sa_sigaction = asked_by_signal as *const () as usize;
         action.sa_flags = libc::SA_RESTART;
         libc::sigemptyset(&mut action.sa_mask);
-        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, STOP_SIGNAL] {
+        for signal in [libc::SIGTERM, STOP_SIGNAL] {
             libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+        // Who started this can have asked that these do nothing, as `nohup` does: the run is to outlive its terminal.
+        for signal in [libc::SIGINT, libc::SIGHUP] {
+            let mut before: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(signal, std::ptr::null(), &mut before);
+            if before.sa_sigaction != libc::SIG_IGN {
+                libc::sigaction(signal, &action, std::ptr::null_mut());
+            }
         }
     }
     if with_parent {

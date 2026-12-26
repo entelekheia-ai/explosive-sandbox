@@ -56,7 +56,7 @@ Gate: that of [Track 1](./055-one-executable.md), and `claude plugin test` over 
 - [x] P0 — items 1 to 4
 - [x] P0 — items 5 and 6
 - [x] P0 — items 7 and 8
-- [ ] P0 — items 9 and 10 (done: 9; remaining: the review)
+- [x] P0 — items 9 and 10
 
 ## Surprises & Discoveries
 
@@ -84,3 +84,20 @@ Gate: that of [Track 1](./055-one-executable.md), and `claude plugin test` over 
 - Ruling: a `container` killed at its deadline by the app (`ContainerProgram.ask`) is left to Track 5, which works on the app's side —
   Swift's `Process` has no process group — cost if wrong: a stray process until it ends by itself.
 - Deferred minor: the pane still offers "Open in app" for `/Applications` alone, although the plugin knows its own bundle.
+- Reviewed: `e350e45..aaa8832`, security, on the strongest model: no blocker, three major, two minor, one note. All stand and are mended:
+  - the plugin started `container` by its name, which a relative folder of the `PATH` could answer with a file of the project: the program
+    now says where `container` is, and only a whole path is started;
+  - a container whose stop failed was forgotten with its stage: its name stays as an empty folder until a later run has seen it end, and
+    the verdict says so on the refused path too;
+  - the question about the network did not say whose packages: it names the folder, cleaned as all text of runs is;
+  - each reader that gave up on the queue's lock left a thread: one at most now waits on for nobody;
+  - a signal ignored from the start, as `nohup` sets it, was taken all the same: `SIGHUP` and `SIGINT` stay ignored;
+  - a process asked before it read its spec writes nothing: the reference page says it.
+- Deferred minor: `stop` prints `ok` also when the container could not be seen to end; the verdict says it.
+- Ruling, of the coordination: the `PATH` is not asked for `container` at all, and the two places its installers use are — `npm run` puts
+  a project's folder of programs first in it, with a whole path, which passing over relative folders did not cover — cost if wrong: whoever has
+  `container` elsewhere is told the two places.
+- Observation: gate on 2026-12-26, after the review: `cargo test --workspace` with no failure, every integration suite but
+  `container_service` with no failure but the test that watches the whole disk, which passed alone; 41 tests of the app's plugin and 34 of the
+  one at the root, from a copy; clippy with nothing to say; the built app's executable has no entry for a stand-in of `container`.
+- Observation: the pane did not look at the folder of the waiting runs, whose files change alone: `tools` names it now.

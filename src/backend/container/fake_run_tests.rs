@@ -145,15 +145,12 @@ fn run_case(case: &str, timeout_ms: u64) -> Verdict {
         std::fs::Permissions::from_mode(0o755),
     )
     .unwrap();
-    for system in ["/usr/bin/container", "/bin/container"] {
-        assert!(!Path::new(system).exists(), "{system} would be reachable");
-    }
     let me = std::env::current_exe().unwrap();
     std::fs::copy(&me, rig.join("com.apple.Virtualization.VirtualMachine")).unwrap();
 
     let out = Command::new(&me)
         .args(["--exact", &test_path("the_run_itself")])
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("EXPLOSIVE_SANDBOX_TEST_CONTAINER", bin.join("container"))
         .env(RIG, &rig)
         .env("ES_FAKE_CASE", case)
         .env("ES_FAKE_TIMEOUT_MS", timeout_ms.to_string())

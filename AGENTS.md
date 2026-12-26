@@ -45,6 +45,8 @@ shaped for Linux and Windows later.
 - **The native launchers are signed at `setup`, on the user's machine**, never at build time: their
   entitlements carry machine-specific paths. A launcher without an embedded `Info.plist` dies at start
   with exit 133.
+- **`container` is started from two fixed places and never by its name** (`crates/core/src/program.rs`): the `PATH` can start
+  with a folder of the project, as under `npm run`, and what is found there would run on the host.
 - **Timeouts are enforced by the host**, never trusted to the guest.
 - **`bin/explosive-sandbox` is a committed `sh` shim, never a built binary.** It downloads the release
   tarball for its `VERSION` and execs it only if the tarball's sha256 is pinned in `bin/release.sha256`
