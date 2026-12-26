@@ -66,3 +66,7 @@ Done means: the acceptance the plan states, with the tests in `src/pnpm/tests.rs
   between quotes in each form now, and a test puts 17 texts at each place of a script of each form.
 - Reviewed: 7fd5c1d..761faf3, with the security lens, on the strongest model.
 - Reviewed: f7be173..fc91cfe, with the security lens, on the strongest model.
+
+## Closure
+
+- [x] Run `/vibe-ops:close-task` — do not just delete this file.

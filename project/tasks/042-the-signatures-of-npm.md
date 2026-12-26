@@ -56,3 +56,7 @@ projects against the registry.
   old key can sign a package that is then taken for npm's.
 - Ruling: a proxy of the environment is not used — it would be told the names, unsaid — cost if wrong: behind a proxy nothing is proved.
 - Reviewed: df5a730..e8d5474, with the security lens, on the strongest model.
+
+## Closure
+
+- [x] Run `/vibe-ops:close-task` — do not just delete this file.

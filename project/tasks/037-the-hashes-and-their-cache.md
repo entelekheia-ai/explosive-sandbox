@@ -69,3 +69,7 @@ Done means: the acceptance the plan states for the track, each line with a test 
 - Deferred minor: past the listing's bound, 64 MiB of paths, files the run creates are not in `changedFiles`; `truncated` and
   `incomplete` say so.
 - Observation: the cache was taken out by the maintainer's decision, with its findings; what is said of it above is history.
+
+## Closure
+
+- [x] Run `/vibe-ops:close-task` — do not just delete this file.

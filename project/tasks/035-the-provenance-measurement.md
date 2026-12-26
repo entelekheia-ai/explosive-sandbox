@@ -84,3 +84,7 @@ The composition of the commit and what differs from it was measured later the sa
   hashing is done — with two busy loops for each core and no cache, the project of 152,000 files took 5.2 to 7.4 s to hash and
   0.2 to 0.3 s to compose, and one twice its size would have been near ten — cost if wrong: a larger project waits up to
   thirty seconds before its run; version 0.2.0 had no limit, and took about 24 s there.
+
+## Closure
+
+- [x] Run `/vibe-ops:close-task` — do not just delete this file.

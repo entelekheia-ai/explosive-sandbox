@@ -49,3 +49,7 @@ name with `=`, a comma, a space or a leading `-` changes no other argument.
 - Ruling: a run with no project name gets the key `unnamed` in place of `project` — a folder can be called
   `inline-files` — cost if wrong: a reader looks up two keys.
 - Observation: `container` 1.8.0 takes a label value of 2,100 bytes, over the longest name and path a project can supply.
+
+## Closure
+
+- [x] Run `/vibe-ops:close-task` — do not just delete this file.

@@ -72,3 +72,7 @@ Done means: the acceptance the plan states, with the tests in `src/packages/test
   cost of names in an archive, of links and of a lockfile; archives and settings npm reads otherwise; and what an entry of
   another version says of packages.
 - Reviewed: 16041ab..df5a730, 7fd5c1d..e8d5474, with the security lens, on the strongest model.
+
+## Closure
+
+- [x] Run `/vibe-ops:close-task` — do not just delete this file.

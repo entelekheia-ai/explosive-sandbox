@@ -60,3 +60,7 @@ Done means: the acceptance the plan states, each line with a test in `src/compos
   files when the repository is slow.
 - Deferred minor: a `.git` that is no repository hides the one above it, where git goes on; the list then has no commit.
 - Deferred minor: characters that reverse the direction of text are written in a member as they are.
+
+## Closure
+
+- [x] Run `/vibe-ops:close-task` — do not just delete this file.
