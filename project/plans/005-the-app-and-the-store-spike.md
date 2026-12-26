@@ -279,8 +279,8 @@ are the order of writing, not of work.
 
 - [x] **Track 1 — The spike.** A minimal app in `spikes/app-store/` answered what App Sandbox allows, and
       the maintainer ruled on the channel; both are in the Decision Log.
-- [x] **Track 2 — The core and the binding.** ([the core](../tasks/025-the-core-crate.md),
-      [the binding](../tasks/026-the-swift-binding.md)) Splits the package into the three crates, moves the
+- [x] **Track 2 — The core and the binding.** (the core (closed dossier — `git show b51a59dd0ae6197c3d0c769a9a7934b2e5aa9460:project/tasks/025-the-core-crate.md`),
+      the binding (closed dossier — `git show b51a59dd0ae6197c3d0c769a9a7934b2e5aa9460:project/tasks/026-the-swift-binding.md`)) Splits the package into the three crates, moves the
       portable code into `core` with no behaviour change, adds the `ffi` crate and the XCFramework
       script. At the end, `cargo test` passes for the workspace; `core` uses no Darwin-only symbol, checked
       by `cargo check -p explosive-sandbox-core --target aarch64-unknown-linux-gnu`; the binary's integration tests pass
@@ -288,7 +288,7 @@ are the order of writing, not of work.
       journal that holds a verdict this build does not know and an `interrupted` run with null peaks: all
       of its lines arrive, the unknown verdict by its name and the peaks as absent. An
       architecture review on the strongest model reads it before it merges.
-- [x] **Track 3 — The app.** ([dossier](../tasks/028-the-app.md)) Adds the app under `apps/macos/` with the menu-bar extra and the history
+- [x] **Track 3 — The app.** (dossier (closed dossier — `git show b51a59dd0ae6197c3d0c769a9a7934b2e5aa9460:project/tasks/028-the-app.md`)) Adds the app under `apps/macos/` with the menu-bar extra and the history
       window over the binding. At the end, `xcodebuild` builds it; with `explosive-sandbox queue-hold`
       holding a slot, the menu-bar extra shows the holder within two seconds and its elapsed time grows;
       a finished run appears in the recent list and in the history window. With Orchard installed and two
@@ -303,7 +303,7 @@ are the order of writing, not of work.
       notification without output in it, a shorter one gives none, and starting the app gives none for old
       runs. `explosive-sandbox://run/<name>` opens that run from the plugin's pane; a malformed name
       and one followed by a query or a path change nothing, and an unknown one says that the run was not found.
-- [x] **Track 4 — The policy and the container system in the app.** ([dossier](../tasks/029-the-policy-editor.md)) Adds the policy editor and the start of the
+- [x] **Track 4 — The policy and the container system in the app.** (dossier (closed dossier — `git show b51a59dd0ae6197c3d0c769a9a7934b2e5aa9460:project/tasks/029-the-policy-editor.md`)) Adds the policy editor and the start of the
       container system. At the end, an edit of the policy that validates is saved and an invalid one is refused
       with the core's message, the file as it was; an edit made elsewhere meanwhile is not overwritten without
       asking; the editor keeps what it does not show, and needs no `queue.maxConcurrent` to be there; and with
@@ -315,7 +315,7 @@ are the order of writing, not of work.
       is refused, naming `setup`, under a custom data directory; a notarised release build runs a native
       command after `setup` without `codesign` having been called to sign; and `AGENTS.md` states the
       new invariant. A security review on the strongest model reads it before it merges.
-- [x] **Track 6 — A run's data.** ([dossier](../tasks/027-a-runs-data.md)) Adds `timeoutMs`, `startedAt` and `argv` to the queue entry, the read of one run, and
+- [x] **Track 6 — A run's data.** (dossier (closed dossier — `git show b51a59dd0ae6197c3d0c769a9a7934b2e5aa9460:project/tasks/027-a-runs-data.md`)) Adds `timeoutMs`, `startedAt` and `argv` to the queue entry, the read of one run, and
       the binding's `run`. At the end, the queue entry's schema and its fixtures carry the fields; an entry without them, as
       written before this track, is still read and still counts its own ceiling; a native run held behind
       the per-user lock has no `startedAt` until it starts; a snapshot taken in a loop while slots are
@@ -565,3 +565,10 @@ What the app left for later is listed in Plan-007, under "Carried from the plans
 
 - [Plan-003](./shipped/003-the-run-state-format.md) — the state the app reads.
 - [Plan-004](./shipped/004-the-status-command-and-the-pane.md) — the status document the binding returns.
+
+- Task dossiers closed and removed per the task lifecycle (`Planned → In Progress → Done → file removed, git history is the archive`):
+  - `git show b51a59dd0ae6197c3d0c769a9a7934b2e5aa9460:project/tasks/025-the-core-crate.md`
+  - `git show b51a59dd0ae6197c3d0c769a9a7934b2e5aa9460:project/tasks/026-the-swift-binding.md`
+  - `git show b51a59dd0ae6197c3d0c769a9a7934b2e5aa9460:project/tasks/027-a-runs-data.md`
+  - `git show b51a59dd0ae6197c3d0c769a9a7934b2e5aa9460:project/tasks/028-the-app.md`
+  - `git show b51a59dd0ae6197c3d0c769a9a7934b2e5aa9460:project/tasks/029-the-policy-editor.md`
