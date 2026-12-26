@@ -66,6 +66,7 @@ pub struct Status {
     pub waiters: Vec<StatusEntry>,
     /// The last runs that ended, newest first, without the text they produced, see [`StatusEntry::omitted`], and
     /// without the names of files: `sets` and the `files` of `data.changed` are left out, which `clipped` does not say.
+    /// Nor does it say that `data.image`, `data.filled` and `data.specHash` are left out.
     pub recent: Vec<StatusEntry>,
 }
 
@@ -215,6 +216,12 @@ pub(crate) fn ended(mut entry: StoredEntry, taken_at: &Timestamp) -> StatusEntry
     let (omitted, removed) = take_text(&mut entry.data);
     // The names of files are text of the project and of the workload, and the view is read by a model too.
     entry.sets = None;
+    // These are for the journal alone, and their absence is not a cut.
+    if let Some(data) = entry.data.as_object_mut() {
+        for member in ["image", "filled", "specHash"] {
+            data.remove(member);
+        }
+    }
     if let Some(changed) = entry.data.get_mut("changed").and_then(Value::as_object_mut) {
         changed.remove("files");
     }
@@ -921,6 +928,25 @@ mod tests {
         );
         assert!(status.recent[1].clipped);
         assert_eq!(status.recent[2].project.as_deref(), Some("unnamed-project"));
+    }
+
+    /// What a declaration needs is for the journal: the view has none of it, and does not say that it was cut.
+    #[test]
+    fn the_image_the_filled_and_the_spec_hash_are_not_shown() {
+        let (_t, data) = data();
+        let mut line = fixture("journal-ok.json");
+        line["data"]["image"] = json!({"name": "MARK", "digest": "MARK"});
+        line["data"]["filled"] =
+            json!({"network": "offline", "limits": {}, "masks": ["MARK".repeat(1000)]});
+        line["data"]["specHash"] = json!("MARK");
+        write_journal(&data, &[line]);
+        let status = read_valid(&data);
+        assert!(!status.recent[0].clipped);
+        let shown = &status.recent[0].envelope.as_ref().unwrap().data;
+        for member in ["image", "filled", "specHash"] {
+            assert_eq!(shown.get(member), None, "{member}");
+        }
+        assert!(!serde_json::to_string(&status).unwrap().contains("MARK"));
     }
 
     /// Class: text of the project below, or in the place of, the name of a package manager.

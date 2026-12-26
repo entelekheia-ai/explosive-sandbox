@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 
 use crate::backend::container::{self, ContainerBackend};
 use crate::backend::native::NativeBackend;
+use crate::certificate;
 use crate::context::{RunContext, owner_alive};
 use crate::data;
 use crate::drive::{Ended, drive};
 use crate::packages::Managers;
 use crate::policy::{ContainerService, Policy, Refusal, ResolvedRun};
-use crate::spec::{BackendId, DiskMode};
+use crate::spec::{BackendId, DiskMode, RunSpec};
 use crate::stage::image;
 use crate::stage::{Stage, millis};
 use crate::verdict::Verdict;
@@ -64,7 +65,11 @@ pub fn run_text_unless(
         Ok(d) => data::canonical(&d),
         Err(refusal) => return Verdict::refused(refusal, None, None).into(),
     };
-    match run.backend {
+    // The same text that was just read into a spec.
+    let spec_hash = serde_json::from_str::<RunSpec>(text)
+        .ok()
+        .map(|spec| certificate::spec_hash(&spec));
+    let mut ended = match run.backend {
         BackendId::MacosNative => {
             let backend = NativeBackend::new(data.clone());
             drive(
@@ -114,12 +119,17 @@ pub fn run_text_unless(
                 |id| {
                     let stop = stopping_orphans(data::container_root(&data));
                     let stage = container_stage(&data, id, &run, &policy, &stop)?;
+                    backend.note_image();
                     hash_stage(&stage, &run, context, cancelled);
                     Ok((Box::new(stage), 0))
                 },
             )
         }
+    };
+    if let Some(provenance) = &mut ended.provenance {
+        provenance.spec_hash = spec_hash;
     }
+    ended
 }
 
 /// Ends the container of the run it is called with, whose directory is in `root`, and says whether it is gone. All the

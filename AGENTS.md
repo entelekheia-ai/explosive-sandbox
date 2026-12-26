@@ -14,6 +14,7 @@ shaped for Linux and Windows later.
 | What a run started from: the hashes of its files, the commit and what differs from it | `src/stage/tree.rs`, `src/repo.rs`, `src/packages.rs` and `src/compose.rs`, compared with a commit in `src/verify.rs` and with the signatures of who published a package in `src/signed.rs`, the one place that uses the network; the fields are `FilesRead` and `FilesChanged` in `crates/core/src/state.rs`, and why is [ADR-0002](project/adr/0002-the-commit-and-what-differs-from-it.md), with [ADR-0007](project/adr/0007-one-scale-of-what-vouches-for-a-package.md) on what vouches for a package and [ADR-0005](project/adr/0005-what-is-tested-and-what-tests-it.md) on test files |
 | What is particular to a package manager: where its packages are, what it makes of an archive, who can be asked about them | one adapter for each, in `src/packages/` (`npm.rs` for npm and pnpm, `cargo.rs` for vendored crates), listed in `ALL` in `src/packages.rs`. An adapter says what to compare and opens nothing: `src/packages/compare.rs` and `src/signed.rs` alone make an answer. The battery in `src/packages/tests/battery.rs` runs on every one |
 | The status document: the queue and the last runs as one view, and what of an entry it leaves out | `crates/core/src/status.rs` |
+| What a repository says of a run that passed, and the full record behind it | the form is `Declaration` in `crates/core/src/certificate.rs`; `src/certificate.rs` writes and checks; why is [ADR-0006](project/adr/0006-a-declaration-of-a-passed-run.md) |
 | One run by its name, with its command and what it printed, which the status leaves out | `crates/core/src/run_data.rs` |
 | What is portable and what is macOS's | `crates/core` builds with no Darwin-only API and names no backend; stages, launchers, the runs of `container`, `setup`, the CLI and the MCP server are in `src/` |
 | Where `container` is started from, that its signature is valid, and whether it is Apple's | `crates/core/src/program.rs`; `hooks/register.ts` has the same two places, since it runs without the binary |
@@ -29,7 +30,8 @@ shaped for Linux and Windows later.
   as `best-effort`. A test that asserts a verdict also asserts `enforced`.
 - **Refuse, never fall back.** A backend whose probe fails returns `refused` with the reason. No code
   path may run a command with less isolation than the spec asked for.
-- **The original project is never writable.** Every backend runs on an APFS clone with the policy's
+- **The original project is never writable by what runs.** The host writes in it only what a certificate asks for, once the run is over: a new declaration in
+  `.explosive-sandbox/journal/` and, with the first, `.explosive-sandbox/README.md`, following no link and replacing nothing (`src/certificate.rs`). Every backend runs on an APFS clone with the policy's
   `masks` removed (the container backend mounts the clone); no exception or mount points at the
   original path, and the host never follows a path inside a run directory. On `macos-native` an app the
   project ships can still be started through LaunchServices outside App Sandbox and reach the original,

@@ -22,7 +22,10 @@ Lines are kept by count and size, not by age. When `runs.jsonl` holds 1000 lines
 take it past 64 MiB, it becomes `runs.1.jsonl`, replacing the one before. A single line larger than
 64 MiB, which a run that asks for a large `outputBytes` can produce even under the default policy, has a
 file to itself. Delete the `journal/`
-directory to erase what is stored.
+directory to erase what it stores. A run that got a [declaration](./certificate.md) has its whole line in `certificates/` too, which is not rotated: delete that one as well.
+
+A line also has the image's name and digest, what the policy filled in, and a hash of the spec without the values of its environment variables, by which a
+spec shown later can be told to be that run's.
 
 To keep the text out, ask for it in any of these ways; one is enough, and none turns off another:
 

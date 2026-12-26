@@ -30,6 +30,24 @@
       "disk": null
     },
     "stageMs": 51,
+    "image": {
+      "name": "debian:trixie-slim",
+      "digest": "sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc"
+    },
+    "filled": {
+      "network": "offline",
+      "limits": {
+        "memoryMiB": 512,
+        "timeoutMs": 60000,
+        "outputBytes": 1048576,
+        "pids": 256,
+        "cpus": 4,
+        "diskMiB": 4096,
+        "disk": "soft"
+      },
+      "masks": [".env"]
+    },
+    "specHash": "sha256:12843ac0461c510bfdbb323fc43c2d5bfae48afb96d09dc53892b9314aebe0b9",
     "files": {
       "count": 14760,
       "bytes": 3736000000,

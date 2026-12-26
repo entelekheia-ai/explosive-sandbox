@@ -76,10 +76,22 @@ fn the_mcp_server_lists_its_tools_with_their_schemas() {
     let tools = list["result"]["tools"].as_array().unwrap();
     let mut names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort();
-    assert_eq!(names, ["sandbox_run", "sandbox_status", "sandbox_validate"]);
+    assert_eq!(
+        names,
+        [
+            "sandbox_certificate_check",
+            "sandbox_certificate_save",
+            "sandbox_run",
+            "sandbox_status",
+            "sandbox_validate",
+            "sandbox_verify"
+        ]
+    );
     for tool in tools {
         let argument = match tool["name"].as_str().unwrap() {
             "sandbox_status" => "recent",
+            "sandbox_verify" | "sandbox_certificate_save" => "run",
+            "sandbox_certificate_check" => "file",
             _ => "argv",
         };
         assert!(

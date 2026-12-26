@@ -27,7 +27,7 @@ use crate::policy::{ContainerService, Refusal, ResolvedRun};
 use crate::program::{self, Container};
 use crate::spec::{BackendId, DiskMode, NetworkProfile};
 use crate::stage::{Stage, image};
-use crate::state::Provenance;
+use crate::state::{ImageUsed, Provenance};
 use crate::verdict::{
     Enforced, FilesystemEnforcement, NetworkEnforcement, Observations, RunOutcome, Strength,
     TreeEnforcement,
@@ -469,6 +469,11 @@ fn command_of(invocation: &[String]) -> Result<Command, String> {
 /// Runs `args`, an invocation of `container`, to completion, killing it at `deadline`. `Err` says what stopped it
 /// from running.
 fn ctl(args: &[String], deadline: Duration) -> Result<Done, String> {
+    ctl_capped(args, deadline, CONTROL_OUTPUT_CAP)
+}
+
+/// [`ctl`] that keeps up to `cap` bytes of each of the two streams.
+fn ctl_capped(args: &[String], deadline: Duration, cap: u64) -> Result<Done, String> {
     let mut child = command_of(args)?
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -480,8 +485,8 @@ fn ctl(args: &[String], deadline: Duration) -> Result<Done, String> {
                 args[..2.min(args.len())].join(" ")
             )
         })?;
-    let out = capped_reader(child.stdout.take().expect("piped"), CONTROL_OUTPUT_CAP);
-    let err = capped_reader(child.stderr.take().expect("piped"), CONTROL_OUTPUT_CAP);
+    let out = capped_reader(child.stdout.take().expect("piped"), cap);
+    let err = capped_reader(child.stderr.take().expect("piped"), cap);
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -678,6 +683,34 @@ fn image_listed(listing: &str, image: &str) -> bool {
     })
 }
 
+/// How long one question for the digest of an image may take.
+const DIGEST_DEADLINE: Duration = Duration::from_secs(3);
+/// The most bytes read of what `container` says of an image: it has the configuration and history of every platform.
+const DIGEST_OUTPUT_CAP: u64 = 4 << 20;
+
+/// The digest `container` has for the image `image` now; `None` when it does not say one.
+fn image_digest(image: &str) -> Option<String> {
+    let args = ["container", "image", "inspect", image].map(str::to_owned);
+    let done = ctl_capped(&args, DIGEST_DEADLINE, DIGEST_OUTPUT_CAP).ok()?;
+    done.status.success().then(|| digest_in(&done.stdout))?
+}
+
+/// `before` when `now` gives the same digest; it is not asked without one.
+fn unchanged(before: Option<String>, now: impl FnOnce() -> Option<String>) -> Option<String> {
+    before.filter(|before| now().as_ref() == Some(before))
+}
+
+/// The digest in what `container image inspect` printed for one name, as `sha256:` and 64 digits.
+fn digest_in(printed: &str) -> Option<String> {
+    let listing: serde_json::Value = serde_json::from_str(printed).ok()?;
+    let digest = listing
+        .pointer("/0/configuration/descriptor/digest")?
+        .as_str()?;
+    let digits = digest.strip_prefix("sha256:")?;
+    let is_digit = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    (digits.len() == 64 && digits.bytes().all(is_digit)).then(|| digest.to_owned())
+}
+
 /// The apple-container backend: one Linux VM per run, memory and processes bounded by cgroup v2
 /// limits the workload cannot rewrite, and no network.
 #[derive(Debug, Clone)]
@@ -688,6 +721,8 @@ pub struct ContainerBackend {
     project: Option<String>,
     /// Whether Apple signed the `container` that started a run; not set before one was.
     signed_by_apple: std::sync::OnceLock<bool>,
+    /// The image's digest as the stage was made; not set when it was not asked.
+    digest: std::sync::OnceLock<Option<String>>,
 }
 
 /// How long after one look at the clone the host asks whether another is due (see [`Pace`]). The
@@ -1141,7 +1176,14 @@ impl ContainerBackend {
             service: ContainerService::Refuse,
             project: None,
             signed_by_apple: std::sync::OnceLock::new(),
+            digest: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Asks `container` for the digest of the image and keeps it for the run's [provenance](Backend::provenance), which
+    /// asks again. For a stage that is being made. Takes a few seconds at most, and never fails.
+    pub fn note_image(&self) {
+        let _ = self.digest.set(image_digest(&self.image));
     }
 
     /// The same backend, labelling the container with the project of `run`.
@@ -1516,9 +1558,17 @@ impl Backend for ContainerBackend {
     type Stage = Stage;
 
     fn provenance(&self, stage: &Stage) -> Option<Provenance> {
+        let found = stage.provenance()?;
+        // Asked again after the run: a tag that now names another image says nothing of the one that ran.
+        let before = self.digest.get().cloned().flatten();
+        let digest = unchanged(before, || image_digest(&self.image));
         Some(Provenance {
             container_signed_by_apple: self.signed_by_apple.get().copied(),
-            ..stage.provenance()?
+            image: Some(ImageUsed {
+                name: self.image.clone(),
+                digest,
+            }),
+            ..found
         })
     }
 
@@ -1657,6 +1707,37 @@ mod tests {
             stdout: String::new(),
             stderr: stderr.to_string(),
         })
+    }
+
+    #[test]
+    fn container_image_digest_is_kept_only_when_both_answers_are_the_same() {
+        let one = || Some("one".to_owned());
+        assert_eq!(unchanged(one(), one), one());
+        assert_eq!(unchanged(one(), || Some("another".to_owned())), None);
+        assert_eq!(unchanged(one(), || None), None);
+        assert_eq!(unchanged(None, || panic!("nothing to compare with")), None);
+    }
+
+    #[test]
+    fn container_image_digest_is_read_from_what_inspect_prints_and_nothing_else_is_taken_for_one() {
+        let digest = format!("sha256:{}", "0a".repeat(32));
+        let printed = |digest: &str| {
+            serde_json::json!([{"configuration": {"descriptor": {"digest": digest}, "name": "x"}}])
+                .to_string()
+        };
+        assert_eq!(digest_in(&printed(&digest)), Some(digest.clone()));
+        for other in [
+            String::new(),
+            "not JSON".to_owned(),
+            "[]".to_owned(),
+            r#"[{"configuration":{}}]"#.to_owned(),
+            printed("sha256:0a"),
+            printed(&digest.to_uppercase()),
+            printed(&format!("{digest} ")),
+            printed(&digest)[..40].to_owned(),
+        ] {
+            assert_eq!(digest_in(&other), None, "{other}");
+        }
     }
 
     #[test]
@@ -2652,21 +2733,29 @@ mod acceptance {
     }
 
     /// No container this test created is left behind, in any state. Other tests' containers are
-    /// not this test's business, so the suite also runs in parallel.
+    /// not this test's business, so the suite also runs in parallel. `container` lists one whose VM was just killed for a
+    /// moment more, so it is asked again for some seconds.
     fn no_containers_left() {
-        let out = ctl(
-            &["container", "ls", "--all", "--quiet"].map(str::to_owned),
-            Duration::from_secs(20),
-        )
-        .unwrap();
-        let left: Vec<String> = MINE.with(|m| {
-            m.borrow()
-                .iter()
-                .filter(|n| out.stdout.lines().any(|l| l.trim() == n.as_str()))
-                .cloned()
-                .collect()
-        });
-        assert!(left.is_empty(), "containers left: {left:?}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let out = ctl(
+                &["container", "ls", "--all", "--quiet"].map(str::to_owned),
+                Duration::from_secs(20),
+            )
+            .unwrap();
+            let left: Vec<String> = MINE.with(|m| {
+                m.borrow()
+                    .iter()
+                    .filter(|n| out.stdout.lines().any(|l| l.trim() == n.as_str()))
+                    .cloned()
+                    .collect()
+            });
+            if left.is_empty() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "containers left: {left:?}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
     #[test]

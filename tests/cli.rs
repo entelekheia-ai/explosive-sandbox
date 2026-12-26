@@ -300,3 +300,23 @@ fn a_spec_over_sixteen_mib_is_refused_unkeyed() {
     let at_cap = spec_file(&ok);
     assert_eq!(validate_file(at_cap.path(), &policy).status.code(), Some(0));
 }
+
+#[test]
+fn the_help_of_verify_names_what_vouches_for_a_package() {
+    for (args, needle) in [
+        (&["run", "--help"][..], "hashes of the commit's lockfile"),
+        (
+            &["verify", "--help"],
+            "of a package that something vouches for",
+        ),
+        (
+            &["verify", "--help"],
+            "by the hash in the commit's lockfile",
+        ),
+    ] {
+        let out = bin().args(args).env("COLUMNS", "400").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(needle), "{args:?}: {flat}");
+    }
+}

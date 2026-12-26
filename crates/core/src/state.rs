@@ -12,8 +12,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::context::{RunContext, Timestamp};
-use crate::policy::{Refusal, ResolvedRun};
-use crate::spec::{BackendId, Limits, RunSpec};
+use crate::policy::{Refusal, ResolvedLimits, ResolvedRun};
+use crate::spec::{BackendId, Limits, NetworkProfile, RunSpec};
 use crate::verdict::Verdict;
 
 /// The version both entries are written at. It rises when a field is removed or changes meaning; a new
@@ -464,12 +464,43 @@ pub struct JournalData {
     /// field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_signed_by_apple: Option<bool>,
+    /// The image of a container run; absent for another backend, for a run that ended before it had a working copy, when the
+    /// entry has `omitted`, and in entries written before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImageUsed>,
+    /// What the policy filled in where the spec left a choice; absent as [`image`](JournalData::image) is, but for the backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filled: Option<Filled>,
+    /// `sha256:` and 64 hexadecimal digits of the spec as it was parsed, with the value of each environment variable
+    /// empty; absent as [`filled`](JournalData::filled) is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_hash: Option<String>,
     /// The verdict the caller received. When the entry has `omitted`, its `stdout`, `stderr` and
     /// `changedFiles` are empty, and a refusal's reason and an `interruption` are a fixed sentence.
     pub verdict: Verdict,
     /// The sizes of what `--secure` left out of the entry; absent when the entry holds the text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omitted: Option<Omitted>,
+}
+
+/// The image a container run was started from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ImageUsed {
+    /// The name as it was resolved, by the spec or else the policy's default.
+    pub name: String,
+    /// The digest `container` gave for that name both before and after the run; absent when it could not be asked, or the
+    /// two answers differ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+}
+
+/// What a run was given that its spec may have left to the policy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Filled {
+    pub network: NetworkProfile,
+    pub limits: ResolvedLimits,
+    /// The policy's masks, which were removed from the working copy.
+    pub masks: Vec<String>,
 }
 
 /// The files a run started from. Their content is fixed by the `over` of the entry's `id`, the digest of the members
@@ -733,6 +764,12 @@ pub struct Provenance {
     pub changed: Option<FilesChanged>,
     /// Whether Apple signed the `container` program the run started; `None` when it started none.
     pub container_signed_by_apple: Option<bool>,
+    /// As [`JournalData::image`].
+    pub image: Option<ImageUsed>,
+    /// As [`JournalData::filled`].
+    pub filled: Option<Filled>,
+    /// As [`JournalData::spec_hash`].
+    pub spec_hash: Option<String>,
 }
 
 /// The sizes of the text an entry does not hold.
@@ -774,6 +811,9 @@ impl JournalEntry {
                 packages: None,
                 changed: None,
                 container_signed_by_apple: None,
+                image: None,
+                filled: None,
+                spec_hash: None,
                 verdict,
                 omitted: None,
             },
@@ -832,7 +872,7 @@ impl JournalEntry {
     }
 
     /// The entry with `provenance`: the digest of the members as `over` in the identifier, and the members in `sets`. An
-    /// entry with `omitted` gets the digest in its data and no name of a file. The identifier still opens as the queue
+    /// entry with `omitted` gets the digest in its data and no name of a file, and none of `image`, `filled` and `specHash`. The identifier still opens as the queue
     /// entry's, and covers it in the scheme's sense.
     pub fn with_provenance(mut self, provenance: Provenance) -> JournalEntry {
         let Provenance {
@@ -842,6 +882,9 @@ impl JournalEntry {
             mut packages,
             mut changed,
             container_signed_by_apple,
+            image,
+            filled,
+            spec_hash,
         } = provenance;
         let root = members.as_deref().and_then(|m| ref_id::digest(m).ok());
         if self.data.omitted.is_some() {
@@ -868,6 +911,12 @@ impl JournalEntry {
         }
         self.data.stage_ms = Some(stage_ms);
         self.data.container_signed_by_apple = container_signed_by_apple;
+        // They are names the project or the user chose, and no declaration is made of such a run.
+        if self.data.omitted.is_none() {
+            self.data.image = image;
+            self.data.filled = filled;
+            self.data.spec_hash = spec_hash;
+        }
         self.data.files = Some(files);
         self.data.packages = packages;
         self.data.changed = changed;
@@ -993,6 +1042,16 @@ mod tests {
                 ..Default::default()
             }),
             container_signed_by_apple: Some(false),
+            image: Some(ImageUsed {
+                name: "MARK-image".into(),
+                digest: Some("MARK-digest".into()),
+            }),
+            filled: Some(Filled {
+                network: NetworkProfile::Offline,
+                limits: resolved(vec!["x".into()]).limits,
+                masks: vec!["MARK-mask".into()],
+            }),
+            spec_hash: Some("MARK-hash".into()),
         }
     }
 
@@ -1049,6 +1108,32 @@ mod tests {
             let none = none.to_line().unwrap();
             assert!(!none.contains("containerSignedByApple"), "{none}");
         }
+    }
+
+    /// The image, what the policy filled in and the spec's hash are kept, but of a secure run.
+    #[test]
+    fn an_entry_gains_the_image_the_filled_and_the_spec_hash_unless_secure() {
+        let run = RunContext::mint(Entry::Cli, None, false);
+        let refused = Verdict::refused(Refusal::unkeyed("x"), None, None);
+        let plain =
+            JournalEntry::ended(&run, None, refused.clone()).with_provenance(provenance(None));
+        let line = serde_json::to_value(&plain).unwrap();
+        assert_eq!(
+            line["data"]["image"],
+            serde_json::json!({"name": "MARK-image", "digest": "MARK-digest"})
+        );
+        assert_eq!(line["data"]["filled"]["network"], "offline");
+        assert_eq!(
+            line["data"]["filled"]["masks"],
+            serde_json::json!(["MARK-mask"])
+        );
+        assert!(line["data"]["filled"]["limits"]["memoryMiB"].is_u64());
+        assert_eq!(line["data"]["specHash"], "MARK-hash");
+        let secure = JournalEntry::ended_without_text(&run, None, &refused)
+            .with_provenance(provenance(None));
+        assert_eq!(secure.data.image, None);
+        assert_eq!(secure.data.filled, None);
+        assert_eq!(secure.data.spec_hash, None);
     }
 
     /// Class: the lists of a package manager, whichever it is and however many there are.

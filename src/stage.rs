@@ -658,6 +658,9 @@ impl Stage {
             packages: packages_found(&contents.packages),
             changed: self.changes.get().cloned(),
             container_signed_by_apple: None,
+            image: None,
+            filled: None,
+            spec_hash: None,
         })
     }
 
