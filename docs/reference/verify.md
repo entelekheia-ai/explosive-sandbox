@@ -21,7 +21,7 @@ packages is under the name of their package manager, which is `npm` for pnpm's t
 | `result` | Exit | |
 |---|---|---|
 | `verified` | 0 | every file of the project is the commit's or of a package that something vouches for, except those the first line names, and every tracked one was there |
-| `differs` | 1 | a tracked file is missing or not the commit's, or an npm package was altered or is not the one npm signed |
+| `differs` | 1 | a tracked file is missing or not the commit's, or a package was altered or is not the one its registry has |
 | none | 2 | there is no answer: the run or the commit is not there, no command ran, or no list of files was kept |
 | `unconfirmed` | 3 | nothing differs, and some of what the run had could not be compared: built output, a file never committed, a submodule, or a package with no proof |
 
@@ -145,7 +145,9 @@ registry, and compares its files with those the run had.
 Names and versions are what the packages declare. A workspace is as good as its folder in the commit, and as
 the [test files](#test-files) in it when that folder is `.explosive-sandbox`.
 
-An altered package is told when the commit's lockfile names it for its folder, also when the altered files are in the commit. Who writes the commit can make a dependency
+An altered package is told when the commit's lockfile names it for its folder and its archive is in the package manager's cache on this machine, also when the altered files are in the commit.
+Without the archive there is nothing to compare committed files with, and nobody is asked about them: they are the commit's. cargo downloads none for a project whose vendored crates are
+committed, so a machine that only built such a project may lack them. Who writes the commit can make a dependency
 into files of the project: moved elsewhere, under another name, or with its hash taken out of the lockfile. `verify` then says that every file is the commit's,
 which is so. What a commit has is for a review of the commit.
 
@@ -169,12 +171,12 @@ versions 1.37 to 1.96 of cargo write is known.
 - A crate from git, from a path or with no `checksum` in the lockfile has no step.
 - The archive is the one with the lockfile's hash, from whichever registry cargo keeps it.
 - A crate as an archive that crates.io does not have under that name and version `differs`, whatever the lockfile says.
-- What is not told: crates that lie right in the project's root; those below a nearer `Cargo.lock` that names nothing, though cargo goes by one further up; and those of a `Cargo.lock` in a form
-  that cargo does not write, as with CRLF at the ends of its lines. Without another reason such a run is `unconfirmed`, and `verified` where the commit has the very files.
-- With the network a crate of crates.io is `published`, and without it `locked`. One from another registry is `locked`, and nobody is asked about it.
-- The compiler and what is in the image are not looked at.
+- What is not told of an altered crate that is in the commit: one that lies right in the project's root; one below a nearer `Cargo.lock` that does not name that very archive, though cargo goes by one
+  further up; and one of a `Cargo.lock` that is a link or in a form that cargo does not write, as with CRLF at the ends of its lines. Such a run is `verified`, since its files are the commit's. Where the crates are not in
+  the commit it is `unconfirmed`.
 
-Where the folders of two package managers lie in each other, a package belongs to the manager of the outermost package it is in.
+Where the folders of two package managers lie in each other, a package belongs to the manager of the outermost package it is in. One that could not be compared with anything gives way to
+one in it that could.
 
 ## What is asked of the network
 
