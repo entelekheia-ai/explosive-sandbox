@@ -171,8 +171,8 @@ ref-id keeps its hostile-input batteries in its public repository, in `.agents/s
 having it reviewed whether they should stay public. If they leave, they come from the folder of test files. Either way one script
 calls them in order. What the reading of that repository and a few runs of it showed:
 
-- **The commit.** Its Swift implementation compiles on Linux only with the fix in ref-id's pull request 69, which itself waits for
-  this round. So the round tests a commit of that branch, which has to reach `main` as it is, by a merge commit: squashed, the
+- **The commit.** All four implementations build on Linux since ref-id's pull request 71. The round is wanted before its pull
+  request 69 is merged, so it tests a commit of that branch, which has to reach `main` as it is, by a merge commit: squashed, the
   declaration would name a commit that nobody has.
 - **The outcome.** The four batteries that look for crashes print what they find and exit with 0. The script has to turn a finding
   into a failure, and a planted finding has to make the run fail before the real round counts.
