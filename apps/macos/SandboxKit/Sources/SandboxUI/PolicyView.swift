@@ -58,6 +58,8 @@ public struct PolicyView: View {
   @State private var pending: [PolicyList: String]
   /// The list whose field is being typed in.
   @FocusState private var focused: PolicyList?
+  /// Whether the menu under the field of the images is open, for as long as that field has the keyboard.
+  @State private var isSuggesting = false
 
   public init(state: PolicyState, status: Status, actions: Actions) {
     self.init(state: state, status: status, actions: actions, pending: [:])
@@ -199,6 +201,7 @@ public struct PolicyView: View {
       }
     }
     .formStyle(.grouped)
+    .onChange(of: focused) { isSuggesting = $0 == .images }
   }
 
   private var isPending: Bool { pending.values.contains { !$0.trimmed.isEmpty } }
@@ -219,51 +222,42 @@ public struct PolicyView: View {
     _ draft: PolicyDraft, _ list: PolicyList, prompt: String, @ViewBuilder header: () -> some View,
     @ViewBuilder footer: () -> some View
   ) -> some View {
-    let typed = Binding(get: { pending[list] ?? "" }, set: { pending[list] = $0 })
+    let typed = Binding(get: { pending[list] ?? "" }, set: { text in
+        // The field also sets what it holds when it only gets the keyboard.
+        guard text != pending[list] ?? "" else { return }
+        pending[list] = text
+        if list == .images { isSuggesting = true }
+      })
     let submit = {
       guard !typed.wrappedValue.trimmed.isEmpty else { return }
       add(Exact(typed.wrappedValue.trimmed), to: list)
       pending[list] = nil
+      if list == .images { isSuggesting = false }
     }
     return Section {
       WordRows(words: draft.words(of: list), detail: list == .images ? missing : { _ in nil }) { remove($0, from: list) }
       HStack {
         TextField(text: typed, prompt: Text(verbatim: prompt)) { Text(verbatim: "Another") }
           .labelsHidden().textFieldStyle(.roundedBorder).focused($focused, equals: list).onSubmit(submit)
+          .background {
+            if list == .images {
+              SuggestionMenu(
+                title: "On this Mac",
+                words: Self.suggestions(
+                  status.images, allowed: draft.words(of: .images), typed: typed.wrappedValue),
+                isFocused: focused == .images, isOpen: $isSuggesting
+              ) { image in
+                add(image, to: .images)
+                pending[.images] = nil
+              }
+            }
+          }
         Button(action: submit) { Text(verbatim: "Add") }.controlSize(.small)
           .disabled(typed.wrappedValue.trimmed.isEmpty)
       }
-      if list == .images { suggestions(draft) }
       footer()
     } header: {
       header()
-    }
-  }
-
-  /// The images on this Mac that the policy does not allow yet, by what is typed in the field above them.
-  @ViewBuilder private func suggestions(_ draft: PolicyDraft) -> some View {
-    let typed = pending[.images] ?? ""
-    let words = Self.suggestions(status.images, allowed: draft.words(of: .images), typed: typed)
-    if focused == .images || !typed.trimmed.isEmpty, !words.isEmpty {
-      VStack(alignment: .leading, spacing: 2) {
-        Text(verbatim: "On this Mac").font(.caption).foregroundStyle(.secondary)
-        ScrollView {
-          VStack(alignment: .leading, spacing: 0) {
-            ForEach(words.map { (word: $0, shown: $0.shown) }, id: \.word) { choice in
-              Button {
-                add(choice.word, to: .images)
-                pending[.images] = nil
-              } label: {
-                Text(verbatim: choice.shown).lineLimit(1).truncationMode(.middle)
-                  .frame(maxWidth: .infinity, alignment: .leading)
-              }
-              .buttonStyle(RowButton())
-              .accessibilityLabel(Text(verbatim: "Add \(choice.shown)"))
-            }
-          }
-        }
-        .frame(height: min(150, CGFloat(words.count) * 26))
-      }
     }
   }
 

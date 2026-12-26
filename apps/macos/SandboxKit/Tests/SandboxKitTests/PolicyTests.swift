@@ -47,6 +47,9 @@ final class PolicyDraftTests: XCTestCase {
     XCTAssertEqual(draft.text(of: .most(.disk)), "8192")
     XCTAssertEqual(draft.word(of: .containerService), "refuse")
     XCTAssertFalse(draft.text.contains("diskMiB"))
+    let untouched = draft
+    draft.type("8192", for: .most(.disk))
+    XCTAssertEqual(draft, untouched, "what the field already holds is no edit")
     draft.type("4096", for: .most(.disk))
     XCTAssertEqual(try object(draft.text)["diskMiB"] as? NSDictionary, ["default": 2048, "max": 4096])
     XCTAssertNil(try object(draft.text)["containerService"])
