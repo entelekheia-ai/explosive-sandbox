@@ -322,7 +322,7 @@ What turned out different:
 - The drawing of Track 4 had a review of its own, with no blocker. It found the terminal's drawing unchanged, and two
   gaps in the tests: the burst, and the button of each of several runs. Both have tests now.
 
-Carried to [Plan-005](../005-the-app-and-the-store-spike.md), by the maintainer's decision, to be built with the app:
+Carried to [Plan-005](./005-the-app-and-the-store-spike.md), by the maintainer's decision, to be built with the app:
 how much time a run has left, what a run printed, stopping a run, a notice when a long run ends or fails, and its
 memory while it works. The app's own button goes beside "Open in Orchard".
 

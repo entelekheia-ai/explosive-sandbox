@@ -101,4 +101,4 @@ differs from it, and put the list's digest in the identifier as `over=sha256:`, 
 
 ## Related
 
-- [Plan-006](../plans/006-run-provenance.md) — the design in full.
+- [Plan-006](../plans/shipped/006-run-provenance.md) — the design in full.

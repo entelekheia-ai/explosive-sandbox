@@ -16,10 +16,10 @@ vibe-ops-template: plan@3
 
 | Field | Value |
 |---|---|
-| Status | In Progress |
+| Status | Shipped |
 | Created | 2026-12-17 |
 | Author | Danilo Borges |
-| Depends on | [Plan-003](./shipped/003-the-run-state-format.md) |
+| Depends on | [Plan-003](./003-the-run-state-format.md) |
 
 ---
 
@@ -276,7 +276,7 @@ composition.
 - [x] **Track 1 — The measurement.** (dossier (closed dossier — `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/035-the-provenance-measurement.md`)) Times the hash walk over
       clones of three projects, first and again, and the composition of the list, and records them. At the end, the
       budget and the rule for a file that changes around the clone are fixed from the numbers, and
-      [ADR-0002](../adr/0002-the-commit-and-what-differs-from-it.md) states them.
+      [ADR-0002](../../adr/0002-the-commit-and-what-differs-from-it.md) states them.
 - [x] **Track 2 — The hashes of a stage.** (dossier (closed dossier — `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/037-the-hashes-and-their-cache.md`)) Extends the stage's walk with a hash of every file and
       folder, within a budget. At the end, a file changed with the size and the date it had, through a mapping that is still
       there, has another hash; a run that changes nothing has nothing read after it; a symlink is hashed as its target's
@@ -327,7 +327,7 @@ composition.
       and never a path on the host. At the end, a run's container carries both labels, a run with no project
       name says so instead of naming a folder, and a project whose declared name holds `=`, a comma, a
       space or a leading `-` changes no other argument of `container run`.
-- [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
+- [x] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
       itself is kept. Stays unchecked until the plan is actually closed; a track list that is otherwise
       complete but has this box open is not finished.
 
@@ -639,7 +639,7 @@ Against the goals:
    152,000 about 8 s where it added 28. The machine was in use, so these are approximate.
 3. **What the run changed.** Met.
 4. **`verify`.** Met, and wider: it answers `verified`, `differs` or `unconfirmed`, and names what it could not check.
-5. **The measurement and the ADR.** Met, in [ADR-0002](../adr/0002-the-commit-and-what-differs-from-it.md).
+5. **The measurement and the ADR.** Met, in [ADR-0002](../../adr/0002-the-commit-and-what-differs-from-it.md).
 
 **Two decisions of 2026-12-17 were reversed by what the work found.** Files were to be hashed through a cache keyed by date.
 A review showed that a write through a live mapping moves no date, so the cache could record the hash of bytes that did not
@@ -656,14 +656,14 @@ failed in that whole run and passed alone, twice: it samples the free space of t
 
 **Known limits.** Packages of yarn and bun have no proof. pnpm's scripts are known by their exact form, so a version of pnpm
 with a new one leaves its projects `unconfirmed` until its hash is added. Repositories in SHA-256 or with reftable have no
-commit in their certificate; [Plan-008](./008-the-git-formats-of-3-0.md) reads them. The smaller debts are in Plan-007, under
+commit in their certificate; [Plan-008](../008-the-git-formats-of-3-0.md) reads them. The smaller debts are in Plan-007, under
 "Carried from the plans before".
 
 ---
 
 ## Related
 
-- [Plan-003](./shipped/003-the-run-state-format.md) — the envelope this plan fills in.
+- [Plan-003](./003-the-run-state-format.md) — the envelope this plan fills in.
 
 - Task dossiers closed and removed per the task lifecycle (`Planned → In Progress → Done → file removed, git history is the archive`):
   - `git show 2e0384284f5d92620a77f0543382f01d73106c9d:project/tasks/035-the-provenance-measurement.md`

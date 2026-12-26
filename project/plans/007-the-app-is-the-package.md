@@ -19,7 +19,7 @@ vibe-ops-template: plan@3
 | Status | Backlog |
 | Created | 2026-12-23 |
 | Author | Danilo Borges |
-| Depends on | [Plan-005](./005-the-app-and-the-store-spike.md) (Tracks 2, 3 and 6), [Plan-006](./006-run-provenance.md) |
+| Depends on | [Plan-005](./shipped/005-the-app-and-the-store-spike.md) (Tracks 2, 3 and 6), [Plan-006](./shipped/006-run-provenance.md) |
 | Related | [ADR-0001](../adr/0001-launcher-bundle-ids-under-local-explosive-sandbox.md); ADR-0003 is reserved for this plan |
 
 ---
@@ -780,5 +780,5 @@ track either settles its items or says why not.
 
 ## Related
 
-- [Plan-005](./005-the-app-and-the-store-spike.md) — the app, and the tracks this plan takes over.
-- [Plan-006](./006-run-provenance.md) — the certificate and `verify`.
+- [Plan-005](./shipped/005-the-app-and-the-store-spike.md) — the app, and the tracks this plan takes over.
+- [Plan-006](./shipped/006-run-provenance.md) — the certificate and `verify`.

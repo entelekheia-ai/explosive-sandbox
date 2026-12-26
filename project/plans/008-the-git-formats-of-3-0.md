@@ -19,7 +19,7 @@ vibe-ops-template: plan@3
 | Status | Backlog |
 | Created | 2026-12-23 |
 | Author | Danilo Borges |
-| Depends on | [Plan-006](./006-run-provenance.md) |
+| Depends on | [Plan-006](./shipped/006-run-provenance.md) |
 | Related | [ADR-0002](../adr/0002-the-commit-and-what-differs-from-it.md) |
 
 ---
@@ -263,7 +263,7 @@ The reftable track needs nothing from outside and helps SHA-1 repositories at on
 
 ## Related
 
-- [Plan-006](./006-run-provenance.md) — the certificate, the reader of commits and `verify`.
+- [Plan-006](./shipped/006-run-provenance.md) — the certificate, the reader of commits and `verify`.
 - [Plan-007](./007-the-app-is-the-package.md) — the app, which shows the certificate and changes the stage too.
 - Git's [list of breaking changes](https://github.com/git/git/blob/master/Documentation/BreakingChanges.adoc) and the
   [reftable format](https://git-scm.com/docs/reftable).

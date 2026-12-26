@@ -16,10 +16,10 @@ vibe-ops-template: plan@3
 
 | Field | Value |
 |---|---|
-| Status | In Progress |
+| Status | Shipped |
 | Created | 2026-12-17 |
 | Author | Danilo Borges |
-| Depends on | [Plan-003](./shipped/003-the-run-state-format.md), [Plan-004](./shipped/004-the-status-command-and-the-pane.md) |
+| Depends on | [Plan-003](./003-the-run-state-format.md), [Plan-004](./004-the-status-command-and-the-pane.md) |
 
 ---
 
@@ -333,7 +333,7 @@ are the order of writing, not of work.
       where the request goes, and a workload that tries to write a request all fail; an owner that does not
       answer makes the command fail; and the last sample of a steady run is within 10% of its peak. A
       security review on the strongest model reads it before it merges.
-- [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
+- [x] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file
       itself is kept. Stays unchecked until the plan is actually closed; a track list that is otherwise
       complete but has this box open is not finished.
 
@@ -563,8 +563,8 @@ What the app left for later is listed in Plan-007, under "Carried from the plans
 
 ## Related
 
-- [Plan-003](./shipped/003-the-run-state-format.md) — the state the app reads.
-- [Plan-004](./shipped/004-the-status-command-and-the-pane.md) — the status document the binding returns.
+- [Plan-003](./003-the-run-state-format.md) — the state the app reads.
+- [Plan-004](./004-the-status-command-and-the-pane.md) — the status document the binding returns.
 
 - Task dossiers closed and removed per the task lifecycle (`Planned → In Progress → Done → file removed, git history is the archive`):
   - `git show b51a59dd0ae6197c3d0c769a9a7934b2e5aa9460:project/tasks/025-the-core-crate.md`
