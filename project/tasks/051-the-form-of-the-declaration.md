@@ -62,7 +62,9 @@ environment's variables and not their values. A secure run gets none of the thre
 
 ## Implementation order
 
-- [ ] The merge of Track 1, and this file read again: `Verification` has today `signed` and `excepted` alone, and the declaration needs the counts by manager and step
+- [ ] The merge of Track 1, and this file read again: `Verification` has here `signed` and `excepted` alone, and Plan-010's Track 2 keeps in it the counts by
+      manager and step, of `signed`, `published`, `git-commit` and `locked`
+- [ ] A package whose version its host has withdrawn is still vouched for: the declaration says how many, if the answer of `verify` counts them
 - [ ] The form as types, committed as the contract of 052 and 053, in the main loop
 - [ ] Item 2, by one implementer behind the gate
 

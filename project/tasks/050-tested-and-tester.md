@@ -98,7 +98,8 @@ pick one up by itself. ADR-0002 is accepted, so its text stays; its header says 
 Cases beside the acceptance: `teſts` and `teﬆs` for `tests`, and `.exploſive-sandbox`; `.Explosive-Sandbox` in the project; a masked `tests`; a
 `tests` that is a pipe on a disk image; an untracked file in `.explosive-sandbox/` beside a test file; a tracked and deleted
 `.explosive-sandbox/tests/a`; `--commit` with one that tracks the path; a list too long, which stays `unconfirmed`; a secure run; a project that is
-a folder of its repository; a run with no project.
+a folder of its repository; a run with no project; and packages in a
+folder with a name near the place's, and beside it, which the engine still compares.
 
 ## Surprises & Discoveries
 

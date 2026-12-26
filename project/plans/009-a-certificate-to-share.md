@@ -331,8 +331,9 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
   is short and says nothing of `excepted`, `testFiles`, the steps of the packages or a weak `enforced`; (b), recommended, one that covers each field a
   reader could take for more than it is: "Written by whoever ran the test. Nothing signs this file, and it does not show that the test
   ran or what it looked for. Exit code 0 means only that the command ended with 0. The project's files were compared with the commit; those
-  counted in 'excepted' were let through unchecked, and 'testFiles' counts files added for the test. A 'signed' package is the one its
-  registry signed, and a 'locked' one is the one the commit's lockfile names; neither means that it is safe. The project's .git and what
+  counted in 'excepted' were let through unchecked, and 'testFiles' counts files added for the test. Under
+  'packages' is what vouched for each: 'signed', a signature of its registry; 'published', its host's word on the day it was asked; 'git-commit', the commit that the
+  lockfile names; 'locked', only the lockfile of this commit. None of them means that it is safe. The project's .git and what
   came with the system image were not compared. In 'enforced', a 'soft' or 'best-effort' limit can be passed, and 'open' or 'none' is no limit."
 
 ## Outcomes & Retrospective
