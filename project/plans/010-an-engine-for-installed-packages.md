@@ -219,7 +219,7 @@ the code in its new place.
       network off is never called signed; a lockfile that is not the commit's, one inside a package, one in another folder and an entry
       with no hash give no step; and a run with no commit has none locked. It writes ADR-0007, on the scale, which supersedes what
       ADR-0002 says of npm's signature, and corrects `docs/reference/verify.md`. A security review on the strongest model reads it
-      before it merges.
+      before it merges. Dossier: [046](../tasks/046-the-scale-of-what-vouches.md).
 - [ ] **Track 3 — Cargo.** At the end, a clean clone of a public Rust project with its crates vendored, and cargo told so with
       `--config`, is `verified` with the network off as `locked`, and with it as `published`; a crate that is not in cargo's index of crates.io is never
       asked about; one byte changed in a crate, a file more, a file less, another version under the same
@@ -291,6 +291,25 @@ the code in its new place.
   reviews stay with the session that runs the plan.
   Rationale: they are the promises every later adapter rests on.
   Date / Author: 2026-12-25 / the coordinating session, revertible by the maintainer
+
+- Decision: what is kept of a comparison and what the status shows have the count of packages by package manager and by step, with those that are
+  contradicted and those with no step counted apart.
+  Rationale: Plan-009's certificate reads it from there, and does not change the form again.
+  Date / Author: 2026-12-26 / the coordinating session, revertible by the maintainer
+
+- Decision: ADR-0007 changes the header of ADR-0002 alone, which it supersedes in part.
+  Rationale: an accepted record keeps its text.
+  Date / Author: 2026-12-26 / the coordinating session, revertible by the maintainer
+
+- Decision: a host that has no word on a package, or a signature this program cannot judge, leaves it without a step, and the run `unconfirmed`. `differs` is for a
+  host that signed something else.
+  Rationale: a missing word says that nobody vouches for the package, not that it is another one. The lockfile does not rescue it either, since the host
+  was asked.
+  Date / Author: 2026-12-26 / the session that runs the plan, revertible by the maintainer
+
+- Decision: among the kept answers about a run's own commit, one that `differs` stands before a later one that is `verified`.
+  Rationale: with `locked` a comparison with the network off can be `verified` where one that asked had found a contradiction.
+  Date / Author: 2026-12-26 / the session that runs the plan, revertible by the maintainer
 
 ## Outcomes & Retrospective
 
