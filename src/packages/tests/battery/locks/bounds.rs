@@ -217,3 +217,36 @@ fn a_lockfile_with_its_name_in_other_letters_is_still_what_a_package_is_compared
     }
     assert!(untold.is_empty(), "{untold:#?}");
 }
+
+/// Class: a name told to npm on the word of a lockfile that no tool goes by. Its name in other letters makes it one to compare by, and no more.
+#[test]
+fn a_lockfile_with_its_name_in_other_letters_gives_nobody_leave_to_ask() {
+    for (name, is_asked) in [("package-lock.json", true), ("Package-Lock.json", false)] {
+        for nearer in [false, true] {
+            let world = World::new(&[&Npms]);
+            let at = "web/node_modules/zebra";
+            let one = release(&Npms, named("zebra", "1.0.0"), "1");
+            let hash = Npms.hash(&Npms.pack(&one));
+            write(&world, name, &Npms.locked(&[(at, &one.package, hash)]));
+            if nearer {
+                write(&world, "web/package-lock.json", &Npms.locked(&[]));
+            }
+            write(&world, "web/x.js", "1");
+            world.track(".");
+            world.install(&Npms, at, &one);
+            let asked = std::sync::Mutex::new(0);
+            let ask = |urls: &[crate::packages::address::Url]| {
+                *asked.lock().unwrap() += urls.len();
+                urls.iter().map(|_| crate::signed::Answer::None).collect()
+            };
+            let network = crate::signed::Network {
+                ask: &ask,
+                fetch: &|_| None,
+            };
+            let told = world.run_over(&[], Some(network));
+            assert_ne!(told.report["result"], "verified", "{name} {nearer}");
+            let want = usize::from(is_asked && !nearer);
+            assert_eq!(*asked.lock().unwrap(), want, "{name} {nearer}");
+        }
+    }
+}

@@ -452,6 +452,8 @@ impl Project for Tree<'_> {
         });
         let has = |(at, lock): &(&str, &Lock)| lock.packages.contains_key(key_in(at, folder));
         let own = lock_of(&self.npm, folder);
+        // One in other letters is read to compare a package by, and gives nobody leave to ask about it.
+        let is_own = own.is_some_and(|own| has(&own));
         let other = || lock_of(&self.npm_in_other_letters, folder).filter(has);
         let lock = own.filter(has).or_else(other).or(own);
         let locked = lock.and_then(|(at, lock)| lock.packages.get(key_in(at, folder)));
@@ -466,7 +468,7 @@ impl Project for Tree<'_> {
         let is_elsewhere = source.as_ref().is_some_and(|s| !s.from_registry) || self.npm_elsewhere;
         let from_registry = source.as_ref().filter(|s| s.from_registry);
         let public = from_registry
-            .filter(|_| !self.npm_elsewhere)
+            .filter(|_| is_own && !self.npm_elsewhere)
             .map(|s| &s.package);
         let by_npms = || {
             let ((at, lock), locked) = lock.zip(locked)?;

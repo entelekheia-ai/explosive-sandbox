@@ -172,7 +172,7 @@ versions 1.37 to 1.96 of cargo write is known.
 - The archive is the one with the lockfile's hash, from whichever registry cargo keeps it.
 - A crate as an archive that crates.io does not have under that name and version `differs`, whatever the lockfile says.
 - What is not told of an altered crate that is in the commit: one that lies right in the project's root; one below a nearer `Cargo.lock` that does not name that very archive, though cargo goes by one
-  further up; and one of a `Cargo.lock` that is a link or in a form that cargo does not write, as with CRLF at the ends of its lines. Such a run is `verified`, since its files are the commit's. Where the crates are not in
+  further up; one that `Cargo.lock` has under one name and version from two registries; and one of a `Cargo.lock` that is a link or in a form that cargo does not write, as with CRLF at the ends of its lines. Such a run is `verified`, since its files are the commit's. Where the crates are not in
   the commit it is `unconfirmed`.
 
 Where the folders of two package managers lie in each other, a package belongs to the manager of the outermost package it is in. One that could not be compared with anything gives way to

@@ -225,6 +225,12 @@ With the adapter: all 25 as published, named by the lockfile, and such that may 
 - Ruling (the implementer): the doubt for a crate that is in the lockfile twice is `other-source`, and never `not-in-lockfile` — the lockfile has it from elsewhere too, and which of them the folder is it does not say — none.
 - Ruling (the implementer): cargo's lockfile is read by the name it has and gives `locked` under that, `lock=cargo.lock`. npm's and pnpm's in other letters is only what a package is compared by, where the ones with their own name do not have it: it gives no `locked`, and
   still takes the word of an outer one — the tests of 045 have it so, and the hole was the same: an altered package in the commit was not told — a project on a disk that ignores case has no `locked` by it.
+- Reviewed: 54d8f18 and 7444b08 on the join with Plan-009, and then a611527, with the security lens, on the strongest model, by a third agent: ready with fixes, all made or named as limits. No step that is not due in either pass.
+- Ruling: a crate that `Cargo.lock` has under one name and version from two registries, each with a hash, stays untold when altered in the commit, and `docs/reference/verify.md` says so — cargo tells the two apart by a committed configuration, which is not
+  read — cost if wrong: as for the other limits.
+- Ruling: a lockfile of npm's with its name in other letters gives nobody leave to ask about a package — no name is told that was not before — none.
+- Observation: the trial on a public project, a clone in a folder of its own: 25 crates `locked` with the network off and `published` with it; each change that the plan names is told; its tests ran in the sandbox with
+  no network in 10 s. With all crates as published a declaration is written, with `"cargo": {"published": 25}`; with one altered and a command that ends with 0 there is none, since the run `differs`.
 
 ## Closure
 
