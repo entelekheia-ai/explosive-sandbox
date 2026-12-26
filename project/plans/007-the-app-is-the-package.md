@@ -16,7 +16,7 @@ vibe-ops-template: plan@3
 
 | Field | Value |
 |---|---|
-| Status | Backlog |
+| Status | In Progress |
 | Created | 2026-12-23 |
 | Author | Danilo Borges |
 | Depends on | [Plan-005](./shipped/005-the-app-and-the-store-spike.md) (Tracks 2, 3 and 6), [Plan-006](./shipped/006-run-provenance.md) |
@@ -551,11 +551,11 @@ Until Track 7 the plugin at the repository's root, which is its manifest, `hooks
 not touched: the public marketplace serves it from the default branch. Track 2 makes the app's plugin in a
 folder of its own, from a copy of those files, and Track 7 puts the notice in the place of the old one.
 
-- [ ] **Track 1 — One executable.** The binary's library, the two modes, the release profile, the bundle's
-      layout, the core's one search for `container`, a smaller icon catalogue. At the end, the command inside
-      the bundle passes the binary's integration tests; it starts within 5 ms of the plain binary; a run whose
-      reader closed its pipe still cleans up; the app opens as before; the bundle is for Apple silicon only; and
-      its size is recorded.
+- [x] **Track 1 — One executable.** ([dossier](../tasks/055-one-executable.md)) The binary's library, the two
+  modes, the release profile, the bundle's layout, the core's one search for `container`, a smaller icon
+  catalogue. At the end, the command inside the bundle passes the binary's integration tests; it starts within 5
+  ms of the plain binary; a run whose reader closed its pipe still cleans up; the app opens as before; the
+  bundle is for Apple silicon only; and its size is recorded.
 - [ ] **Track 2 — A process per run, that ends well.** The signals, the end of the parent, `--entry`, `stop`,
       the MCP server that starts a process per run, the app's plugin with the tools in its hooks module, and
       both sides of "Asking the person": in the core, `never` for the container system, `ask` for an absent

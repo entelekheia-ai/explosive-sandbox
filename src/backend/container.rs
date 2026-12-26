@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::os::fd::FromRawFd;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -412,10 +412,29 @@ struct Done {
     stderr: String,
 }
 
+/// A `container` command with no arguments yet. When it is nowhere the command fails to start, with the error of a file that
+/// is not there: it is never looked up by its name, which a relative directory of `PATH` could answer.
+pub(crate) fn container_command() -> Command {
+    let found = crate::program::container().unwrap_or_else(|| "/usr/local/bin/container".into());
+    let mut command = Command::new(found);
+    // The name a person sees in a list of processes, whatever the place it was found in.
+    command.arg0("container");
+    command
+}
+
+/// The command `args` stand for, `container` found where [`container_command`] finds it.
+fn invocation_command(args: &[String]) -> Command {
+    let mut command = match args[0].as_str() {
+        "container" => container_command(),
+        other => Command::new(other),
+    };
+    command.args(&args[1..]);
+    command
+}
+
 /// Runs `args` to completion, killing it at `deadline`. `Err` says what stopped it from running.
 fn ctl(args: &[String], deadline: Duration) -> Result<Done, String> {
-    let mut child = Command::new(&args[0])
-        .args(&args[1..])
+    let mut child = invocation_command(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1314,8 +1333,7 @@ impl ContainerBackend {
         })?;
         must_succeed("preparing the cgroups", ctl(&inv[SETUP], CONTROL_DEADLINE))?;
 
-        let child = Command::new(&inv[WORKLOAD][0])
-            .args(&inv[WORKLOAD][1..])
+        let child = invocation_command(&inv[WORKLOAD])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

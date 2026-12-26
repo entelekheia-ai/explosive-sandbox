@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import ExplosiveSandboxCore
 import Foundation
 
 /// Apple's container system, which stops at every logout: whether it runs, and its start.
@@ -82,7 +83,7 @@ import Foundation
 }
 
 extension ContainerProgram {
-  private static func installed() -> String? { find(path: ProcessInfo.processInfo.environment["PATH"]) }
+  private static func installed() -> String? { containerProgram() }
 
   static func systemState() -> ContainerSystem.State { systemState(of: installed()) }
 

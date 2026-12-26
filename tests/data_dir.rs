@@ -3,6 +3,8 @@
 //! used to own, and the server the plugin starts shares the CLI's directory. Every run here has a
 //! scratch `HOME` and a `PATH` with nothing in it, so nothing reaches the user's data or `container`.
 
+mod common;
+
 use std::ffi::CString;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -42,7 +44,7 @@ impl World {
     }
 
     fn cmd(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_explosive-sandbox"));
+        let mut c = common::bin();
         c.env_clear()
             .env("HOME", self.root.join("home"))
             .env("PATH", self.root.join("path"))

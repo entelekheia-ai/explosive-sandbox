@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The `schema` and `validate` subcommands, through the built binary.
 
+mod common;
+
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_explosive-sandbox"))
+    common::bin()
 }
 
 fn json(out: &Output) -> serde_json::Value {

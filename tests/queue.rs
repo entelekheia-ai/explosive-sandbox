@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Two-process acceptance tests of the queue, through the hidden `queue-hold` subcommand.
 
+mod common;
+
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 /// Starts `queue-hold` without waiting for it to acquire.
 fn spawn(dir: &Path, budget: u64, max: u32, ceiling: u64, hold_ms: u64) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_explosive-sandbox"))
+    common::bin()
         .args(["queue-hold", "--dir"])
         .arg(dir)
         .args(["--budget-mib", &budget.to_string()])

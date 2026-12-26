@@ -1,11 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
+import ExplosiveSandboxCommand
 import ExplosiveSandboxCore
 import SandboxKit
 import SandboxUI
 import SwiftUI
 
+/// The one executable of the product. Started as `explosive-sandbox`, the link beside it in the bundle or one that leads to it, it is
+/// the command line; by any other name, the app.
+@main enum Main {
+  static func main() {
+    // Before anything of AppKit: a command costs no more than one that is a program of its own.
+    if CommandLine.arguments.first.map({ ($0 as NSString).lastPathComponent }) == "explosive-sandbox" {
+      exit(explosive_sandbox_command())
+    }
+    ExplosiveSandboxApp.main()
+  }
+}
+
 /// The menu-bar app. It only wires: what it knows and decides is in `SandboxKit`, and what it draws in `SandboxUI`.
-@main struct ExplosiveSandboxApp: App {
+struct ExplosiveSandboxApp: App {
   @NSApplicationDelegateAdaptor private var delegate: AppDelegate
 
   var body: some Scene {

@@ -306,3 +306,20 @@ fn a_queue_lock_held_by_another_process_delays_the_end_by_a_second_at_most() {
     drop(hold_slot(&rig));
     assert!(!files_with_the_secret(&rig.data).contains(&slot));
 }
+
+#[test]
+fn a_run_whose_reader_has_gone_cleans_up_and_exits_by_itself() {
+    let rig = rig();
+    let mut run = start(&rig, &WAYS[0]);
+    wait_for("the container to be started", || {
+        rig.root.join("up").exists()
+    });
+    drop(run.0.stdout.take());
+    std::fs::write(rig.root.join("gate"), "").unwrap();
+    let status = run.0.wait().unwrap();
+    assert_eq!(status.code(), Some(1), "not ended by a signal: {status:?}");
+    let left = std::fs::read_dir(rig.data.join("work/container")).unwrap();
+    assert_eq!(left.count(), 0, "the stage is removed");
+    let journal = std::fs::read_to_string(rig.data.join("journal/runs.jsonl")).unwrap();
+    assert_eq!(journal.lines().count(), 1);
+}

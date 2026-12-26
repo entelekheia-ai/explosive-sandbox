@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import ExplosiveSandboxCore
 import Foundation
 
 /// Apple's `container` program, run with no shell and no input.
@@ -9,24 +10,10 @@ public enum ContainerProgram {
   /// The names of the running containers, or nothing when `container` is not installed, fails, or does not
   /// answer within five seconds. Blocks until then.
   public static func running() -> Set<String>? {
-    guard let program = find(path: ProcessInfo.processInfo.environment["PATH"]),
+    guard let program = containerProgram(),
       let output = output(of: program, ["list", "--quiet"], within: deadline)
     else { return nil }
     return Set(String(decoding: output, as: UTF8.self).split(separator: "\n").map(String.init))
-  }
-
-  /// The absolute path of `container`: from the directories of `path`, as the binary finds it, and then from
-  /// `fixed`, because an app opened from the Finder has no shell's `PATH`. A directory that is not absolute is
-  /// passed over.
-  static func find(
-    path: String?, fixed: [String] = ["/usr/local/bin/container", "/opt/homebrew/bin/container"]
-  ) -> String? {
-    let directories = (path ?? "").split(separator: ":").filter { $0.hasPrefix("/") }
-    return (directories.map { "\($0)/container" } + fixed).first { candidate in
-      var isDirectory: ObjCBool = false
-      return FileManager.default.fileExists(atPath: candidate, isDirectory: &isDirectory)
-        && !isDirectory.boolValue && FileManager.default.isExecutableFile(atPath: candidate)
-    }
   }
 
   /// What `program` prints on standard output when it exits with 0. Nothing otherwise, or when `ask` gives nothing.

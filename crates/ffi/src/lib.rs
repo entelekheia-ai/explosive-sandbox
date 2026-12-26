@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The core as the macOS app calls it, through UniFFI.
+//! The core as the macOS app calls it, through UniFFI, and the command line, which its executable is when it is started as
+//! `explosive-sandbox`.
 //!
 //! Every function but [`is_run_name`] and [`data_dir`] blocks: on the disk, and [`status`] and [`run`] on the
 //! locks of the queue and the journal too. The doc comments are copied into the Swift source.
 
+mod command;
 mod entry;
 mod run;
 
 use std::path::Path;
 
-use explosive_sandbox_core::{context, data, document, policy, run_data, status as core_status};
+use explosive_sandbox_core::{
+    context, data, document, policy, program, run_data, status as core_status,
+};
 
 pub use entry::{Enforcement, Entry, Omitted};
 pub use run::{ChangedFile, Run, RunText};
@@ -163,6 +167,13 @@ pub fn run(data_dir: String, local_name: String) -> Result<Option<Run>, CoreErro
 #[uniffi::export]
 pub fn is_run_name(name: String) -> bool {
     context::is_local_name(&name)
+}
+
+/// The absolute path of Apple's `container`, where the command line finds it too: from the `PATH` of this process, and then
+/// from where its installers put it. Nothing when it is not installed.
+#[uniffi::export]
+pub fn container_program() -> Option<String> {
+    program::container()?.into_os_string().into_string().ok()
 }
 
 /// What a run of `spec`, the JSON text of a run spec, resolves to under the policy at `policy_path`, as

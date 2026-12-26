@@ -15,6 +15,7 @@ shaped for Linux and Windows later.
 | The status document: the queue and the last runs as one view, and what of an entry it leaves out | `crates/core/src/status.rs` |
 | One run by its name, with its command and what it printed, which the status leaves out | `crates/core/src/run_data.rs` |
 | What is portable and what is macOS's | `crates/core` builds with no Darwin-only API and names no backend; stages, launchers, `container`, `setup`, the CLI and the MCP server are in `src/` |
+| The product's one executable: the command line is the library's `command()` in `src/lib.rs`, and the app's executable is it too when started as `explosive-sandbox` | `src/lib.rs`, `crates/ffi/src/command.rs`, `Main` in `apps/macos/App/ExplosiveSandboxApp.swift`; what else is in the bundle, `scripts/fill-bundle.sh` |
 | What the macOS app calls of the core, and the shape it gets it in | `crates/ffi/src/`, the one crate that knows UniFFI; the Swift source and the XCFramework under `crates/ffi/swift/generated/` are built from it, never edited or committed |
 | What the macOS app knows and decides: reading the state, untrusted text, its link, the notice, Orchard | the library `SandboxKit` of the Swift package `apps/macos/SandboxKit`; its library `SandboxUI` draws, and the app target in `apps/macos/App` only wires |
 | Decisions | [`project/adr/`](project/adr/) |
@@ -64,20 +65,22 @@ shaped for Linux and Windows later.
   plain `cargo test` skips them. Native runs share one lock per user, so two native suites serialise.
   `tests/container_service.rs` runs `container system stop`, which ends every container on the machine:
   check `container list` and ask the user before running it, or name the other targets
-  (`--bin explosive-sandbox`, `--test <name>`) to leave it out. The tests that say "free space fell" sample
+  (`--lib`, `--test <name>`) to leave it out. The tests that say "free space fell" sample
   the whole disk, so they fail when anything else writes: run one alone before believing it.
 - `claude plugin test .` — the tests of the hooks module under `hooks/` (the mod that offers to start
   the container system, and the `/sandbox-status` pane); `cargo test` does not run them.
 - `scripts/package-plugin.sh [out-dir]` builds the release tree (real binary under `bin/`), not the
   plugin tree the repository holds; `.github/workflows/release.yml` runs it on a `v*` tag.
 - `scripts/build-xcframework.sh`, then `swift test --package-path crates/ffi/swift` — the binding as Swift
-  calls it; needs Xcode and the Rust targets `aarch64-apple-darwin` and `x86_64-apple-darwin`. Run the script
-  again after any change to `crates/core` or `crates/ffi`: the Swift tests run over what it last built.
+  calls it; needs Xcode and the Rust target `aarch64-apple-darwin`. Run the script
+  again after any change to `src`, `crates/core` or `crates/ffi`: the Swift tests run over what it last built.
 - After that script and `cargo build`, `swift test --package-path apps/macos/SandboxKit`: the tests over the
   binary skip themselves without it, and the one over a real panel while the screen is off or locked.
   `SANDBOX_SHOTS=<dir>` makes it write each view there as an image. Then `xcodebuild -project apps/macos/ExplosiveSandbox.xcodeproj -scheme
   ExplosiveSandbox -destination 'generic/platform=macOS' -derivedDataPath apps/macos/build build`: always with
   that `-derivedDataPath`. An uncommitted `apps/macos/Local.xcconfig` sets one's own identifier and team.
+- `EXPLOSIVE_SANDBOX_TEST_BIN=<app>/Contents/MacOS/explosive-sandbox` before `cargo test --test <name>` runs that suite
+  over the command in the app.
 - `./scripts/check.sh` — the governance gate; needs the `vibe-ops` CLI on `PATH`.
 
 ## Agent config layout

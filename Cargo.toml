@@ -63,6 +63,26 @@ jsonschema.workspace = true
 p256 = { version = "0.14", default-features = false, features = ["alloc"] }
 tempfile.workspace = true
 
+[lib]
+# The binary has the same name, and rustdoc writes one page for each.
+doc = false
+
+# What a release ships is one executable, the app's, so its size is every user's download. The crates that hash and inflate
+# read every file of a run, and stay fast.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.package]
+sha1-checked = { opt-level = 3 }
+sha1 = { opt-level = 3 }
+sha2 = { opt-level = 3 }
+zlib-rs = { opt-level = 3 }
+flate2 = { opt-level = 3 }
+miniz_oxide = { opt-level = 3 }
+
 [features]
 # Tests that build and sign launchers, or start containers: cargo test --features integration
 integration = []

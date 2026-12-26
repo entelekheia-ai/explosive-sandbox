@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import ExplosiveSandboxCore
 import Foundation
 
 /// The images Apple's `container` has on this Mac, the only ones a run can use: none is ever downloaded for it.
@@ -54,7 +55,7 @@ public struct ImageList: Equatable, Sendable {
 }
 
 extension ContainerProgram {
-  static func images() -> ImageList? { images(of: find(path: ProcessInfo.processInfo.environment["PATH"])) }
+  static func images() -> ImageList? { images(of: containerProgram()) }
 
   static func images(of program: String?, within seconds: TimeInterval = 20) -> ImageList? {
     guard let program, let output = output(of: program, ["image", "list", "--quiet"], within: seconds) else { return nil }
