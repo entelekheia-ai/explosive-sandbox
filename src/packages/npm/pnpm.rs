@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 //! What pnpm writes: its lockfile, the scripts it makes of commands, and what says which registry it installed from.
 
+mod shape;
+
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use sha2::{Digest, Sha256};
 
-use super::Package;
 use super::signatures::REGISTRY;
+use super::{MAX_ENTRIES, Package, folded};
+use shape::Value;
 
 /// The lockfile. As npm's, the nearest one above a package's outermost `node_modules` speaks for it.
 pub(crate) const LOCK: &str = "pnpm-lock.yaml";
+/// The settings of a project, beside its `.npmrc`.
+pub(crate) const WORKSPACE: &str = "pnpm-workspace.yaml";
 /// What pnpm keeps of an installation, in the `node_modules` it is in.
 pub(crate) const MODULES_FILE: &str = ".modules.yaml";
 
@@ -18,21 +24,142 @@ pub(crate) const MODULES_FILE: &str = ".modules.yaml";
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Lock {
     /// The packages, as `name@version`, that came from the registry pnpm goes to for their name: it writes no address for
-    /// these, whichever registry that is. Each with the hash of its archive.
+    /// these, whichever registry that is. Each with the hash of its archive. One of a lockfile that is not read by its shape is a guess, which
+    /// is enough to compare a package with, and to say that it was asked for before.
     pub packages: HashMap<String, String>,
     /// The names a package is installed under that are not its own, each with the package.
     pub aliases: HashSet<(String, String)>,
+    /// Every package it has, with the hash of the one archive it asks for; `None` for one with no such hash, with two, or that is installed
+    /// with a patch. All of it is `None` when the lockfile is not, to its last line, as pnpm writes it: it then vouches for no package.
+    pub archives: Option<HashMap<String, Option<String>>>,
+    /// The folders it is the lockfile of, from its own and [`folded`].
+    pub importers: HashSet<String>,
+}
+
+/// Whether the project's own settings in `text`, a [`WORKSPACE`], can have pnpm pass over the lockfile that is there. It is not read as YAML: a name that
+/// is anywhere in it counts, and so does an escape, in which there could be one.
+pub(crate) fn passes_over(text: &str) -> bool {
+    let is_set = |line: &str| {
+        let is_on = |name: &str| {
+            let on = line.trim_end().strip_suffix(": true");
+            on == Some(name.trim_end_matches(':'))
+        };
+        // The last does nothing in pnpm 10.33, and says the same all the same.
+        let flags = ["useLockfile", "sharedWorkspaceLockfile", "lockfile:"];
+        line.contains("lockfileDir") || { flags }
+            .iter()
+            .any(|name| line.contains(name) && !is_on(name))
+    };
+    text.contains('\\') || text.lines().any(is_set)
 }
 
 /// Reads the lockfile `text`; `None` for one of another version than those known.
-///
-/// Only the form pnpm writes is read, line by line. What is read otherwise loses a package its proof, and gives none.
 pub(crate) fn locked(text: &str) -> Option<Lock> {
     let version = text.lines().next()?.strip_prefix("lockfileVersion: ")?;
     if !matches!(plain(version), "9.0" | "6.0" | "6.1") {
         return None;
     }
-    let mut lock = Lock::default();
+    Some(by_shape(text).unwrap_or_else(|| Lock {
+        packages: by_line(text),
+        ..Lock::default()
+    }))
+}
+
+/// The hash in a `resolution` that has nothing else.
+fn hash_in(resolution: &str) -> Option<String> {
+    let hash = resolution.strip_prefix("{integrity: sha512-")?;
+    let hash = hash.strip_suffix('}')?;
+    let is_hash = |b: u8| b.is_ascii_alphanumeric() || b"+/=".contains(&b);
+    hash.bytes().all(is_hash).then(|| format!("sha512-{hash}"))
+}
+
+/// Reads a lockfile as pnpm does; `None` for one with a line that pnpm does not write.
+fn by_shape(text: &str) -> Option<Lock> {
+    // What an entry of `packages` has: its hash, and whether it says of itself what its key is to say.
+    let mut entries: HashMap<&str, (Option<String>, bool)> = HashMap::new();
+    let mut patched: HashSet<&str> = HashSet::new();
+    let (mut aliases, mut version, mut is_whole) = (HashSet::new(), None, true);
+    let mut importers = HashSet::new();
+    let is_group = |key: &str| {
+        matches!(
+            key,
+            "dependencies" | "devDependencies" | "optionalDependencies"
+        )
+    };
+    let mut alias = |name: &str, to: &str| {
+        // Another package than one of the name has the name before the version.
+        let to = package(to);
+        if to.rfind('@').is_some_and(|at| at > 0) {
+            aliases.insert((name.to_owned(), to.to_owned()));
+        }
+    };
+    shape::read(text, &mut |path, value| match (path, value) {
+        (["lockfileVersion"], Value::Word(word)) => version = Some(word),
+        // A section on one line has nothing in it.
+        (["packages" | "importers" | "snapshots" | "patchedDependencies"], value) => {
+            is_whole &= matches!(value, Value::Open | Value::Inline("{}"));
+        }
+        (["importers", key], _) => _ = importers.insert(folded(key)),
+        (["patchedDependencies", key], _) => {
+            patched.insert(name_of(key));
+        }
+        (["packages", key, ..], _)
+            if entries.len() >= MAX_ENTRIES && !entries.contains_key(key) =>
+        {
+            is_whole = false;
+        }
+        (["packages", key], _) => _ = entries.insert(key, (None, false)),
+        (["packages", key, field], value) => {
+            let entry = entries.entry(key).or_default();
+            match (*field, value) {
+                ("resolution", Value::Inline(text)) => entry.0 = hash_in(text),
+                ("name" | "version" | "id", _) => entry.1 = true,
+                _ => {}
+            }
+        }
+        (["importers", _, group, name, "version"], Value::Word(to))
+        | ([group, name, "version"], Value::Word(to))
+        | (["snapshots", _, group, name], Value::Word(to))
+            if is_group(group) =>
+        {
+            alias(name, to);
+        }
+        _ => {}
+    })?;
+    let is_six = version? != "9.0";
+    is_whole.then_some(())?;
+    // What is said once, or the same each time.
+    let add =
+        |all: &mut HashMap<_, _>, of: &str, hash: Option<String>| match all.entry(of.to_owned()) {
+            Entry::Vacant(at) => _ = at.insert(hash),
+            Entry::Occupied(mut at) if *at.get() != hash => _ = at.insert(None),
+            Entry::Occupied(_) => {}
+        };
+    let (mut packages, mut archives) = (HashMap::new(), HashMap::new());
+    for (key, (hash, is_told)) in entries {
+        // Version 9 has a package once, whatever its peers are. Version 6 has it for each set of them.
+        let is_key = key.starts_with('/') == is_six && (is_six || !key.contains('('));
+        let of = package(key);
+        let is_patched = patched.contains(name_of(of));
+        add(&mut packages, of, hash.clone());
+        add(
+            &mut archives,
+            of,
+            hash.filter(|_| is_key && !is_told && !is_patched),
+        );
+    }
+    let known = packages.into_iter();
+    Some(Lock {
+        packages: known.filter_map(|(of, hash)| Some((of, hash?))).collect(),
+        aliases,
+        archives: Some(archives),
+        importers,
+    })
+}
+
+/// The packages in a lockfile that is not as pnpm writes it, with their hashes: any line that looks like one says so.
+fn by_line(text: &str) -> HashMap<String, String> {
+    let mut packages = HashMap::new();
     let (mut section, mut of) = ("", "");
     for line in text.lines().filter(|line| !line.is_empty()) {
         let inner = line.trim_start();
@@ -47,29 +174,25 @@ pub(crate) fn locked(text: &str) -> Option<Lock> {
             section = key;
         } else if value.is_empty() {
             of = key;
-        } else if section == "packages" {
-            let hash = value.strip_prefix("{integrity: sha512-");
-            let hash = hash.and_then(|rest| rest.strip_suffix('}'));
-            let is_hash = |b: u8| b.is_ascii_alphanumeric() || b"+/=".contains(&b);
-            if key == "resolution" && hash.is_some_and(|hash| hash.bytes().all(is_hash)) {
-                let hash = format!("sha512-{}", hash.unwrap_or_default());
-                lock.packages.insert(package(of).to_owned(), hash);
-            }
-        } else {
-            // Another package than one of the name has the name before the version.
-            let to = package(value);
-            if key != "specifier" && to.rfind('@').is_some_and(|at| at > 0) {
-                let name = if key == "version" { of } else { key };
-                lock.aliases.insert((name.to_owned(), to.to_owned()));
-            }
+        } else if section == "packages"
+            && key == "resolution"
+            && let Some(hash) = hash_in(value)
+        {
+            packages.insert(package(of).to_owned(), hash);
         }
     }
-    Some(lock)
+    packages
 }
 
 /// A word without the quotes it can have.
 fn plain(word: &str) -> &str {
     word.trim().trim_matches(['\'', '"'])
+}
+
+/// The name in `text`, a package with its version, a range or nothing after it. A scope starts with the same sign as these.
+fn name_of(text: &str) -> &str {
+    let mut signs = text.match_indices('@').filter(|(at, _)| *at > 0);
+    signs.next().map_or(text, |(at, _)| &text[..at])
 }
 
 /// A package without what the lockfile says of its peers. Version 6 starts it with a slash.
@@ -79,11 +202,14 @@ fn package(text: &str) -> &str {
 }
 
 /// Whether `step` is the folder of pnpm's store that `package` belongs in: its name with each slash as a plus, and its version. After an underscore
-/// come its peers, or a hash. A name too long for pnpm is cut, and then says nothing.
+/// come its peers, or a hash. A name too long for pnpm is cut, and then says nothing. One that has the hash of a patch is not the folder of
+/// the package as it was published; where that is cut off, the lockfile still has the patch ([`Lock::archives`]).
 pub(crate) fn is_kept_in(step: &str, package: &Package) -> bool {
     let own = package.to_string().replace('/', "+");
     let rest = step.strip_prefix(&own);
-    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
+    rest.is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with('_') && !rest.contains("_patch_hash=")
+    })
 }
 
 /// The registries pnpm installed from, as its versions to 11.22 keep them.

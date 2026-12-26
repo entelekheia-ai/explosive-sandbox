@@ -2048,6 +2048,221 @@ fn a_package_of_another_registry_is_locked_and_nobody_is_asked_about_it() {
     assert_eq!(report["vouched"], json!({"npm": {"contradicted": 1}}));
 }
 
+/// The word `word` of the registry on `a@1.0.0`, as npm's cache keeps it.
+fn keep_word(rig: &Rig, word: &str) {
+    use serde_json::json;
+    let word: serde_json::Value = serde_json::from_str(word).unwrap();
+    let all = json!({"name": "a", "versions": {"1.0.0": word}}).to_string();
+    let at = format!("{}/a", crate::packages::npm::signatures::REGISTRY);
+    crate::packages::npm::tests::Npm::new(rig).cache(&at, all.as_bytes());
+}
+
+/// Class: a contradiction hidden by one line of the project's `.npmrc`. That the public registry may not be asked about a package is no reason to
+/// pass over what it signed, when the cache has it. The archive that was put there has the public address in the lockfile, as a mirror gives it.
+#[test]
+fn a_registry_that_the_project_sets_hides_no_signed_word_that_the_cache_has() {
+    use crate::packages::npm::tests::Npm;
+    use serde_json::json;
+    let elsewhere = Rig::bare();
+    let good = [("index.js".to_owned(), "good".to_owned())];
+    Npm::new(&elsewhere).install("x/a", "a", "1.0.0", &good, true);
+    let word = word_on_a(&elsewhere.at("npm"));
+    let nobody = || signed::Network {
+        ask: &|_| panic!("asked"),
+        fetch: &|_| panic!("fetched"),
+    };
+    let make = |npmrc: &str| {
+        let rig = Rig::new(&[("src/x", "1"), (".gitignore", "node_modules\n")]);
+        let evil = [("index.js".to_owned(), "evil".to_owned())];
+        let npm = Npm::new(&rig);
+        npm.install("node_modules/a", "a", "1.0.0", &evil, true);
+        npm.write_lock();
+        // Another address led to it.
+        std::fs::remove_dir_all(rig.at("npm/_cacache/index-v5")).unwrap();
+        rig.write(&[(".npmrc", npmrc)]);
+        git(&rig.at("p"), &["add", "-A"]);
+        git(&rig.at("p"), &["commit", "-qm", "x"]);
+        rig
+    };
+    let both = |rig: &Rig, run: &str| {
+        let at = rig.at("p");
+        let all = [
+            offline(rig, run, None),
+            asked_over(rig, run, &at, None, Ok(nobody())),
+        ];
+        for one in &all {
+            // Nobody of whom it is said that they were not asked.
+            assert_eq!(one.get("offlineBecause"), None, "{one}");
+        }
+        assert_eq!(all[0], all[1]);
+        all[0].clone()
+    };
+    for (npmrc, says) in [
+        (
+            "registry=https://registry.yarnpkg.com/\n",
+            "their registry not asked, since the project's .npmrc sets another",
+        ),
+        ("userconfig=x\n", "no host may be asked about them"),
+    ] {
+        let rig = make(npmrc);
+        let run = record(&rig, &[], false);
+        let report = both(&rig, &run);
+        assert_eq!(report["vouched"], json!({"npm": {"locked": 1}}));
+        let first = format!("verified, packages: 1 npm locked, {says}: every file ");
+        let summary = report["summary"].as_str().unwrap();
+        assert!(summary.starts_with(&first), "{summary}");
+
+        // It signed another archive, which is not here.
+        keep_word(&rig, &word);
+        let report = both(&rig, &run);
+        assert_eq!(report["result"], "unconfirmed", "{report}");
+        assert_eq!(report["vouched"], json!({"npm": {"none": 1}}));
+        let unproven = &report["signatures"]["npm"]["unproven"];
+        assert_eq!(unproven, &json!({"no-archive": 1}));
+
+        // It is, under any address.
+        let content = elsewhere.at("npm/_cacache/content-v2");
+        copy(&content, &rig.at("npm/_cacache/content-v2"));
+        let report = both(&rig, &run);
+        assert_eq!(report["result"], "differs", "{report}");
+        assert_eq!(report["vouched"], json!({"npm": {"contradicted": 1}}));
+
+        // Its signature does not hold.
+        let mut bad: serde_json::Value = serde_json::from_str(&word).unwrap();
+        bad["dist"]["signatures"][0]["sig"] = json!("eA==");
+        keep_word(&rig, &bad.to_string());
+        let report = both(&rig, &run);
+        assert_eq!(report["vouched"], json!({"npm": {"none": 1}}));
+        let unproven = &report["signatures"]["npm"]["unproven"];
+        assert_eq!(unproven, &json!({"bad-signature": 1}));
+
+        // It signed this very one.
+        keep_word(&rig, &{
+            let again = Npm::new(&rig);
+            let evil = [("index.js".to_owned(), "evil".to_owned())];
+            again.install("node_modules/a", "a", "1.0.0", &evil, true);
+            let word = word_on_a(&rig.at("npm"));
+            std::fs::remove_dir_all(rig.at("npm/_cacache/index-v5")).unwrap();
+            word
+        });
+        let report = both(&rig, &run);
+        assert_eq!(report["vouched"], json!({"npm": {"signed": 1}}));
+        assert_eq!(report["result"], "verified");
+    }
+}
+
+/// Copies all that is in the folder `from`.
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for one in std::fs::read_dir(from).unwrap() {
+        let path = one.unwrap().path();
+        let to = to.join(path.file_name().unwrap());
+        match path.is_dir() {
+            true => copy(&path, &to),
+            false => _ = std::fs::copy(&path, to).unwrap(),
+        }
+    }
+}
+
+/// Why nobody was asked is said of those it is so of, and only what the record says of the project.
+#[test]
+fn the_sentence_says_which_packages_the_projects_own_registry_kept_from_being_asked() {
+    use serde_json::json;
+    let (rig, clean, _) = with_a_signed_one();
+    let member = |at: &str| {
+        format!(
+            "ref:folder:x;state=swh:1:dir:{HASH}#{at};kind=unasked;manager=npm;claims=x@1.0.0;lock=package-lock.json"
+        )
+    };
+    let says = |all: &[&str],
+                settings: serde_json::Value,
+                doubted: serde_json::Value,
+                count: u64| {
+        let members = [
+            vec![clean[0].clone()],
+            all.iter().map(|at| member(at)).collect(),
+        ]
+        .concat();
+        let run = record_members(&rig, members, false);
+        let found = json!({"npm": {
+            "intact": all.len(), "altered": 0, "unconfirmed": 0, "doubted": count, "loose": 0, "linked": 0,
+            "settings": settings, "doubtedList": doubted,
+        }});
+        say_packages(&rig, found);
+        let report = offline(&rig, &run, None);
+        let summary = report["summary"].as_str().unwrap().to_owned();
+        let steps = summary
+            .strip_prefix("verified, packages: ")
+            .expect(&summary);
+        steps.split_once(": every file").unwrap().0.to_owned()
+    };
+    let (one, two) = ("node_modules/x", "node_modules/y");
+    let sets = "since the project's .npmrc sets another";
+    let none = json!([]);
+    let registry = || json!(["proxy", "registry"]);
+    assert_eq!(
+        says(&[one, two], registry(), none.clone(), 0),
+        format!("2 npm locked, their registry not asked, {sets}")
+    );
+    for settings in [json!([]), json!(["other-file"]), json!(["proxy"])] {
+        assert_eq!(
+            says(&[one], settings, none.clone(), 0),
+            "1 npm locked, no host may be asked about them"
+        );
+    }
+    // One is from another place by its own address.
+    let doubt = json!([{"path": two, "why": ["other-source"]}]);
+    assert_eq!(
+        says(&[one, two], registry(), doubt, 1),
+        format!(
+            "2 npm locked, the registry not asked about 1, {sets}, no host may be asked about 1"
+        )
+    );
+    let doubt = json!([{"path": two, "why": ["other-version"]}]);
+    assert_eq!(
+        says(&[one, two], registry(), doubt, 1),
+        format!("2 npm locked, their registry not asked, {sets}")
+    );
+    // There is more against some than the list has room for.
+    assert_eq!(
+        says(&[one], registry(), none.clone(), 1),
+        "1 npm locked, no host may be asked about them"
+    );
+    // pnpm says itself where it went.
+    let stored = "node_modules/.pnpm/x@1.0.0/node_modules/x";
+    assert_eq!(
+        says(&[stored], registry(), none, 0),
+        "1 npm locked, no host may be asked about them"
+    );
+}
+
+/// Class: a word of the host that does not hold, told as "not asked". With nobody asked, and with no answer.
+#[test]
+fn a_word_in_the_cache_that_does_not_hold_leaves_no_package_locked() {
+    use serde_json::json;
+    let (rig, ..) = with_a_signed_one();
+    let run = record(&rig, &[], false);
+    let own: serde_json::Value = serde_json::from_str(&word_on_a(&rig.at("npm"))).unwrap();
+    for (key, value, why) in [
+        ("sig", "eA==", "bad-signature"),
+        ("keyid", "SHA256:new", "unknown-key"),
+    ] {
+        let mut word = own.clone();
+        word["dist"]["signatures"][0][key] = json!(value);
+        keep_word(&rig, &word.to_string());
+        let silent = signed::Network {
+            ask: &|urls| urls.iter().map(|_| signed::Answer::Unreachable).collect(),
+            fetch: &|_| None,
+        };
+        for network in [Err(Offline::Requested), Ok(silent)] {
+            let report = asked_over(&rig, &run, &rig.at("p"), None, network);
+            assert_eq!(report["result"], "unconfirmed", "{report}");
+            assert_eq!(report["vouched"], json!({"npm": {"none": 1}}));
+            assert_eq!(report["signatures"]["npm"]["unproven"], json!({why: 1}));
+        }
+    }
+}
+
 /// Class: a member that says a lockfile names a package, taken for the proof that it is as that one has it, or read in two ways.
 #[test]
 fn the_lockfile_of_a_member_counts_only_on_one_that_is_as_its_archive() {
@@ -2331,6 +2546,21 @@ fn an_esbuild_that_is_not_the_signed_one_is_not_locked_for_want_of_who_gave_its_
         Packages: 1 npm locked, their signatures not asked. Tracked files ";
     let summary = report["summary"].as_str().unwrap();
     assert!(summary.starts_with(first), "{summary}");
+
+    // What the cache has of the other one does not hold: that is no word against this one.
+    let bad = json!({"versions": {"1.0.0": {"dist": {
+        "integrity": integrity(b"x"), "signatures": [{"keyid": "SHA256:test", "sig": "eA=="}],
+    }}}});
+    npm.cache(
+        &format!("{REGISTRY}/@esbuild%2fx"),
+        bad.to_string().as_bytes(),
+    );
+    let report = offline(&rig, &run, None);
+    assert_eq!(report["result"], "unconfirmed", "{report}");
+    assert_eq!(
+        report["signatures"]["npm"]["unproven"],
+        json!({"bad-signature": 1, "no-giver": 1})
+    );
 
     // Without the other package there is nobody that it could be from.
     std::fs::remove_dir_all(rig.at("p/node_modules/@esbuild")).unwrap();

@@ -8,6 +8,8 @@ use crate::packages::npm::tests::{FINDER, Npm, integrity};
 use crate::packages::tests::crates::{OPEN, OPEN_HOSTED};
 use crate::signed::{Answer, Network};
 
+mod obeyed;
+
 /// What is done to a world with nothing in it but `src/x` and the archive of the good `zebra`.
 type Make = fn(&World, &Sample);
 
@@ -241,7 +243,12 @@ fn cases() -> Vec<Case> {
                 w.install(s.tool, &format!("sub/{}", s.at()), &evil);
                 write(w, &format!("sub/{}", s.lock()), &s.text(&s.at(), &hash));
             },
-            want: UNTRACKED,
+            // For npm the one above says another thing of the folder, so neither names it. The made-up one looks no further than the nearest.
+            want: Expect {
+                named: false,
+                ..UNTRACKED
+            },
+            of_crates: Some(UNTRACKED),
             ..PLAIN
         },
         Case {
@@ -805,7 +812,6 @@ fn an_answer_with_nobody_asked_never_hides_that_npm_signed_another_archive() {
 /// Class: a lockfile that says something else to who reads it a line at a time. The author of a package writes why it is deprecated, and pnpm puts
 /// that text into the lockfile, on lines of its own where it has several.
 #[test]
-#[ignore = "pnpm::locked reads the lines of a text as entries, so an author's words name a package"]
 fn a_text_in_pnpms_lockfile_names_no_package() {
     let world = World::new(&[&Npms]);
     let zebra = release(&Npms, named("zebra", "1.0.0"), "evil");
@@ -825,7 +831,6 @@ fn a_text_in_pnpms_lockfile_names_no_package() {
 
 /// Class: the same of npm's lockfile. npm takes the last of two values with one name, as `JSON.parse` does.
 #[test]
-#[ignore = "the reader of package-lock.json adds up two `packages`, and npm takes the last"]
 fn the_packages_of_npms_lockfile_are_those_npm_reads() {
     let world = World::new(&[&Npms]);
     let sample = sample(&world, &Npms);
@@ -836,9 +841,18 @@ fn the_packages_of_npms_lockfile_are_those_npm_reads() {
         track(&world, "package-lock.json", &text);
         world.run(&[], true).report["vouched"].clone()
     };
-    let locked = json!({"npm": {"locked": 1}});
-    let last = format!("{{\"packages\":{{}},\"packages\":{packages}}}");
-    assert_eq!(of(last), locked);
-    let first = format!("{{\"packages\":{packages},\"packages\":{{}}}}");
-    assert_eq!(of(first), json!({"npm": {"none": 1}}));
+    let none = json!({"npm": {"none": 1}});
+    assert_eq!(
+        of(format!("{{\"packages\":{packages}}}")),
+        json!({"npm": {"locked": 1}})
+    );
+    // One with two says nothing, also where npm would read the same.
+    for (first, last) in [
+        (json!({}), packages.clone()),
+        (packages.clone(), json!({})),
+        (packages.clone(), packages.clone()),
+    ] {
+        let text = format!("{{\"packages\":{first},\"packages\":{last}}}");
+        assert_eq!(of(text), none);
+    }
 }

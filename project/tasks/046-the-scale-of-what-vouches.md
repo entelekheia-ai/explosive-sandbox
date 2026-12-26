@@ -191,6 +191,70 @@ the network had found. So, among the answers about the run's own commit: the new
   contradiction got by with one line in `.npmrc` — cost if wrong: one more reading of the cache for each such package. Whether it should have a step at all with the network on is asked of the
   maintainer.
 
+### The corrections of the review: rulings of the implementer (Claude, a ruling of the run, not a maintainer decision)
+
+- Ruling: what a lockfile says to compare a package with, and what says who may be asked, are read as before, also from one that vouches for nothing; only the claim's
+  `lock` is `None` — else an altered package beside an `npm-shrinkwrap.json` would no longer be `altered` — an adapter that takes one for the other.
+- Ruling: `pnpm-lock.yaml` is read by a list of the forms that pnpm writes (`src/packages/npm/pnpm/shape.rs`), and one line of any other form makes all of it vouch for nothing, and
+  give no name that a package has of another's (`aliases`) — what is passed over could be a key to pnpm — a lockfile written by hand, with a comment, a
+  CR or a second document has no step, and links under another name in such a project are paths of nobody's.
+- Ruling: an entry of `packages` that has a `name`, a `version` or an `id` of its own names nothing, nor does one of version 9 with a slash or with peers in its key, nor one
+  that version 6 has twice with two hashes — pnpm takes the version from the entry before the key — none known: it writes none of these for a package of a registry.
+- Ruling: a package is patched also when `patchedDependencies` has its name, whatever the version there and whatever its folder is called — a folder with a long name is cut, and
+  the mark with it — another version of the same package has no step with the network off.
+- Ruling: a store folder with `_patch_hash=` is not compared with the published archive any more — it is not that archive, and was `altered` when it was right — a patched
+  package is `unconfirmed` and no longer `differs` where nobody is asked; where its host is, it is `differs` as before.
+- Ruling: `pnpm-lock.<branch>.yaml` counts as another lockfile beside pnpm's — pnpm goes by it when it is set to (`gitBranchLockfile`) — a project that has one left has no step.
+- Ruling: the engine asks an adapter which names are lockfiles of one kind (`Adapter::lockfile`), and refuses one with another of its kind beside or nearer — it holds for the
+  shrinkwrap, for a branch's and for other cases at once, and an adapter that names none has no `locked` — one more method of the interface.
+- Ruling: names are compared by Unicode's cases and not by those of ASCII — a Mac's disk opens `package-lock.json` under a name with a Kelvin sign or a long s, tried here — none.
+- Ruling: two keys of `package-lock.json` that differ in case alone are one folder — on such a disk they are — a project with `JSONStream` and `jsonstream` side by side has no step.
+- Ruling: npm's lockfile vouches for no package that came in another's archive (`inBundle`, or in one with `bundleDependencies`), nor for one in a package with a lockfile of its own
+  (`hasShrinkwrap`, or an `npm-shrinkwrap.json` in it), nor for one in pnpm's store — npm takes these from elsewhere than by that entry — these have no step offline.
+- Ruling: a `package-lock.json` with no `packages` above another counts as one that cannot be read — npm goes by its `dependencies`, which are not read here — none.
+- Ruling: every reason a cached word gives stays, also that of a signature that holds over a hash of a kind that is not read here (`no-signature`): the same word from the network
+  leaves no lockfile either — it is the last that is known of the host's word — none known.
+- Ruling: a cached word that does not hold on a package that `esbuild` can have its file from still leaves that `esbuild` without an answer (`no-giver`), and not `differs` — with
+  nobody asked nothing is known — none.
+- Ruling: a package that may be asked about in one folder and not in another is proved apart in each — what is said of the one is asked with leave, and the other may be
+  of another registry — the second stays `locked` where the first is `signed`.
+- Ruling: `prove` takes the mark as `Asked::may_ask`, and the member's form is as it was: `kind=unasked` has had the name since Track 2 — none.
+- Ruling: `their registry not asked, since the project's .npmrc sets another` is said for the setting `registry` alone, and not for a package whose own address is elsewhere, for
+  one in pnpm's store, nor when the record has no room for all that is doubted; the adapter gives the words (`Adapter::unasked_since`) — `other-file` says only that there
+  may be another registry — such a package keeps the older sentence.
+- Measured: 60,000 changed lockfiles in two sets, and 24 real ones, read here and by js-yaml 4.1.0: of those that vouch, none named an archive that js-yaml does not have there, and none was
+  one that js-yaml refuses (302 were, in the first set, before blocks and lists on one line were read more strictly). All 24 real ones are read by their shape.
+- Measured: pnpm 10.33.0, with a registry of this machine, wrote 16 texts of `deprecated` into one lockfile, in blocks, in quotes and with escapes. Read a line at a time it names the
+  hostile archive for `lodash@4.17.21`; by its shape, the good one.
+- Measured: of the cases of `locks/obeyed.rs`, each that is to give no step gave one with the code of 5617740, and each that is to give one did.
+- Ruling: an entry for a package's folder in other letters makes the lockfile vouch for nothing, as two that differ in case do — an outer one could say another thing of the folder so —
+  none.
+- Ruling: a lockfile with over 262,144 entries vouches for nothing — 32 MiB of short keys took 693 MB of memory, and 219 MB with the bound; the time grew with the size (1.5 s before,
+  0.7 s after, in a release build) — a project with that many packages has no step.
+- Measured: pnpm 8.15.9 wrote a lockfile of version 6.0 with an alias, peers and the same texts: it is read by its shape, with the good archive and the alias.
+- Measured: 31 faults were planted one at a time. 27 made a test fail; two of the others led to a test each (`packages` twice, one beside an outer lockfile), and two showed that
+  the package asked about by npm's index is always the one of the lockfile's address: the code that chose between them is gone.
+- Measured: with the network off, the members of the three projects of dossier 045 are the same as with the code before these corrections, to the last character.
+- Measured: the review's own probes were run again on this code: T1 to T10 give no step or the reason that was asked for, T7 with an `.npmrc` and no cached word is `locked` with the
+  new sentence, T11 is as it was, and T12 is still `locked`, since nothing outside the stage is looked for.
+- Ruling, of the coordinator: an outer lockfile that has the inner one's folder as a workspace, and says nothing of the package, takes its word away — npm 11.20.0, run at
+  the root and in the workspace's own folder, goes by the outer one and takes the package away; pnpm 10.33.0 the same, and installs what the outer one has. One that knows nothing of the
+  folder is another project's, and does not count against it.
+- Ruling: a workspace is an entry of npm's lockfile for the folder, or a link to it, and one of pnpm's `importers`, in any case — one that has the same archive of the package for the
+  folder (npm) or at all (pnpm) still leaves the inner one its word — a workspace that only the outer `package.json` names is not seen.
+- Ruling, of the coordinator: a setting by which the tool passes over its lockfile makes that one name nothing, and so do settings that cannot be read. They are not in the record.
+- Ruling: which settings those are goes by what the tools did here, with a lockfile that has 1.0.0 and a registry that has 2.0.0 too. npm 11.20.0, `.npmrc`: `package-lock` and `shrinkwrap`.
+  pnpm 10.33.0, `.npmrc`: `lockfile`, `package-lock`, `lockfile-dir` and `shared-workspace-lockfile`; `pnpm-workspace.yaml`: `useLockfile`, `lockfileDir` and
+  `sharedWorkspaceLockfile`. Left out, since pnpm still went by its lockfile: `shrinkwrap=false` in `.npmrc`; `lockfile: false` in `pnpm-workspace.yaml`; and `useLockfile` and
+  `lockfileDir` under `pnpm` in `package.json` — another version can differ — a later one that reads `lockfile: false` there leaves a step that is not due.
+- Ruling: any value but `true` counts, `null` for one, which npm takes for false; `lockfile-dir` counts whatever it is — what npm makes of a value is not read here — a project with
+  `package-lock=0` has no step, though npm goes by its lockfile.
+- Ruling: a setting counts for the packages below its folder, and not for those elsewhere — an example with an `.npmrc` of its own says nothing of the project — none.
+- Ruling: `pnpm-workspace.yaml` is not read as YAML: the name of a setting anywhere in it counts, but on a line that sets it to `true`, and any backslash does — people write comments in
+  it, so by its shape hardly one would be read — a project that names one in a comment has no step.
+- Observation: pnpm's hooks (`.pnpmfile.cjs`) can change its settings as it runs. They are code, and nothing here reads them.
+- Measured: with these two corrections the members of the three projects are still the same to the last character, with the network off.
+
 ## Closure
 
 - [ ] Run `/vibe-ops:close-task` — do not just delete this file. Stays unchecked until closure actually

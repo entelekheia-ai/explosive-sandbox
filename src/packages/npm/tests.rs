@@ -882,7 +882,7 @@ fn what_a_name_costs_is_bounded() {
 
     let is_there = |folder: &str| folder == "node_modules/a";
     let text = r#"{"lockfileVersion":3,"packages":{"":{"name":"x"},"node_modules/a":{"version":"1"},"b":7}}"#;
-    let lock = Lock::read(text, &is_there).unwrap();
+    let lock = Lock::read(text, &is_there, &is_there).unwrap();
     assert_eq!(lock.packages.len(), 1);
     for bad in [
         "",
@@ -891,7 +891,45 @@ fn what_a_name_costs_is_bounded() {
         r#"{"packages":[]}"#,
         r#"{"packages":{"node_modules/a":7}}"#,
     ] {
-        assert!(Lock::read(bad, &is_there).is_none(), "{bad}");
+        assert!(Lock::read(bad, &is_there, &is_there).is_none(), "{bad}");
+    }
+}
+
+/// Class: a doubt told by an entry that npm does not read. Of two keys that are equal the last counts, as for `JSON.parse`.
+#[test]
+fn the_last_of_two_keys_of_a_lockfile_is_the_one_that_is_read() {
+    let read = |text: &str| {
+        let lock = Lock::read(text, &|_| true, &|_| true).unwrap();
+        let mut all: Vec<_> = lock.packages.into_iter().collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        let all = all.into_iter().map(|(at, one)| (at, one.version.unwrap()));
+        (all.collect::<Vec<_>>(), lock.is_sure)
+    };
+    let of = |all: &[(&str, &str)]| -> Vec<_> {
+        let all = all
+            .iter()
+            .map(|(at, version)| ((*at).to_owned(), (*version).to_owned()));
+        all.collect()
+    };
+    assert_eq!(
+        read(r#"{"packages":{"a":{"version":"1"}}}"#),
+        (of(&[("a", "1")]), true)
+    );
+    assert_eq!(
+        read(r#"{"packages":{"a":{"version":"1"}},"packages":{"b":{"version":"2"}}}"#),
+        (of(&[("b", "2")]), false)
+    );
+    assert_eq!(
+        read(r#"{"packages":{"a":{"version":"1"},"\u0061":{"version":"2"}}}"#),
+        (of(&[("a", "2")]), false)
+    );
+    assert_eq!(read(r#"{"dependencies":{}}"#), (of(&[]), false));
+    // One with more than are told apart, by a key that is there once.
+    for (count, is_sure) in [(MAX_ENTRIES, true), (MAX_ENTRIES + 1, false)] {
+        let keys: Vec<_> = (0..count).map(|n| format!("\"{n}\":0")).collect();
+        let text = format!("{{\"packages\":{{{}}}}}", keys.join(","));
+        let lock = Lock::read(&text, &|_| false, &|_| false).unwrap();
+        assert_eq!(lock.is_sure, is_sure, "{count}");
     }
 }
 

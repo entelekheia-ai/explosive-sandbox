@@ -72,11 +72,12 @@ pub(crate) enum Unproven {
     NoHost,
     /// Its host may not be asked about it, or it has no name that can be.
     Unasked,
-    /// The registry was not to be asked, and the cache has no signature.
+    /// The registry was not to be asked, and the cache has no signature. One that it has and that does not hold is told as that, here and for the
+    /// others that nobody answered about.
     Offline,
     /// The registry gave no answer.
     Unreachable,
-    /// It has no such version, or no signature for it.
+    /// It has no such version, or no signature for it, or refuses to say.
     NoSignature,
     /// Signed with a key this version does not have.
     UnknownKey,
@@ -142,7 +143,7 @@ pub(crate) type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
 /// The answer of a host about a version.
 pub(crate) enum Answer {
     Text(String),
-    /// It has none.
+    /// It has none, or refuses to say.
     None,
     Unreachable,
 }
@@ -162,11 +163,16 @@ pub(crate) struct Asked {
     pub manager: &'static str,
     pub package: Package,
     pub id: Id,
+    /// Whether its host may be asked about it, for its word and for the archive. When not, what the caches have of that host still speaks for it
+    /// and against it, and no name is told.
+    pub may_ask: bool,
 }
 
 impl Asked {
-    fn key(&self) -> (&str, &str, &str) {
-        (self.manager, &self.package.name, &self.package.version)
+    /// One package can be in two places, and may be asked about for one of them alone.
+    fn key(&self) -> (&str, &str, &str, bool) {
+        let Package { name, version } = &self.package;
+        (self.manager, name, version, self.may_ask)
     }
 }
 
@@ -198,7 +204,7 @@ fn signed_hash(host: &dyn Host, package: &Package, word: &Word) -> Result<Hash, 
 
 /// What is known of each of `packages`. Without a `network` no host is asked. One is
 /// asked only about the packages of its own manager, for the signatures that hold by one of its keys and the archives that the cache does not
-/// have, and nothing it gives is kept or run.
+/// have, and nothing it gives is kept or run. Nothing at all is asked about one that says so ([`Asked::may_ask`]).
 pub(crate) fn prove(
     packages: &[Asked],
     managers: &Managers,
@@ -210,7 +216,7 @@ pub(crate) fn prove(
     let mut names: Vec<&Asked> = packages.iter().collect();
     names.sort_by_key(|one| one.key());
     names.dedup_by_key(|one| one.key());
-    // Whether the cache was looked at, and the hash that is signed there.
+    // Whether the cache was looked at, and the hash that is signed there or why the signature is none. A word that nobody signed says nothing.
     let from_cache = each(&names, |one| {
         let Ok((manager, host)) = host_of(managers, one) else {
             return (true, None);
@@ -219,18 +225,25 @@ pub(crate) fn prove(
             return (false, None);
         }
         let word = host.cached_word(&manager.files(), &one.package);
-        let hash = word.and_then(|word| signed_hash(host, &one.package, &word).ok());
+        let is_signed = |word: &Word| {
+            let signed = word.signed.as_ref();
+            signed.is_some_and(|signed| !signed.signatures.is_empty())
+        };
+        let word = word.filter(is_signed);
+        let hash = word.map(|word| signed_hash(host, &one.package, &word));
         (true, hash)
     });
     // By their manager, as the names are.
     let mut open: Vec<(&Asked, &dyn Host, Url)> = Vec::new();
     for (one, (_, hash)) in names.iter().zip(&from_cache) {
+        let hash = hash.and_then(Result::ok);
         let at = || {
+            one.may_ask.then_some(()).ok_or(Unproven::Unasked)?;
             let (_, host) = host_of(managers, one)?;
             let url = host.word_at(&one.package).url();
             Ok((*one, host, url.ok_or(Unproven::Unasked)?))
         };
-        let why = match (*hash, at()) {
+        let why = match (hash, at()) {
             (Some(hash), _) => Ok(hash),
             (None, Err(why)) => Err(why),
             (None, _) if network.is_none() => Err(Unproven::Offline),
@@ -309,7 +322,7 @@ pub(crate) fn prove(
         let other =
             other.and_then(|other| Some(cached(manager, host, &other)?.contents().to_vec()));
         let fetched = || {
-            let fetch = fetch.filter(|_| !late())?;
+            let fetch = fetch.filter(|_| one.may_ask && !late())?;
             let archive = fetch(&host.archive_at(&one.package).url()?)?;
             Published::read(manager.adapter(), archive, &signed, &late)
         };
@@ -396,7 +409,20 @@ pub(crate) fn prove(
                 .map_or(Proved::Other, Proved::Unproven),
         };
     }
-    proofs.into_iter().map(Proof).collect()
+    // Where no host answered, what the cache has against a package is the last that is known of its host's word.
+    let cached: BTreeMap<_, _> = {
+        let names = names.iter().zip(&from_cache);
+        let against = names.filter_map(|(one, (_, hash))| Some((one.key(), hash.as_ref()?.err()?)));
+        against.collect()
+    };
+    let proofs = packages.iter().zip(proofs);
+    let proof = |(one, proof): (&Asked, Proved)| match proof {
+        Proved::Unproven(why) if why.leaves_lockfile() => {
+            Proof(Proved::Unproven(*cached.get(&one.key()).unwrap_or(&why)))
+        }
+        proof => Proof(proof),
+    };
+    proofs.map(proof).collect()
 }
 
 /// The manager of `one` and who can be asked about it. Fails when nobody can, or when it has no name that can be asked about.
@@ -578,8 +604,9 @@ fn answers(text: &str) -> Vec<Answer> {
         let body = std::mem::take(&mut body);
         out.push(match line {
             "200" => Answer::Text(body),
-            // Private and withdrawn versions are said not to be there.
-            "404" => Answer::None,
+            // Private and withdrawn versions are said not to be there. A refusal is an answer too, but for the two that ask to come again.
+            "408" | "429" => Answer::Unreachable,
+            _ if line.starts_with('4') => Answer::None,
             _ => Answer::Unreachable,
         });
     }

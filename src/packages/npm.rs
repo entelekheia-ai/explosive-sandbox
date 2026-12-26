@@ -14,11 +14,12 @@ use std::path::PathBuf;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use super::archive::{Archive, File, MAX_ARCHIVE, Wants};
+use super::archive::{Archive, File, Wants};
+use super::cache::is_plain;
 use super::compare::MAX_CLAIM;
 use super::{
     Adapter, Beside, Claim, Host, Layout, Lock as Named, Look, NotAsked, Package, Place, Project,
-    Reference, Swap, led_to,
+    Reference, Swap, above, folded, led_to,
 };
 use crate::stage::tree::{Kind, split};
 use crate::state::{Incomplete, PackageDoubt, PackageLinked};
@@ -30,11 +31,15 @@ use signatures::{
 
 /// The lockfile. The nearest one above a package's outermost `node_modules` speaks for it.
 const LOCK: &str = "package-lock.json";
+/// The one npm goes by where there are both, and the only one it reads in a package. It is not read here.
+const SHRINKWRAP: &str = "npm-shrinkwrap.json";
 /// The most bytes read of all of them, and of a package's manifest.
 const MAX_LOCK: u64 = 32 << 20;
 const MAX_MANIFEST: u64 = 1 << 20;
 /// The most lockfiles read, those nearest the root.
 const MAX_LOCKS: usize = 64;
+/// The most entries of one that are told apart. One with more vouches for nothing, whatever it says.
+const MAX_ENTRIES: usize = 1 << 18;
 const MODULES: &str = "node_modules";
 const MANIFEST: &str = "package.json";
 /// Where pnpm keeps the packages, in the `node_modules` at the root.
@@ -141,12 +146,31 @@ impl Adapter for Npm {
         folder.ends_with("/.bin")
     }
 
+    /// npm goes by one of two names, and pnpm can be set to have a lockfile for each branch.
+    fn lockfile(&self, name: &str) -> Option<&'static str> {
+        // Asked of every entry of a project.
+        if !name.starts_with(['n', 'N', 'p', 'P']) {
+            return None;
+        }
+        let name = folded(name);
+        match &name[..] {
+            LOCK | SHRINKWRAP => Some(LOCK),
+            _ => (name.starts_with("pnpm-lock.") && name.ends_with(".yaml")).then_some(pnpm::LOCK),
+        }
+    }
+
     fn swap(&self) -> Option<&'static Swap> {
         Some(&Swap {
             name: "esbuild",
             path: "bin/esbuild",
             from: "@esbuild/",
         })
+    }
+
+    /// Of what npm installed. What pnpm did is told by what it keeps of that itself.
+    fn unasked_since(&self, settings: &[String], folder: &str) -> Option<&'static str> {
+        let is_set = settings.iter().any(|word| word == Setting::Registry.word());
+        (is_set && in_store(folder).is_none()).then_some("the project's .npmrc sets another")
     }
 
     fn host(&self) -> Option<&dyn Host> {
@@ -164,6 +188,8 @@ struct Tree<'a> {
     registries: BTreeMap<String, Registries>,
     /// The settings in the project's `.npmrc` files by which npm can have been given another archive than the registry's.
     settings: Vec<Setting>,
+    /// The folders with a setting by which a tool can pass over its lockfile, by the kind of that one.
+    passed: Passed,
     /// Whether the project sends npm to another registry: the lockfile can then have the public address for a package of that one.
     npm_elsewhere: bool,
 }
@@ -172,6 +198,10 @@ impl<'a> Tree<'a> {
     fn read(look: &'a Look<'a>) -> Result<Tree<'a>, Incomplete> {
         let mut npm = BTreeMap::new();
         let mut left = MAX_LOCK;
+        // The folders of packages, as a disk that ignores case has them.
+        let folders = look.entries().map(|(path, _)| path);
+        let folders = folders.filter(|path| owner(path) == Some(path));
+        let folders: HashSet<String> = folders.map(folded).collect();
         let files = named(look, |name| name == LOCK);
         let files = files.into_iter();
         let is_file = |path: &&str| matches!(look.kind(path), Some(Kind::File { .. }));
@@ -188,11 +218,12 @@ impl<'a> Tree<'a> {
                 let path = join(above, folder);
                 owner(&path) == Some(&path) && look.kind(&path).is_some()
             };
-            if let Some(lock) = Lock::read(&text, &is_there) {
+            let is_known = |folder: &str| folders.contains(&folded(&join(above, folder)));
+            if let Some(lock) = Lock::read(&text, &is_there, &is_known) {
                 npm.insert(above.to_owned(), lock);
             }
         }
-        let settings = npm_settings(look);
+        let (settings, passed) = npm_settings(look);
         let is_elsewhere = |s: &Setting| matches!(s, Setting::Registry | Setting::OtherFile);
         Ok(Tree {
             look,
@@ -201,7 +232,14 @@ impl<'a> Tree<'a> {
             registries: registries(look),
             npm_elsewhere: settings.iter().any(is_elsewhere),
             settings,
+            passed,
         })
+    }
+
+    /// Whether a setting of the project, in a folder above the outermost `node_modules` of `folder`, can have the tool pass over its lockfile.
+    fn is_passed_over(&self, kind: &str, folder: &str) -> bool {
+        let of = self.passed.get(kind).zip(outermost(folder));
+        of.is_some_and(|(set, top)| above(top).chain([""]).any(|up| set.contains(up)))
     }
 
     /// Whether pnpm's lockfile has `package`, which is at `folder`, from the public registry.
@@ -223,17 +261,108 @@ impl<'a> Tree<'a> {
         from.is_some_and(|from| from.has_public(&package.name)) || is_told()
     }
 
-    /// What pnpm's lockfile says of `package`, which the manifest at `folder` says it is. The lockfile has no folders, so only where the name of
-    /// the folder in pnpm's store says that this very version belongs there: a package anywhere else can be in the place of another.
-    fn named_by_pnpms(&self, folder: &str, package: &Package) -> Option<Named> {
-        let store = format!("{}/{PNPM}/", outermost(folder)?);
-        let (step, name) = folder.strip_prefix(&store)?.split_once("/node_modules/")?;
+    /// What pnpm's lockfile says of `package`, which the manifest at `folder` says it is, and whether it can vouch for it. The lockfile has no
+    /// folders, so only where the name of the folder in pnpm's store says that this very version belongs there: a package anywhere else can be in
+    /// the place of another.
+    fn named_by_pnpms(&self, folder: &str, package: &Package) -> Option<(Named, bool)> {
+        let (step, name) = in_store(folder)?.split_once("/node_modules/")?;
         (name == package.name && pnpm::is_kept_in(step, package)).then_some(())?;
         let (at, lock) = lock_of(&self.pnpm, folder)?;
-        Some(Named {
+        let package_at = package.to_string();
+        let hash = lock.packages.get(&package_at)?;
+        let vouches = |lock: &pnpm::Lock, has_to: bool| match &lock.archives {
+            Some(all) => match all.get(&package_at) {
+                Some(own) => own.as_ref() == Some(hash),
+                None => !has_to,
+            },
+            None => false,
+        };
+        let named = Named {
             path: join(at, pnpm::LOCK),
             package: package.clone(),
-            hash: sha512_of(lock.packages.get(&package.to_string())?)?,
+            hash: sha512_of(hash)?,
+        };
+        // One above that has this folder as a workspace is the one pnpm goes by, whatever it has.
+        let agrees = |up: &str, lock: &pnpm::Lock| {
+            let is_ours = lock.importers.contains(&folded(key_in(up, at)));
+            vouches(lock, is_ours)
+        };
+        let is_sure = vouches(lock, true)
+            && !self.is_passed_over(pnpm::LOCK, folder)
+            && self.is_alone(&self.pnpm, pnpm::LOCK, at, agrees);
+        Some((named, is_sure))
+    }
+
+    /// What npm's lockfile in `at` says in `locked`, its entry for `folder`, and whether it can vouch for the package there.
+    fn named_by_npms(
+        &self,
+        folder: &str,
+        at: &str,
+        lock: &Lock,
+        locked: &Locked,
+    ) -> Option<(Named, bool)> {
+        let named = |locked: &Locked, path| {
+            Some(Named {
+                path,
+                package: locked.package(folder)?,
+                hash: sha512_of(locked.integrity.as_deref()?)?,
+            })
+        };
+        let own = named(locked, join(at, LOCK))?;
+        // One that has the folder says the same of it. One that does not is of another project, but when it has the folder of this lockfile as a
+        // workspace: npm then goes by it in there too, and takes the package away.
+        let agrees = |up: &str, lock: &Lock| {
+            let other = lock.packages.get(key_in(up, folder));
+            let is_same = |other| {
+                let is_own = !self.is_by_another(folder, up, lock, other);
+                is_own
+                    && named(other, String::new())
+                        .is_some_and(|other| other.package == own.package && other.hash == own.hash)
+            };
+            let is_ours = || lock.workspaces.contains(&folded(key_in(up, at)));
+            lock.is_sure && other.map_or_else(|| !is_ours(), is_same)
+        };
+        let is_sure = lock.is_sure
+            // What is in pnpm's store is not npm's work.
+            && in_store(folder).is_none()
+            && !self.is_passed_over(LOCK, folder)
+            && !self.is_by_another(folder, at, lock, locked)
+            && self.is_alone(&self.npm, LOCK, at, agrees);
+        Some((own, is_sure))
+    }
+
+    /// Whether npm takes the package at `folder` from what another package came with, whatever `lock`, the lockfile in `at`, says in `locked`:
+    /// from the archive of one that it is in, or by the lockfile in that one.
+    fn is_by_another(&self, folder: &str, at: &str, lock: &Lock, locked: &Locked) -> bool {
+        let is_set = |value: &Option<serde_json::Value>| {
+            let value = value.as_ref();
+            value.is_some_and(|v| !v.is_null() && *v != false && v.as_array() != Some(&Vec::new()))
+        };
+        let gives = |outer: &str| {
+            let entry = lock.packages.get(key_in(at, outer));
+            let mut inside = self.look.lockfiles_in(outer, LOCK);
+            entry.is_some_and(|e| is_set(&e.bundle_dependencies) || is_set(&e.has_shrinkwrap))
+                || inside.any(|path| folded(split(path).1) == SHRINKWRAP)
+        };
+        let outer = above(folder).filter(|up| owner(up) == Some(up));
+        is_set(&locked.in_bundle) || { outer }.any(gives)
+    }
+
+    /// Whether no lockfile of `kind` above the folder `at` says that the one in `at` is not the one its tool goes by: each of them is read, and
+    /// `agrees`. What cannot be read could say anything.
+    fn is_alone<L>(
+        &self,
+        locks: &BTreeMap<String, L>,
+        kind: &str,
+        at: &str,
+        agrees: impl Fn(&str, &L) -> bool,
+    ) -> bool {
+        let ups = above(at).chain((!at.is_empty()).then_some(""));
+        { ups }.all(|up| {
+            let mut all = self.look.lockfiles_in(up, kind);
+            let is_good =
+                |path| path == join(up, kind) && locks.get(up).is_some_and(|lock| agrees(up, lock));
+            all.all(is_good)
         })
     }
 }
@@ -306,14 +435,12 @@ impl Project for Tree<'_> {
         let public = from_registry
             .filter(|_| !self.npm_elsewhere)
             .map(|s| &s.package);
-        let by_npms = lock.zip(locked).and_then(|((at, _), locked)| {
-            Some(Named {
-                path: join(at, LOCK),
-                package: locked.package(folder)?,
-                hash: sha512_of(locked.integrity.as_deref()?)?,
-            })
-        });
-        let named = by_npms.or_else(|| self.named_by_pnpms(folder, declared.as_ref()?));
+        let by_npms = || {
+            let ((at, lock), locked) = lock.zip(locked)?;
+            self.named_by_npms(folder, at, lock, locked)
+        };
+        let by_pnpms = || self.named_by_pnpms(folder, declared.as_ref()?);
+        let (named, is_sure) = by_npms().or_else(by_pnpms).unzip();
         let archive = named.as_ref().and_then(|named| {
             let at = Place::Cache(NPM_CACHE, content(&named.hash)?);
             Some((named, at))
@@ -324,15 +451,13 @@ impl Project for Tree<'_> {
             hash.is_some() && came_as(&self.look.files(), &source.url) == hash
         });
         let by_pnpm = || declared.as_ref().filter(|p| self.is_pnpms(folder, p));
-        // Then it was asked before, whatever the settings say now. Only with the archive there: without it the package is not known to be that
-        // one. An archive that is there for its hash alone says nothing of who can be asked.
-        let by_npm = || {
-            let (named, at) = archive.as_ref().filter(|_| from_host)?;
-            let is_there = self.look.is_cached(at, MAX_ARCHIVE);
-            is_there.then_some(&named.package)
-        };
-        let ask = match public.or_else(by_npm).or_else(by_pnpm) {
-            Some(p) if is_name(&p.name) && is_version(&p.version) => Ok(p.clone()),
+        let is_good = |p: &&Package| is_name(&p.name) && is_version(&p.version);
+        // Then it was asked before, whatever the settings say now. An archive that is there for its hash alone says nothing of who can be asked.
+        let by_npm = archive.as_ref().filter(|_| from_host);
+        let ask_as_reference = by_npm.map(|(named, _)| &named.package);
+        let ask_as_reference = ask_as_reference.filter(is_good).cloned();
+        let ask = match public.or_else(by_pnpm) {
+            Some(p) if is_good(&p) => Ok(p.clone()),
             Some(_) => Err(NotAsked::NoName),
             None if is_elsewhere => Err(NotAsked::Elsewhere),
             None => Err(NotAsked::NoEvidence),
@@ -347,10 +472,11 @@ impl Project for Tree<'_> {
             declared,
             lockfile: source.map(|source| source.package),
             ask,
+            ask_as_reference,
             doubts,
             reference,
             from_host,
-            lock: named,
+            lock: named.filter(|_| is_sure == Some(true)),
         }
     }
 }
@@ -359,15 +485,26 @@ impl Project for Tree<'_> {
 #[derive(Default)]
 struct Lock {
     packages: HashMap<String, Locked>,
+    /// Whether npm reads the same in it: it has its packages by folder, all of them in one place, and each folder in one way alone, once. Else
+    /// it vouches for no package.
+    is_sure: bool,
+    /// The folders of the project it has, or has a link to, [`folded`].
+    workspaces: HashSet<String>,
 }
 
 impl Lock {
-    /// Reads `text`, keeping only what is of a folder or link that `is_there`: a lockfile can have any number more.
-    fn read(text: &str, is_there: &dyn Fn(&str) -> bool) -> Option<Lock> {
+    /// Reads `text`, keeping only what is of a folder or link that `is_there`: a lockfile can have any number more. One of these that `is_known` is
+    /// there in other letters.
+    fn read(
+        text: &str,
+        is_there: &dyn Fn(&str) -> bool,
+        is_known: &dyn Fn(&str) -> bool,
+    ) -> Option<Lock> {
         let mut lock = Lock::default();
         let mut json = serde_json::Deserializer::from_str(text);
         let whole = Whole {
             is_there,
+            is_known,
             lock: &mut lock,
         };
         whole.deserialize(&mut json).ok()?;
@@ -378,6 +515,7 @@ impl Lock {
 
 struct Whole<'a> {
     is_there: &'a dyn Fn(&str) -> bool,
+    is_known: &'a dyn Fn(&str) -> bool,
     lock: &'a mut Lock,
 }
 
@@ -394,13 +532,18 @@ impl<'de> Visitor<'de> for Whole<'_> {
         f.write_str("a lockfile")
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut is_met = false;
         while let Some(key) = map.next_key::<String>()? {
             if key == "packages" {
+                // As `JSON.parse` has it, the last one counts.
+                let is_second = std::mem::replace(&mut is_met, true);
+                self.lock.packages.clear();
                 let packages = Packages {
                     is_there: self.is_there,
+                    is_known: self.is_known,
                     lock: self.lock,
                 };
-                map.next_value_seed(packages)?;
+                self.lock.is_sure = map.next_value_seed(packages)? && !is_second;
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
@@ -411,36 +554,52 @@ impl<'de> Visitor<'de> for Whole<'_> {
 
 struct Packages<'a> {
     is_there: &'a dyn Fn(&str) -> bool,
+    is_known: &'a dyn Fn(&str) -> bool,
     lock: &'a mut Lock,
 }
 
+/// Gives whether each folder is written in the one way npm writes it, and once. npm takes `./node_modules/a` for `node_modules/a`, and a disk
+/// that ignores case has one folder for `a` and `A`.
 impl<'de> DeserializeSeed<'de> for Packages<'_> {
-    type Value = ();
-    fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<(), D::Error> {
+    type Value = bool;
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<bool, D::Error> {
         from.deserialize_map(self)
     }
 }
 
 impl<'de> Visitor<'de> for Packages<'_> {
-    type Value = ();
+    type Value = bool;
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("the packages of a lockfile")
     }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        let mut met = HashSet::new();
+        let mut is_sure = true;
         while let Some(folder) = map.next_key::<String>()? {
+            // The one of the project itself has no name.
+            let is_one = folder.is_empty() || is_plain(&folder) && !folder.contains('\\');
+            // What is met after the first doubt is not kept.
+            is_sure = is_sure && is_one && met.len() < MAX_ENTRIES && met.insert(folded(&folder));
+            if is_sure && !in_modules(&folder) {
+                self.lock.workspaces.insert(folded(&folder));
+            }
             if (self.is_there)(&folder) {
-                let locked = map.next_value()?;
+                let locked: Locked = map.next_value()?;
+                let to = locked.resolved.as_deref().filter(|_| locked.link);
+                self.lock.workspaces.extend(to.map(|to| folded(&plain(to))));
                 self.lock.packages.insert(folder, locked);
             } else {
+                is_sure &= !(self.is_known)(&folder);
                 map.next_value::<IgnoredAny>()?;
             }
         }
-        Ok(())
+        Ok(is_sure)
     }
 }
 
 /// What the lockfile says of one folder.
 #[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Locked {
     /// Only when it is not the folder's.
     name: Option<String>,
@@ -449,6 +608,11 @@ struct Locked {
     integrity: Option<String>,
     #[serde(default)]
     link: bool,
+    /// Whether it comes in the archive of the package it is in, what comes in its own, and whether it has a lockfile of its own. Of any kind, so
+    /// that a lockfile is read whatever is there.
+    in_bundle: Option<serde_json::Value>,
+    bundle_dependencies: Option<serde_json::Value>,
+    has_shrinkwrap: Option<serde_json::Value>,
 }
 
 impl Locked {
@@ -523,6 +687,14 @@ fn lock_of<'a, L>(locks: &'a BTreeMap<String, L>, folder: &str) -> Option<(&'a s
         }
         above = split(above).0;
     }
+}
+
+/// The path of `folder` in pnpm's store, when it is in the one of its outermost `node_modules`.
+fn in_store(folder: &str) -> Option<&str> {
+    let rest = folder.strip_prefix(outermost(folder)?)?;
+    rest.strip_prefix('/')?
+        .strip_prefix(PNPM)?
+        .strip_prefix('/')
 }
 
 /// Whether `rest`, a path in a package, is of what is installed in it.
@@ -788,19 +960,49 @@ impl Setting {
     }
 }
 
-/// The settings of [`Tree::settings`], by name alone: a value can hold a password.
-fn npm_settings(look: &Look) -> Vec<Setting> {
+/// [`Tree::passed`].
+type Passed = HashMap<&'static str, HashSet<String>>;
+
+/// The settings of [`Tree::settings`], by name alone: a value can hold a password. And those of [`Tree::passed`], as npm 11 and pnpm 10 go by them. What
+/// cannot be read could have any.
+fn npm_settings(look: &Look) -> (Vec<Setting>, Passed) {
+    let mut passed = Passed::new();
+    let mut pass = |kinds: &[&'static str], path: &str| {
+        for kind in kinds {
+            let folders = passed.entry(*kind).or_default();
+            folders.insert(split(path).0.to_owned());
+        }
+    };
+    let (both, of_pnpm) = ([LOCK, pnpm::LOCK], [pnpm::LOCK]);
+    let is_workspace = |path: &str| folded(split(path).1) == pnpm::WORKSPACE;
+    let masked = look.masked().iter().map(String::as_str);
+    for path in masked.filter(|path| is_workspace(path)) {
+        pass(&of_pnpm, path);
+    }
+    for (n, path) in named(look, |name| is_workspace(name))
+        .into_iter()
+        .enumerate()
+    {
+        let text = (n < MAX_LOCKS)
+            .then(|| look.text(path, MAX_MANIFEST))
+            .flatten();
+        if text.is_none_or(|text| pnpm::passes_over(&text)) {
+            pass(&of_pnpm, path);
+        }
+    }
     let is_npmrc = |path: &str| split(path).1.eq_ignore_ascii_case(".npmrc");
     let mut files = look
         .entries()
         .filter(|(path, kind)| is_npmrc(path) && *kind != Kind::Dir && !in_modules(path));
     let mut found = HashSet::new();
-    if look.masked().iter().any(|path| is_npmrc(path)) {
+    for path in look.masked().iter().filter(|path| is_npmrc(path)) {
         found.insert(Setting::Unread);
+        pass(&both, path);
     }
     for (path, _) in files.by_ref().take(MAX_LOCKS) {
         let Some(text) = look.text(path, MAX_MANIFEST) else {
             found.insert(Setting::Unread);
+            pass(&both, path);
             continue;
         };
         // npm ends a line at a lone CR too, and trims a mark of byte order.
@@ -813,25 +1015,38 @@ fn npm_settings(look: &Look) -> Vec<Setting> {
                     .to_ascii_lowercase()
             };
             let value = plain(value);
-            let setting = match plain(key).replace('_', "-").as_str() {
+            let key = plain(key).replace('_', "-");
+            match &key[..] {
+                "lockfile-dir" => pass(&of_pnpm, path),
+                _ if value == "true" => {}
+                "package-lock" => pass(&both, path),
+                "shrinkwrap" => pass(&[LOCK], path),
+                "lockfile" | "shared-workspace-lockfile" => pass(&of_pnpm, path),
+                _ => {}
+            }
+            let setting = match &key[..] {
                 "registry" if value.trim_end_matches('/') != REGISTRY => Setting::Registry,
                 "proxy" | "http-proxy" | "https-proxy" => Setting::Proxy,
                 "strict-ssl" if value != "true" => Setting::StrictSsl,
                 "ca" | "ca[]" | "cafile" => Setting::Ca,
                 "userconfig" | "globalconfig" => Setting::OtherFile,
                 // A key that npm makes of a variable or of an escape could be any of them.
-                key if key.contains(['$', '\\']) => Setting::Unread,
+                key if key.contains(['$', '\\']) => {
+                    pass(&both, path);
+                    Setting::Unread
+                }
                 _ => continue,
             };
             found.insert(setting);
         }
     }
-    if files.next().is_some() {
+    for (path, _) in files {
         found.insert(Setting::Unread);
+        pass(&both, path);
     }
     let mut found: Vec<_> = found.into_iter().collect();
     found.sort_unstable();
-    found
+    (found, passed)
 }
 
 /// Where the lockfile says a folder came from.

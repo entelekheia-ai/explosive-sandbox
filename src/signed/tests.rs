@@ -75,11 +75,22 @@ fn prove(
         manager: "npm",
         package: package.clone(),
         id: *id,
+        may_ask: true,
     };
     let packages: Vec<_> = packages.iter().map(one).collect();
+    prove_all(&packages, cache, registry, stop)
+}
+
+/// The same, of packages that may not all be asked about.
+fn prove_all(
+    packages: &[Asked],
+    cache: Option<&Path>,
+    registry: Option<Registry>,
+    stop: Stop,
+) -> Vec<Proof> {
     let all = managers(cache, None);
     let of = |network| {
-        let proofs = super::prove(&packages, &all, network, stop);
+        let proofs = super::prove(packages, &all, network, stop);
         proofs.into_iter().map(super::Proof::is).collect()
     };
     let Some(Registry { ask, fetch }) = registry else {
@@ -332,8 +343,9 @@ fn a_signature_in_the_cache_is_used_and_no_one_is_asked() {
     let proofs = || prove(&twice, Some(&cache), Some(only(&ask)), &|| false);
     assert_eq!(proofs(), [Proof::Signed; 2]);
     assert_eq!(*asked.lock().unwrap(), 0);
+    // Nobody answers, so what the cache has against it stays.
     npm.cache(&address, all("eA==").as_bytes());
-    assert_eq!(proofs(), [Proof::Unproven(Unproven::Unreachable); 2]);
+    assert_eq!(proofs(), [Proof::Unproven(Unproven::BadSignature); 2]);
     assert_eq!(*asked.lock().unwrap(), 1);
 }
 
@@ -356,6 +368,172 @@ fn no_name_that_is_none_is_asked_about() {
         config,
         "url = \"https://registry.npmjs.org/@s%2fa/1.0.0%2bb\"\n"
     );
+}
+
+/// Class: a refusal told as silence, for which the lockfile stands.
+#[test]
+fn a_host_that_refuses_has_answered() {
+    let of = |status: &str| {
+        let mut all = answers(&format!("{{}}\n{status}\n"));
+        assert_eq!(all.len(), 1, "{status}");
+        match all.remove(0) {
+            Answer::Text(_) => "text",
+            Answer::None => "none",
+            Answer::Unreachable => "unreachable",
+        }
+    };
+    for no in [
+        "400", "401", "402", "403", "404", "405", "406", "407", "409", "410", "418", "422", "451",
+        "499",
+    ] {
+        assert_eq!(of(no), "none", "{no}");
+    }
+    // What can be another the next time says nothing of the package, nor does what leads elsewhere.
+    for silent in [
+        "000", "100", "204", "206", "301", "302", "304", "408", "429", "500", "502", "503", "504",
+        "599", "600", "999",
+    ] {
+        assert_eq!(of(silent), "unreachable", "{silent}");
+    }
+    assert_eq!(of("200"), "text");
+}
+
+/// Class: what the cache has of a host's word against a package, told as if nothing was there.
+#[test]
+fn a_cached_word_that_does_not_hold_stays_until_the_host_answers() {
+    let rig = Rig::bare();
+    let npm = crate::packages::npm::tests::Npm::new(&rig);
+    let (good, content) = packed("good");
+    let a = package("a", "1.0.0");
+    npm.cache(&url_of(&a), &good);
+    let cache = rig.at("npm");
+    let keep = |integrity: &str, signatures: serde_json::Value| {
+        let all = serde_json::json!({"versions": {"1.0.0": {"dist": {
+            "integrity": integrity, "signatures": signatures,
+        }}}});
+        npm.cache(&format!("{REGISTRY}/a"), all.to_string().as_bytes());
+    };
+    let own = record_of(&a, &integrity(&good)).dist.signatures.remove(0);
+    let one = |keyid: &str, sig: &str| serde_json::json!([{"keyid": keyid, "sig": sig}]);
+    let of = |may_ask: bool, registry: Option<Registry>| {
+        let one = Asked {
+            manager: "npm",
+            package: a.clone(),
+            id: content,
+            may_ask,
+        };
+        prove_all(&[one], Some(&cache), registry, &|| false)[0]
+    };
+    let silent = |asked: &[&Package]| asked.iter().map(|_| Answer::Unreachable).collect();
+    let answers = |asked: &[&Package]| -> Vec<Answer> {
+        let answer = |p: &&Package| record(p, &integrity(&good));
+        asked.iter().map(answer).collect()
+    };
+    let no = |asked: &[&Package]| asked.iter().map(|_| Answer::None).collect();
+    let nobody = |_: &[&Package]| -> Vec<Answer> { panic!("asked") };
+    let (whole, sha1) = (integrity(&good), "sha1-9H3xFfzKDJlYLxxH3uCCvpPbC+w=");
+    let of_sha1 = record_of(&a, sha1).dist.signatures.remove(0).sig;
+    for (hash, signatures, why) in [
+        (&whole[..], one(KEY, "eA=="), Some(Unproven::BadSignature)),
+        (
+            &integrity(b"other"),
+            one(KEY, &own.sig),
+            Some(Unproven::BadSignature),
+        ),
+        (
+            &whole,
+            one("SHA256:new", &own.sig),
+            Some(Unproven::UnknownKey),
+        ),
+        // What it signed is of a kind that is not read.
+        (sha1, one(KEY, &of_sha1), Some(Unproven::NoSignature)),
+        // With no signature it says nothing.
+        (&whole, serde_json::json!([]), None),
+    ] {
+        keep(hash, signatures);
+        let stays = |other| Proof::Unproven(why.unwrap_or(other));
+        let what = format!("{why:?}");
+        assert_eq!(of(true, None), stays(Unproven::Offline), "{what}");
+        assert_eq!(
+            of(true, Some(only(&silent))),
+            stays(Unproven::Unreachable),
+            "{what}"
+        );
+        assert_eq!(of(false, None), stays(Unproven::Unasked), "{what}");
+        assert_eq!(
+            of(false, Some(only(&nobody))),
+            stays(Unproven::Unasked),
+            "{what}"
+        );
+        // The host's own answer is newer.
+        assert_eq!(of(true, Some(only(&answers))), Proof::Signed, "{what}");
+        let none = Proof::Unproven(Unproven::NoSignature);
+        assert_eq!(of(true, Some(only(&no))), none, "{what}");
+    }
+}
+
+/// Class: the name of a package told to a host that may not be asked about it, also when another place of it may be; and what is known against one
+/// that nobody is asked about, not told.
+#[test]
+fn a_package_nobody_may_be_asked_about_is_proved_by_the_caches_alone() {
+    let rig = Rig::bare();
+    let npm = crate::packages::npm::tests::Npm::new(&rig);
+    let ((good, content), (_, evil)) = (packed("good"), packed("evil"));
+    let a = package("a", "1.0.0");
+    let cache = rig.at("npm");
+    let asked = Mutex::new(0);
+    let ask = |all: &[&Package]| -> Vec<Answer> {
+        *asked.lock().unwrap() += all.len();
+        all.iter().map(|p| record(p, &integrity(&good))).collect()
+    };
+    let fetch = |_: &Package| -> Option<Box<dyn Read>> {
+        *asked.lock().unwrap() += 1;
+        Some(Box::new(std::io::Cursor::new(good.clone())))
+    };
+    let of = |all: &[(Id, bool)], is_offline: bool| {
+        let one = |(id, may_ask): &(Id, bool)| Asked {
+            manager: "npm",
+            package: a.clone(),
+            id: *id,
+            may_ask: *may_ask,
+        };
+        let all: Vec<_> = all.iter().map(one).collect();
+        let registry = Registry {
+            ask: &ask,
+            fetch: &fetch,
+        };
+        let registry = (!is_offline).then_some(registry);
+        let proofs = prove_all(&all, Some(&cache), registry, &|| false);
+        (proofs, std::mem::take(&mut *asked.lock().unwrap()))
+    };
+    let unproven = Proof::Unproven;
+    for is_offline in [true, false] {
+        let one = |id| of(&[(id, false)], is_offline);
+        assert_eq!(one(content), (vec![unproven(Unproven::Unasked)], 0));
+    }
+    // One of two places may be asked about, and what is said of that one is not of the other.
+    let two = [(content, false), (content, true)];
+    let proofs = vec![unproven(Unproven::Unasked), Proof::Signed];
+    assert_eq!(of(&two, false), (proofs, 2));
+    // The signed word is in the cache, and then the archive too.
+    let dist = record_of(&a, &integrity(&good)).dist;
+    let all = serde_json::json!({"versions": {"1.0.0": {"dist": {
+        "integrity": dist.integrity,
+        "signatures": [{"keyid": dist.signatures[0].keyid, "sig": dist.signatures[0].sig}],
+    }}}});
+    npm.cache(&format!("{REGISTRY}/a"), all.to_string().as_bytes());
+    for is_offline in [true, false] {
+        for id in [content, evil] {
+            let none = vec![unproven(Unproven::NoArchive)];
+            assert_eq!(of(&[(id, false)], is_offline), (none, 0));
+        }
+    }
+    npm.cache("https://elsewhere.example/a", &good);
+    for is_offline in [true, false] {
+        for (id, want) in [(content, Proof::Signed), (evil, Proof::Other)] {
+            assert_eq!(of(&[(id, false)], is_offline), (vec![want], 0));
+        }
+    }
 }
 
 #[test]
@@ -686,6 +864,7 @@ fn each_host_is_asked_about_its_own_packages_alone() {
         manager,
         package: package("a", "1.0.0"),
         id: [0; 20],
+        may_ask: true,
     };
     let packages = ["other", "npm", "hostile", "mute", "unknown", "npm"].map(one);
     let asked = Mutex::new(Vec::new());
@@ -778,6 +957,7 @@ fn a_signature_over_another_text_or_hash_proves_nothing() {
             manager: "made",
             package: package("a", "1.0.0"),
             id: read.contents()[0],
+            may_ask: true,
         };
         let network = Network {
             ask: &|urls| urls.iter().map(|_| Answer::Text(String::new())).collect(),
@@ -844,6 +1024,7 @@ fn a_file_is_taken_only_from_a_package_of_the_same_manager() {
             manager,
             package: package(name, "1.0.0"),
             id,
+            may_ask: true,
         };
         let packages = [
             one("one", "a", installed),

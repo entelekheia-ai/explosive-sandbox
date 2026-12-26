@@ -113,6 +113,9 @@ impl Adapter for Crates {
         );
         vec![Layout(files)]
     }
+    fn lockfile(&self, name: &str) -> Option<&'static str> {
+        (folded(name) == folded(LOCK)).then_some(LOCK)
+    }
     fn swap(&self) -> Option<&'static Swap> {
         const SWAP: Swap = Swap {
             name: "zebra",
@@ -221,6 +224,7 @@ impl Project for Vendored<'_> {
                 Some((package, _)) => Ok(package.clone()),
                 None => Err(NotAsked::NoEvidence),
             },
+            ask_as_reference: None,
             doubts,
             reference,
             from_host: false,

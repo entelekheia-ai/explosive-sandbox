@@ -17,9 +17,9 @@ use crate::repo::{Mode, NoCommit, Repo, TreeEntry, hex};
 use crate::signed::{self, Asked, Proved, Unproven};
 use crate::stage::tree::{Id, Kind, object, split};
 use crate::state::{
-    FORMAT_VERSION, MAX_MANAGERS, MAX_WORDS, PackageAltered, Packages, PackagesFound, StoredEntry,
-    VERIFICATION_VERSION, Verification, VerifyPlace, VerifyReason, VerifyResult, Vouched,
-    is_short_word,
+    FORMAT_VERSION, MAX_MANAGERS, MAX_WORDS, PackageAltered, PackageDoubt, PackageDoubted,
+    Packages, PackagesFound, StoredEntry, VERIFICATION_VERSION, Verification, VerifyPlace,
+    VerifyReason, VerifyResult, Vouched, is_short_word,
 };
 
 /// How long the reading of the repository may take.
@@ -129,6 +129,9 @@ pub(crate) struct Signatures {
     /// How many of those are locked all the same, by why no signature told. They are counted in [`Report::vouched`].
     #[serde(skip)]
     pub locked: BTreeMap<Unproven, u64>,
+    /// Of the locked ones that their host may not be asked about, how many for a setting of the project's own, by what is said of it.
+    #[serde(skip)]
+    pub since: BTreeMap<&'static str, u64>,
     /// Whether the host of the manager signs nothing, so that no signature can be asked of it.
     #[serde(skip)]
     pub is_unsigned: bool,
@@ -280,8 +283,9 @@ struct Content {
     /// The packages that a signature can speak for, by their folder: those that were as the user's cache had them, and those it had
     /// nothing of that their host may be asked about.
     named: BTreeMap<Vec<u8>, Asked>,
-    /// The manager of each package that no host may be asked about, though it was as its archive, by its folder.
-    unasked: BTreeMap<Vec<u8>, String>,
+    /// The packages that no host may be asked about, though each was as its archive, by their folder. What the caches have of their host's word
+    /// speaks for them all the same.
+    unasked: BTreeMap<Vec<u8>, Asked>,
     /// The lockfile that names a package, by the package's folder.
     locks: BTreeMap<Vec<u8>, Named>,
     /// The files that were let through for what they are.
@@ -529,11 +533,9 @@ fn compare(
     let linked = known().flat_map(|(_, p)| p.linked_list.iter().flatten());
     let linked = linked.map(|link| link.path.clone().into_bytes()).collect();
     let mut unknown = BTreeMap::new();
-    let mut unasked = Vec::new();
     let mut to_prove = Vec::new();
     let mut compare = Compare {
         unknown: &mut unknown,
-        unasked: &mut unasked,
         linked: &linked,
         to_prove: &mut to_prove,
         repo: &repo,
@@ -584,12 +586,8 @@ fn compare(
     let mut explained = BTreeSet::new();
     let proofs = signed::prove(&asked, with.managers, with.network.ok(), with.stop);
     let proved = at.iter().zip(&asked).zip(proofs);
-    let proved = proved.map(|((path, one), proof)| (path, one.manager, Some(one), proof.is()));
-    // Nobody is asked about these.
-    let nobody = Proved::Unproven(Unproven::Unasked);
-    let rest = unasked.iter();
-    let rest = rest.map(|(path, manager): &(_, String)| (path, &manager[..], None, nobody));
-    for (path, manager, one, proof) in proved.chain(rest) {
+    for ((path, one), proof) in proved {
+        let (manager, proof) = (one.manager, proof.is());
         let signatures = report.signatures.entry(manager.to_owned());
         let signatures = signatures.or_default();
         if matches!(proof, Proved::Signed | Proved::SignedWith(_)) {
@@ -605,8 +603,7 @@ fn compare(
             Proved::Signed => {}
             Proved::SignedWith(from) => {
                 explained.insert(&path[..]);
-                let own = one.map(|one| one.package.to_string()).unwrap_or_default();
-                let with = format!("{own}, with a file from {}", asked[from].package);
+                let with = format!("{}, with a file from {}", one.package, asked[from].package);
                 if !signatures.with.contains(&with) {
                     signatures.with.push(with);
                 }
@@ -621,6 +618,10 @@ fn compare(
                 signatures.unproven_paths.add(path);
                 if why.leaves_lockfile() && lock_of(path).is_some_and(|named| named.is_proof) {
                     *signatures.locked.entry(why).or_default() += 1;
+                    let since = unasked_since(with.managers, &packages, manager, path);
+                    if let Some(since) = since.filter(|_| why == Unproven::Unasked) {
+                        *signatures.since.entry(since).or_default() += 1;
+                    }
                 }
             }
         }
@@ -724,13 +725,34 @@ fn compare(
             let manager = with.managers.get(name);
             manager.is_some_and(|manager| manager.adapter().host().is_some())
         };
-        let hosts: BTreeSet<_> = asked.iter().map(|one| one.manager).collect();
+        let hosts = asked.iter().filter(|one| one.may_ask);
+        let hosts: BTreeSet<_> = hosts.map(|one| one.manager).collect();
         for manager in hosts.into_iter().filter(has_host) {
             report.offline_because = Some(name);
             report.summary += &format!(" {manager}'s registry was not asked, {says}.");
         }
     }
     Ok(report)
+}
+
+/// Why the host of `manager` may not be asked about the package at `path`, when that is the project's own setting, by what the record has beside
+/// the list of files. It only says why, and `None` for one that is from elsewhere by its own address, or that the record may have no room for.
+fn unasked_since(
+    managers: &Managers,
+    packages: &Packages,
+    manager: &str,
+    path: &[u8],
+) -> Option<&'static str> {
+    let found = packages.get(manager)?;
+    let doubted = found.doubted_list.as_ref()?;
+    let is_other = |one: &PackageDoubted| {
+        one.path.as_bytes() == path && one.why.contains(&PackageDoubt::OtherSource)
+    };
+    if doubted.len() as u64 != found.doubted || doubted.iter().any(is_other) {
+        return None;
+    }
+    let adapter = managers.get(manager)?.adapter();
+    adapter.unasked_since(&found.settings, std::str::from_utf8(path).ok()?)
 }
 
 /// Those of `unknown` with most, by name when as many.
@@ -757,9 +779,17 @@ fn steps(report: &Report) -> String {
             if step == LOCKED
                 && let Some(one) = report.signatures.get(manager)
             {
-                let all = one.locked.len() == 1;
-                let each = one.locked.iter();
-                says.extend(each.filter_map(|(why, n)| {
+                let mut left = one.locked.clone();
+                if let Some(unasked) = left.get_mut(&Unproven::Unasked) {
+                    *unasked = unasked.saturating_sub(one.since.values().sum());
+                }
+                left.retain(|_, n| *n > 0);
+                let all = left.len() + one.since.len() == 1;
+                says.extend(one.since.iter().map(|(why, n)| match all {
+                    true => format!("their registry not asked, since {why}"),
+                    false => format!("the registry not asked about {n}, since {why}"),
+                }));
+                says.extend(left.iter().filter_map(|(why, n)| {
                     let of = (!all).then_some(*n);
                     unsigned_since(*why, of, one.is_unsigned)
                 }));
@@ -1105,7 +1135,7 @@ impl Content {
     }
 
     /// Adds the package at `path`, whose files have the hash `id`, which `manager` is said to have and to be as `standing` says. Only one of a
-    /// manager that is known is ever proved or asked about, and none that is `unasked`. `None` when `manager` is no name of one, and for a
+    /// manager that is known is ever proved, and nobody is asked about one that is `unasked`. `None` when `manager` is no name of one, and for a
     /// package that is as its archive, or that is to be asked about, and has no name.
     fn add_package(
         &mut self,
@@ -1124,17 +1154,18 @@ impl Content {
             ("altered", _) => said.altered += 1,
             (_, None) => said.unknown += 1,
             ("unconfirmed", _) => said.unconfirmed += 1,
-            ("unasked", _) => {
-                package?;
-                self.unasked.insert(path.to_vec(), manager.to_owned());
-            }
             (_, Some(manager)) => {
                 let one = Asked {
                     manager: manager.adapter().name(),
                     package: package?,
                     id,
+                    may_ask: standing != "unasked",
                 };
-                self.named.insert(path.to_vec(), one);
+                let all = match one.may_ask {
+                    true => &mut self.named,
+                    false => &mut self.unasked,
+                };
+                all.insert(path.to_vec(), one);
             }
         }
         Some(())
@@ -1271,8 +1302,6 @@ struct Compare<'a> {
     /// How many of the untracked are not known to be anyone's, neither a published package nor a package manager's own, by the first
     /// step of their path.
     unknown: &'a mut BTreeMap<Vec<u8>, u64>,
-    /// Those of [`Content::unasked`] that are not the commit's own, each with its manager.
-    unasked: &'a mut Vec<(Vec<u8>, String)>,
     /// The links the run took for ones to a workspace.
     linked: &'a BTreeSet<Vec<u8>>,
     /// The packages that are not the commit's own, by their folder.
@@ -1341,11 +1370,10 @@ impl Compare<'_> {
                         // Each has been counted by its level.
                         None => {
                             self.report.untracked.add(&path);
-                            if let Some(one) = self.content.named.get(&path) {
+                            let content = self.content;
+                            let one = content.named.get(&path);
+                            if let Some(one) = one.or_else(|| content.unasked.get(&path)) {
                                 self.to_prove.push((path.clone(), one.clone()));
-                            }
-                            if let Some(manager) = self.content.unasked.get(&path) {
-                                self.unasked.push((path.clone(), manager.clone()));
                             }
                         }
                     }

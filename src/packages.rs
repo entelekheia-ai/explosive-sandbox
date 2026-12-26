@@ -107,8 +107,19 @@ pub(crate) trait Adapter: Sync {
     fn is_commands(&self, _folder: &str) -> bool {
         false
     }
+    /// The kind of lockfile that a file with this name is, in any case and whether it is read here or not; `None` for one that is none. The tool goes by
+    /// one alone of each kind that it finds, so another one beside that, or nearer to a package, takes its word away. Compare the name as
+    /// [`folded`] gives it.
+    fn lockfile(&self, _name: &str) -> Option<&'static str> {
+        None
+    }
     /// The one file of a package that is taken from another as it is installed.
     fn swap(&self) -> Option<&'static Swap> {
+        None
+    }
+    /// Why its host may not be asked about the package at `folder`, when that is the project's own setting: `settings` are those the record has
+    /// ([`Project::settings`]). For a sentence, after `since`.
+    fn unasked_since(&self, _settings: &[String], _folder: &str) -> Option<&'static str> {
         None
     }
     /// Who can be asked about its packages, whether it signs them or not.
@@ -157,6 +168,9 @@ pub(crate) struct Claim {
     /// that host for it before is read here, as the run starts. It holds for one that is as its `reference` too, which is asked about only
     /// when it is this package.
     pub ask: Result<Package, NotAsked>,
+    /// The same, by evidence that is of the archive in `reference`: it takes the place of `ask` for a package that was compared with that one, and
+    /// says nothing of any other.
+    pub ask_as_reference: Option<Package>,
     /// What does not agree about who it is.
     pub doubts: Vec<PackageDoubt>,
     /// What to compare it with, when that is at hand.
@@ -164,7 +178,7 @@ pub(crate) struct Claim {
     /// Whether a cache has it that the host gave `reference` under the package's name. Only then has one that is as its reference the
     /// host's name in the record, when the host may be asked about it too.
     pub from_host: bool,
-    /// The lockfile that names the package.
+    /// The lockfile that names the package: only one that is, without doubt, the one the tool goes by, read as the tool reads it.
     pub lock: Option<Lock>,
 }
 
@@ -425,10 +439,30 @@ fn is_seen(path: &str, others: &BTreeSet<String>) -> bool {
     !in_git(path) && (others.is_empty() || !up_from(path).any(|up| others.contains(up)))
 }
 
+/// The lockfiles of an adapter by their folder, each with its kind ([`Adapter::lockfile`]) and its path, whatever is there.
+type Lockfiles<'a> = HashMap<&'a str, Vec<(&'static str, &'a str)>>;
+
+fn lockfiles<'a>(entries: &Seen<'a>, adapter: &dyn Adapter) -> Lockfiles<'a> {
+    let mut found = Lockfiles::new();
+    for path in entries.keys() {
+        let (folder, name) = split(path);
+        if let Some(kind) = adapter.lockfile(name) {
+            found.entry(folder).or_default().push((kind, *path));
+        }
+    }
+    found
+}
+
+/// `name` as a disk that ignores case has it: a Mac's opens `package-lock.json` for one with a Kelvin sign or a long s in it too.
+pub(crate) fn folded(name: &str) -> String {
+    name.to_uppercase().to_lowercase()
+}
+
 /// What an adapter sees of a stage and of the user's caches: names, and the text of files within a bound.
 pub(crate) struct Look<'a> {
     stage: &'a Stage<'a>,
     entries: &'a Seen<'a>,
+    lockfiles: &'a Lockfiles<'a>,
     /// The folders of other adapters.
     others: &'a BTreeSet<String>,
     manager: &'a Manager,
@@ -455,6 +489,13 @@ impl<'a> Look<'a> {
         String::from_utf8(bytes).ok()
     }
 
+    /// The lockfiles of this kind that are in `folder`, empty for the root: whatever has the name of one, in any case.
+    pub(crate) fn lockfiles_in(&self, folder: &str, kind: &str) -> impl Iterator<Item = &'a str> {
+        let all = self.lockfiles.get(folder).into_iter().flatten();
+        all.filter(move |(of, _)| *of == kind)
+            .map(|(_, path)| *path)
+    }
+
     /// The text of the target of the link at `path`.
     pub(crate) fn target(&self, path: &str) -> Option<String> {
         (self.stage.target)(path).filter(|_| is_seen(path, self.others))
@@ -473,11 +514,6 @@ impl<'a> Look<'a> {
     /// The adapter's caches.
     pub(crate) fn files(&self) -> Files<'_> {
         self.manager.files()
-    }
-
-    /// Whether one of the adapter's caches has a file of at most `most` bytes at `place`. What it holds is not looked at.
-    pub(crate) fn is_cached(&self, place: &Place, most: u64) -> bool {
-        self.manager.cached(place, most).is_some()
     }
 
     /// Whether the time is out: what is found then is thrown away.
@@ -526,11 +562,13 @@ fn tops(
 ) -> Vec<BTreeSet<String>> {
     let others = BTreeSet::new();
     let entries = seen(stage, &others);
+    let lockfiles = Lockfiles::new();
     let mut named: Vec<(String, usize)> = Vec::new();
     for (n, manager) in managers.iter().enumerate() {
         let look = Look {
             stage,
             entries: &entries,
+            lockfiles: &lockfiles,
             others: &others,
             manager,
             late,
@@ -635,9 +673,11 @@ fn inspect_one(
 ) -> Result<Found, Incomplete> {
     let stop = AtomicBool::new(false);
     let late = &|| late() || stop.load(Ordering::Relaxed);
+    let entries = &seen(stage, others);
     let look = &Look {
         stage,
-        entries: &seen(stage, others),
+        entries,
+        lockfiles: &lockfiles(entries, manager.adapter),
         others,
         manager,
         late,

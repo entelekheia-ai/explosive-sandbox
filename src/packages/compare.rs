@@ -70,25 +70,19 @@ impl Installed {
 }
 
 /// Whether the file at `path` is one that can speak for the package at `folder`, whose outermost folder is among `tops`: a regular file above
-/// that one, in no other of them, with none of its name nearer.
+/// that one, in no other of them, with no other lockfile of its kind beside it or nearer ([`Adapter::lockfile`]).
 fn governs(look: &Look, tops: &BTreeSet<String>, path: &str, folder: &str) -> bool {
     let (at, name) = split(path);
     let is_file = matches!(look.kind(path), Some(Kind::File { .. }));
-    let Some(top) = up_from(folder).find(|up| tops.contains(*up)) else {
+    let top = up_from(folder).find(|up| tops.contains(*up));
+    let Some((top, kind)) = top.zip(look.manager.adapter.lockfile(name)) else {
         return false;
     };
     // The folders above the outermost one, from the inside out, and last the root.
-    let mut between = above(top).chain([""]).take_while(|up| *up != at);
+    let between = above(top).chain([""]).take_while(|up| *up != at);
     let is_above = at.is_empty() || above(top).any(|up| up == at);
-    let is_nearer = |up: &str| {
-        let other = if up.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{up}/{name}")
-        };
-        look.kind(&other).is_some()
-    };
-    is_file && is_above && !between.any(is_nearer)
+    let is_other = |up| look.lockfiles_in(up, kind).any(|other| other != path);
+    is_file && is_above && !between.chain([at]).any(is_other)
 }
 
 /// Compares the package at `folder`, whose files are `files` by path in the stage and in the package. `tops` are the outermost folders of its
@@ -113,13 +107,14 @@ pub(super) fn installed(
         why: claim.doubts,
     });
     let ask = claim.ask.ok().filter(is_package);
+    let ask_as_reference = claim.ask_as_reference.filter(is_package);
     let lock = claim.lock;
     let lock = lock.filter(|lock| governs(look, tops, &lock.path, folder));
     let compared_with = match &claim.reference {
         Some(Reference::Archive { hash, .. }) => Some(*hash),
         _ => None,
     };
-    let of = |standing, package: Option<Package>, altered| {
+    let of = |standing, ask: &Option<Package>, package: Option<Package>, altered| {
         // What an adapter says of the two goes for nothing: the archive that it was compared with is the one the lockfile has.
         let names = |lock: &&Lock| match standing {
             Compared::Intact => compared_with == Some(lock.hash),
@@ -130,7 +125,7 @@ pub(super) fn installed(
         let lock = lock.filter(|lock| package.as_ref() == Some(&lock.package));
         Installed {
             standing: Standing(standing),
-            may_be_asked: ask.is_some() && ask == package,
+            may_be_asked: ask.is_some() && *ask == package,
             from_host: claim.from_host,
             lock: lock.map(|lock| lock.path.clone()),
             package,
@@ -139,8 +134,8 @@ pub(super) fn installed(
         }
     };
     let unknown = || match &ask {
-        Some(package) => of(Compared::Claimed, Some(package.clone()), None),
-        None => of(Compared::Unconfirmed, declared.clone(), None),
+        Some(package) => of(Compared::Claimed, &ask, Some(package.clone()), None),
+        None => of(Compared::Unconfirmed, &ask, declared.clone(), None),
     };
     let (package, integrity, differences) = match claim.reference {
         Some(Reference::Archive {
@@ -175,8 +170,9 @@ pub(super) fn installed(
         }
         _ => return Ok(unknown()),
     };
+    let ask = ask_as_reference.or_else(|| ask.clone());
     if differences.count == 0 {
-        return Ok(of(Compared::Intact, Some(package), None));
+        return Ok(of(Compared::Intact, &ask, Some(package), None));
     }
     // Whether the file is that of the signed package it is taken from is for `verify` to tell.
     let is_swap = adapter.swap().is_some_and(|swap| {
@@ -193,11 +189,11 @@ pub(super) fn installed(
     // What differs is told all the same.
     Ok(match is_swap {
         true if ask.as_ref() == Some(&package) => {
-            of(Compared::Claimed, Some(package), Some(altered))
+            of(Compared::Claimed, &ask, Some(package), Some(altered))
         }
         // Nobody can tell.
-        true => of(Compared::Unconfirmed, declared.clone(), Some(altered)),
-        false => of(Compared::Altered, declared.clone(), Some(altered)),
+        true => of(Compared::Unconfirmed, &ask, declared.clone(), Some(altered)),
+        false => of(Compared::Altered, &ask, declared.clone(), Some(altered)),
     })
 }
 

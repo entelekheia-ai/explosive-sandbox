@@ -105,6 +105,7 @@ impl Project for Checkouts<'_> {
             declared,
             lockfile: locked,
             ask: Err(NotAsked::NoEvidence),
+            ask_as_reference: None,
             doubts,
             reference,
             from_host: false,

@@ -109,6 +109,11 @@ impl Adapter for Made {
         }
         vec![Layout(files)]
     }
+    /// Also what is no regular file, so that it is not for its name that it does not count.
+    fn lockfile(&self, name: &str) -> Option<&'static str> {
+        let all = ["lock", "link", "src-"];
+        all.into_iter().find(|one| folded(name) == *one)
+    }
     fn swap(&self) -> Option<&'static Swap> {
         self.swap
     }
@@ -135,6 +140,7 @@ impl Project for &Made {
             declared: Some(package()),
             lockfile: None,
             ask: (self.ask)(),
+            ask_as_reference: None,
             doubts: Vec::new(),
             reference: (self.reference)(),
             from_host: self.from_host,
@@ -865,6 +871,16 @@ fn a_lockfile_counts_only_where_it_governs_and_with_the_archives_hash() {
         judge("in/lock", package(), hash, false, "in/vendor/a").1,
         named("in/lock")
     );
+    // Another of its kind, in other letters, nearer or beside it.
+    rig.write(&[("both/in/vendor/LOCK", "1"), ("near/LOCK/x", "1")]);
+    rig.write(&[("near/vendor/a/x", "1")]);
+    assert_eq!(of("both/in/lock"), named("both/in/lock"));
+    let near = "near/vendor/a";
+    assert_eq!(judge("lock", package(), hash, false, near).1, None);
+    std::fs::remove_dir_all(rig.at("p/near/LOCK")).unwrap();
+    assert_eq!(judge("lock", package(), hash, false, near).1, named("lock"));
+    rig.write(&[("near/loc\u{212a}", "1")]);
+    assert_eq!(judge("lock", package(), hash, false, near).1, None);
     // An altered one is not what any lockfile asked for.
     rig.write(&[("top/a/more", "1")]);
     assert_eq!(
