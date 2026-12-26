@@ -224,7 +224,7 @@ the code in its new place.
       `--config`, is `verified` with the network off as `locked`, and with it as `published`; a crate that is not in cargo's index of crates.io is never
       asked about; one byte changed in a crate, a file more, a file less, another version under the same
       name, a changed `.cargo-checksum.json` and a `Cargo.lock` that is not the commit's are each told; and the battery passes. A security
-      review on the strongest model reads it before it merges.
+      review on the strongest model reads it before it merges. Dossier: [047](../tasks/047-the-crates-of-cargo.md).
 - [ ] **Track 4 — Swift.** First what an offline build needs in `.build`. At the end, a clean clone of a public Swift project with its packages
       resolved is `verified` with the network off as `git-commit`, and with it as `published`; no address that SwiftPM has not used is
       asked; a tag that now leads to another commit is `differs`; a file changed, added and removed in a package, another commit under the same version, a
