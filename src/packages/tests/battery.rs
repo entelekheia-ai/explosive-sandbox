@@ -6,6 +6,7 @@
 //! also how many packages were compared and with what result, whose they are, and what vouches for them.
 
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::Path;
 
 use serde_json::{Value, json};
 
@@ -18,6 +19,8 @@ use crate::policy::{Policy, Refusal};
 use crate::state::{Entry, JournalEntry, PackagesFound, Provenance};
 use crate::verdict::{Verdict, VerdictKind};
 use crate::verify::{Offline, With, verify};
+
+mod locks;
 
 /// The package managers that the cases run over, one line for each.
 fn tools() -> Vec<&'static dyn Tool> {
@@ -53,6 +56,11 @@ pub(super) trait Tool: Sync {
     /// has none yet: Track 4 of Plan-010 brings it.
     fn step(&self, _offline: bool) -> Option<&'static str> {
         None
+    }
+    /// The lockfile `text`, whose one package has the archive `bytes`, with no hash of it, and with a right one of a kind that is not read.
+    /// Asked only of a tool whose lockfile gives a step.
+    fn without_hash(&self, _text: &str, _bytes: &[u8]) -> [String; 2] {
+        unreachable!("no lockfile of it gives a step")
     }
 
     fn name(&self) -> &'static str {
@@ -325,26 +333,49 @@ impl World {
 
     /// Records a run and asks about it, with a registry of npm's that signs what the cache has.
     fn run(&self, masks: &[&str], offline: bool) -> Told {
-        let npm = self.rig.at("npm");
-        let honest = crate::signed::tests::honest(&npm);
-        let network = crate::signed::Network {
-            ask: &honest,
-            fetch: &|_| None,
-        };
-        self.run_over(masks, if offline { None } else { Some(network) })
+        let id = self.start(masks, "");
+        match offline {
+            true => self.ask(&id, "", None, None),
+            false => self.ask_signer(&self.rig.at("npm"), &id, "", None),
+        }
     }
 
     /// The same, over `network`.
     fn run_over(&self, masks: &[&str], network: Option<crate::signed::Network>) -> Told {
+        self.ask(&self.start(masks, ""), "", None, network)
+    }
+
+    /// Records a run of the folder `project`, in the place of those before it, and gives its identifier.
+    fn start(&self, masks: &[&str], project: &str) -> String {
         let masks: Vec<_> = masks.iter().map(|m| (*m).to_owned()).collect();
-        let (none, p) = (BTreeMap::new(), self.rig.at("p"));
+        let (none, p) = (BTreeMap::new(), self.at(project));
         let work = self.rig.at("w");
         let stage = Held::create_masked(&work, "r", Some(&p), &none, None, &masks).unwrap();
         stage.hash(&self.managers, &|| false);
         stage
             .members(("folder", "x"), Some(&p), &|| false)
             .expect("it is composed");
-        let id = record(&self.rig, stage.provenance().unwrap());
+        record(&self.rig, stage.provenance().unwrap())
+    }
+
+    /// Asks about the run `id` of the folder `project`, with a registry of npm's that signs what the cache at `npm` has.
+    fn ask_signer(&self, npm: &Path, id: &str, project: &str, rev: Option<&str>) -> Told {
+        let honest = crate::signed::tests::honest(npm);
+        let network = crate::signed::Network {
+            ask: &honest,
+            fetch: &|_| None,
+        };
+        self.ask(id, project, rev, Some(network))
+    }
+
+    /// Asks about it over `network`, by the commit `rev` or by its own.
+    fn ask(
+        &self,
+        id: &str,
+        project: &str,
+        rev: Option<&str>,
+        network: Option<crate::signed::Network>,
+    ) -> Told {
         let data = self.rig.at("data");
         let offline = network.is_none();
         let with = With {
@@ -353,7 +384,9 @@ impl World {
             stop: &|| false,
         };
         // A run whose list is not read would be one that is not verified too.
-        let report = verify(&data, &id, &p, None, with).0.expect("it is read");
+        let report = verify(&data, id, &self.at(project), rev, with)
+            .0
+            .expect("it is read");
         let line = std::fs::read_to_string(data.join("journal/runs.jsonl")).unwrap();
         let status = crate::status::read(&data, 1).unwrap();
         Told {
@@ -758,6 +791,12 @@ fn battery(tool: &'static dyn Tool) {
                 {
                     let (world, at) = clean(tool, &all);
                     spoil(&world, tool, &at);
+                    // Or no answer would say anything of `locked`.
+                    let changed = git(
+                        &world.rig.at("p"),
+                        &["status", "--porcelain", "--", tool.lock()],
+                    );
+                    assert_eq!(changed, "", "{what}");
                     let masked = format!("{at}/lib/okapi");
                     let masks = if *masks { &[&masked[..]][..] } else { &[] };
                     for offline in [false, true] {
@@ -820,8 +859,10 @@ fn a_reference_that_can_be_read_two_ways_confirms_nothing() {
             .iter()
             .map(|(at, one, hash)| (&at[..], &one.package, hash.clone()));
         world.lock(tool, tool.lock(), &each.collect::<Vec<_>>());
-        let told = world.run(&[], false);
-        told.check("hostile references", tool, Want::Unproven(count as u64));
+        for offline in [false, true] {
+            let told = world.run(&[], offline);
+            told.check("hostile references", tool, Want::Unproven(count as u64));
+        }
     }
 }
 
@@ -929,11 +970,13 @@ fn nested(outer: &'static dyn Tool, inner: &'static dyn Tool, order: &[&'static 
     let inside = format!("{at}/{own}");
     world.lock(inner, inner.lock(), &[(&inside, &guest.package, hash)]);
     world.install(outer, &at, &host);
-    let told = world.run(&[], false);
-    told.check(&what("clean"), outer, Want::Clean(1));
-    assert_eq!(told.line["data"]["packages"].get(inner.name()), None);
+    for offline in [true, false] {
+        let told = world.run(&[], offline);
+        told.check(&what("clean"), outer, Want::Clean(1));
+        assert_eq!(told.line["data"]["packages"].get(inner.name()), None);
+    }
     world.write(&format!("{inside}/lib/okapi"), &Body::File("2".into()));
-    let told = world.run(&[], false);
+    let told = world.run(&[], true);
     told.check(&what("one byte changed"), outer, Want::Altered);
     let list = &told.line["data"]["packages"][outer.name()]["alteredList"];
     assert_eq!(list[0]["path"], at, "{list}");
@@ -943,13 +986,15 @@ fn nested(outer: &'static dyn Tool, inner: &'static dyn Tool, order: &[&'static 
     world.lock(outer, outer.lock(), &[(&at, &good.package, locked)]);
     std::fs::remove_dir_all(world.at(&at)).unwrap();
     world.install(outer, &at, &good);
-    let told = world.run(&[], false);
+    let told = world.run(&[], true);
     told.check(&what("without it"), outer, Want::Clean(1));
     for (path, body) in inner.made(&guest, &bytes) {
         world.write(&format!("{inside}/{path}"), &body);
     }
-    let told = world.run(&[], false);
-    told.check(&what("put there"), outer, Want::Altered);
+    for offline in [false, true] {
+        let told = world.run(&[], offline);
+        told.check(&what("put there"), outer, Want::Altered);
+    }
 }
 
 /// Class: a name that ends the word it is in, or is another path to who reads it. The folder is the project's to name.
@@ -974,11 +1019,13 @@ fn a_folder_of_any_name_is_told_as_it_is() {
         for folder in &folders {
             world.install(tool, folder, &one);
         }
-        let told = world.run(&[], false);
-        told.check("folders", tool, Want::Clean(names.len() as u64));
         let mut want = folders.to_vec();
         want.sort();
-        assert_eq!(told.report["untracked"]["paths"], json!(want));
+        for offline in [false, true] {
+            let told = world.run(&[], offline);
+            told.check("folders", tool, Want::Clean(names.len() as u64));
+            assert_eq!(told.report["untracked"]["paths"], json!(want));
+        }
     }
 }
 
@@ -994,11 +1041,13 @@ fn a_package_published_with_another_name_in_its_manifest_is_told() {
         let at = format!("{}/zebra", tool.top());
         world.lock(tool, tool.lock(), &[(&at, &one.package, hash)]);
         world.install(tool, &at, &one);
-        let told = world.run(&[], false);
-        told.check("published so", tool, Want::Clean(1));
-        assert_eq!(told.line["data"]["packages"][tool.name()]["doubted"], 1);
-        let summary = told.report["summary"].as_str().unwrap();
-        assert!(summary.contains(" does not agree: 1."), "{summary}");
+        for offline in [false, true] {
+            let told = world.run(&[], offline);
+            told.check("published so", tool, Want::Clean(1));
+            assert_eq!(told.line["data"]["packages"][tool.name()]["doubted"], 1);
+            let summary = told.report["summary"].as_str().unwrap();
+            assert!(summary.contains(" does not agree: 1."), "{summary}");
+        }
     }
 }
 

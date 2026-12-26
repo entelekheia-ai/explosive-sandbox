@@ -102,7 +102,7 @@ the network had found. So, among the answers about the run's own commit: the new
 ## Implementation order
 
 - [x] P0 — items 1 and 2
-- [ ] P0 — item 3
+- [x] P0 — item 3, with two findings open
 - [ ] P0 — item 4
 
 ## Surprises & Discoveries
@@ -157,6 +157,39 @@ the network had found. So, among the answers about the run's own commit: the new
   told by a `package-lock.json` that npm does not read. It was so before for the doubts; it is `locked` now, by a file that the commit has.
 - Observation: on the three real projects of dossier 045 the answers with the network are the same as before the scale; with it off, 8, 75 and 2 packages that
   had nothing are `locked`. The list of a run grew by some 10 to 15 in a hundred.
+
+### Item 3: rulings and findings of the tests (Claude, a ruling of the run, not a maintainer decision)
+
+- Finding, open: pnpm's lockfile is read a line at a time (`pnpm::locked`), so the lines of a text in it are read as entries. The author of a package writes why
+  it is deprecated, and pnpm writes that as `deprecated: |-` with the lines as they are. With `zebra@1.0.0:` and `resolution: {integrity: …}` among them the
+  commit's lockfile names a package that the project does not ask for, and with the network off it is `locked` and the run `verified`. The test is
+  `a_text_in_pnpms_lockfile_names_no_package`, ignored until the reader is right.
+- Finding, open: a `package-lock.json` with two `packages` is read as both together, and npm takes the last, as `JSON.parse` does. A package that only the first
+  has is `locked`. The test is `the_packages_of_npms_lockfile_are_those_npm_reads`, ignored.
+- Ruling: the cases of a lockfile are one table for all package managers (`src/packages/tests/battery/locks.rs`), and what `verify/tests.rs` has of them for npm
+  alone stays — a later adapter gets the table by itself — some cases run twice for npm.
+- Ruling: each case says also whether the member has a lockfile — so it is known whether who read the lockfile stopped it, or the comparison with the commit —
+  none.
+- Ruling: the contradiction is tested for npm's lockfile and for pnpm's; the made-up `crates` has no host that signs, so nothing can contradict one that is as its
+  archive — a host that signs is npm's alone today — a later host that signs needs its own case.
+- Ruling: `not-read` is made by a `stop` that is true once — the 60 seconds are a constant — the test knows that the cache is what is looked at first.
+- Observation: a list with 10,001 packages has over 1 MB, and one of a run at most 524,288 bytes. So `out-of-time` for too many packages cannot come
+  of a run, only of the time; its test writes the members itself.
+
+- Observation: a signed package whose archive was not at hand as the run started is not in `outsideLockfile`, also when the lockfile has the hash of another archive:
+  its member says only that the lockfile names it. Tried with a wrong hash in the commit's lockfile and the archive fetched from the registry: `verified`, one
+  `signed`, none outside. It is as the contract says, and the count says less than its name.
+- Observation: 27 faults were planted one at a time in `governs`, `leaves_lockfile`, `prove`, `is_commits`, the naming of npm's and pnpm's, the members, the counts,
+  the sentence and `standing`, and each made a test fail.
+- Reviewed: 907e665..2a61158, with the security lens, on the strongest model, by an agent that wrote none of it. Not ready: seven findings, all accepted. By them the class
+  is one: a lockfile vouched that the tool does not obey, or that was read otherwise than the tool reads it. The rule: **a lockfile vouches only when it
+  is, without doubt, the one that the tool obeys, read as the tool reads it; else it names nothing.**
+- Ruling: of two lockfiles above a folder that say another archive of it, none vouches; an outer one outside the project's folder is not looked for — what is tested is
+  that folder, and the lockfile in it is what it asks for — cost if wrong: a workspace tested by itself can be `locked` by a lockfile of its own that npm
+  passes over.
+- Ruling: a package that no host may be asked about is still held against the signed word that a cache has, which tells no name — the plan's own example of a
+  contradiction got by with one line in `.npmrc` — cost if wrong: one more reading of the cache for each such package. Whether it should have a step at all with the network on is asked of the
+  maintainer.
 
 ## Closure
 

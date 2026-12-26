@@ -15,13 +15,29 @@ pub(super) const TOP: &str = "vendor";
 const LOCK: &str = "Cargo.lock";
 const SUMS: &str = ".cargo-checksum.json";
 
-/// As it is in the battery, or with a public host and a file that one crate takes from another. No claim of it says that a host may be asked.
+/// As it is in the battery, or with a public host and a file that one crate takes from another. No claim of these two says that a host may be
+/// asked. Those of the other two say it of every crate the lockfile has.
 pub(super) struct Crates {
     is_hosted: bool,
+    may_ask: bool,
 }
 
-pub(super) static CRATES: Crates = Crates { is_hosted: false };
-pub(super) static HOSTED: Crates = Crates { is_hosted: true };
+pub(super) static CRATES: Crates = Crates {
+    is_hosted: false,
+    may_ask: false,
+};
+pub(super) static HOSTED: Crates = Crates {
+    is_hosted: true,
+    may_ask: false,
+};
+pub(super) static OPEN: Crates = Crates {
+    is_hosted: false,
+    may_ask: true,
+};
+pub(super) static OPEN_HOSTED: Crates = Crates {
+    is_hosted: true,
+    may_ask: true,
+};
 
 /// A public host, which has a word on every crate and signs none.
 struct Public;
@@ -73,7 +89,7 @@ impl Adapter for Crates {
         super::battery::folders_named(look, TOP)
     }
     fn project<'a>(&'a self, look: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete> {
-        Ok(Box::new(Vendored(look)))
+        Ok(Box::new(Vendored(look, self.may_ask)))
     }
     fn wants(&self) -> Wants {
         Wants {
@@ -133,7 +149,8 @@ fn value(table: &str, key: &str) -> Option<String> {
     serde_json::from_str(text).ok()
 }
 
-struct Vendored<'a>(&'a Look<'a>);
+/// The project, and whether a host may be asked about what its lockfile has.
+struct Vendored<'a>(&'a Look<'a>, bool);
 
 impl Vendored<'_> {
     /// The packages of the lockfile beside the folder that `folder` is in, with their hashes.
@@ -200,7 +217,10 @@ impl Project for Vendored<'_> {
         Claim {
             lockfile: own.map(|(package, _)| package.clone()),
             declared,
-            ask: Err(NotAsked::NoEvidence),
+            ask: match own.filter(|_| self.1) {
+                Some((package, _)) => Ok(package.clone()),
+                None => Err(NotAsked::NoEvidence),
+            },
             doubts,
             reference,
             from_host: false,
@@ -223,9 +243,11 @@ fn bytes_of(hex: &str) -> Option<[u8; 32]> {
 
 impl Tool for Crates {
     fn adapter(&self) -> &'static dyn Adapter {
-        match self.is_hosted {
-            true => &HOSTED,
-            false => &CRATES,
+        match (self.is_hosted, self.may_ask) {
+            (false, false) => &CRATES,
+            (true, false) => &HOSTED,
+            (false, true) => &OPEN,
+            (true, true) => &OPEN_HOSTED,
         }
     }
     fn top(&self) -> &'static str {
@@ -267,6 +289,15 @@ impl Tool for Crates {
     /// Nobody can be asked about them, or may be.
     fn step(&self, _: bool) -> Option<&'static str> {
         Some("locked")
+    }
+    fn without_hash(&self, text: &str, bytes: &[u8]) -> [String; 2] {
+        use sha1_checked::Digest;
+        let sha1 = hex_of(&sha1_checked::Sha1::digest(bytes));
+        [String::new(), format!("checksum = \"{sha1}\"\n")].map(|line| {
+            let own = format!("checksum = \"{}\"\n", self.hash(bytes));
+            assert!(text.contains(&own));
+            text.replace(&own, &line)
+        })
     }
     fn hostile(&self, good: &Release) -> Vec<(&'static str, Vec<u8>)> {
         hostile_archives("zebra-1.0.0", good)

@@ -2236,3 +2236,135 @@ fn the_steps_of_the_packages_are_the_first_thing_that_is_said() {
         assert!(!of.contains("Without proof"), "{of}");
     }
 }
+
+/// The answer with nobody asked, where `stop` is true at the first look at it alone.
+fn stopped_once(rig: &Rig, run: &str) -> serde_json::Value {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let is_first = AtomicBool::new(true);
+    let with = With {
+        managers: &managers(Some(&rig.at("npm")), None),
+        network: Err(Offline::Requested),
+        stop: &|| is_first.swap(false, Ordering::Relaxed),
+    };
+    let report = verify(&rig.at("data"), run, &rig.at("p"), None, with).0;
+    serde_json::to_value(report.unwrap()).unwrap()
+}
+
+/// Class: a package that the commit's lockfile names and that is as its archive, called locked where a signature against it was not looked for.
+/// The time that is out is a `stop` here.
+#[test]
+fn a_cache_that_was_not_looked_at_leaves_no_package_locked() {
+    use serde_json::json;
+    let (rig, ..) = with_a_signed_one();
+    let run = record(&rig, &[], false);
+    let report = offline(&rig, &run, None);
+    assert_eq!(report["vouched"], json!({"npm": {"locked": 1}}));
+    let report = stopped_once(&rig, &run);
+    assert_eq!(report["result"], "unconfirmed", "{report}");
+    assert_eq!(report["vouched"], json!({"npm": {"none": 1}}));
+    let unproven = &report["signatures"]["npm"]["unproven"];
+    assert_eq!(unproven, &json!({"not-read": 1}));
+    let first = "unconfirmed: nothing differs, and 1 npm package has no proof of being the published one. Tracked files ";
+    let summary = report["summary"].as_str().unwrap();
+    assert!(summary.starts_with(first), "{summary}");
+    let why = " Without proof: 1 not looked at in the time there is. ";
+    assert!(summary.contains(why), "{summary}");
+}
+
+/// Class: an `esbuild` that is not the signed one, saved by a lockfile that has the hash of what was put there. Its own difference could come
+/// from a package that nobody was asked about.
+#[test]
+fn an_esbuild_that_is_not_the_signed_one_is_not_locked_for_want_of_who_gave_its_file() {
+    use crate::packages::npm::signatures::{REGISTRY, url_of};
+    use crate::packages::npm::tests::{Npm, integrity};
+    use serde_json::json;
+    let rig = Rig::new(&[("src/x", "1"), (".gitignore", "node_modules\n")]);
+    let npm = Npm::new(&rig);
+    let esbuild = package_of("esbuild@1.0.0").unwrap();
+    let manifest = r#"{"name":"esbuild","version":"1.0.0"}"#;
+    let of = |program| [("package.json", manifest), ("bin/esbuild", program)];
+    // The lockfile, the cache and the folder have the one with another program in it.
+    npm.install_files("node_modules/esbuild", "esbuild", "1.0.0", &of("evil"));
+    let native = r#"{"name":"@esbuild/x","version":"1.0.0"}"#;
+    let native = [("package.json", native), ("bin/esbuild", "native")];
+    npm.install_files("node_modules/@esbuild/x", "@esbuild/x", "1.0.0", &native);
+    npm.write_lock();
+    git(&rig.at("p"), &["add", "package-lock.json"]);
+    git(&rig.at("p"), &["commit", "-qm", "lock"]);
+
+    // npm's cache has the published one too, and its signature.
+    let elsewhere = Rig::bare();
+    let other = Npm::new(&elsewhere);
+    other.install_files("node_modules/esbuild", "esbuild", "1.0.0", &of("script"));
+    let host = managers(None, None);
+    let host = host.get("npm").unwrap().adapter().host().unwrap();
+    let url = host.word_at(&esbuild).url().unwrap();
+    let word = crate::signed::tests::honest(&elsewhere.at("npm"))(&[url]).remove(0);
+    let signed::Answer::Text(word) = word else {
+        panic!("it has the archive")
+    };
+    let word: serde_json::Value = serde_json::from_str(&word).unwrap();
+    let hash =
+        crate::packages::npm::signatures::sha512_of(word["dist"]["integrity"].as_str().unwrap());
+    let Some(crate::packages::Place::Cache(_, at)) = host.cached_archive(&hash.unwrap()) else {
+        panic!("it has the archive")
+    };
+    let published = std::fs::read(elsewhere.at("npm").join(at)).unwrap();
+    assert_eq!(integrity(&published), word["dist"]["integrity"]);
+    npm.cache(&url_of(&esbuild), &published);
+    let all = json!({"versions": {"1.0.0": word}}).to_string();
+    npm.cache(&format!("{REGISTRY}/esbuild"), all.as_bytes());
+
+    let run = record(&rig, &[], false);
+    let line = std::fs::read_to_string(rig.at("data/journal/runs.jsonl")).unwrap();
+    // It is as the archive of the lockfile, and else that one would vouch for nothing anyway.
+    let member = "#node_modules/esbuild;kind=intact;manager=npm;claims=esbuild@1.0.0;lock=package-lock.json\"";
+    assert!(line.contains(member), "{line}");
+    let report = offline(&rig, &run, None);
+    assert_eq!(report["result"], "unconfirmed", "{report}");
+    assert_eq!(report["vouched"], json!({"npm": {"locked": 1, "none": 1}}));
+    assert_eq!(
+        report["signatures"]["npm"]["unproven"],
+        json!({"offline": 1, "no-giver": 1})
+    );
+    let first = "unconfirmed: nothing differs, and 1 npm package has no proof of being the published one. \
+        Packages: 1 npm locked, their signatures not asked. Tracked files ";
+    let summary = report["summary"].as_str().unwrap();
+    assert!(summary.starts_with(first), "{summary}");
+
+    // Without the other package there is nobody that it could be from.
+    std::fs::remove_dir_all(rig.at("p/node_modules/@esbuild")).unwrap();
+    let run = record(&rig, &[], false);
+    let report = offline(&rig, &run, None);
+    assert_eq!(report["result"], "differs", "{report}");
+    assert_eq!(report["vouched"], json!({"npm": {"contradicted": 1}}));
+}
+
+/// More packages than are asked about. No list that a run has is as long, so the members are written here.
+#[test]
+fn a_package_there_was_no_time_to_ask_about_is_locked_and_the_sentence_says_so() {
+    use serde_json::json;
+    let (rig, clean, _) = with_a_signed_one();
+    let member = |n: usize| {
+        format!(
+            "ref:pkg:npm/a@1.0.{n};state=swh:1:dir:{HASH};corpus=node_modules/{n}/package.json;lock=package-lock.json"
+        )
+    };
+    let members = [vec![clean[0].clone()], (0..=10_000).map(member).collect()].concat();
+    let run = record_members(&rig, members, false);
+    let network = signed::Network {
+        ask: &|urls| urls.iter().map(|_| signed::Answer::Unreachable).collect(),
+        fetch: &|_| None,
+    };
+    let report = asked_over(&rig, &run, &rig.at("p"), None, Ok(network));
+    assert_eq!(report["vouched"], json!({"npm": {"locked": 10_001}}));
+    assert_eq!(
+        report["signatures"]["npm"]["unproven"],
+        json!({"unreachable": 10_000, "out-of-time": 1})
+    );
+    assert_eq!(report["result"], "verified");
+    let first = "verified, packages: 10001 npm locked, the host gave no answer about 10000, \
+        the signatures of 1 not asked in the time there is: every file is the commit's or of one of these packages. ";
+    let summary = report["summary"].as_str().unwrap();
+    assert!(summary.starts_with(first), "{summary}");
+}
