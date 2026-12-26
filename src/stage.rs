@@ -12,20 +12,29 @@
 //! `tmp/` (what `HOME` and `TMPDIR` point at). A `hard` disk run keeps `project/` inside a disk image
 //! mounted at `disk/` instead ([`image`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
-use sha2::{Digest, Sha256};
-
+use crate::compose::{self, Members};
+use crate::dirs::{list_names, own};
+pub(crate) use crate::dirs::{names_in, open_dir};
+use crate::packages::{self, Standing};
 use crate::policy::Refusal;
+use crate::repo::{self, NoCommit, Repo, hex};
+use crate::state::{ChangeKind, FileChange, FilesChanged, FilesRead, PackagesFound, Provenance};
 use crate::verdict::ChangedFile;
 
 pub(crate) mod image;
+pub(crate) mod tree;
+
+use tree::{Entry, Gap, Gaps, Id, Kind};
 
 /// `clonefileat` flag: a final symlink is cloned as a link, never followed (`<sys/clonefile.h>`).
 const CLONE_NOFOLLOW: u32 = 0x0001;
@@ -40,7 +49,21 @@ pub struct Stage {
     work_fd: OwnedFd,
     root_fd: OwnedFd,
     run_id: CString,
-    before: BTreeMap<String, Entry>,
+    /// What the stage held before the run.
+    before: tree::Entries,
+    /// What of it could not be listed.
+    unlisted: Gaps,
+    /// When the stage began to be made.
+    begun: Instant,
+    /// How long it took.
+    built: Duration,
+    /// The paths a mask removed.
+    masked: Vec<String>,
+    read: OnceLock<Contents>,
+    members: OnceLock<Result<Members, Gap>>,
+    changes: OnceLock<FilesChanged>,
+    /// Set when a process of the run may still be writing.
+    unsettled: OnceLock<()>,
     /// The directories from the run directory down to `project/`: one on the clone path, two (the
     /// mount point, then `project`) on the image path.
     project_path: Vec<CString>,
@@ -48,17 +71,116 @@ pub struct Stage {
     image: Option<image::DiskImage>,
 }
 
-/// What a snapshot records about one path.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Entry {
-    /// A regular file no larger than the output cap, by content hash.
-    Small([u8; 32]),
-    /// A regular file larger than the output cap: compared by size and mtime only, never read.
-    Large {
-        size: u64,
-        mtime_ns: i128,
-    },
-    Link,
+/// The hashes of what a stage held before its run.
+#[derive(Debug, Default)]
+pub(crate) struct Contents {
+    /// The installed packages, as they compare with what was published, and what stands beside them.
+    pub packages: packages::Found,
+    /// The files that are let through wherever they are ([`packages::is_tolerated`]).
+    pub tolerated: HashSet<String>,
+    /// By path, of every file, symlink and folder that has one. The root's, under the empty path, does not
+    /// cover the project's own `.git`.
+    pub ids: HashMap<String, Id>,
+    /// Why the project was not read whole.
+    pub gap: Option<Gap>,
+    /// The files and symlinks of the project, its `.git` left out, and their bytes.
+    pub files: u64,
+    pub bytes: u64,
+    /// How long the hashing took.
+    pub took: Duration,
+}
+
+/// How long composing the members of a stage may take.
+const COMPOSING: Duration = Duration::from_secs(5);
+/// The most bytes the lists of [`PackagesFound`] have together as JSON.
+const MAX_PACKAGES: usize = 64 * 1024;
+/// The most bytes [`FilesChanged::files`] has as JSON.
+const MAX_CHANGES: usize = 64 * 1024;
+/// What a change takes there beside its path.
+const CHANGE_BYTES: usize = 128;
+
+/// The changes of a run as they are found.
+struct Changes {
+    found: FilesChanged,
+    files: Vec<FileChange>,
+    left: usize,
+}
+
+impl Changes {
+    fn new() -> Changes {
+        Changes {
+            found: FilesChanged::default(),
+            files: Vec::new(),
+            left: MAX_CHANGES,
+        }
+    }
+
+    fn add(&mut self, change: FileChange) {
+        match change.kind {
+            ChangeKind::Created => self.found.created += 1,
+            ChangeKind::Modified => self.found.modified += 1,
+            ChangeKind::Deleted => self.found.deleted += 1,
+        }
+        match self.left.checked_sub(json_len(&change.path) + CHANGE_BYTES) {
+            Some(rest) => {
+                self.left = rest;
+                self.files.push(change);
+            }
+            None => self.found.cut = true,
+        }
+    }
+
+    fn done(mut self) -> FilesChanged {
+        self.files.sort_by(|a, b| a.path.cmp(&b.path));
+        self.found.files = Some(self.files);
+        self.found
+    }
+}
+
+/// What the journal says of `packages`; `None` when there is none.
+fn packages_found(found: &packages::Found) -> Option<PackagesFound> {
+    let packages::Found {
+        packages,
+        loose,
+        linked,
+        npmrc,
+        placed: _,
+    } = found;
+    let count = |standing| packages.values().filter(|p| p.standing == standing).count() as u64;
+    let mut left = MAX_PACKAGES;
+    let altered = packages.values().filter_map(|p| p.altered.clone());
+    let (altered, cut) = packages::fit(altered.collect(), &mut left);
+    let doubted = packages.values().filter_map(|p| p.doubted.clone());
+    let (doubted, cut_too) = packages::fit(doubted.collect(), &mut left);
+    // What `verify` needs to follow the links goes before what is only shown.
+    let (linked_list, cut_links) = packages::fit(linked.clone(), &mut left);
+    let (loose_list, cut_last) = packages::fit(loose.clone(), &mut left);
+    let any = !packages.is_empty() || !loose.is_empty() || !linked.is_empty();
+    any.then(|| PackagesFound {
+        intact: count(Standing::Intact),
+        altered: count(Standing::Altered),
+        unconfirmed: count(Standing::Unconfirmed) + count(Standing::Claimed),
+        doubted: packages.values().filter(|p| p.doubted.is_some()).count() as u64,
+        loose: loose.len() as u64,
+        altered_list: Some(altered),
+        doubted_list: Some(doubted),
+        loose_list: Some(loose_list),
+        linked: linked.len() as u64,
+        linked_list: Some(linked_list),
+        npmrc: npmrc.clone(),
+        cut: cut || cut_too || cut_last || cut_links,
+    })
+}
+
+/// The bytes `text` takes as JSON, its quotes included.
+pub(crate) fn json_len(text: &str) -> usize {
+    serde_json::to_string(text).map_or(usize::MAX, |json| json.len())
+}
+
+/// The SWHID of the content whose hash is `id`.
+pub(crate) fn swhid(kind: Kind, id: &Id) -> String {
+    let name = if kind == Kind::Dir { "dir" } else { "cnt" };
+    format!("swh:1:{name}:{}", hex(id))
 }
 
 impl Stage {
@@ -70,17 +192,15 @@ impl Stage {
         project: Option<&Path>,
         files: &BTreeMap<String, String>,
         cwd: Option<&str>,
-        output_cap: u64,
     ) -> Result<Stage, Refusal> {
-        Stage::create_masked(work_root, run_id, project, files, cwd, output_cap, &[])
+        Stage::create_masked(work_root, run_id, project, files, cwd, &[])
     }
 
     /// Creates `<work_root>/<run_id>/` with `project/`, `home/` and `tmp/` inside; clones `project`
     /// into `project/` (an empty directory when `None`), removes from the clone every file, symlink or
     /// directory whose path relative to the project root matches one of `masks` (the policy's globs;
     /// see [`mask_matcher`]), then writes `files` there and makes sure `cwd` exists as a real directory
-    /// inside it. `output_cap` bounds every later host read of what the workload leaves: a file larger
-    /// than it is compared by size and mtime, not by content. A masked path is therefore absent from
+    /// inside it. A masked path is therefore absent from
     /// the run and never appears in `changed_files`; a matching inline file is the caller's own and is
     /// written. Matching ignores case, because the project's volume may.
     ///
@@ -96,18 +216,19 @@ impl Stage {
         project: Option<&Path>,
         files: &BTreeMap<String, String>,
         cwd: Option<&str>,
-        output_cap: u64,
         masks: &[String],
     ) -> Result<Stage, Refusal> {
         let masks = mask_matcher(masks)?;
         let mut stage = Stage::open_run(work_root, run_id, &["project"])?;
-        stage.fill(project, files, cwd, output_cap, &masks)?;
+        stage.fill(project, files, cwd, &masks)?;
+        stage.built = stage.begun.elapsed();
         Ok(stage)
     }
 
     /// Creates `<work_root>/<run_id>/` and opens it; from here on dropping the half-built stage
     /// removes it. `project_path` is where `project/` will be, below the run directory.
     fn open_run(work_root: &Path, run_id: &str, project_path: &[&str]) -> Result<Stage, Refusal> {
+        let begun = Instant::now();
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -132,7 +253,15 @@ impl Stage {
             work_fd,
             root_fd,
             run_id: id,
-            before: BTreeMap::new(),
+            before: tree::Entries::new(),
+            unlisted: Gaps::default(),
+            begun,
+            built: Duration::ZERO,
+            masked: Vec::new(),
+            read: OnceLock::new(),
+            members: OnceLock::new(),
+            changes: OnceLock::new(),
+            unsettled: OnceLock::new(),
             project_path: project_path
                 .iter()
                 .map(|c| CString::new(*c).expect("a literal without NUL"))
@@ -160,13 +289,13 @@ impl Stage {
         project: Option<&Path>,
         files: &BTreeMap<String, String>,
         cwd: Option<&str>,
-        output_cap: u64,
         masks: &[String],
         disk_mib: u64,
     ) -> Result<Stage, Refusal> {
         let masks = mask_matcher(masks)?;
         let mut stage = Stage::open_run(work_root, run_id, &[image::MOUNT_DIR, "project"])?;
-        stage.fill_on_image(project, files, cwd, output_cap, &masks, disk_mib)?;
+        stage.fill_on_image(project, files, cwd, &masks, disk_mib)?;
+        stage.built = stage.begun.elapsed();
         Ok(stage)
     }
 
@@ -175,7 +304,6 @@ impl Stage {
         project: Option<&Path>,
         files: &BTreeMap<String, String>,
         cwd: Option<&str>,
-        output_cap: u64,
         masks: &[glob::Pattern],
         disk_mib: u64,
     ) -> Result<(), Refusal> {
@@ -225,19 +353,19 @@ impl Stage {
             let src_fd = open_dir(&src).map_err(|e| io_refusal("open the project", &src, &e))?;
             let dst = step_dir(&mount, &name("project"), false)
                 .map_err(|e| symlink_refusal("project", &e))?;
-            copy_tree(&src_fd, &dst, "", masks, 0).map_err(full)?;
+            copy_tree(&src_fd, &dst, "", masks, 0, &mut self.masked).map_err(full)?;
         }
         let project_fd = self
             .project_fd()
             .map_err(|e| symlink_refusal("project", &e))?;
-        apply_masks(&project_fd, "", masks, 0)?;
+        apply_masks(&project_fd, "", masks, 0, &mut self.masked)?;
         for (rel, content) in files {
             write_nofollow(&project_fd, rel, content.as_bytes()).map_err(full)?;
         }
         if let Some(cwd) = cwd {
             make_dirs_nofollow(&project_fd, cwd).map_err(full)?;
         }
-        self.before = snapshot(&project_fd, output_cap).0;
+        (self.before, self.unlisted) = tree::list(&project_fd);
         Ok(())
     }
 
@@ -246,7 +374,6 @@ impl Stage {
         project: Option<&Path>,
         files: &BTreeMap<String, String>,
         cwd: Option<&str>,
-        output_cap: u64,
         masks: &[glob::Pattern],
     ) -> Result<(), Refusal> {
         let name = |s: &str| CString::new(s).expect("a literal without NUL");
@@ -262,19 +389,185 @@ impl Stage {
         let project_fd = self
             .project_fd()
             .map_err(|e| symlink_refusal("project", &e))?;
-        apply_masks(&project_fd, "", masks, 0)?;
+        apply_masks(&project_fd, "", masks, 0, &mut self.masked)?;
         for (rel, content) in files {
             write_nofollow(&project_fd, rel, content.as_bytes())?;
         }
         if let Some(cwd) = cwd {
             make_dirs_nofollow(&project_fd, cwd)?;
         }
-        self.before = snapshot(&project_fd, output_cap).0;
+        (self.before, self.unlisted) = tree::list(&project_fd);
         Ok(())
     }
 
     fn project_fd(&self) -> std::io::Result<OwnedFd> {
         descend(&self.root_fd, &self.project_path, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> &tree::Entries {
+        &self.before
+    }
+
+    /// How long the stage took to make, its hashing not counted.
+    pub(crate) fn built(&self) -> Duration {
+        self.built
+    }
+
+    /// Reads and hashes what the stage holds, once, before its run: a second call gives what the first read. Nothing is
+    /// kept for another run, since a program that has a file mapped can change it and leave no trace in what the system
+    /// says of it. Gives up after [`tree::BUDGET`] or when cancelled.
+    pub(crate) fn hash(&self, caches: packages::Caches, cancelled: &dyn Fn() -> bool) -> &Contents {
+        self.read
+            .get_or_init(|| self.hash_now(caches, cancelled, tree::BUDGET))
+    }
+
+    fn hash_now(
+        &self,
+        caches: packages::Caches,
+        cancelled: &dyn Fn() -> bool,
+        budget: Duration,
+    ) -> Contents {
+        let started = Instant::now();
+        let mut gaps = self.unlisted;
+        let mut packages = packages::Found::default();
+        let late = || started.elapsed() >= budget || cancelled();
+        let tolerated: HashSet<String> = self
+            .before
+            .iter()
+            .filter(|(path, e)| {
+                // Past the budget the hashing below gives up at once, and says so.
+                let first = || (!late()).then(|| self.first_bytes(path)).flatten();
+                packages::is_tolerated(path, e.kind, first)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        let mut ids = HashMap::new();
+        match self.project_fd() {
+            Err(_) => gaps.add("", Gap::Unreadable),
+            Ok(root) => {
+                let hashes = tree::hash(&root, &self.before, started + budget, cancelled);
+                gaps = gaps.or(hashes.gaps);
+                ids = hashes.ids;
+            }
+        }
+        // Each folder's hash stands for all that is in it, so none is given over a part.
+        if gaps.any().is_none() {
+            ids.extend(tree::trees(&self.before, &ids));
+        } else if gaps.project.is_none() {
+            let mut project = self.before.clone();
+            project.retain(|path, _| !tree::in_git(path));
+            ids.extend(tree::trees(&project, &ids));
+        }
+        if gaps.project.is_none() {
+            let stage = packages::Stage {
+                entries: &self.before,
+                ids: &ids,
+                masked: &self.masked,
+                tolerated: &tolerated,
+                text: &|path, most| self.text(path, most),
+                target: &|path| self.target(path),
+            };
+            match packages::inspect(&stage, caches, &|| started.elapsed() >= budget, cancelled) {
+                Ok(found) => packages = found,
+                Err(gap) => gaps.add("", gap),
+            }
+        }
+        let (mut files, mut bytes) = (0, 0);
+        for (path, entry) in &self.before {
+            if entry.kind != Kind::Dir && !tree::in_git(path) {
+                files += 1;
+                bytes += entry.stat.size;
+            }
+        }
+        Contents {
+            packages,
+            tolerated,
+            gap: gaps.project,
+            files,
+            bytes,
+            ids,
+            took: started.elapsed(),
+        }
+    }
+
+    /// The members that fix what the run starts from, composed once, for a run whose identifier has the type and
+    /// locator `subject`. `None` when [`Stage::hash`] was not called or did not read `project/` whole, and when they
+    /// could not be composed in [`COMPOSING`] or before `cancelled()`. Called before the run: the project's
+    /// repository and the stage's manifests are read.
+    pub(crate) fn members(
+        &self,
+        subject: (&str, &str),
+        project: Option<&Path>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<&Members> {
+        let deadline = Instant::now() + COMPOSING;
+        let late = || Instant::now() >= deadline || cancelled();
+        let compose = || {
+            let contents = self.read.get().ok_or(Gap::Unreadable)?;
+            if let Some(gap) = contents.gap {
+                return Err(gap);
+            }
+            let repo = project.map_or(Err(NoCommit::NoRepository), |p| Repo::of(p, repo::BUDGET));
+            compose::compose(subject, &self.before, contents, repo, &late)
+        };
+        // The repository is hostile and others' code reads it: a panic there must not lose the run.
+        let guarded = || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(compose))
+                .unwrap_or(Err(Gap::Unreadable))
+        };
+        self.members.get_or_init(guarded).as_ref().ok()
+    }
+
+    /// What the journal says of the content the run started from and left; `None` when [`Stage::hash`] was not called.
+    pub(crate) fn provenance(&self) -> Option<Provenance> {
+        let contents = self.read.get()?;
+        let composed = self.members.get();
+        let members = composed.and_then(|m| m.as_ref().ok());
+        let missed = composed.map_or(Some(Gap::Unreadable), |m| m.as_ref().err().copied());
+        let git = self.before.get(tree::GIT).zip(contents.ids.get(tree::GIT));
+        Some(Provenance {
+            stage_ms: millis(self.built),
+            files: FilesRead {
+                count: contents.files,
+                bytes: contents.bytes,
+                hash_ms: millis(contents.took),
+                tree: contents.ids.get("").map(|id| swhid(Kind::Dir, id)),
+                git: git.map(|(entry, id)| swhid(entry.kind, id)),
+                root: None,
+                no_commit: members.and_then(|m| m.no_commit),
+                coarse: members.is_some_and(|m| m.coarse),
+                incomplete: contents.gap.or(missed),
+            },
+            members: members.map(|m| m.list.clone()),
+            packages: packages_found(&contents.packages),
+            changed: self.changes.get().cloned(),
+        })
+    }
+
+    /// The text of the file at `path` in `project/`, following no link; `None` when it is not one of at most `most` bytes.
+    fn text(&self, path: &str, most: u64) -> Option<String> {
+        let parts = components(path).ok()?;
+        let (name, dirs) = parts.split_last()?;
+        let dir = descend(&self.project_fd().ok()?, dirs, false).ok()?;
+        let (bytes, cut) = read_at(&dir, name, most)?;
+        String::from_utf8(bytes).ok().filter(|_| !cut)
+    }
+
+    /// The first bytes of the file at `path` in `project/`, as many as [`packages::is_tolerated`] looks at.
+    fn first_bytes(&self, path: &str) -> Option<Vec<u8>> {
+        let parts = components(path).ok()?;
+        let (name, dirs) = parts.split_last()?;
+        let dir = descend(&self.project_fd().ok()?, dirs, false).ok()?;
+        Some(read_at(&dir, name, packages::MAX_MAGIC as u64)?.0)
+    }
+
+    /// The target's text of the link at `path` in `project/`; `None` when it is no link or no text.
+    fn target(&self, path: &str) -> Option<String> {
+        let parts = components(path).ok()?;
+        let (name, dirs) = parts.split_last()?;
+        let dir = descend(&self.project_fd().ok()?, dirs, false).ok()?;
+        String::from_utf8(tree::target(&dir, name)?).ok()
     }
 
     /// Whether `project/` lives on an attached disk image ([`Stage::create_masked_on_image`]): the
@@ -312,25 +605,92 @@ impl Stage {
         }
     }
 
+    /// Says that a process of the run was left alive, so that no comparison after it is whole.
+    pub(crate) fn unsettle(&self) {
+        let _ = self.unsettled.set(());
+    }
+
     /// The files created or modified in the clone since the snapshot, sorted by path. Every path's
-    /// bytes and every file's content count against `cap`; the walk stops at the first path that does
-    /// not fit. Returns the list and whether anything was cut (a path, content, a tree nested deeper
-    /// than the walk goes, or a clone the workload replaced).
+    /// bytes and every file's content count against `cap`; the list stops at the first path that does
+    /// not fit. Returns the list and whether anything was cut (a path, content, a tree that could not be walked
+    /// whole, or a clone the workload replaced). Records what [`Stage::provenance`] says of the changes too, for the first call.
+    ///
+    /// A file whose inode, size, `mtime` and `ctime` are what they were is not read. Another is hashed when
+    /// [`Stage::hash`] gave the hash it had, for [`tree::BUDGET_AFTER`] in all, and counts as modified without that.
     pub fn changed_files(&self, cap: u64) -> (Vec<ChangedFile>, bool) {
+        let mut changes = Changes::new();
+        let out = self.compare(cap, &mut changes);
+        let _ = self.changes.set(changes.done());
+        out
+    }
+
+    fn compare(&self, cap: u64, changes: &mut Changes) -> (Vec<ChangedFile>, bool) {
         let Ok(project_fd) = self.project_fd() else {
+            changes.found.incomplete = Some(Gap::Unreadable);
             return (Vec::new(), true);
         };
+        let deadline = Instant::now() + tree::BUDGET_AFTER;
+        let late = || Instant::now() >= deadline;
+        let none = HashMap::new();
+        let ids = self.read.get().map_or(&none, |read| &read.ids);
+        let mut gone: HashSet<&str> = self
+            .before
+            .iter()
+            .filter(|(_, e)| e.kind != Kind::Dir)
+            .map(|(path, _)| path.as_str())
+            .collect();
         let mut out = Vec::new();
         let mut left = cap;
-        let mut cut = false;
-        let walked = walk(&project_fd, "", cap, &mut |parent, name, rel, entry| {
-            if self.before.get(rel) == Some(&entry) {
-                return true;
+        let (mut cut, mut full) = (false, false);
+        let gaps = tree::walk(&project_fd, &mut |parent, name, rel, entry| {
+            if entry.kind == Kind::Dir {
+                return;
+            }
+            let before = self.before.get(rel).filter(|b| b.kind != Kind::Dir);
+            // Past where the listing before the run stopped, a file may have been there all along.
+            if before.is_none() && self.unlisted.of(rel) == Some(Gap::TooMany) {
+                cut = true;
+                return;
+            }
+            gone.remove(rel);
+            if before == Some(&entry) {
+                return;
+            }
+            let id = match entry.kind {
+                Kind::Link => tree::hash_link(parent, name),
+                _ => tree::hash_file(parent, name, &late),
+            };
+            if let Err(gap) = id {
+                changes.found.incomplete.get_or_insert(gap);
+            }
+            let id = id.ok();
+            let same_bytes = id.is_some() && ids.get(rel) == id.as_ref();
+            let Entry { kind, stat } = entry;
+            if !same_bytes || before.map(|b| b.kind) != Some(kind) {
+                let change = FileChange {
+                    path: rel.to_owned(),
+                    kind: match before {
+                        Some(_) => ChangeKind::Modified,
+                        None => ChangeKind::Created,
+                    },
+                    state: id.map(|id| swhid(kind, &id)),
+                    size: Some(stat.size),
+                };
+                changes.add(change);
+            }
+            // The caller's list has contents, so a new mode or a link's new target is not in it.
+            let same_text = match (before.map(|b| b.kind), kind) {
+                (Some(Kind::Link), Kind::Link) => true,
+                (Some(Kind::File { .. }), Kind::File { .. }) => same_bytes,
+                _ => false,
+            };
+            if same_text || full {
+                return;
             }
             let cost = rel.len() as u64;
             if cost > left {
-                cut = true;
-                return false;
+                (cut, full) = (true, true);
+                return;
             }
             left -= cost;
             let mut changed = ChangedFile {
@@ -338,7 +698,7 @@ impl Stage {
                 content: None,
                 truncated: false,
             };
-            if !matches!(entry, Entry::Link)
+            if kind != Kind::Link
                 && let Some((bytes, over)) = read_at(parent, name, left)
             {
                 left -= bytes.len() as u64;
@@ -347,10 +707,31 @@ impl Stage {
                 cut |= over;
             }
             out.push(changed);
-            true
         });
+        changes.found.incomplete = changes
+            .found
+            .incomplete
+            .or(gaps.any())
+            .or(self.unlisted.any());
+        if self.unsettled.get().is_some() {
+            changes.found.incomplete.get_or_insert(Gap::Unreadable);
+        }
+        // What could not be walked is not known to be gone.
+        if !gaps.blind {
+            let mut gone: Vec<_> = gone.into_iter().collect();
+            gone.sort_unstable();
+            for path in gone {
+                let change = FileChange {
+                    path: path.to_owned(),
+                    kind: ChangeKind::Deleted,
+                    state: None,
+                    size: None,
+                };
+                changes.add(change);
+            }
+        }
         out.sort_by(|a, b| a.path.cmp(&b.path));
-        (out, cut || walked.too_deep)
+        (out, cut || gaps.blind)
     }
 
     fn clone_project(&self, project: &Path) -> Result<(), Refusal> {
@@ -408,6 +789,10 @@ impl Drop for Stage {
     }
 }
 
+pub(crate) fn millis(of: Duration) -> u64 {
+    u64::try_from(of.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// The project's canonical path, which must be a directory. Canonicalised because a symlink given
 /// as the project would otherwise be cloned or copied as a link instead of what it points to.
 fn canonical_project(project: &Path) -> Result<PathBuf, Refusal> {
@@ -425,7 +810,7 @@ fn canonical_project(project: &Path) -> Result<PathBuf, Refusal> {
 /// Copies the tree under `src` into the empty directory `dst` through descriptors that follow no
 /// symlink: directories (owner-accessible, so the host can still walk them), regular files with their
 /// permission bits, symlinks as the same links. Any other file type is skipped and never opened. A
-/// path (relative to the walk's root) matching a mask is never read or written. Refuses a directory
+/// path (relative to the walk's root) matching a mask is never read or written, and is added to `left_out`. Refuses a directory
 /// below `MAX_DEPTH` and anything that cannot be copied.
 fn copy_tree(
     src: &OwnedFd,
@@ -433,6 +818,7 @@ fn copy_tree(
     prefix: &str,
     masks: &[glob::Pattern],
     depth: usize,
+    left_out: &mut Vec<String>,
 ) -> Result<(), Refusal> {
     let names = list_names(src).map_err(|e| symlink_refusal(prefix, &e))?;
     for name in names {
@@ -443,6 +829,7 @@ fn copy_tree(
             format!("{prefix}/{leaf}")
         };
         if masks.iter().any(|m| m.matches_with(&rel, MASK_OPTIONS)) {
+            left_out.push(rel);
             continue;
         }
         let Some(st) = stat_at(src, &name) else {
@@ -461,7 +848,7 @@ fn copy_tree(
                 mkdir_at(dst, &name).map_err(|e| fail("creating", &e))?;
                 let from = step_dir(src, &name, false).map_err(|e| symlink_refusal(&rel, &e))?;
                 let to = step_dir(dst, &name, false).map_err(|e| symlink_refusal(&rel, &e))?;
-                copy_tree(&from, &to, &rel, masks, depth + 1)?;
+                copy_tree(&from, &to, &rel, masks, depth + 1, left_out)?;
                 let mode = libc::mode_t::from(st.st_mode & 0o777) | 0o700;
                 // SAFETY: a valid descriptor.
                 unsafe { libc::fchmod(to.as_raw_fd(), mode) };
@@ -541,26 +928,6 @@ fn components(rel: &str) -> Result<Vec<CString>, Refusal> {
     Ok(out)
 }
 
-fn own(fd: libc::c_int) -> std::io::Result<OwnedFd> {
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: fd is a fresh descriptor the caller just got from open(2) or openat(2).
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-/// Opens the directory at `path`, refusing a symlink as its last component.
-pub(crate) fn open_dir(path: &Path) -> std::io::Result<OwnedFd> {
-    let c = CString::new(path.as_os_str().as_encoded_bytes())?;
-    // SAFETY: a valid C string and flags; the returned fd is owned by `own`.
-    own(unsafe {
-        libc::open(
-            c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    })
-}
-
 fn mkdir_at(parent: &OwnedFd, name: &CStr) -> std::io::Result<()> {
     // SAFETY: valid fd and C string.
     if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } < 0 {
@@ -619,8 +986,7 @@ fn write_nofollow(root: &OwnedFd, rel: &str, content: &[u8]) -> Result<(), Refus
         )
     };
     let mut f = File::from(own(file_fd).map_err(|e| symlink_refusal(rel, &e))?);
-    let regular = f.metadata().map(|m| m.is_file()).unwrap_or(false);
-    if !regular {
+    if !f.metadata().is_ok_and(|m| m.is_file()) {
         return Err(symlink_refusal(
             rel,
             &std::io::Error::other("not a regular file"),
@@ -663,35 +1029,6 @@ fn open_regular(parent: &OwnedFd, name: &CStr) -> Option<File> {
     };
     let f = File::from(own(fd).ok()?);
     f.metadata().ok()?.is_file().then_some(f)
-}
-
-/// The names in the directory `dir`, without `.` and `..`.
-fn list_names(dir: &OwnedFd) -> std::io::Result<Vec<CString>> {
-    // fdopendir takes ownership of the descriptor it is given, so it gets a duplicate.
-    let dup = dir.try_clone()?;
-    // SAFETY: the duplicate is valid; on success the DIR owns it and closedir releases it.
-    let d = unsafe { libc::fdopendir(std::os::fd::IntoRawFd::into_raw_fd(dup)) };
-    if d.is_null() {
-        return Err(std::io::Error::last_os_error());
-    }
-    let mut names = Vec::new();
-    // SAFETY: `d` is a live DIR; each entry's name is a NUL-terminated array valid until the next
-    // readdir, and is copied out at once.
-    unsafe {
-        libc::rewinddir(d);
-        loop {
-            let e = libc::readdir(d);
-            if e.is_null() {
-                break;
-            }
-            let n = CStr::from_ptr((*e).d_name.as_ptr());
-            if n != c"." && n != c".." {
-                names.push(n.to_owned());
-            }
-        }
-        libc::closedir(d);
-    }
-    Ok(names)
 }
 
 fn stat_at(parent: &OwnedFd, name: &CStr) -> Option<libc::stat> {
@@ -1254,14 +1591,6 @@ fn is_mirror_link(parent: &OwnedFd, name: &CStr, rel: &str) -> bool {
     buf[..n] == *format!("{}{rel}", "../".repeat(ups)).as_bytes()
 }
 
-/// The names in the directory `dir` (no `.`, no `..`), as strings; a name that is not UTF-8 is lossy.
-pub(crate) fn names_in(dir: &Path) -> std::io::Result<Vec<String>> {
-    Ok(list_names(&open_dir(dir)?)?
-        .iter()
-        .map(|n| n.to_string_lossy().into_owned())
-        .collect())
-}
-
 /// Makes `dir` an empty plain directory at 0700 whatever the workload left there: a regular file or a
 /// symlink in its place is unlinked (the link itself, its target untouched), a directory is stripped of
 /// flags and ACLs, made accessible and emptied, and so is every entry in it — ACLs by path
@@ -1359,12 +1688,13 @@ const MASK_OPTIONS: glob::MatchOptions = glob::MatchOptions {
 /// Removes from the tree under `dir` every entry whose path relative to the walk's root matches a
 /// mask, through descriptors that follow no symlink; a matched directory goes whole and is not entered.
 /// Fails closed: an entry that is still there after its removal, or a directory below `MAX_DEPTH`,
-/// refuses the stage.
+/// refuses the stage. Adds the paths it removed to `removed`.
 fn apply_masks(
     dir: &OwnedFd,
     prefix: &str,
     masks: &[glob::Pattern],
     depth: usize,
+    removed: &mut Vec<String>,
 ) -> Result<(), Refusal> {
     if masks.is_empty() {
         return Ok(());
@@ -1382,6 +1712,7 @@ fn apply_masks(
                 remove_entry(dir, &name, 0, &mut sweep);
                 sweep.drain();
             }
+            removed.push(rel.clone());
             if stat_at(dir, &name).is_some() {
                 return Err(Refusal::unkeyed(format!(
                     "the masked path {rel:?} could not be removed from the clone"
@@ -1401,36 +1732,9 @@ fn apply_masks(
             )));
         }
         let sub = step_dir(dir, &name, false).map_err(|e| symlink_refusal(&rel, &e))?;
-        apply_masks(&sub, &rel, masks, depth + 1)?;
+        apply_masks(&sub, &rel, masks, depth + 1, removed)?;
     }
     Ok(())
-}
-
-/// What `walk` reports about the directory tree.
-struct Walked {
-    /// The callback asked to stop.
-    stopped: bool,
-    /// A directory below `MAX_DEPTH` was not entered.
-    too_deep: bool,
-}
-
-/// Visits every regular file and symlink under `dir`, with its entry. Directories are entered through
-/// descriptors without following links and never across a device boundary; anything unreadable is
-/// skipped. `visit` gets the parent descriptor, the name, the path relative to the walk's root, and
-/// the entry; returning `false` stops the walk.
-fn walk(
-    dir: &OwnedFd,
-    prefix: &str,
-    cap: u64,
-    visit: &mut dyn FnMut(&OwnedFd, &CStr, &str, Entry) -> bool,
-) -> Walked {
-    let dev = fstat_dev(dir);
-    let mut state = Walked {
-        stopped: false,
-        too_deep: false,
-    };
-    walk_level(dir, prefix, dev, 0, cap, visit, &mut state);
-    state
 }
 
 fn fstat_dev(fd: &OwnedFd) -> Option<libc::dev_t> {
@@ -1441,94 +1745,8 @@ fn fstat_dev(fd: &OwnedFd) -> Option<libc::dev_t> {
     }
 }
 
-fn walk_level(
-    dir: &OwnedFd,
-    prefix: &str,
-    dev: Option<libc::dev_t>,
-    depth: usize,
-    cap: u64,
-    visit: &mut dyn FnMut(&OwnedFd, &CStr, &str, Entry) -> bool,
-    state: &mut Walked,
-) {
-    let Ok(names) = list_names(dir) else { return };
-    for name in names {
-        if state.stopped {
-            return;
-        }
-        let Some(st) = stat_at(dir, &name) else {
-            continue;
-        };
-        let Ok(leaf) = name.to_str() else { continue };
-        let rel = if prefix.is_empty() {
-            leaf.to_owned()
-        } else {
-            format!("{prefix}/{leaf}")
-        };
-        match file_type(&st) {
-            libc::S_IFDIR if dev == Some(st.st_dev) => {
-                if depth >= MAX_DEPTH {
-                    state.too_deep = true;
-                } else if let Ok(sub) = step_dir(dir, &name, false) {
-                    walk_level(&sub, &rel, dev, depth + 1, cap, visit, state);
-                }
-            }
-            libc::S_IFLNK => {
-                if !visit(dir, &name, &rel, Entry::Link) {
-                    state.stopped = true;
-                }
-            }
-            libc::S_IFREG => {
-                if let Some(entry) = file_entry(dir, &name, &st, cap)
-                    && !visit(dir, &name, &rel, entry)
-                {
-                    state.stopped = true;
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// The entry of a regular file: its hash when it fits the cap (streamed, never held whole), else its
-/// size and mtime. `None` when the file stopped being a regular file.
-fn file_entry(parent: &OwnedFd, name: &CStr, st: &libc::stat, cap: u64) -> Option<Entry> {
-    let size = st.st_size as u64;
-    let large = Entry::Large {
-        size,
-        mtime_ns: i128::from(st.st_mtime) * 1_000_000_000 + i128::from(st.st_mtime_nsec),
-    };
-    if size > cap {
-        return Some(large);
-    }
-    let mut f = open_regular(parent, name)?.take(cap.saturating_add(1));
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 32 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = f.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
-        total += n as u64;
-        hasher.update(&buf[..n]);
-    }
-    // A file that grew past the cap between the stat and the read is a large one.
-    Some(if total > cap {
-        large
-    } else {
-        Entry::Small(hasher.finalize().into())
-    })
-}
-
-/// Every regular file and symlink under `dir`, keyed by relative path, and whether the walk was cut.
-fn snapshot(dir: &OwnedFd, cap: u64) -> (BTreeMap<String, Entry>, bool) {
-    let mut out = BTreeMap::new();
-    let walked = walk(dir, "", cap, &mut |_, _, rel, entry| {
-        out.insert(rel.to_owned(), entry);
-        true
-    });
-    (out, walked.too_deep)
-}
+#[cfg(test)]
+mod hash_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1543,8 +1761,14 @@ mod tests {
 
     const CAP: u64 = 1 << 20;
 
-    fn tree_digest(dir: &Path) -> BTreeMap<String, Entry> {
-        snapshot(&open_dir(dir).unwrap(), CAP).0
+    /// The hash of everything under `dir`, by path.
+    fn tree_digest(dir: &Path) -> BTreeMap<String, Id> {
+        let root = open_dir(dir).unwrap();
+        let (entries, gaps) = tree::list(&root);
+        assert_eq!(gaps, Gaps::default());
+        let end = Instant::now() + tree::BUDGET;
+        let hashes = tree::hash(&root, &entries, end, &|| false);
+        hashes.ids.into_iter().collect()
     }
 
     /// Sets the user immutable flag on `p` without following a final symlink.
@@ -1595,7 +1819,7 @@ mod tests {
 
         // A stage whose files the workload froze is still removed when it is dropped.
         let work = root.join("work");
-        let st = Stage::create(&work, "r", None, &BTreeMap::new(), None, CAP).unwrap();
+        let st = Stage::create(&work, "r", None, &BTreeMap::new(), None).unwrap();
         std::fs::write(st.dir().join("f"), "x").unwrap();
         uchg(&st.dir().join("f"));
         deny_delete(st.root());
@@ -1704,7 +1928,6 @@ mod tests {
             Some(&project),
             &files(&[("new/c.txt", "c")]),
             Some("sub"),
-            CAP,
         )
         .unwrap();
         std::fs::write(stage.dir().join("a.txt"), "changed in the clone").unwrap();
@@ -1725,15 +1948,8 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(project.join("same.txt"), "same").unwrap();
         std::fs::write(project.join("edit.txt"), "old").unwrap();
-        let stage = Stage::create(
-            &t.path().join("w"),
-            "r",
-            Some(&project),
-            &files(&[]),
-            None,
-            CAP,
-        )
-        .unwrap();
+        let stage =
+            Stage::create(&t.path().join("w"), "r", Some(&project), &files(&[]), None).unwrap();
         std::fs::write(stage.dir().join("edit.txt"), "new").unwrap();
         std::fs::write(stage.dir().join("made.txt"), "made").unwrap();
         let (changed, truncated) = stage.changed_files(1024);
@@ -1746,15 +1962,8 @@ mod tests {
     #[test]
     fn changed_file_content_respects_the_cap() {
         let t = tempfile::tempdir().unwrap();
-        let stage = Stage::create(
-            &t.path().join("w"),
-            "r",
-            None,
-            &files(&[("x", "")]),
-            None,
-            CAP,
-        )
-        .unwrap();
+        let stage =
+            Stage::create(&t.path().join("w"), "r", None, &files(&[("x", "")]), None).unwrap();
         std::fs::write(stage.dir().join("big.txt"), "0123456789").unwrap();
         let (changed, truncated) = stage.changed_files(11);
         assert_eq!(changed[0].content.as_deref(), Some("0123"));
@@ -1766,15 +1975,8 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let secret = t.path().join("secret.txt");
         std::fs::write(&secret, "host secret").unwrap();
-        let stage = Stage::create(
-            &t.path().join("w"),
-            "r",
-            None,
-            &files(&[("x", "")]),
-            None,
-            CAP,
-        )
-        .unwrap();
+        let stage =
+            Stage::create(&t.path().join("w"), "r", None, &files(&[("x", "")]), None).unwrap();
         std::os::unix::fs::symlink(&secret, stage.dir().join("leak")).unwrap();
         std::fs::create_dir(stage.dir().join("d")).unwrap();
         std::os::unix::fs::symlink(t.path(), stage.dir().join("d/up")).unwrap();
@@ -1803,7 +2005,6 @@ mod tests {
             Some(&project),
             &files(&[("out/escaped.txt", "x")]),
             None,
-            CAP,
         )
         .unwrap_err();
         assert!(err.reason.contains("symlink"), "{}", err.reason);
@@ -1829,7 +2030,6 @@ mod tests {
             Some(&project),
             &files(&[]),
             Some("up/x"),
-            CAP,
         )
         .unwrap_err();
         assert!(err.reason.contains("symlink"), "{}", err.reason);
@@ -1857,7 +2057,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (work, p) = (root.join("w"), project.clone());
         std::thread::spawn(move || {
-            let r = Stage::create(&work, "r", Some(&p), &files(&[("pipe", "x")]), None, CAP);
+            let r = Stage::create(&work, "r", Some(&p), &files(&[("pipe", "x")]), None);
             tx.send(r.map(|_| ()).map_err(|e| e.reason)).ok();
         });
         let r = rx
@@ -1874,8 +2074,7 @@ mod tests {
         let host = root.join("host");
         std::fs::create_dir_all(&host).unwrap();
         std::fs::write(host.join("secret.txt"), "host secret").unwrap();
-        let stage =
-            Stage::create(&root.join("w"), "s", None, &files(&[("a", "1")]), None, CAP).unwrap();
+        let stage = Stage::create(&root.join("w"), "s", None, &files(&[("a", "1")]), None).unwrap();
         std::fs::write(stage.dir().join("made"), "made").unwrap();
         std::fs::rename(root.join("w/s"), root.join("w/s.moved")).unwrap();
         std::os::unix::fs::symlink(&host, root.join("w/s")).unwrap();
@@ -1894,8 +2093,8 @@ mod tests {
         );
     }
 
-    /// Class: hostile size makes the host's work unbounded. A 1.5 GB sparse file is never read past the
-    /// cap, and thousands of files cannot grow the list past the cap.
+    /// Class: hostile size makes the host's work unbounded. A 1.5 GB sparse file is hashed for
+    /// two seconds at most and never held, and thousands of files cannot grow the list past the cap.
     #[test]
     fn hostile_size_is_bounded_by_the_output_cap() {
         let t = tempfile::tempdir().unwrap();
@@ -1907,8 +2106,7 @@ mod tests {
         let cap = 65_536;
         let rss_before = maxrss_bytes();
         let started = std::time::Instant::now();
-        let stage =
-            Stage::create(&root.join("w"), "r", Some(&project), &files(&[]), None, cap).unwrap();
+        let stage = Stage::create(&root.join("w"), "r", Some(&project), &files(&[]), None).unwrap();
         let sparse = File::create(stage.dir().join("big")).unwrap();
         sparse.set_len(1536 << 20).unwrap();
         for i in 0..5000 {
@@ -1958,7 +2156,6 @@ mod tests {
             Some(&p),
             &files(&[]),
             None,
-            CAP,
             &masks,
         )
         .unwrap();
@@ -2028,7 +2225,6 @@ mod tests {
             None,
             &files(&[]),
             None,
-            CAP,
             &["[".to_string()],
         )
         .unwrap_err();
@@ -2052,7 +2248,6 @@ mod tests {
             Some(&p),
             &files(&[]),
             None,
-            CAP,
             &["**/*.pem".to_string(), "link".to_string()],
         )
         .unwrap();
@@ -2074,8 +2269,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let work = t.path().join("w");
 
-        let err =
-            Stage::create(&work, "r", Some(&project), &BTreeMap::new(), None, CAP).unwrap_err();
+        let err = Stage::create(&work, "r", Some(&project), &BTreeMap::new(), None).unwrap_err();
 
         assert!(err.reason.contains("another volume"), "{err:?}");
         assert!(

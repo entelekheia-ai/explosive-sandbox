@@ -162,6 +162,16 @@ A Linux VM cannot run them unchanged; this is why a native macOS backend is in t
   caller — CLI flag or MCP argument — can only tighten what the config allows; a request beyond it
   returns `refused` naming the config key. The default backend is `apple-container`.
 
+### What ran, and what happened
+
+A run's line in the journal holds the answers to two questions, and the code keeps them apart. *What ran* is the
+provenance: the commit the project was at, the installed packages that are as published, and the files that match
+neither. It is read from the working copy before the command starts. *What happened* is the verdict: it is decided from what the host observed
+of the command, and nothing of the provenance enters it. So a run with an altered package gets the verdict it would
+get anyway, and `ok` says nothing of where the code came from. The tool observes results and does not judge whether
+code is safe; it compares what it can with sources already on the machine, and names what it could not compare.
+[ADR-0002](../../project/adr/0002-the-commit-and-what-differs-from-it.md) has the choice of what is compared.
+
 ## Calls made in writing (open to correction)
 
 - **Verdict precedence**, one value per run: `refused > timeout > oom > disk_limit > pid_limit >

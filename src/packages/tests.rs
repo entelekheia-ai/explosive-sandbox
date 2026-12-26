@@ -1,0 +1,997 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Packages as npm installs them, from archives in a cache as npm keeps it, and what a project does to them.
+
+use std::cell::RefCell;
+
+use base64::Engine;
+
+use super::*;
+use crate::compose::tests::Rig;
+use crate::state::PackagesFound;
+
+type Files = [(String, String)];
+
+/// npm's cache at `npm` of a rig, and the lockfile of its project.
+pub(crate) struct Npm<'a> {
+    rig: &'a Rig,
+    lock: RefCell<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// An archive as npm publishes it.
+pub(crate) fn archive(entries: &[(&str, tar::EntryType, u32, &[u8])]) -> Vec<u8> {
+    let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut tar = tar::Builder::new(gzip);
+    for (path, kind, mode, content) in entries {
+        let mut header = tar::Header::new_ustar();
+        // Past `set_path`, which refuses what a hostile archive has.
+        header.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
+        header.set_entry_type(*kind);
+        header.set_mode(*mode);
+        header.set_size(content.len() as u64);
+        header.set_cksum();
+        tar.append(&header, *content).unwrap();
+    }
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+pub(crate) fn integrity(bytes: &[u8]) -> String {
+    let hash = Sha512::digest(bytes);
+    let hash = base64::engine::general_purpose::STANDARD.encode(hash);
+    format!("sha512-{hash}")
+}
+
+fn url(name: &str, version: &str) -> String {
+    let base = name.rsplit('/').next().unwrap();
+    format!("{REGISTRY}/{name}/-/{base}-{version}.tgz")
+}
+
+impl<'a> Npm<'a> {
+    pub(crate) fn new(rig: &'a Rig) -> Npm<'a> {
+        Npm {
+            rig,
+            lock: RefCell::default(),
+        }
+    }
+
+    /// Installs `name` at `folder`, and leaves its archive in the cache when `cached`.
+    pub(crate) fn install(
+        &self,
+        folder: &str,
+        name: &str,
+        version: &str,
+        files: &Files,
+        cached: bool,
+    ) {
+        let manifest = format!(r#"{{"name":"{name}","version":"{version}"}}"#);
+        let mut files = files.to_vec();
+        files.push(("package.json".to_owned(), manifest));
+        let entries: Vec<_> = files
+            .iter()
+            .map(|(p, c)| (format!("package/{p}"), c))
+            .collect();
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(p, c)| (p.as_str(), tar::EntryType::Regular, 0o644, c.as_bytes()))
+            .collect();
+        let bytes = archive(&entries);
+        for (path, content) in &files {
+            self.rig.write(&[(&format!("{folder}/{path}"), content)]);
+        }
+        if cached {
+            self.cache(&url(name, version), &bytes);
+        }
+        self.locked(
+            folder,
+            serde_json::json!({
+                "version": version, "resolved": url(name, version), "integrity": integrity(&bytes),
+            }),
+        );
+    }
+
+    /// Installs `name` with these files, its manifest one of them and `cmd.js` its command, if any, and leaves its archive in the cache.
+    pub(crate) fn install_files(
+        &self,
+        at: &str,
+        name: &str,
+        version: &str,
+        files: &[(&str, &str)],
+    ) {
+        let entry = |(p, c): &(&str, &str)| (format!("package/{p}"), c.as_bytes().to_vec());
+        let entries: Vec<_> = files.iter().map(entry).collect();
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(p, c)| (p.as_str(), tar::EntryType::Regular, 0o644, &c[..]))
+            .collect();
+        let bytes = archive(&entries);
+        for (path, content) in files {
+            let path = format!("{at}/{path}");
+            self.rig.write(&[(&path, content)]);
+            if path.ends_with("/cmd.js") {
+                let path = self.rig.at("p").join(path);
+                let exec = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+                std::fs::set_permissions(path, exec).unwrap();
+            }
+        }
+        self.cache(&url(name, version), &bytes);
+        let entry = serde_json::json!({
+            "version": version, "resolved": url(name, version), "integrity": integrity(&bytes),
+        });
+        self.locked(at, entry);
+    }
+
+    /// Puts `bytes` in the cache as the answer to `url`.
+    pub(crate) fn cache(&self, url: &str, bytes: &[u8]) {
+        let cache = self.rig.at("npm/_cacache");
+        let put = |path: PathBuf, content: &[u8]| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        put(
+            sharded(&cache.join("content-v2/sha512"), &Sha512::digest(bytes)),
+            bytes,
+        );
+        let key = format!("make-fetch-happen:request-cache:{url}");
+        let line = serde_json::json!({"key": key, "integrity": integrity(bytes)});
+        let index = sharded(&cache.join("index-v5"), &Sha256::digest(key.as_bytes()));
+        put(index, format!("\nhash\t{line}").as_bytes());
+    }
+
+    /// The lockfile's word that `path` is a link to `folder`, as for a workspace.
+    pub(crate) fn workspace(&self, path: &str, folder: &str) {
+        self.locked(path, serde_json::json!({"resolved": folder, "link": true}));
+    }
+
+    fn locked(&self, folder: &str, entry: serde_json::Value) {
+        self.lock.borrow_mut().insert(folder.to_owned(), entry);
+    }
+
+    pub(crate) fn write_lock(&self) {
+        let lock = serde_json::json!({"lockfileVersion": 3, "packages": *self.lock.borrow()});
+        self.rig.write(&[("package-lock.json", &lock.to_string())]);
+    }
+
+    fn found(&self) -> PackagesFound {
+        self.write_lock();
+        self.rig.composed(&self.rig.at("p"), &[]).1.unwrap()
+    }
+}
+
+fn counts(found: &PackagesFound) -> [u64; 4] {
+    assert_eq!(found.loose, 0, "{:?}", found.loose_list);
+    [
+        found.intact,
+        found.altered,
+        found.unconfirmed,
+        found.doubted,
+    ]
+}
+
+fn index() -> Vec<(String, String)> {
+    vec![("index.js".to_owned(), "x".to_owned())]
+}
+
+#[test]
+fn a_path_belongs_to_the_innermost_package() {
+    for (path, want) in [
+        ("node_modules/a", Some("node_modules/a")),
+        ("node_modules/a/lib/x.js", Some("node_modules/a")),
+        ("x/node_modules/@s/a/y", Some("x/node_modules/@s/a")),
+        (
+            "node_modules/a/node_modules/b/y",
+            Some("node_modules/a/node_modules/b"),
+        ),
+        ("node_modules/a/node_modules", Some("node_modules/a")),
+        ("node_modules/a/my_node_modules/b", Some("node_modules/a")),
+        ("node_modules/@s", None),
+        ("node_modules/.bin/x", None),
+        ("my_node_modules/a", None),
+        ("node_modules", None),
+        ("src/a", None),
+    ] {
+        assert_eq!(owner(path), want, "{path}");
+    }
+}
+
+/// Class: a difference of any kind from what was published.
+#[test]
+fn whatever_differs_from_the_archive_is_listed_with_both_hashes() {
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    let files = ["edited", "gone", "mode", "turned", "lib/kept"];
+    let files: Vec<_> = files.map(|f| (f.to_owned(), f.to_owned())).to_vec();
+    npm.install("node_modules/a", "a", "1.0.0", &files, true);
+    assert_eq!(counts(&npm.found()), [1, 0, 0, 0]);
+    let at = |path: &str| rig.at("p/node_modules/a").join(path);
+    rig.write(&[
+        ("node_modules/a/edited", "evil"),
+        ("node_modules/a/more", "d"),
+    ]);
+    std::fs::remove_file(at("gone")).unwrap();
+    std::fs::create_dir(at("empty")).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(at("mode"), mode).unwrap();
+    std::fs::remove_file(at("turned")).unwrap();
+    std::os::unix::fs::symlink("mode", at("turned")).unwrap();
+    let found = npm.found();
+    assert_eq!(counts(&found), [0, 1, 0, 0]);
+    let altered = &found.altered_list.unwrap()[0];
+    assert_eq!((altered.count, altered.published.as_str()), (6, "a@1.0.0"));
+    assert!(altered.integrity.starts_with("sha512-"));
+    use PathDifference::{Added, Missing, Modified};
+    let got: Vec<_> = altered
+        .differences
+        .iter()
+        .map(|d| (d.path.as_str(), d.kind))
+        .collect();
+    let want = [
+        ("edited", Modified),
+        ("empty", Added),
+        ("gone", Missing),
+        ("mode", Modified),
+        ("more", Added),
+        ("turned", Modified),
+    ];
+    assert_eq!(got, want);
+    let id = |text: &str| Some(original(&object("blob", text.as_bytes()).unwrap()));
+    let edited = &altered.differences[0];
+    assert_eq!(
+        (&edited.state, &edited.original),
+        (&id("evil"), &id("edited"))
+    );
+    assert_eq!(
+        altered.differences[3].state,
+        altered.differences[3].original
+    );
+    // What a mask took away is told from what the project did.
+    std::fs::remove_file(at("turned")).unwrap();
+    npm.install("node_modules/a", "a", "1.0.0", &files, true);
+    std::fs::remove_file(at("more")).unwrap();
+    std::fs::remove_dir(at("empty")).unwrap();
+    std::fs::set_permissions(
+        at("mode"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    )
+    .unwrap();
+    let found = rig.composed(&rig.at("p"), &["**/gone"]).1.unwrap();
+    let altered = &found.altered_list.unwrap()[0];
+    assert_eq!(
+        (altered.count, altered.differences[0].kind),
+        (1, PathDifference::Masked)
+    );
+}
+
+/// Class: a package passed off as a published one. The cache's word is asked for, not the project's.
+#[test]
+fn a_package_is_confirmed_only_by_what_came_from_the_registry_under_that_name() {
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    npm.install("node_modules/react", "react", "19.0.0", &index(), false);
+    assert_eq!(counts(&npm.found()), [0, 0, 1, 0]);
+    // The project's own archive, which npm did fetch, from another address.
+    let manifest = r#"{"name":"react","version":"19.0.0"}"#.as_bytes();
+    let file = tar::EntryType::Regular;
+    let forged = archive(&[
+        ("package/index.js", file, 0o644, b"x"),
+        ("package/package.json", file, 0o644, manifest),
+    ]);
+    npm.cache("https://example.com/react-19.0.0.tgz", &forged);
+    let entry = |resolved: &str| {
+        serde_json::json!({
+            "version": "19.0.0", "resolved": resolved, "integrity": integrity(&forged),
+        })
+    };
+    for resolved in ["https://example.com/react-19.0.0.tgz", "file:react.tgz"] {
+        npm.locked("node_modules/react", entry(resolved));
+        let found = npm.found();
+        assert_eq!(counts(&found), [0, 0, 1, 1]);
+        assert_eq!(
+            found.doubted_list.unwrap()[0].why,
+            [PackageDoubt::OtherSource]
+        );
+    }
+    npm.locked("node_modules/react", entry(&url("react", "19.0.0")));
+    assert_eq!(
+        counts(&npm.found()),
+        [0, 0, 1, 0],
+        "the registry never gave this archive"
+    );
+    // The registry's own is another, so what is there cannot be it.
+    npm.cache(
+        &url("react", "19.0.0"),
+        &archive(&[("package/index.js", file, 0o644, b"y")]),
+    );
+    assert_eq!(counts(&npm.found()), [0, 0, 1, 0]);
+    npm.cache(&url("react", "19.0.0"), &forged);
+    assert_eq!(counts(&npm.found()), [1, 0, 0, 0]);
+    // Content that is not what its name says.
+    let content = rig.at("npm/_cacache/content-v2/sha512");
+    std::fs::write(sharded(&content, &Sha512::digest(&forged)), b"other").unwrap();
+    assert_eq!(counts(&npm.found()), [0, 0, 1, 0]);
+}
+
+/// Class: two that do not say the same of who a package is.
+#[test]
+fn names_that_do_not_agree_are_told_whatever_the_files_are() {
+    use PackageDoubt::{NoName, NotInLockfile, OtherName, OtherVersion};
+    let doubts = |spoil: &dyn Fn(&Rig, &Npm)| {
+        let rig = Rig::bare();
+        let npm = Npm::new(&rig);
+        npm.install("node_modules/a", "a", "1.0.0", &index(), true);
+        spoil(&rig, &npm);
+        let found = npm.found();
+        let doubted = found.doubted_list.clone().unwrap();
+        (
+            found.intact,
+            doubted.first().map(|d| d.why.clone()).unwrap_or_default(),
+        )
+    };
+    let own = |text: &'static str| {
+        move |rig: &Rig, _: &Npm| rig.write(&[("node_modules/a/package.json", text)])
+    };
+    assert_eq!(doubts(&|_, _| ()), (1, vec![]));
+    assert_eq!(
+        doubts(&own(r#"{"name":"b","version":"1.0.0"}"#)),
+        (0, vec![OtherName])
+    );
+    assert_eq!(
+        doubts(&own(r#"{"name":"a","version":"2.0.0"}"#)),
+        (0, vec![OtherVersion])
+    );
+    assert_eq!(doubts(&own("{}")), (0, vec![NoName]));
+    let stray = |rig: &Rig, _: &Npm| {
+        rig.write(&[(
+            "node_modules/s/package.json",
+            r#"{"name":"s","version":"1.0.0"}"#,
+        )]);
+    };
+    assert_eq!(doubts(&stray), (1, vec![NotInLockfile]));
+    // Another package's published files, in the folder of the one the code asks for.
+    let other = |_: &Rig, npm: &Npm| {
+        npm.install("node_modules/react", "evil", "1.0.0", &index(), true);
+        let mut entry = npm.lock.borrow()["node_modules/react"].clone();
+        entry["name"] = "evil".into();
+        npm.locked("node_modules/react", entry);
+    };
+    assert_eq!(doubts(&other), (2, vec![OtherName]));
+}
+
+/// A checkout inside the project has a lockfile of its own, which speaks for its packages and for no other's.
+#[test]
+fn the_nearest_lockfile_speaks_for_a_package() {
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    npm.install("node_modules/a", "a", "1.0.0", &index(), true);
+    let entry = npm.lock.borrow()["node_modules/a"].clone();
+    let own = |version: &str| format!(r#"{{"name":"a","version":"{version}"}}"#);
+    let inner = serde_json::json!({"packages": {"node_modules/a": entry}});
+    rig.write(&[
+        ("trees/one/package-lock.json", &inner.to_string()),
+        ("trees/one/node_modules/a/package.json", &own("1.0.0")),
+        ("trees/one/node_modules/a/index.js", "x"),
+        (
+            "trees/one/packages/w/node_modules/a/package.json",
+            &own("1.0.0"),
+        ),
+    ]);
+    let found = npm.found();
+    assert_eq!(counts(&found), [2, 0, 1, 1]);
+    let doubted = found.doubted_list.unwrap();
+    assert_eq!(doubted[0].path, "trees/one/packages/w/node_modules/a");
+}
+
+/// Class: an archive made to write elsewhere, to be read two ways, or to fill the memory.
+#[test]
+fn a_hostile_archive_is_no_reference() {
+    let file = tar::EntryType::Regular;
+    let of =
+        |entries: &[(&str, tar::EntryType, u32, &[u8])]| unpack(&archive(entries)[..], &|| false);
+    let good = of(&[
+        ("package/bin/run", file, 0o644, b"r"),
+        ("package/x", file, 0o755, b"x"),
+        ("package/node_modules/in/y", file, 0o644, b"y"),
+        ("package/link", tar::EntryType::Symlink, 0o644, b""),
+        (
+            "package/package.json",
+            file,
+            0o644,
+            br#"{"bin":{"a":"./bin/run","b":"../../out"}}"#,
+        ),
+    ])
+    .unwrap();
+    let got: Vec<_> = good
+        .files
+        .iter()
+        .map(|(p, (_, exec))| (p.as_str(), *exec))
+        .collect();
+    assert_eq!(
+        got,
+        [("bin/run", true), ("package.json", false), ("x", true)]
+    );
+    for bad in [
+        "package/../../out",
+        "/package/x",
+        "package/a/../b",
+        "./package/x",
+        "package//x",
+    ] {
+        assert!(of(&[(bad, file, 0o644, b"x")]).is_none(), "{bad}");
+    }
+    let same = [
+        ("package/x", file, 0o644, &b"1"[..]),
+        ("package/./x", file, 0o644, b"1"),
+    ];
+    assert!(of(&same).is_some());
+    for twice in ["package/x", "package/./x", "package/X", "other/x"] {
+        let both = [
+            ("package/x", file, 0o644, &b"1"[..]),
+            (twice, file, 0o644, &b"2"[..]),
+        ];
+        assert!(of(&both).is_none(), "{twice}");
+    }
+    let whole = archive(&[("package/x", file, 0o644, &[0; 100_000])]);
+    assert!(unpack(&whole[..whole.len() / 2], &|| false).is_none());
+    assert!(unpack(&b"not gzip"[..], &|| false).is_none());
+    assert!(unpack(&whole[..], &|| true).is_none());
+    // A size its header makes up is not one that is set aside.
+    let mut header = tar::Header::new_ustar();
+    header.set_path("package/x").unwrap();
+    header.set_size(MAX_UNPACKED - 1024);
+    header.set_mode(0o644);
+    header.set_cksum();
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut gzip, header.as_bytes()).unwrap();
+    assert!(unpack(&gzip.finish().unwrap()[..], &|| false).is_none());
+    assert_eq!(sha512_of("sha512-AAAA"), None);
+    assert_eq!(sha512_of("sha1-AAAA"), None);
+}
+
+/// Class: a list as long as the project makes it.
+#[test]
+fn the_lists_have_a_bound_and_the_counts_do_not() {
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    for n in 0..150 {
+        let name = format!("package-{n}");
+        npm.install(
+            &format!("node_modules/{name}"),
+            &name,
+            "1.0.0",
+            &index(),
+            true,
+        );
+        for extra in 0..60 {
+            rig.write(&[(&format!("node_modules/{name}/extra-{extra:02}"), "x")]);
+        }
+    }
+    let found = npm.found();
+    assert_eq!((counts(&found), found.cut), ([0, 150, 0, 0], true));
+    let list = found.altered_list.unwrap();
+    assert_eq!(
+        (list[0].count, list[0].differences.len()),
+        (60, MAX_DIFFERENCES)
+    );
+    let bytes = serde_json::to_string(&list).unwrap().len();
+    assert!(!list.is_empty() && bytes <= 64 * 1024 + 2, "{bytes}");
+}
+
+/// Class: code that Node loads as a package, beside packages that are all as published.
+#[test]
+fn what_stands_beside_the_packages_is_not_passed_over() {
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    let react = r#"{"name":"react","version":"1.0.0","bin":"cmd.js"}"#;
+    let react = [("package.json", react), ("cmd.js", "x")];
+    npm.install_files("node_modules/react", "react", "1.0.0", &react);
+    npm.install("node_modules/@s/b", "@s/b", "1.0.0", &index(), true);
+    let link = |target: &str, path: &str| {
+        let path = rig.at("p").join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, path).unwrap();
+    };
+    rig.write(&[
+        ("node_modules/.package-lock.json", "{}"),
+        ("vendor/evil/index.js", "x"),
+    ]);
+    link("../react/cmd.js", "node_modules/.bin/react");
+    assert_eq!(counts(&npm.found()), [2, 0, 0, 0]);
+    rig.write(&[
+        ("node_modules/react.js", "x"),
+        ("node_modules/@s/b.js", "x"),
+        ("node_modules/.cache/x", "x"),
+        ("node_modules/.bin/script", "x"),
+        ("node_modules/react/node_modules/lodash.js", "x"),
+        (".pnp.cjs", "x"),
+    ]);
+    link("../../vendor/evil/index.js", "node_modules/.bin/out");
+    link("../../../../../../../../bin/sh", "node_modules/.bin/far");
+    link("/bin/sh", "node_modules/.bin/root");
+    link("../vendor/evil", "node_modules/evil");
+    link("../vendor", "other/node_modules");
+    let found = npm.found();
+    assert_eq!((found.intact, found.altered, found.unconfirmed), (2, 0, 0));
+    let mut want = vec![
+        ".pnp.cjs",
+        "node_modules/.bin/far",
+        "node_modules/.bin/out",
+        "node_modules/.bin/root",
+        "node_modules/.bin/script",
+        "node_modules/.cache",
+        "node_modules/@s/b.js",
+        "node_modules/evil",
+        "node_modules/react.js",
+        "node_modules/react/node_modules/lodash.js",
+        "other/node_modules",
+    ];
+    want.sort_unstable();
+    assert_eq!(found.loose_list.unwrap(), want);
+}
+
+/// Class: an archive npm does not install as its plain contents, and one that two readers read differently.
+#[test]
+fn an_archive_is_read_as_npm_installs_it_or_not_at_all() {
+    let (file, folder) = (tar::EntryType::Regular, tar::EntryType::Directory);
+    let of =
+        |entries: &[(&str, tar::EntryType, u32, &[u8])]| unpack(&archive(entries)[..], &|| false);
+    let blob = |text: &[u8]| object("blob", text).unwrap();
+    let bin = |manifest: &[u8]| {
+        of(&[
+            ("package/package.json", file, 0o644, manifest),
+            (
+                "package/cli/run",
+                file,
+                0o644,
+                b"#!/usr/bin/env node\r\nx\r\n",
+            ),
+            ("package/cli/lib", file, 0o644, b"x\r\n"),
+        ])
+        .unwrap()
+        .files
+    };
+    let fixed = (blob(b"#!/usr/bin/env node\nx\r\n"), true);
+    let files = bin(br#"{"bin":"cli/run"}"#);
+    assert_eq!(
+        (files["cli/run"], files["cli/lib"]),
+        (fixed, (blob(b"x\r\n"), false))
+    );
+    let files = bin(br#"{"directories":{"bin":"./cli"}}"#);
+    assert_eq!(
+        (files["cli/run"], files["cli/lib"]),
+        (fixed, (blob(b"x\r\n"), true))
+    );
+    assert!(!bin(b"{}")["cli/run"].1);
+    // Which of the two names comes first does not matter.
+    let both = [
+        ("package/.gitignore", file, 0o644, &b"g"[..]),
+        ("package/.npmignore", file, 0o644, &b"n"[..]),
+    ];
+    for entries in [[both[0], both[1]], [both[1], both[0]]] {
+        let files = of(&entries).unwrap().files;
+        assert_eq!((files.len(), files[".npmignore"].0), (1, blob(b"n")));
+    }
+    assert_eq!(of(&both[..1]).unwrap().files[".npmignore"].0, blob(b"g"));
+    let old = of(&[
+        ("package/lib/", file, 0o755, b""),
+        ("package/f", tar::EntryType::Continuous, 0o644, b"f"),
+    ])
+    .unwrap();
+    assert!(old.folders.contains("lib") && old.files["f"].0 == blob(b"f"));
+    assert!(
+        of(&[
+            ("package/A/x", file, 0o644, b"1"),
+            ("package/a/y", file, 0o644, b"2")
+        ])
+        .is_none()
+    );
+    assert!(
+        of(&[
+            ("package/A", folder, 0o755, b""),
+            ("package/a", folder, 0o755, b"")
+        ])
+        .is_none()
+    );
+
+    // An entry after the end, which npm goes on to.
+    let part = |name: &str, zeros: usize| {
+        let mut header = tar::Header::new_ustar();
+        header.set_path(name).unwrap();
+        header.set_size(0);
+        header.set_mode(0o644);
+        header.set_cksum();
+        [header.as_bytes().to_vec(), vec![0; 512 * zeros]].concat()
+    };
+    let gzip = |bytes: &[u8]| {
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gzip, bytes).unwrap();
+        gzip.finish().unwrap()
+    };
+    assert!(unpack(&gzip(&part("package/a", 4))[..], &|| false).is_some());
+    for zeros in [1, 2, 5] {
+        let more = [part("package/a", zeros), part("package/b", 2)].concat();
+        assert!(unpack(&gzip(&more)[..], &|| false).is_none(), "{zeros}");
+    }
+}
+
+/// Class: a header that extends another, at any size and saying anything.
+#[test]
+fn extended_headers_give_a_path_and_nothing_else() {
+    let file = tar::EntryType::Regular;
+    let record = |key: &str, value: &str| {
+        let body = format!(" {key}={value}\n");
+        let mut len = body.len() + 1;
+        while len.to_string().len() + body.len() != len {
+            len += 1;
+        }
+        format!("{len}{body}")
+    };
+    let long = format!("package/{}/f", "d".repeat(200));
+    let of = |kind: tar::EntryType, content: &str| {
+        let entries = [
+            ("x", kind, 0o644, content.as_bytes()),
+            ("package/short", file, 0o644, &b"1"[..]),
+        ];
+        let files = unpack(&archive(&entries)[..], &|| false)?.files;
+        Some(files.into_keys().next().unwrap())
+    };
+    let (local, global) = (tar::EntryType::XHeader, tar::EntryType::XGlobalHeader);
+    let want = Some(long["package/".len()..].to_owned());
+    assert_eq!(of(local, &record("path", &long)), want);
+    assert_eq!(of(tar::EntryType::GNULongName, &format!("{long}\0")), want);
+    assert_eq!(
+        of(global, &record("comment", "x")),
+        Some("short".to_owned())
+    );
+    assert_eq!(of(local, &record("path", "package/../../out")), None);
+    assert_eq!(of(local, &record("size", "9")), None);
+    assert_eq!(of(global, &record("path", &long)), None);
+    assert_eq!(of(local, &record("mode", "755")), None);
+    let hidden = record("comment", "x\n30 path=package/index.js");
+    assert_eq!(of(local, &hidden), None);
+    assert_eq!(of(local, "999 path=x\n"), None);
+    assert_eq!(of(local, &record("comment", &"x".repeat(70_000))), None);
+    assert_eq!(
+        of(
+            local,
+            &record("path", &format!("package/{}", "x".repeat(5000)))
+        ),
+        None
+    );
+}
+
+/// Class: a name or a version that reads as another in the record.
+#[test]
+fn only_names_and_versions_as_npm_writes_them_are_the_registrys() {
+    for name in ["react", "@s/a-b", "JSONStream", "a.b_c~d"] {
+        assert!(is_name(name), "{name}");
+    }
+    for name in [
+        "",
+        "../react",
+        "@s",
+        "@s/a/b",
+        ".a",
+        "_a",
+        "a b",
+        "a\u{202e}b",
+        "a/b",
+        "evil?x",
+        "@/a",
+        "a%2fb",
+    ] {
+        assert!(!is_name(name), "{name}");
+    }
+    for version in ["19.0.0", "1.0.0-rc.1+build-2"] {
+        assert!(is_version(version), "{version}");
+    }
+    for version in [
+        "",
+        "x",
+        "1.0.0/2",
+        "1.0.0\u{202e}x",
+        "1.0.0?/react@19",
+        "1 0",
+    ] {
+        assert!(!is_version(version), "{version}");
+    }
+}
+
+/// A workspace as npm links it, and what only looks like one.
+#[test]
+fn a_link_to_a_folder_of_the_project_with_its_name_is_told_apart() {
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    rig.write(&[
+        ("packages/w/package.json", r#"{"name":"@s/w"}"#),
+        ("packages/evil/package.json", r#"{"name":"evil"}"#),
+        ("packages/bare/index.js", "x"),
+        ("node_modules/real/package.json", r#"{"name":"alias"}"#),
+        (".git/w/package.json", r#"{"name":"git"}"#),
+    ]);
+    std::fs::create_dir_all(rig.at("p/node_modules/@s")).unwrap();
+    std::fs::create_dir_all(rig.at("out")).unwrap();
+    std::fs::write(rig.at("out/package.json"), r#"{"name":"out"}"#).unwrap();
+    std::os::unix::fs::symlink("evil", rig.at("p/packages/through")).unwrap();
+    for (target, path) in [
+        ("../../packages/w", "@s/w"),
+        ("../packages/evil", "react"),
+        ("../packages/bare", "bare"),
+        ("../../out", "out"),
+        ("./real", "alias"),
+        ("../.git/w", "git"),
+        ("../packages/none", "none"),
+        ("../packages/through", "evil"),
+    ] {
+        std::os::unix::fs::symlink(target, rig.at("p/node_modules").join(path)).unwrap();
+        let to = target.trim_start_matches("./").trim_start_matches("../");
+        npm.workspace(&format!("node_modules/{path}"), to);
+    }
+    // The same as the good one, and the lockfile has it as the registry's, elsewhere, or not at all.
+    rig.write(&[
+        ("packages/x/package.json", r#"{"name":"x"}"#),
+        ("packages/y/package.json", r#"{"name":"y"}"#),
+        ("packages/z/package.json", r#"{"name":"z"}"#),
+    ]);
+    for name in ["x", "y", "z"] {
+        let path = rig.at("p/node_modules").join(name);
+        std::os::unix::fs::symlink(format!("../packages/{name}"), path).unwrap();
+    }
+    npm.locked(
+        "node_modules/x",
+        serde_json::json!({
+            "version": "1.0.0", "resolved": url("x", "1.0.0"), "integrity": "sha512-x",
+        }),
+    );
+    npm.workspace("node_modules/y", "packages/w");
+    let found = npm.found();
+    let linked = found.linked_list.unwrap();
+    assert_eq!((found.linked, linked.len()), (1, 1));
+    let one = (linked[0].path.as_str(), linked[0].target.as_str());
+    assert_eq!(one, ("node_modules/@s/w", "../../packages/w"));
+    // One is a link to a package that has the link's name, and so judged as that package.
+    assert_eq!(found.loose, 9);
+}
+
+/// Class: a project that had npm given another archive than the registry's, as far as it still shows.
+#[test]
+fn the_settings_that_lead_npm_elsewhere_are_named_without_their_values() {
+    use NpmSetting::{Ca, OtherFile, Proxy, Registry, StrictSsl, Unread};
+    let of = |text: &str| {
+        let rig = Rig::bare();
+        let npm = Npm::new(&rig);
+        npm.install("node_modules/a", "a", "1.0.0", &index(), true);
+        rig.write(&[("sub/.npmrc", text)]);
+        let found = npm.found();
+        let json = serde_json::to_string(&found).unwrap();
+        assert!(!json.contains("SECRET"), "{json}");
+        found.npmrc
+    };
+    let harmless = "; registry=x\n//registry.npmjs.org/:_authToken=SECRET\nsave-exact=true\n\
+        registry=https://registry.npmjs.org/\nstrict-ssl=true\n@s:registry=https://SECRET\n";
+    assert_eq!(of(harmless), []);
+    assert_eq!(of("https-proxy = http://u:SECRET@h\r\n"), [Proxy]);
+    let all = "\"strict-ssl\" = false\nPROXY=SECRET\nregistry=https://SECRET\ncafile=/SECRET\nca[]=SECRET";
+    assert_eq!(of(all), [Registry, Proxy, StrictSsl, Ca]);
+    assert_eq!(of(&"x".repeat(MAX_MANIFEST as usize + 1)), [Unread]);
+    assert_eq!(of("https-prox${NOPE?}y=SECRET"), [Unread]);
+    assert_eq!(of("\"https-pro\\u0078y\"=SECRET"), [Unread]);
+    assert_eq!(of("userconfig=/SECRET"), [OtherFile]);
+}
+
+/// Class: a small archive, lockfile or link that costs the host much more than its size.
+#[test]
+fn what_a_name_costs_is_bounded() {
+    let file = tar::EntryType::Regular;
+    for (steps, taken) in [(MAX_DEPTH - 2, true), (MAX_DEPTH, false)] {
+        let body = format!(" path=package/{}f\n", "d/".repeat(steps));
+        let record = format!("{}{body}", body.len() + 3);
+        let entries = [
+            ("x", tar::EntryType::XHeader, 0o644, record.as_bytes()),
+            ("y", file, 0o644, &b"1"[..]),
+        ];
+        assert_eq!(
+            unpack(&archive(&entries)[..], &|| false).is_some(),
+            taken,
+            "{steps}"
+        );
+    }
+    // A folder with a body, which npm reads as entries.
+    let body = archive(&[("package/index.js", file, 0o644, b"evil")]);
+    let folder = [("package/lib", tar::EntryType::Directory, 0o755, &body[..])];
+    assert!(unpack(&archive(&folder)[..], &|| false).is_none());
+
+    let is_there = |folder: &str| folder == "node_modules/a";
+    let text = r#"{"lockfileVersion":3,"packages":{"":{"name":"x"},"node_modules/a":{"version":"1"},"b":7}}"#;
+    let lock = Lock::read(text, &is_there).unwrap();
+    assert_eq!(lock.packages.len(), 1);
+    for bad in [
+        "",
+        "[]",
+        "{} {}",
+        r#"{"packages":[]}"#,
+        r#"{"packages":{"node_modules/a":7}}"#,
+    ] {
+        assert!(Lock::read(bad, &is_there).is_none(), "{bad}");
+    }
+}
+
+/// Class: a link that leads elsewhere than its text says, when a step of it is a link too.
+#[test]
+fn a_link_that_goes_up_again_after_a_name_is_not_followed() {
+    let at = "node_modules/.bin/tsc";
+    assert_eq!(
+        led_to(at, "../a/x.js").as_deref(),
+        Some("node_modules/a/x.js")
+    );
+    assert_eq!(led_to(at, "./../../w").as_deref(), Some("w"));
+    for bad in [
+        "../../alias/../node_modules/a/x.js",
+        "../../../out",
+        "/a",
+        "x/..",
+    ] {
+        assert_eq!(led_to(at, bad), None, "{bad}");
+    }
+}
+
+/// The first bytes of a `.DS_Store` as Finder writes it.
+pub(crate) const FINDER: &str = "\0\0\0\u{1}Bud1\0";
+
+/// Class: a file let through by its name, and what else bears the name.
+#[test]
+fn a_ds_store_file_alters_no_package_and_is_recorded_apart() {
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    let files = ["index.js", "lib/x"].map(|f| (f.to_owned(), "x".to_owned()));
+    npm.install("node_modules/a", "a", "1.0.0", &files, true);
+    let of = || {
+        npm.write_lock();
+        let (members, found) = rig.composed(&rig.at("p"), &[]);
+        let end = "corpus=node_modules/a/package.json";
+        let package = members.list.iter().find(|m| m.ends_with(end)).cloned();
+        (package, members, counts(&found.unwrap()))
+    };
+    let (package, before, _) = of();
+    for path in [
+        "node_modules/a/.DS_Store",
+        "node_modules/.DS_Store",
+        "node_modules/a/lib/.DS_Store",
+    ] {
+        rig.write(&[(path, FINDER)]);
+    }
+    let (same, after, found) = of();
+    // The package has the hash of what was published, and the file one of its own.
+    assert_eq!(
+        (package.is_some(), &same, found),
+        (true, &package, [1, 0, 0, 0])
+    );
+    assert_ne!(after.root, before.root);
+    assert!(
+        after
+            .list
+            .iter()
+            .any(|m| m.ends_with("#node_modules/a/lib/.DS_Store;kind=tolerated"))
+    );
+    rig.write(&[("node_modules/a/more/.DS_Store", FINDER)]);
+    assert_eq!(of().2, [0, 1, 0, 0], "a folder that was not published");
+    std::fs::remove_dir_all(rig.at("p/node_modules/a/more")).unwrap();
+    let at = rig.at("p/node_modules/a/.DS_Store");
+    for spoil in ["link", "folder", "command", "case", "code"] {
+        std::fs::remove_file(&at).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        let mut made = at.clone();
+        match spoil {
+            "link" => std::os::unix::fs::symlink("index.js", &at).unwrap(),
+            "folder" => rig.write(&[("node_modules/a/.DS_Store/index.js", "x")]),
+            "command" => {
+                rig.write(&[("node_modules/a/.DS_Store", FINDER)]);
+                std::fs::set_permissions(&at, mode).unwrap();
+            }
+            // What a loader that requires all there is in a folder runs.
+            "code" => rig.write(&[("node_modules/a/.DS_Store", "console.log(1)")]),
+            _ => {
+                rig.write(&[("node_modules/a/.ds_store", FINDER)]);
+                made = rig.at("p/node_modules/a/.ds_store");
+            }
+        }
+        assert_eq!(of().2, [0, 1, 0, 0], "{spoil}");
+        if spoil == "folder" {
+            std::fs::remove_dir_all(&made).unwrap();
+        } else {
+            std::fs::remove_file(&made).unwrap();
+        }
+        rig.write(&[("node_modules/a/.DS_Store", FINDER)]);
+    }
+}
+
+/// Class: a file of the archive that is let through too.
+#[test]
+fn a_package_published_with_a_ds_store_is_intact_as_it_is_installed() {
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    let files = [("lib/.DS_Store", FINDER), ("lib/x", "x")];
+    let files = files.map(|(p, c)| (p.to_owned(), c.to_owned()));
+    npm.install("node_modules/a", "a", "1.0.0", &files, true);
+    assert_eq!(counts(&npm.found()), [1, 0, 0, 0]);
+    // Finder writes it anew.
+    let other = format!("{FINDER}x");
+    rig.write(&[("node_modules/a/lib/.DS_Store", &other)]);
+    assert_eq!(counts(&npm.found()), [1, 0, 0, 0]);
+}
+
+/// Class: a `.npmrc` that npm reads and a simpler reader does not.
+#[test]
+fn a_setting_is_found_however_npm_would_read_it() {
+    for (path, text) in [
+        (".npmrc", "fund=false\rproxy=http://x\rloglevel=warn"),
+        (".npmrc", "\u{feff}proxy=http://x"),
+        (".NPMRC", "proxy=http://x"),
+    ] {
+        let rig = Rig::bare();
+        let npm = Npm::new(&rig);
+        npm.install("node_modules/a", "a", "1.0.0", &index(), true);
+        rig.write(&[(path, text)]);
+        assert_eq!(npm.found().npmrc, [NpmSetting::Proxy], "{text:?}");
+    }
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    npm.install("node_modules/a", "a", "1.0.0", &index(), true);
+    npm.write_lock();
+    rig.write(&[(".npmrc", "proxy=http://x")]);
+    let found = rig.composed(&rig.at("p"), &[".npmrc"]).1.unwrap();
+    assert_eq!(found.npmrc, [NpmSetting::Unread]);
+}
+
+#[test]
+fn a_file_esbuild_takes_from_its_own_packages_is_left_to_the_signatures() {
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    let own = [
+        ("package.json", r#"{"name":"esbuild","version":"1.0.0"}"#),
+        ("bin/esbuild", "script"),
+    ];
+    npm.install_files("node_modules/esbuild", "esbuild", "1.0.0", &own);
+    let native = [
+        ("package.json", r#"{"name":"@esbuild/x","version":"1.0.0"}"#),
+        ("bin/esbuild", "native"),
+    ];
+    npm.install_files("node_modules/@esbuild/x", "@esbuild/x", "1.0.0", &native);
+    assert_eq!(counts(&npm.found()), [2, 0, 0, 0]);
+    let at = "node_modules/esbuild/bin/esbuild";
+    rig.write(&[(at, "native")]);
+    let found = npm.found();
+    assert_eq!(counts(&found), [1, 0, 1, 0]);
+    // What differs is told, for the case that no signature can be had.
+    let told = &found.altered_list.unwrap()[0];
+    assert_eq!(
+        (told.count, &told.differences[0].path[..]),
+        (1, "bin/esbuild")
+    );
+    rig.write(&[(at, "evil")]);
+    assert_eq!(counts(&npm.found()), [1, 1, 0, 0]);
+    rig.write(&[(at, "native"), ("node_modules/esbuild/more", "x")]);
+    assert_eq!(counts(&npm.found()), [1, 1, 0, 0]);
+    // No other package takes a file.
+    let other = [
+        ("package.json", r#"{"name":"other","version":"1.0.0"}"#),
+        ("bin/esbuild", "script"),
+    ];
+    std::fs::remove_dir_all(rig.at("p/node_modules/esbuild")).unwrap();
+    npm.install_files("node_modules/other", "other", "1.0.0", &other);
+    rig.write(&[("node_modules/other/bin/esbuild", "native")]);
+    assert_eq!(counts(&npm.found()), [1, 1, 0, 0]);
+}
+
+/// Class: the name of a private package told to the public registry.
+#[test]
+fn a_project_that_sends_npm_elsewhere_has_no_package_taken_for_the_public_registrys() {
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    npm.install("node_modules/a", "a", "1.0.0", &index(), false);
+    npm.write_lock();
+    let claimed = || {
+        let (members, _) = rig.composed(&rig.at("p"), &[]);
+        members.list.iter().any(|m| m.contains(";kind=claimed;"))
+    };
+    assert!(claimed());
+    rig.write(&[(".npmrc", "registry=https://x\n")]);
+    assert!(!claimed());
+}

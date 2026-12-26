@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: Apache-2.0
+import Foundation
+
+/// One thing a policy allows and the one before it did not. A usual value that is higher is none: a run could have
+/// asked for it.
+public enum PolicyLoosening: Equatable, Sendable {
+  case more(PolicyNumber, from: UInt64, to: UInt64)
+  /// More runs at once; nothing is no limit of their count.
+  case moreAtOnce(from: UInt64, to: UInt64?)
+  case added(PolicyList, [Exact])
+  /// Files that were left out of every run and no longer are.
+  case unmasked([Exact])
+  case startsContainers
+  /// A comparison with the published packages may ask npm's registry where it did not.
+  case asksRegistry
+  /// The limit of the disk need no longer be a strict one.
+  case softDisk
+  /// A run that names no backend goes to this one, which isolates less.
+  case usualBackend(Exact)
+  /// Folders whose projects `macos-native` could not run and now can, whichever keys that took.
+  case opensNative([Exact])
+
+  /// All that `after` allows more than `before`, both with every key. It asks the disk where the folders are, and
+  /// blocks for that long.
+  static func all(from before: JSON, to after: JSON) -> [PolicyLoosening] {
+    func words(_ policy: JSON, _ list: PolicyList) -> [Exact] { policy[list.path]?.words ?? [] }
+    func word(_ policy: JSON, _ choice: PolicyChoice) -> Exact? { policy[choice.path]?.word }
+    var all: [PolicyLoosening] = []
+    for number in PolicyNumber.Limit.allCases.map(PolicyNumber.most) + [.budget] {
+      if let old = before[number.path]?.whole, let new = after[number.path]?.whole, new > old {
+        all.append(.more(number, from: old, to: new))
+      }
+    }
+    let atOnce = ["queue", "maxConcurrent"]
+    if let old = before[atOnce]?.whole, after[atOnce]?.whole.map({ $0 > old }) ?? true {
+      all.append(.moreAtOnce(from: old, to: after[atOnce]?.whole))
+    }
+    for list in [PolicyList.backends, .networks, .images, .projectPaths, .nativePaths] {
+      let old = Set(words(before, list))
+      let new = words(after, list).filter { !old.contains($0) }
+      if !new.isEmpty { all.append(.added(list, new)) }
+    }
+    let masks = Set(words(after, .masks))
+    let unmasked = words(before, .masks).filter { !masks.contains($0) }
+    if !unmasked.isEmpty { all.append(.unmasked(unmasked)) }
+    if word(after, .containerService) == "start", word(before, .containerService) != "start" {
+      all.append(.startsContainers)
+    }
+    if word(before, .disk) == "hard", word(after, .disk) != "hard" { all.append(.softDisk) }
+    // The core leaves this key out when it is "allow", and a file can leave it out as well.
+    func asks(_ policy: JSON) -> Int { ["never", "ask"].firstIndex(of: policy[["verifyNetwork"]]?.word ?? "allow") ?? 2 }
+    if asks(after) > asks(before) { all.append(.asksRegistry) }
+    let native: Exact = "macos-native"
+    if word(after, .backend) == native, word(before, .backend) != native { all.append(.usualBackend(native)) }
+    // The core gives `macos-native` a project that is under one of both lists, and none under a strict disk.
+    func reach(_ policy: JSON) -> [Exact] {
+      guard words(policy, .backends).contains(native), word(policy, .disk) != "hard" else { return [] }
+      let projects = words(policy, .projectPaths).map(\.resolved)
+      return words(policy, .nativePaths).map(\.resolved).flatMap { native in
+        projects.compactMap { project in
+          native.isIn(project) ? native : project.isIn(native) ? project : nil
+        }
+      }
+    }
+    let old = reach(before)
+    let opened = reach(after).filter { folder in !old.contains { folder.isIn($0) } }
+    if !opened.isEmpty { all.append(.opensNative(opened)) }
+    return all
+  }
+}
+
+extension Exact {
+  /// The folder this path leads to, as the core compares it: with no link in it, and each name as the disk has it.
+  /// One that does not exist stays as it is, since it can come to exist.
+  fileprivate var resolved: Exact {
+    guard let real = realpath(text, nil) else { return self }
+    defer { free(real) }
+    return Exact(String(cString: real))
+  }
+
+  /// Whether this path is `folder` or in it, by their names alone.
+  fileprivate func isIn(_ folder: Exact) -> Bool {
+    func parts(_ path: Exact) -> [Substring.UTF8View] { path.text.utf8.split(separator: UInt8(ascii: "/")).map { Substring($0).utf8 } }
+    let (inner, outer) = (parts(self), parts(folder))
+    return inner.count >= outer.count && zip(inner, outer).allSatisfy { $0.elementsEqual($1) }
+  }
+}

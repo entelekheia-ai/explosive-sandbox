@@ -17,12 +17,14 @@ use std::path::{Component, Path};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use super::capture::{capped_reader, collect};
 use super::openfiles::{ProcError, VmProcess};
 use super::{Backend, RunReport};
+use crate::capture::{capped_reader, collect};
+use crate::context::{RunContext, container_name};
 use crate::policy::{ContainerService, Refusal, ResolvedRun};
 use crate::spec::{BackendId, DiskMode, NetworkProfile};
 use crate::stage::Stage;
+use crate::state::Provenance;
 use crate::verdict::{
     Enforced, FilesystemEnforcement, NetworkEnforcement, Observations, RunOutcome, Strength,
     TreeEnforcement,
@@ -38,6 +40,21 @@ pub const WORKLOAD: usize = 2;
 pub const RELEASE: usize = 3;
 /// Index of the invocation that prints the counters.
 pub const COUNTERS: usize = 4;
+
+/// What the labels of our own that a run's container carries start with: `project`, or `unnamed` for a run with
+/// no project name, and `memory-mib`.
+const LABEL_PREFIX: &str = "local.explosive-sandbox.";
+
+/// The label that says which project `run` is of. A run with no project name has another key, since its
+/// case could be the name of a project.
+fn project_label(run: &RunContext) -> String {
+    match (run.project(), run.unnamed) {
+        (Some(project), _) => format!("{LABEL_PREFIX}project={project}"),
+        (None, Some(case)) => format!("{LABEL_PREFIX}unnamed={}", case.as_str()),
+        // `mint` gives every run one of the two.
+        (None, None) => format!("{LABEL_PREFIX}unnamed=unknown"),
+    }
+}
 
 /// Where the clone is mounted in the guest; the spec's `cwd` is relative to it.
 pub const GUEST_ROOT: &str = "/work";
@@ -71,6 +88,8 @@ pub const COUNTER_FILES: [&str; 4] = ["memory.peak", "memory.events", "pids.peak
 /// The ordered `container` command lines for `run`, each starting with `container`, indexed by
 /// [`START`], [`SETUP`], [`WORKLOAD`], [`RELEASE`] and [`COUNTERS`].
 ///
+/// `project` is the `key=value` label that says which project the run is of, when there is one to give.
+///
 /// `name` is the container's id, `clone` the host directory the run works in (`Stage::dir()`),
 /// mounted read-write at [`GUEST_ROOT`]; for a `hard` disk run it is the project directory inside the
 /// mounted disk image, bound exactly as a clone is. The workload invocation must be started before
@@ -85,6 +104,7 @@ pub fn invocations(
     run: &ResolvedRun,
     name: &str,
     clone: &Path,
+    project: Option<&str>,
 ) -> Result<Vec<Vec<String>>, Refusal> {
     if run.backend != BackendId::AppleContainer {
         return Err(Refusal::unkeyed(
@@ -133,7 +153,7 @@ pub fn invocations(
     // probe: net-none (--network none), cgroup-root (--memory becomes the guest root's memory.max),
     // mount-dir-only (the source is the clone directory; no `readonly`, the clone is the run's own).
     // -d --rm --init (without --init the fork bomb's zombies stay counted).
-    let start = vec![
+    let mut start = vec![
         s("container"),
         s("run"),
         s("-d"),
@@ -163,16 +183,20 @@ pub fn invocations(
         s("com.orchard.sandbox.owner=explosive-sandbox"),
         s("--label"),
         s("com.orchard.sandbox.network=host-only"),
+        // The run's own ceiling: `--memory` below is the VM's, which is larger.
+        s("--label"),
+        format!("{LABEL_PREFIX}memory-mib={ceiling}"),
         s("--memory"),
         format!("{}M", ceiling + MEMORY_HEADROOM_MIB),
         s("--cpus"),
         run.limits.cpus.to_string(),
         s("--mount"),
         format!("type=bind,source={clone},target={GUEST_ROOT}"),
-        s(image),
-        s("sleep"),
-        sleep_secs.to_string(),
     ];
+    if let Some(project) = project {
+        start.extend([s("--label"), s(project)]);
+    }
+    start.extend([s(image), s("sleep"), sleep_secs.to_string()]);
 
     // probe: cgroup-child-pids (a child cgroup's pids.max holds; the cgroup that delegates must hold
     // no process, so every pid of `/` moves to `sup` first), cgroup-root (memory.max in bytes).
@@ -432,7 +456,7 @@ fn ctl(args: &[String], deadline: Duration) -> Result<Done, String> {
 /// exist is no error. For a run whose host died: nothing else enforces its timeout any more.
 pub fn stop_run_container(run_id: &str) {
     let _ = ctl(
-        &stop_invocation(&format!("es-{run_id}")),
+        &stop_invocation(&container_name(run_id)),
         Duration::from_secs(20),
     );
 }
@@ -488,6 +512,8 @@ fn image_listed(listing: &str, image: &str) -> bool {
 pub struct ContainerBackend {
     image: String,
     service: ContainerService,
+    /// The label that names the run's project, as [`invocations`] takes it.
+    project: Option<String>,
 }
 
 /// How often the host measures the clone while the workload runs. The overshoot of a soft bound is
@@ -828,7 +854,14 @@ impl ContainerBackend {
         ContainerBackend {
             image: image.into(),
             service: ContainerService::Refuse,
+            project: None,
         }
+    }
+
+    /// The same backend, labelling the container with the project of `run`.
+    pub fn with_project_of(mut self, run: &RunContext) -> ContainerBackend {
+        self.project = Some(project_label(run));
+        self
     }
 
     /// The same backend, starting a stopped container system when `service` is `Start`. The caller
@@ -1002,9 +1035,18 @@ struct Watched {
 
 /// Waits for the workload's client, enforcing the timeout and the disk ceiling: past either the guest's
 /// `work` is killed, and a client that does not end within [`KILL_GRACE`] of that, or of the VM being
-/// gone, is abandoned. Always returns, within the timeout plus the kill's deadline and the grace.
-fn watch(child: &mut Child, name: &str, timeout: Duration, disk: &DiskWatch) -> Watched {
+/// gone, is abandoned. `started` is called once, first. Always returns, within the timeout plus the kill's
+/// deadline and the grace.
+fn watch(
+    child: &mut Child,
+    name: &str,
+    timeout: Duration,
+    disk: &DiskWatch,
+    started: &dyn Fn(),
+) -> Watched {
+    // Read before the call, whose time counts against the timeout and does not extend it.
     let released = Instant::now();
+    started();
     let mut timed_out = false;
     let mut ending: Option<Instant> = None;
     loop {
@@ -1098,7 +1140,8 @@ impl Gated<'_> {
     /// workload: the command then provably never ran. After any other end of the release it may have, so
     /// a step that fails becomes the report's `interruption`, and every later step still runs, each
     /// within its own deadline. A limit the host had observed by then stays in the report beside it.
-    fn release(mut self) -> Result<RunReport, Refusal> {
+    /// `started` is called once a release succeeded, and not when the command only may have started.
+    fn release(mut self, started: &dyn Fn()) -> Result<RunReport, Refusal> {
         let cap = self.run.limits.output_bytes;
         let disk_limit = self.run.limits.disk_mib.saturating_mul(1 << 20);
         let dir = self.stage.dir();
@@ -1122,6 +1165,7 @@ impl Gated<'_> {
                 self.name,
                 Duration::from_millis(self.run.limits.timeout_ms),
                 &disk,
+                started,
             ),
             // The gate may have opened all the same. Nothing watched the command, so it is not waited
             // for: the counters step kills whatever is in `work`.
@@ -1182,6 +1226,12 @@ impl Gated<'_> {
 }
 
 impl Backend for ContainerBackend {
+    type Stage = Stage;
+
+    fn provenance(&self, stage: &Stage) -> Option<Provenance> {
+        stage.provenance()
+    }
+
     fn id(&self) -> BackendId {
         BackendId::AppleContainer
     }
@@ -1207,7 +1257,12 @@ impl Backend for ContainerBackend {
         }
     }
 
-    fn run(&self, run: &ResolvedRun, stage: &Stage) -> Result<RunReport, Refusal> {
+    fn run(
+        &self,
+        run: &ResolvedRun,
+        stage: &Stage,
+        started: &dyn Fn(),
+    ) -> Result<RunReport, Refusal> {
         // `enforced` claims `disk: hard` from the spec; only an image-backed stage makes it true.
         if run.limits.disk == DiskMode::Hard && !stage.on_image() {
             return Err(Refusal::unkeyed(
@@ -1220,9 +1275,9 @@ impl Backend for ContainerBackend {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let name = format!("es-{id}");
-        let inv = invocations(run, &name, stage.dir())?;
-        self.run_invocations(run, stage, &name, &inv)
+        let name = container_name(&id);
+        let inv = invocations(run, &name, stage.dir(), self.project.as_deref())?;
+        self.run_invocations(run, stage, &name, &inv, started)
     }
 }
 
@@ -1235,6 +1290,7 @@ impl ContainerBackend {
         stage: &Stage,
         name: &str,
         inv: &[Vec<String>],
+        on_start: &dyn Fn(),
     ) -> Result<RunReport, Refusal> {
         if let Some(image) = &run.image {
             ContainerBackend::check(image, self.service)?;
@@ -1276,7 +1332,7 @@ impl ContainerBackend {
             baseline,
             stopper,
         };
-        gated.release()
+        gated.release(on_start)
     }
 }
 
@@ -1356,11 +1412,13 @@ mod tests {
     }
 
     fn build(r: &ResolvedRun) -> Vec<Vec<String>> {
-        invocations(r, "es-run1", &PathBuf::from("/runs/run1/project")).unwrap()
+        invocations(r, "es-run1", &PathBuf::from("/runs/run1/project"), None).unwrap()
     }
 
     fn refusal(r: &ResolvedRun, name: &str, clone: &str) -> String {
-        invocations(r, name, Path::new(clone)).unwrap_err().reason
+        invocations(r, name, Path::new(clone), None)
+            .unwrap_err()
+            .reason
     }
 
     fn has_pair(args: &[String], flag: &str, value: &str) -> bool {
@@ -1403,6 +1461,47 @@ mod tests {
         assert!(has_pair(start, "--name", "es-run1"));
         assert!(has_pair(start, "--cpus", "2"));
         assert_eq!(start[start.len() - 3..], ["alpine", "sleep", "63"]);
+    }
+
+    /// Class: a value the project wrote that reaches the host's `container` command line.
+    #[test]
+    fn the_projects_name_is_one_label_and_changes_no_other_argument() {
+        let t = tempfile::tempdir().unwrap();
+        let start = |name: &str| {
+            let manifest = serde_json::json!({ "name": name }).to_string();
+            std::fs::write(t.path().join("package.json"), manifest).unwrap();
+            let spec = serde_json::json!({ "argv": ["true"], "project": t.path() });
+            let spec = serde_json::from_value(spec).unwrap();
+            let context = RunContext::mint(crate::state::Entry::Cli, Some(&spec), false);
+            let label = project_label(&context);
+            let clone = Path::new("/runs/run1/project");
+            let inv = invocations(&run(), "es-run1", clone, Some(&label)).unwrap();
+            inv[START].clone()
+        };
+        let named = start("my-project");
+        assert!(has_pair(
+            &named,
+            "--label",
+            "local.explosive-sandbox.project=my-project"
+        ));
+        assert!(has_pair(
+            &named,
+            "--label",
+            "local.explosive-sandbox.memory-mib=256"
+        ));
+        let mut bare = named.clone();
+        let at = bare
+            .iter()
+            .position(|a| a.ends_with("=my-project"))
+            .unwrap();
+        bare.drain(at - 1..=at);
+        assert_eq!(bare, build(&run())[START]);
+        for hostile in ["a=b", "a,b", "a b", "-a", "--volume", "a\n--rm"] {
+            let mut got = start(hostile);
+            assert_eq!(got[at], "local.explosive-sandbox.unnamed=unnamed-project");
+            got.drain(at - 1..=at);
+            assert_eq!(got, bare, "{hostile:?}");
+        }
     }
 
     /// probe: mount-dir-only (a directory source), and the clone mounted read-write (Plan-001 Track 4).
@@ -1741,7 +1840,7 @@ mod tests {
         }
         for (timeout, timed_out) in [(Duration::ZERO, true), (Duration::from_secs(60), false)] {
             let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-            let w = watch(&mut child, "es-no-such-container", timeout, &disk);
+            let w = watch(&mut child, "es-no-such-container", timeout, &disk, &|| ());
             assert_eq!(w.timed_out, timed_out, "{w:?}");
         }
     }
@@ -2009,12 +2108,11 @@ mod acceptance {
             run.project.as_deref(),
             &run.files,
             run.cwd.as_deref(),
-            run.limits.output_bytes,
             masks,
         )
         .unwrap();
         let backend = ContainerBackend::new("alpine");
-        let report = backend.run(run, &stage).unwrap();
+        let report = backend.run(run, &stage, &|| ()).unwrap();
         Verdict::finished(
             &report.observations,
             BackendId::AppleContainer,
@@ -2614,18 +2712,10 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
         std::fs::write(p.join("big"), vec![1u8; 200 << 20]).unwrap();
         let run = with_disk(spec(&["true"], Some(p), 256, 60_000), 128);
         let id = unique("oversize");
-        let stage = Stage::create_masked(
-            &work,
-            &id,
-            run.project.as_deref(),
-            &run.files,
-            None,
-            run.limits.output_bytes,
-            &[],
-        )
-        .unwrap();
+        let stage = Stage::create_masked(&work, &id, run.project.as_deref(), &run.files, None, &[])
+            .unwrap();
         let r = ContainerBackend::new("alpine")
-            .run(&run, &stage)
+            .run(&run, &stage, &|| ())
             .unwrap_err();
         assert_eq!(r.key.as_deref(), Some("diskMiB"), "{r:?}");
         no_containers_left();
@@ -2648,7 +2738,7 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
             ctl(&stop, Duration::from_secs(30)).unwrap()
         });
         let backend = ContainerBackend::new("alpine");
-        let v = match backend.run(run, stage) {
+        let v = match backend.run(run, stage, &|| ()) {
             Ok(report) => Verdict::finished(
                 &report.observations,
                 BackendId::AppleContainer,
@@ -2707,7 +2797,6 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
             run.project.as_deref(),
             &run.files,
             None,
-            run.limits.output_bytes,
             &[],
         )
         .unwrap();
@@ -2737,20 +2826,14 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
         let id = unique("changed");
         let name = format!("es-{id}");
         MINE.with(|m| m.borrow_mut().push(name.clone()));
-        let stage = Stage::create_masked(
-            &work,
-            &id,
-            run.project.as_deref(),
-            &run.files,
-            None,
-            run.limits.output_bytes,
-            &[],
-        )
-        .unwrap();
-        let mut inv = invocations(&run, &name, stage.dir()).unwrap();
+        let stage = Stage::create_masked(&work, &id, run.project.as_deref(), &run.files, None, &[])
+            .unwrap();
+        let mut inv = invocations(&run, &name, stage.dir(), None).unwrap();
         change(&mut inv, &name);
         let backend = ContainerBackend::new("alpine");
-        let report = backend.run_invocations(&run, &stage, &name, &inv).unwrap();
+        let report = backend
+            .run_invocations(&run, &stage, &name, &inv, &|| ())
+            .unwrap();
         let v = Verdict::finished(
             &report.observations,
             BackendId::AppleContainer,

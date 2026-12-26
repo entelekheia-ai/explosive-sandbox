@@ -111,7 +111,6 @@ fn a_hard_stage_copies_the_masked_project_onto_the_attached_image() {
         Some(&p),
         &files(&[("inline.txt", "inline")]),
         Some("made/here"),
-        CAP,
         &["**/*.pem".to_owned(), "secrets".to_owned()],
         64,
     );
@@ -206,7 +205,6 @@ fn changed_files_reads_the_image() {
         Some(&p),
         &BTreeMap::new(),
         None,
-        CAP,
         &["**/*.pem".to_owned(), "secrets".to_owned()],
         64,
     ) {
@@ -241,7 +239,6 @@ fn dropping_a_hard_stage_detaches_its_image_and_removes_the_run() {
         None,
         &files(&[("f", "x")]),
         None,
-        CAP,
         &[],
         16,
     ) {
@@ -286,8 +283,7 @@ fn a_project_larger_than_the_image_is_refused_keyed_disk_mib() {
     std::fs::write(p.join("big.bin"), &bytes).unwrap();
     let work = base.join("work");
 
-    let got =
-        Stage::create_masked_on_image(&work, "r4", Some(&p), &BTreeMap::new(), None, CAP, &[], 8);
+    let got = Stage::create_masked_on_image(&work, "r4", Some(&p), &BTreeMap::new(), None, &[], 8);
 
     let leaked = detach_all_under(&base);
     let err = got.expect_err("a 12 MiB project ran in an 8 MiB image");
@@ -326,7 +322,6 @@ fn a_masked_file_larger_than_the_image_never_reaches_it() {
         Some(&p),
         &BTreeMap::new(),
         None,
-        CAP,
         &["**/*.secret".to_owned()],
         16,
     );
@@ -366,7 +361,7 @@ fn inline_files_larger_than_the_image_are_refused_keyed_disk_mib() {
     }
     let inline = BTreeMap::from([("big.txt".to_owned(), text)]);
 
-    let got = Stage::create_masked_on_image(&work, "r6", None, &inline, None, CAP, &[], 8);
+    let got = Stage::create_masked_on_image(&work, "r6", None, &inline, None, &[], 8);
 
     let leaked = detach_all_under(&base);
     let err = got.expect_err("a 12 MiB inline file ran in an 8 MiB image");
@@ -388,7 +383,7 @@ fn dropping_a_hard_stage_leaves_other_images_attached() {
     let (_t, base) = tmp();
     let work = base.join("work");
     let stage =
-        Stage::create_masked_on_image(&work, "r7", None, &files(&[("f", "x")]), None, CAP, &[], 16);
+        Stage::create_masked_on_image(&work, "r7", None, &files(&[("f", "x")]), None, &[], 16);
     drop(stage);
     let leaked = detach_all_under(&base);
     let info = hdiutil_info();

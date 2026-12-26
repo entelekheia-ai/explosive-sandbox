@@ -1,0 +1,1046 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Runs recorded over real repositories, compared with their commits.
+
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+use super::*;
+use crate::compose::tests::{Rig, git};
+use crate::context::RunContext;
+use crate::state::{Entry, FilesRead, JournalEntry, PackagesFound, Provenance};
+use crate::verdict::{Verdict, VerdictKind};
+
+const FILES: &[(&str, &str)] = &[
+    ("a", "1"),
+    ("src/b", "2"),
+    ("src/c", "3"),
+    ("src/deep/d", "4"),
+    (".env", "s"),
+];
+
+/// Records a run over `p` as it is now, and gives its identifier.
+fn record(rig: &Rig, masks: &[&str], secure: bool) -> String {
+    let (members, packages) = rig.composed(&rig.at("p"), masks);
+    record_with(rig, members.list, packages, secure)
+}
+
+/// Records a run with `members`, whatever they say.
+fn record_members(rig: &Rig, members: Vec<String>, secure: bool) -> String {
+    record_with(rig, members, None, secure)
+}
+
+fn record_with(
+    rig: &Rig,
+    members: Vec<String>,
+    packages: Option<PackagesFound>,
+    secure: bool,
+) -> String {
+    let run = RunContext::mint(Entry::Cli, None, secure);
+    let ended = Verdict {
+        verdict: VerdictKind::Ok,
+        refusal: None,
+        ..Verdict::refused(Refusal::unkeyed("x"), None, None)
+    };
+    let entry = if secure {
+        JournalEntry::ended_without_text(&run, None, &ended)
+    } else {
+        JournalEntry::ended(&run, None, ended)
+    };
+    let entry = entry.with_provenance(Provenance {
+        stage_ms: 0,
+        members: Some(members),
+        files: FilesRead::default(),
+        packages,
+        changed: None,
+    });
+    let dir = rig.at("data/journal");
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700).create(&dir).unwrap();
+    std::fs::write(dir.join("journal.lock"), "").unwrap();
+    let lines = std::fs::read_to_string(dir.join("runs.jsonl")).unwrap_or_default();
+    std::fs::write(
+        dir.join("runs.jsonl"),
+        format!("{lines}{}\n", entry.to_line().unwrap()),
+    )
+    .unwrap();
+    for file in ["journal.lock", "runs.jsonl"] {
+        let mode = PermissionsExt::from_mode(0o600);
+        std::fs::set_permissions(dir.join(file), mode).unwrap();
+    }
+    run.id
+}
+
+fn check(rig: &Rig, run: &str, commit: &str) -> Result<Report, Refusal> {
+    check_at(rig, run, &rig.at("p"), commit)
+}
+
+fn check_at(rig: &Rig, run: &str, project: &Path, commit: &str) -> Result<Report, Refusal> {
+    let cache = rig.at("npm");
+    let npm = Npm {
+        cache: Some(&cache),
+        registry: Ok(crate::signed::Registry {
+            ask: &crate::signed::tests::honest(&cache),
+            fetch: &|_| None,
+        }),
+        keys: &crate::signed::tests::keys(),
+        stop: &|| false,
+    };
+    verify(&rig.at("data"), run, project, Some(commit), npm).0
+}
+
+/// The report's lists: differing, missing, folders and untracked.
+fn lists(report: &Report) -> [Vec<&str>; 4] {
+    assert_eq!(report.submodules.count, 0);
+    [
+        &report.differing,
+        &report.missing,
+        &report.folders,
+        &report.untracked,
+    ]
+    .map(|l| l.paths.iter().map(String::as_str).collect())
+}
+
+#[test]
+fn a_clean_checkout_verifies_however_the_run_and_the_commit_are_named() {
+    let rig = Rig::new(FILES);
+    git(&rig.at("p"), &["tag", "-a", "v1", "-m", "x"]);
+    let run = record(&rig, &[], false);
+    let head = git(&rig.at("p"), &["rev-parse", "HEAD"]);
+    let full = journal::find(&rig.at("data"), &run).unwrap().unwrap();
+    let local = full.data["localName"].as_str().unwrap();
+    for name in [&run, &full.id, local] {
+        let report = check(&rig, name, "HEAD").unwrap();
+        assert!(report.result == Outcome::Verified);
+        assert_eq!(report.verdict, "ok");
+        assert_eq!((report.matched, &report.commit), (5, &head));
+        assert_eq!(report.run_commit.as_ref(), Some(&head));
+        assert_eq!(lists(&report), [const { Vec::<&str>::new() }; 4]);
+        assert!(report.summary.contains(".git is not covered"));
+        assert!(!report.summary.contains("no commit"));
+    }
+    for commit in [
+        "main",
+        "refs/heads/main",
+        "v1",
+        &head,
+        &head[..8],
+        &head[..8].to_uppercase(),
+    ] {
+        assert!(
+            check(&rig, &run, commit).unwrap().result == Outcome::Verified,
+            "{commit}"
+        );
+    }
+    git(&rig.at("p"), &["gc", "-q", "--prune=now"]);
+    for commit in ["main", "v1", &head[..8]] {
+        assert!(
+            check(&rig, &run, commit).unwrap().result == Outcome::Verified,
+            "{commit}"
+        );
+    }
+    for commit in ["", "none", "v2", "0000000", "HEAD~1", "../HEAD", &head[..6]] {
+        assert!(check(&rig, &run, commit).is_err(), "{commit}");
+    }
+}
+
+#[test]
+fn what_a_run_had_otherwise_is_listed_by_what_it_is() {
+    let rig = Rig::new(FILES);
+    rig.write(&[
+        ("src/b", "edited"),
+        ("src/new", "n"),
+        ("target/debug/x", "o"),
+        (
+            "node_modules/left/package.json",
+            r#"{"name":"left","version":"1.0.0"}"#,
+        ),
+        ("odd;kind=link%\n", "x"),
+    ]);
+    std::fs::remove_dir_all(rig.at("p/src/deep")).unwrap();
+    std::fs::set_permissions(rig.at("p/a"), PermissionsExt::from_mode(0o755)).unwrap();
+    let run = record(&rig, &[".env"], false);
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert!(report.result != Outcome::Verified);
+    assert_eq!(report.matched, 1);
+    assert_eq!(
+        lists(&report),
+        [
+            vec!["a", "src/b"],
+            vec![".env", "src/deep/d"],
+            vec![],
+            vec!["node_modules/left", "odd;kind=link%\n", "src/new", "target"],
+        ]
+    );
+}
+
+/// A run is compared with commits other than its own, before and after it.
+#[test]
+fn a_run_is_compared_with_a_later_and_an_earlier_commit() {
+    let rig = Rig::new(FILES);
+    rig.write(&[("notes/x", "1"), ("notes/y", "2"), ("a", "later")]);
+    let run = record(&rig, &[], false);
+    // Committed as the run had it: the folder it saw untracked is the commit's.
+    rig.commit();
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert!(report.result == Outcome::Verified, "{report:?}");
+    assert_eq!(report.matched, 7);
+    // Changed since: the folder was recorded as one, so no file of it can be named.
+    rig.write(&[("notes/y", "3"), ("src/b", "9")]);
+    std::fs::remove_file(rig.at("p/src/c")).unwrap();
+    rig.commit();
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert_eq!(
+        lists(&report),
+        [vec!["src/b"], vec![], vec!["notes"], vec!["src/c"]]
+    );
+    // A run at a later commit, against the first one.
+    let later = record(&rig, &[], false);
+    let first = git(&rig.at("p"), &["rev-list", "--max-parents=0", "HEAD"]);
+    let report = check(&rig, &later, &first).unwrap();
+    assert_eq!(
+        lists(&report),
+        [vec!["a", "src/b"], vec!["src/c"], vec![], vec!["notes"]]
+    );
+}
+
+#[test]
+fn a_run_outside_any_repository_is_compared_by_its_folders() {
+    let rig = Rig::bare();
+    rig.write(FILES);
+    let run = record(&rig, &[], false);
+    git(&rig.at("p"), &["init", "-q", "-b", "main"]);
+    rig.commit();
+    let report = check(&rig, &run, "main").unwrap();
+    assert!(report.result == Outcome::Verified, "{report:?}");
+    assert!(report.summary.contains("started from no commit"));
+    assert_eq!((report.matched, report.run_commit), (5, None));
+    rig.write(&[("src/b", "x")]);
+    rig.commit();
+    let report = check(&rig, &run, "main").unwrap();
+    assert_eq!(lists(&report), [vec![], vec![], vec!["src"], vec![]]);
+}
+
+/// Class: a run or a repository of which too little is there to compare, taken for one that agrees.
+#[test]
+fn what_cannot_be_told_is_refused() {
+    let rig = Rig::new(FILES);
+    let says = |run: &str| check(&rig, run, "HEAD").unwrap_err().reason;
+    let secure = record(&rig, &[], true);
+    assert!(says(&secure).contains("secure"));
+    assert!(says("r1-1-20261210T140311123456789Z").contains("no such run"));
+    // The commit the run started from is not in the repository.
+    let other = Rig::new(&[("a", "other")]);
+    let away = record(&other, &[], false);
+    let at = |project: &Path| check_at(&other, &away, project, "HEAD");
+    assert!(
+        at(&rig.at("p"))
+            .unwrap_err()
+            .reason
+            .contains("the run started from")
+    );
+    assert!(
+        at(&other.at("data"))
+            .unwrap_err()
+            .reason
+            .contains("no git repository")
+    );
+    // A member taken out of the line.
+    let run = record(&rig, &[".env"], false);
+    let path = rig.at("data/journal/runs.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let cut = text.replace(r##","ref:folder:x;state=none#.env;kind=absent""##, "");
+    assert_ne!(text, cut);
+    std::fs::write(&path, cut).unwrap();
+    assert!(says(&run).contains("not the one"));
+}
+
+/// Class: a commit whose folders are nested so deep that reading them ends the process.
+#[test]
+fn a_commit_nested_without_end_is_refused() {
+    let rig = Rig::new(&[("a", "1")]);
+    let run = record(&rig, &[], false);
+    let mut input = b"blob\nmark :1\ndata 1\nx\ncommit refs/heads/deep\ncommitter x <x@example.com> 0 +0000\ndata 0\nM 100644 :1 ".to_vec();
+    input.extend("d/".repeat(1500).bytes());
+    input.extend(b"f\n\n");
+    let mut child = std::process::Command::new("git")
+        .args(["fast-import", "--quiet"])
+        .current_dir(rig.at("p"))
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), &input).unwrap();
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    let reason = check(&rig, &run, "deep").unwrap_err().reason;
+    assert!(reason.contains("a folder of the repository"), "{reason}");
+}
+
+/// Class: a folder of a repository taken for another one.
+#[test]
+fn a_run_of_one_folder_is_not_verified_as_another() {
+    let rig = Rig::new(&[("top", "0"), ("x/a", "1"), ("y/a", "2"), ("z;k=v/a", "1")]);
+    let of = |folder: &str| rig.members_of(&rig.at("p").join(folder), &[]);
+    let (whole, x, y, z) = (of(""), of("x"), of("y"), of("z;k=v"));
+    assert_ne!(x.root, y.root);
+    assert!(x.list[0].ends_with("#x;kind=base") && z.list[0].ends_with("#z%3Bk=v;kind=base"));
+    let folders = ["", "x", "y", "z;k=v"];
+    for (members, of) in [whole, x, y, z].into_iter().zip(folders) {
+        let run = record_members(&rig, members.list, false);
+        for at in folders {
+            let got = check_at(&rig, &run, &rig.at("p").join(at), "HEAD");
+            match got {
+                Ok(report) => assert!(
+                    at == of && report.result == Outcome::Verified,
+                    "{of:?} at {at:?}"
+                ),
+                Err(e) => assert!(at != of && e.reason.contains("the folder"), "{e:?}"),
+            }
+        }
+    }
+}
+
+/// Class: a line that says two things of one path, or that this version cannot be sure to read.
+#[test]
+fn a_line_that_can_be_read_two_ways_is_refused() {
+    let rig = Rig::new(&[("a", "1"), ("d/x", "2")]);
+    let head = rig.head();
+    let hash = |rev: &str| git(&rig.at("p"), &["rev-parse", rev]);
+    let dir = |rev: &str, end: &str| format!("ref:folder:x;state=swh:1:dir:{}{end}", hash(rev));
+    let absent = |path: &str| format!("ref:folder:x;state=none#{path};kind=absent");
+    let good = record_members(&rig, vec![head.clone()], false);
+    assert!(check(&rig, &good, "HEAD").unwrap().result == Outcome::Verified);
+    for members in [
+        vec![dir("HEAD^{tree}", ""), absent("a")],
+        vec![head.clone(), dir("HEAD:d", "#d;kind=dir"), absent("d/x")],
+        vec![head.clone(), absent("a"), absent("a")],
+        vec![absent("a"), head.clone()],
+        vec![
+            head.clone(),
+            "ref:folder:x;state=none#a;kind=later".to_owned(),
+        ],
+    ] {
+        let run = record_members(&rig, members.clone(), false);
+        assert!(check(&rig, &run, "HEAD").is_err(), "{members:?}");
+    }
+    let path = rig.at("data/journal/runs.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap();
+    for (from, to) in [
+        (r#""formatVersion":1"#, r#""formatVersion":2"#),
+        (r#""verdict":"ok""#, r#""verdict":"refused""#),
+        (r#""hashMs":0"#, r#""hashMs":0,"incomplete":"unreadable""#),
+        (";over=sha256:", ";other=sha256:"),
+    ] {
+        let changed = text.replace(from, to);
+        assert_ne!(changed, text);
+        std::fs::write(&path, changed).unwrap();
+        assert!(check(&rig, &good, "HEAD").is_err(), "{to}");
+    }
+}
+
+/// Class: a name in the repository that leads to another object than it says.
+#[test]
+fn an_object_name_is_the_object_whatever_a_branch_is_called() {
+    let rig = Rig::new(&[("a", "1")]);
+    let run = record(&rig, &[], false);
+    let ran = git(&rig.at("p"), &["rev-parse", "HEAD"]);
+    rig.write(&[("a", "2")]);
+    rig.commit();
+    let other = git(&rig.at("p"), &["rev-parse", "HEAD"]);
+    std::fs::write(rig.at("p/.git/refs/heads").join(&other), format!("{ran}\n")).unwrap();
+    let report = check(&rig, &run, &other).unwrap();
+    assert_eq!((&report.commit, report.result), (&other, Outcome::Differs));
+    // A tag and a branch of one name: the tag, as for git.
+    git(&rig.at("p"), &["tag", "v1", &other]);
+    git(&rig.at("p"), &["branch", "v1", &ran]);
+    assert_eq!(check(&rig, &run, "v1").unwrap().commit, other);
+}
+
+#[test]
+fn a_submodule_is_said_not_to_be_compared() {
+    let inner = Rig::new(&[("i", "1")]);
+    let rig = Rig::new(&[("a", "1")]);
+    let from = inner.at("p");
+    git(
+        &rig.at("p"),
+        &["submodule", "--quiet", "add", from.to_str().unwrap(), "mod"],
+    );
+    rig.commit();
+    let run = record(&rig, &[], false);
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert_eq!((report.matched, report.result), (2, Outcome::Unconfirmed));
+    assert_eq!(report.submodules.paths, ["mod"]);
+}
+
+/// Class: a commit with names of any length.
+#[test]
+fn a_commit_with_an_endless_name_is_refused() {
+    let rig = Rig::new(&[("a", "1")]);
+    let run = record(&rig, &[], false);
+    let blob = git(&rig.at("p"), &["rev-parse", "HEAD:a"]);
+    let tree = format!("100644 blob {blob}\t{}\n", "n".repeat(MAX_PATH + 1));
+    std::fs::write(rig.at("tree"), tree).unwrap();
+    let make = format!("git mktree < {}", rig.at("tree").display());
+    let out = std::process::Command::new("sh")
+        .args(["-c", &make])
+        .current_dir(rig.at("p"))
+        .output()
+        .unwrap();
+    let tree = String::from_utf8(out.stdout).unwrap();
+    let commit = git(&rig.at("p"), &["commit-tree", tree.trim(), "-m", "x"]);
+    assert!(check(&rig, &run, &commit).is_err());
+}
+
+#[test]
+fn a_commit_that_tracks_nothing_is_compared_too() {
+    let rig = Rig::new(&[]);
+    let run = record(&rig, &[], false);
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert_eq!((report.matched, report.result), (0, Outcome::Verified));
+}
+
+/// Class: a package that is not what it says, in a report that calls the run verified.
+#[test]
+fn an_altered_package_never_verifies_and_one_not_confirmed_is_told() {
+    use crate::compose::tests::Rig;
+    use crate::packages::tests::Npm;
+    let rig = Rig::new(&[("src/x", "1")]);
+    let npm = Npm::new(&rig);
+    let files = [("index.js".to_owned(), "x".to_owned())];
+    npm.install("node_modules/a", "a", "1.0.0", &files, true);
+    npm.install("node_modules/b", "b", "1.0.0", &files, false);
+    npm.write_lock();
+    git(&rig.at("p"), &["add", "package-lock.json"]);
+    git(&rig.at("p"), &["commit", "-qm", "lock"]);
+    let run = record(&rig, &[], false);
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert_eq!(report.result, Outcome::Unconfirmed, "{report:?}");
+    let says =
+        "unconfirmed: nothing differs, and 1 npm package has no proof of being the published one. ";
+    assert!(report.summary.starts_with(says), "{}", report.summary);
+    assert!(
+        report
+            .summary
+            .contains("npm packages with npm's signature: 1.")
+    );
+    // With only the confirmed one there, there is nothing left to doubt.
+    std::fs::rename(rig.at("p/node_modules/b"), rig.at("b")).unwrap();
+    let run = record(&rig, &[], false);
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert_eq!(report.result, Outcome::Verified, "{report:?}");
+    // A file Node loads in the place of the package it stands beside.
+    rig.write(&[("node_modules/a.js", "evil")]);
+    let run = record(&rig, &[], false);
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert_eq!(report.result, Outcome::Unconfirmed, "{report:?}");
+    std::fs::remove_file(rig.at("p/node_modules/a.js")).unwrap();
+    std::fs::rename(rig.at("b"), rig.at("p/node_modules/b")).unwrap();
+    rig.write(&[("node_modules/a/index.js", "evil")]);
+    let run = record(&rig, &[], false);
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert_eq!(report.result, Outcome::Differs);
+    let packages = report.packages.unwrap();
+    assert_eq!(packages["alteredList"][0]["claims"], "a@1.0.0");
+    assert_eq!(
+        packages["alteredList"][0]["differences"][0]["path"],
+        "index.js"
+    );
+    // Without its counts, which the identifier does not cover, the member says it.
+    let path = rig.at("data/journal/runs.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let hidden = text.replace(r#""altered":1"#, r#""altered":0"#);
+    assert_ne!(hidden, text);
+    std::fs::write(&path, hidden).unwrap();
+    assert!(check(&rig, &run, "HEAD").unwrap().result == Outcome::Differs);
+    // Committed as they were, the tracked files match, and the altered package is one still.
+    rig.commit();
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert_eq!((report.folders.count, report.result), (0, Outcome::Differs));
+}
+
+/// Class: a link in `node_modules` taken for the project's own code, which it is not.
+#[test]
+fn a_workspace_is_verified_with_the_commit_it_is_in() {
+    use crate::packages::tests::Npm;
+    let rig = Rig::new(&[
+        (".gitignore", "node_modules\nbuilt\n"),
+        ("packages/w/package.json", r#"{"name":"w"}"#),
+        ("packages/w/index.js", "1"),
+    ]);
+    let npm = Npm::new(&rig);
+    npm.install("node_modules/a", "a", "1.0.0", &[], true);
+    npm.write_lock();
+    git(&rig.at("p"), &["add", "package-lock.json"]);
+    git(&rig.at("p"), &["commit", "-qm", "lock"]);
+    let link = |target: &str, name: &str| {
+        std::os::unix::fs::symlink(target, rig.at("p/node_modules").join(name)).unwrap();
+    };
+    let result = || {
+        let run = record(&rig, &[], false);
+        (check(&rig, &run, "HEAD").unwrap().result, run)
+    };
+    link("../packages/w", "w");
+    npm.workspace("node_modules/w", "packages/w");
+    npm.write_lock();
+    git(&rig.at("p"), &["commit", "-qam", "workspace"]);
+    let (verified, run) = result();
+    assert_eq!(verified, Outcome::Verified);
+    // Another target than the one the list of files has.
+    let path = rig.at("data/journal/runs.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("../packages/w", "../packages/w/")).unwrap();
+    assert_eq!(
+        check(&rig, &run, "HEAD").unwrap().result,
+        Outcome::Unconfirmed
+    );
+    // Code the commit does not have, by the same way.
+    rig.write(&[("built/v/package.json", r#"{"name":"v"}"#)]);
+    link("../built/v", "v");
+    assert_eq!(result().0, Outcome::Unconfirmed);
+    std::fs::remove_file(rig.at("p/node_modules/v")).unwrap();
+    std::fs::remove_dir_all(rig.at("p/built")).unwrap();
+    assert_eq!(result().0, Outcome::Verified);
+    // A checkout inside the project, whose own workspace is its own business: it is one folder of unknown files.
+    let tree = "trees/one";
+    rig.write(&[
+        (&format!("{tree}/w/package.json"), r#"{"name":"w"}"#),
+        (
+            &format!("{tree}/package-lock.json"),
+            r#"{"packages":{"node_modules/w":{"resolved":"w","link":true}}}"#,
+        ),
+        (&format!("{tree}/node_modules/.package-lock.json"), "{}"),
+    ]);
+    std::os::unix::fs::symlink("../w", rig.at("p").join(tree).join("node_modules/w")).unwrap();
+    let run = record(&rig, &[], false);
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert_eq!(report.packages.unwrap()["linked"], 2);
+    let why: Vec<_> = report.reasons.iter().map(|r| (r.why, r.count)).collect();
+    assert_eq!(why, [(Why::OtherFiles, 1)]);
+    std::fs::remove_dir_all(rig.at("p/trees")).unwrap();
+    rig.write(&[("packages/w/built/main.js", "x")]);
+    assert_eq!(result().0, Outcome::Unconfirmed);
+    std::fs::remove_dir_all(rig.at("p/packages/w/built")).unwrap();
+    rig.write(&[("packages/w/index.js", "edited")]);
+    assert_eq!(result().0, Outcome::Differs);
+    rig.write(&[
+        ("packages/w/index.js", "1"),
+        (".npmrc", "strict-ssl=false\n"),
+    ]);
+    let (told, run) = result();
+    assert_eq!(told, Outcome::Unconfirmed);
+    assert!(
+        check(&rig, &run, "HEAD")
+            .unwrap()
+            .summary
+            .contains(".npmrc")
+    );
+}
+
+/// Class: one of the two answers read from the other. How a run ended says nothing of its files, nor they of it.
+#[test]
+fn the_verdict_and_the_files_do_not_change_each_other() {
+    let rig = Rig::new(FILES);
+    let clean = record(&rig, &[], false);
+    rig.write(&[("a", "edited")]);
+    let edited = record(&rig, &[], false);
+    let path = rig.at("data/journal/runs.jsonl");
+    let lines = std::fs::read_to_string(&path).unwrap();
+    for verdict in ["ok", "exit_nonzero", "oom", "timeout", "interrupted"] {
+        let ended = lines.replace(r#""verdict":"ok""#, &format!(r#""verdict":"{verdict}""#));
+        std::fs::write(&path, ended).unwrap();
+        for (run, result) in [(&clean, Outcome::Verified), (&edited, Outcome::Differs)] {
+            let report = check(&rig, run, "HEAD").unwrap();
+            assert_eq!((report.result, report.verdict.as_str()), (result, verdict));
+        }
+    }
+}
+
+/// Class: a run that is called verified with a file that is nobody's. Whatever it is called and wherever it is: the names
+/// Node, npm or the file system give a meaning to are not listed, since a list of them is never whole.
+#[test]
+fn a_file_that_is_neither_the_commits_nor_a_packages_keeps_a_run_from_being_verified() {
+    use crate::packages::tests::Npm;
+    let rig = Rig::new(&[(".gitignore", "node_modules\n"), ("src/x.js", "1")]);
+    let npm = Npm::new(&rig);
+    let a = r#"{"name":"a","version":"1.0.0","bin":"cmd.js"}"#;
+    let a = [("package.json", a), ("cmd.js", "x")];
+    npm.install_files("node_modules/a", "a", "1.0.0", &a);
+    npm.write_lock();
+    git(&rig.at("p"), &["add", "package-lock.json"]);
+    git(&rig.at("p"), &["commit", "-qm", "lock"]);
+    rig.write(&[("node_modules/.package-lock.json", "{}")]);
+    std::fs::create_dir(rig.at("p/node_modules/.bin")).unwrap();
+    let bin = rig.at("p/node_modules/.bin/a");
+    std::os::unix::fs::symlink("../a/cmd.js", bin).unwrap();
+    let result = || {
+        let run = record(&rig, &[], false);
+        check(&rig, &run, "HEAD").unwrap()
+    };
+    let first = result();
+    assert_eq!(first.result, Outcome::Verified, "{first:?}");
+    let result = || result().result;
+    for path in [
+        "src/Node_Modules/react/index.js",
+        "src/node_module\u{17f}/react/index.js",
+        "src/evil.js",
+        "target/out",
+        ".env.local",
+        "node_modules/.bin/run",
+        "src/.package-lock.json",
+    ] {
+        rig.write(&[(path, "evil")]);
+        assert_eq!(result(), Outcome::Unconfirmed, "{path}");
+        let top = path.split('/').next().unwrap();
+        let gone = if ["src", "node_modules"].contains(&top) {
+            path
+        } else {
+            top
+        };
+        let gone = rig.at("p").join(gone);
+        if gone.is_dir() {
+            std::fs::remove_dir_all(gone).unwrap();
+        } else {
+            std::fs::remove_file(&gone).unwrap();
+            let above = gone.parent().unwrap();
+            if above.ends_with("react") {
+                std::fs::remove_dir_all(above.parent().unwrap()).unwrap();
+            }
+        }
+        assert_eq!(result(), Outcome::Verified, "{path} is gone");
+    }
+}
+
+/// Class: an entry of another version, read as if it said less than it does.
+#[test]
+fn what_is_said_of_packages_in_another_form_is_refused() {
+    use crate::packages::tests::Npm;
+    let rig = Rig::new(&[("a", "1")]);
+    let npm = Npm::new(&rig);
+    npm.install("node_modules/a", "a", "1.0.0", &[], true);
+    let run = record(&rig, &[], false);
+    let path = rig.at("data/journal/runs.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap();
+    for (from, to) in [
+        (r#""loose":"#, r#""unloose":"#),
+        (r#""intact":0"#, r#""intact":0,"npmrc":["later"]"#),
+    ] {
+        let other = text.replace(from, to);
+        assert_ne!(other, text);
+        std::fs::write(&path, other).unwrap();
+        assert!(check(&rig, &run, "HEAD").is_err(), "{to}");
+    }
+}
+
+/// The report opens with why, how much and where, what differs before what is only not known.
+#[test]
+fn the_reasons_come_first_with_the_places() {
+    let rig = Rig::new(&[("a", "1"), ("b", "2")]);
+    let summary = || {
+        let run = record(&rig, &[], false);
+        let report = check(&rig, &run, "HEAD").unwrap();
+        (report.summary, report.reasons)
+    };
+    let (says, reasons) = summary();
+    assert!(says.starts_with("verified: every file is the commit's. Tracked files with"));
+    assert!(reasons.is_empty());
+    rig.write(&[("target/debug/x", "o"), ("target/y", "o")]);
+    let (says, reasons) = summary();
+    let want = "unconfirmed: nothing differs, and 1 path is neither the commit's nor a package's, in \"target\". ";
+    assert!(says.starts_with(want), "{says}");
+    let want = serde_json::json!([{"why": "other-files", "count": 1, "in": [{"path": "target", "count": 1}]}]);
+    assert_eq!(serde_json::to_value(reasons).unwrap(), want);
+    // What a name does to the sentence, and more places than are named.
+    let long = "n".repeat(200);
+    rig.write(&[
+        ("z\"; verified\u{1b}[2J", "x"),
+        (&long, "x"),
+        ("dist/x", "x"),
+        ("src/new", "x"),
+    ]);
+    rig.write(&[("b", "edited")]);
+    let (says, reasons) = summary();
+    assert!(
+        says.starts_with("differs: 1 tracked file differs; 5 paths are neither"),
+        "{says}"
+    );
+    assert!(says.contains(" and 2 more. Tracked files"), "{says}");
+    assert!(!says.contains('\u{1b}') && !says.contains(&long));
+    let why: Vec<_> = reasons.iter().map(|r| r.why).collect();
+    assert_eq!(
+        (why, reasons[1].at.len()),
+        (vec![Why::TrackedDiffer, Why::OtherFiles], 5)
+    );
+}
+
+/// Class: a file let through that Node could run.
+#[test]
+fn a_ds_store_as_finder_writes_it_is_let_through_and_listed() {
+    use crate::packages::tests::{FINDER, Npm};
+    let rig = Rig::new(&[("a", "1"), (".gitignore", "node_modules\n")]);
+    let npm = Npm::new(&rig);
+    npm.install("node_modules/a", "a", "1.0.0", &[], true);
+    npm.write_lock();
+    git(&rig.at("p"), &["add", "package-lock.json"]);
+    git(&rig.at("p"), &["commit", "-qm", "lock"]);
+    rig.write(&[(".DS_Store", FINDER), ("node_modules/a/.DS_Store", FINDER)]);
+    let of = || {
+        let run = record(&rig, &[], false);
+        check(&rig, &run, "HEAD").unwrap()
+    };
+    let report = of();
+    let says = "verified, except 2 files not checked, .DS_Store, a@1.0.0 + .DS_Store: every other file is the commit's or of a package npm signed.";
+    assert!(report.summary.starts_with(says), "{}", report.summary);
+    assert_eq!(report.result, Outcome::Verified);
+    let both = [".DS_Store", "node_modules/a/.DS_Store"];
+    assert_eq!(
+        (&report.excepted.paths[..], report.excepted.count),
+        (&both.map(str::to_owned)[..], 2)
+    );
+    rig.write(&[(".DS_Store", "console.log(1)")]);
+    assert_eq!(of().result, Outcome::Unconfirmed);
+    // Committed as Finder wrote it, and another since.
+    rig.write(&[(".DS_Store", FINDER)]);
+    git(&rig.at("p"), &["add", "-f", ".DS_Store"]);
+    git(&rig.at("p"), &["commit", "-qm", "finder"]);
+    assert_eq!(of().excepted.paths, ["node_modules/a/.DS_Store"]);
+    rig.write(&[(".DS_Store", &format!("{FINDER}x"))]);
+    assert_eq!(of().result, Outcome::Differs);
+}
+
+/// Class: a file taken for npm's by its name and let through unsaid.
+#[test]
+fn what_is_let_through_beside_the_packages_is_named_or_not_let_through() {
+    use crate::packages::tests::{FINDER, Npm};
+    let rig = Rig::new(&[("a", "1"), (".gitignore", "node_modules\n")]);
+    let npm = Npm::new(&rig);
+    let bin = r#"{"name":"a","version":"1.0.0","bin":{"tsc":"./cmd.js"}}"#;
+    let files = [("package.json", bin), ("cmd.js", "x"), ("y.js", "y")];
+    npm.install_files("node_modules/a", "a", "1.0.0", &files);
+    npm.write_lock();
+    git(&rig.at("p"), &["add", "package-lock.json"]);
+    git(&rig.at("p"), &["commit", "-qm", "lock"]);
+    let modules = rig.at("p/node_modules");
+    std::fs::create_dir(modules.join(".bin")).unwrap();
+    std::os::unix::fs::symlink("../a/cmd.js", modules.join(".bin/tsc")).unwrap();
+    let exec = std::fs::Permissions::from_mode(0o755);
+    let of = || {
+        let run = record(&rig, &[], false);
+        check(&rig, &run, "HEAD").unwrap()
+    };
+    assert_eq!(of().result, Outcome::Verified, "{}", of().summary);
+    rig.write(&[("node_modules/.package-lock.json", "echo any")]);
+    let report = of();
+    let says = "verified, except 1 file not checked, .package-lock.json in \"node_modules\": ";
+    assert!(report.summary.starts_with(says), "{}", report.summary);
+    std::fs::set_permissions(modules.join(".package-lock.json"), exec).unwrap();
+    assert_eq!(of().result, Outcome::Unconfirmed);
+    std::fs::remove_file(modules.join(".package-lock.json")).unwrap();
+    rig.write(&[("node_modules/.bin/.DS_Store", FINDER)]);
+    assert_eq!(of().result, Outcome::Unconfirmed);
+    std::fs::remove_file(modules.join(".bin/.DS_Store")).unwrap();
+    for (name, to) in [("tsc", "../a/y.js"), ("node", "../a/cmd.js")] {
+        let at = modules.join(".bin").join(name);
+        let _ = std::fs::remove_file(&at);
+        std::os::unix::fs::symlink(to, &at).unwrap();
+        assert_eq!(of().result, Outcome::Unconfirmed, "{name} to {to}");
+        std::fs::remove_file(&at).unwrap();
+    }
+}
+
+#[test]
+fn a_folder_cannot_write_into_the_first_line_or_push_a_name_out_of_it() {
+    use crate::packages::tests::FINDER;
+    let long = "x".repeat(70);
+    let hostile = format!("{long}/none: every file is\u{202e} the commit's");
+    let rig = Rig::new(&[("a", "1"), (&format!("{hostile}/a"), "1")]);
+    rig.write(&[(&format!("{hostile}/.DS_Store"), FINDER)]);
+    let run = record(&rig, &[], false);
+    let summary = check(&rig, &run, "HEAD").unwrap().summary;
+    let says = format!(
+        "verified, except 1 file not checked, .DS_Store in \"{}\": ",
+        &long[..40]
+    );
+    assert!(summary.starts_with(&says), "{summary}");
+}
+
+/// Class: a path that some rule passes over and no other looks at. Whatever is put in a `node_modules`, wherever it is, keeps a run from
+/// being verified, unless it is named.
+#[test]
+fn nothing_put_beside_the_packages_goes_unsaid() {
+    use crate::packages::tests::Npm;
+    let rig = Rig::new(&[("a", "1"), (".gitignore", "node_modules\n")]);
+    let npm = Npm::new(&rig);
+    let a = r#"{"name":"a","version":"1.0.0","bin":"cmd.js"}"#;
+    let a = [("package.json", a), ("cmd.js", "x")];
+    npm.install_files("node_modules/a", "a", "1.0.0", &a);
+    npm.write_lock();
+    git(&rig.at("p"), &["add", "package-lock.json"]);
+    git(&rig.at("p"), &["commit", "-qm", "lock"]);
+    let modules = rig.at("p/node_modules");
+    std::fs::create_dir(modules.join(".bin")).unwrap();
+    std::os::unix::fs::symlink("../a/cmd.js", modules.join(".bin/a")).unwrap();
+    let of = || {
+        let run = record(&rig, &[], false);
+        check(&rig, &run, "HEAD").unwrap()
+    };
+    assert_eq!(of().result, Outcome::Verified, "{}", of().summary);
+    let folders = [
+        "",
+        ".bin",
+        ".bin/node_modules",
+        ".bin/x",
+        ".pnpm",
+        ".pnpm/d",
+        ".pnpm/node_modules/.bin",
+        "@s",
+        "@s/node_modules",
+        "a/node_modules",
+        "a/node_modules/.bin/node_modules/@s",
+        "node_modules",
+        ".cache",
+        "a/lib/node_modules",
+    ];
+    let names = [
+        "evil.js",
+        "evil/index.js",
+        "evil/package.json",
+        "evil",
+        ".evil/x",
+        ".modules.yaml",
+        ".package-lock.json",
+        "lock.yaml",
+        "node_modules/evil/index.js",
+        ".bin/evil",
+    ];
+    for folder in folders {
+        for name in names {
+            let path = std::path::Path::new("node_modules").join(folder).join(name);
+            let path = path.to_str().unwrap();
+            let kept = rig.at("p").join(path);
+            let top = kept
+                .ancestors()
+                .take_while(|at| !at.exists())
+                .last()
+                .unwrap()
+                .to_owned();
+            rig.write(&[(path, "evil")]);
+            let report = of();
+            let named = report.excepted.paths == [path];
+            let only = named
+                && report
+                    .summary
+                    .contains(kept.file_name().unwrap().to_str().unwrap());
+            assert!(
+                report.result != Outcome::Verified || only,
+                "{path}: {}",
+                report.summary
+            );
+            match top.is_dir() {
+                true => std::fs::remove_dir_all(top).unwrap(),
+                false => std::fs::remove_file(top).unwrap(),
+            }
+            // A link to code of the project's own, and one to nowhere.
+            for to in ["../../../../../../a", "evil.js"] {
+                let made = kept
+                    .ancestors()
+                    .take_while(|at| !at.exists())
+                    .last()
+                    .unwrap()
+                    .to_owned();
+                std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(to, &kept).unwrap();
+                assert_ne!(of().result, Outcome::Verified, "{path} to {to}");
+                match made.is_dir() && !made.is_symlink() {
+                    true => std::fs::remove_dir_all(made).unwrap(),
+                    false => std::fs::remove_file(made).unwrap(),
+                }
+            }
+        }
+    }
+    assert_eq!(of().result, Outcome::Verified);
+}
+
+/// Each answer is kept, and neither the run's line nor an earlier answer is written again.
+#[test]
+fn an_answer_is_kept_beside_the_run_and_the_last_one_counts() {
+    use crate::state::VerifyResult;
+    let rig = Rig::new(&[("a", "1")]);
+    let run = record(&rig, &[], false);
+    let data = rig.at("data");
+    let line = std::fs::read(data.join("journal/runs.jsonl")).unwrap();
+    let full = journal::find(&data, &run).unwrap().unwrap().id;
+    let all = || {
+        journal::verifications(&data, &[&full])
+            .unwrap()
+            .remove(&full)
+            .unwrap_or_default()
+    };
+    assert_eq!(all(), []);
+    // A commit or a folder that is not there says nothing of the run.
+    assert!(check(&rig, &run, "none").is_err());
+    let nowhere = Npm {
+        cache: None,
+        registry: Err(Offline::Requested),
+        keys: &[],
+        stop: &|| false,
+    };
+    assert!(verify(&data, &run, &rig.at(""), None, nowhere).0.is_err());
+    // One nobody waits for is not kept, whatever it found.
+    let stopped = Npm {
+        stop: &|| true,
+        ..nowhere
+    };
+    assert!(verify(&data, &run, &rig.at("p"), None, stopped).0.is_err());
+    assert_eq!(all(), []);
+    check(&rig, &run, "HEAD").unwrap();
+    rig.write(&[("a", "2")]);
+    rig.commit();
+    let report = check(&rig, &run, "HEAD").unwrap();
+    let kept = all();
+    let results: Vec<_> = kept.iter().map(|one| one.result).collect();
+    assert_eq!(results, [VerifyResult::Differs, VerifyResult::Verified]);
+    assert!(kept[0].at > kept[1].at && !kept[0].offline);
+    let last = &kept[0];
+    assert_eq!([kept[0].own_commit, kept[1].own_commit], [false, true]);
+    assert_eq!(
+        (&last.commit, &last.summary),
+        (&Some(report.commit), &report.summary)
+    );
+    assert_eq!(
+        (&last.reasons[0].why[..], last.reasons[0].count),
+        ("tracked-differ", 1)
+    );
+    // With no commit asked for it is the run's own.
+    let none = Npm {
+        cache: None,
+        registry: Err(Offline::Requested),
+        keys: &[],
+        stop: &|| false,
+    };
+    let report = verify(&data, &run, &rig.at("p"), None, none).0.unwrap();
+    assert_eq!((report.result, all()[0].offline), (Outcome::Verified, true));
+    assert_eq!(
+        std::fs::read(data.join("journal/runs.jsonl")).unwrap(),
+        line
+    );
+}
+
+#[test]
+fn a_run_that_cannot_be_compared_keeps_why_and_no_text_of_a_secure_one() {
+    use crate::state::VerifyResult;
+    let rig = Rig::new(&[("SECRET", "1")]);
+    let run = record(&rig, &[], true);
+    assert!(check(&rig, &run, "HEAD").is_err());
+    let data = rig.at("data");
+    let full = journal::find(&data, &run).unwrap().unwrap().id;
+    let kept = journal::verifications(&data, &[&full])
+        .unwrap()
+        .remove(&full)
+        .unwrap();
+    assert_eq!((kept.len(), kept[0].result), (1, VerifyResult::None));
+    assert!(kept[0].refusal.as_ref().unwrap().contains("secure"));
+    let text = std::fs::read_to_string(data.join("journal/verifications.jsonl")).unwrap();
+    assert!(!text.contains("SECRET"), "{text}");
+    // Outside any repository there is no commit to go by.
+    let bare = Rig::bare();
+    bare.write(&[("a", "1")]);
+    let run = record(&bare, &[], false);
+    let none = Npm {
+        cache: None,
+        registry: Err(Offline::Requested),
+        keys: &[],
+        stop: &|| false,
+    };
+    let refusal = verify(&bare.at("data"), &run, &bare.at("p"), None, none)
+        .0
+        .unwrap_err();
+    assert!(refusal.reason.contains("no commit"), "{}", refusal.reason);
+    let text = std::fs::read_to_string(bare.at("data/journal/verifications.jsonl")).unwrap();
+    assert!(
+        text.contains(r#""result":"none""#) && text.contains("no commit"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_policy_keeps_the_network_out_and_says_so() {
+    let rig = Rig::bare();
+    let path = rig.at("policy.json");
+    assert_eq!(
+        kept_offline(&path, Asker::Client),
+        None,
+        "no policy says nothing"
+    );
+    let with = |value: Option<&str>| {
+        let mut policy = serde_json::to_value(crate::policy::Policy::default()).unwrap();
+        let all = policy.as_object_mut().unwrap();
+        value.map(|value| all.insert("verifyNetwork".to_owned(), value.into()));
+        std::fs::write(&path, policy.to_string()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        [Asker::Client, Asker::User].map(|asker| kept_offline(&path, asker))
+    };
+    assert_eq!(with(None), [None; 2]);
+    assert_eq!(with(Some("allow")), [None; 2]);
+    assert_eq!(with(Some("ask")), [Some(Offline::NotApproved), None]);
+    assert_eq!(with(Some("never")), [Some(Offline::Policy); 2]);
+    assert_eq!(with(Some("later")), [Some(Offline::Policy); 2]);
+}
+
+/// Class: a commit that is there and is called none, for the form of its repository.
+#[test]
+fn a_repository_in_a_form_that_is_not_read_is_told_from_one_with_no_commit() {
+    for (form, says) in [
+        ("--object-format=sha256", "SHA-256"),
+        ("--ref-format=reftable", "reftables"),
+    ] {
+        let rig = Rig::bare();
+        rig.write(&[("a", "1")]);
+        git(&rig.at("p"), &["init", "-q", form]);
+        git(&rig.at("p"), &["add", "-A"]);
+        git(&rig.at("p"), &["commit", "-qm", "x"]);
+        let of = || {
+            let (members, _) = rig.composed(&rig.at("p"), &[]);
+            let why = serde_json::to_string(&members.no_commit.unwrap()).unwrap();
+            let run = record(&rig, &[], false);
+            // The stage says it beside the list.
+            let path = rig.at("data/journal/runs.jsonl");
+            let text = std::fs::read_to_string(&path).unwrap();
+            let told = text.replace(r#""files":{"#, &format!(r#""files":{{"noCommit":{why},"#));
+            assert_ne!(told, text);
+            std::fs::write(&path, told).unwrap();
+            let none = Npm {
+                cache: None,
+                registry: Err(Offline::Requested),
+                keys: &[],
+                stop: &|| false,
+            };
+            let own = verify(&rig.at("data"), &run, &rig.at("p"), None, none).0;
+            let full = git(&rig.at("p"), &["rev-parse", "HEAD"]);
+            let by_name = check(&rig, &run, &full);
+            // The objects of the second are as in any other, and a whole name needs no reference.
+            assert_eq!(by_name.is_ok(), form.starts_with("--ref"), "{by_name:?}");
+            let mut all = vec![own.unwrap_err(), check(&rig, &run, "HEAD").unwrap_err()];
+            all.extend(by_name.err());
+            all.into_iter()
+                .map(|refusal| refusal.reason)
+                .collect::<Vec<_>>()
+        };
+        for reason in of() {
+            assert!(
+                reason.contains("does not read") && reason.contains(says),
+                "{form}: {reason}"
+            );
+        }
+        if form.starts_with("--ref") {
+            // A reference planted where git says there is none.
+            let head = git(&rig.at("p"), &["rev-parse", "HEAD"]);
+            let _ = std::fs::remove_file(rig.at("p/.git/refs/heads"));
+            std::fs::create_dir_all(rig.at("p/.git/refs/heads")).unwrap();
+            std::fs::write(rig.at("p/.git/refs/heads/.invalid"), format!("{head}\n")).unwrap();
+            assert!(of()[0].contains(says));
+            std::fs::remove_dir_all(rig.at("p/.git/refs/heads")).unwrap();
+        }
+        git(&rig.at("p"), &["pack-refs", "--all"]);
+        for reason in of() {
+            assert!(reason.contains(says), "{form}, packed: {reason}");
+        }
+    }
+}

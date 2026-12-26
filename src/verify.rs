@@ -1,0 +1,1125 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Compares what a recorded run started from with a commit. Nothing is checked out, no `git` runs and no filter is
+//! applied: hashes are compared with hashes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::Duration;
+
+use serde::Serialize;
+
+use crate::compose::decode;
+use crate::context::Timestamp;
+use crate::journal;
+use crate::packages::{self, Package, is_name, is_version, led_to};
+use crate::policy::Refusal;
+use crate::repo::{Mode, NoCommit, Repo, TreeEntry, hex};
+use crate::signed::{self, Proof, Unproven};
+use crate::stage::tree::{Id, Kind, object, split};
+use crate::state::{
+    FORMAT_VERSION, PackageAltered, PackagesFound, StoredEntry, VERIFICATION_VERSION, Verification,
+    VerifyPlace, VerifyReason, VerifyResult,
+};
+
+/// How long the reading of the repository may take.
+const BUDGET: Duration = Duration::from_secs(60);
+/// The deepest folder of a commit that is read: a repository can nest them without end.
+const MAX_DEPTH: usize = 256;
+/// The longest path of a commit that is read, as the system's own bound is lower.
+const MAX_PATH: usize = 4096;
+/// The most entries of trees read in one comparison: the names of every folder on the way down are held in memory.
+const MAX_ENTRIES: usize = 2_000_000;
+/// The most paths one list has.
+const MAX_LISTED: usize = 1000;
+
+/// The answer in a word.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Outcome {
+    /// Something is not as the commit or the published package has it.
+    #[default]
+    Differs,
+    /// Nothing differs, and there was nothing to compare a part with: a file that is neither the commit's nor a
+    /// published package's, an installed package that no signature speaks for, or a submodule.
+    Unconfirmed,
+    /// Every file the run had is the commit's or of a package npm signed, but for those in [`Report::excepted`], and every one
+    /// the commit tracks was there.
+    Verified,
+}
+
+/// What a comparison found. The paths come from the project: show them as data.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Report {
+    pub result: Outcome,
+    /// The reasons of the result in a sentence, then what is only to be known.
+    pub summary: String,
+    /// Why the run is not verified, what differs first; empty when it is.
+    pub reasons: Vec<Reason>,
+    /// The run's identifier.
+    pub run: String,
+    /// How the run ended; after `interrupted` its command may not have started.
+    pub verdict: String,
+    pub commit: String,
+    /// The commit the project was at when it ran; absent when it was at none that could be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_commit: Option<String>,
+    /// The files the commit tracks that ran with its content.
+    pub matched: u64,
+    /// Tracked, and other content, kind or mode ran.
+    pub differing: Paths,
+    /// Tracked, and not there when it ran.
+    pub missing: Paths,
+    /// Folders recorded as one, which differ from the commit's: a file in them differs, is missing or is not
+    /// tracked.
+    pub folders: Paths,
+    /// The commit's submodules: each names a commit of another repository, which is not read, so none is verified.
+    pub submodules: Paths,
+    /// How the installed npm packages compared with the published ones when it ran, with their names; absent when there
+    /// was none. The names are what the packages declare.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packages: Option<serde_json::Value>,
+    /// Why npm's registry was not asked about the packages; absent when it could be, and when there was none to ask about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offline_because: Option<&'static str>,
+    /// What npm's signatures say of the packages that were as this machine's cache had them and are not the commit's own.
+    pub signatures: Signatures,
+    /// Of the untracked, the files that nothing vouches for and that leave the run verified all the same: `.DS_Store` files as
+    /// Finder writes them, and npm's own list of what it installed.
+    pub excepted: Paths,
+    /// There when it ran, and not tracked by the commit. A folder stands for all in it.
+    pub untracked: Paths,
+}
+
+/// What is known of packages by npm's signatures.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct Signatures {
+    /// How many are the archive npm signed for their name and version.
+    pub signed: u64,
+    /// Of these, the packages that have a file from another signed one, which their install script puts there.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<String>,
+    /// The folders of those that are not.
+    pub other: Paths,
+    /// How many of those came so from npm's cache, which has another archive in the place of the signed one.
+    #[serde(rename = "otherInCache")]
+    pub other_in_cache: u64,
+    /// How many could not be told, by why.
+    pub unproven: BTreeMap<Unproven, u64>,
+    /// The folders of those.
+    #[serde(rename = "unprovenPaths")]
+    pub unproven_paths: Paths,
+}
+
+/// One reason for a result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Reason {
+    pub why: Why,
+    pub count: u64,
+    /// The folders and files at the project's root that hold what was counted, those with most first, ten at most. Only
+    /// for `other-files`.
+    #[serde(rename = "in", skip_serializing_if = "Vec::is_empty")]
+    pub at: Vec<VerifyPlace>,
+}
+
+/// What a reason counts. The first five make a run differ, and the others leave it unconfirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Why {
+    TrackedDiffer,
+    TrackedMissing,
+    FoldersDiffer,
+    PackagesAltered,
+    /// Not what is in the archive npm signed for their name and version.
+    PackagesNotSigned,
+    /// Neither the commit's nor a package's. A folder with nothing tracked counts as one.
+    OtherFiles,
+    /// With no signature of npm's to tell them by, or no archive that is signed on this machine.
+    PackagesUnproven,
+    /// Links to a folder of the project that is not known to be the commit's.
+    WorkspacesUnknown,
+    Submodules,
+}
+
+impl Why {
+    fn name(self) -> String {
+        let name = serde_json::to_value(self).ok();
+        let name = name.as_ref().and_then(|name| name.as_str());
+        name.unwrap_or_default().to_owned()
+    }
+
+    fn differs(self) -> bool {
+        use Why::{
+            FoldersDiffer, PackagesAltered, PackagesNotSigned, TrackedDiffer, TrackedMissing,
+        };
+        matches!(
+            self,
+            TrackedDiffer | TrackedMissing | FoldersDiffer | PackagesAltered | PackagesNotSigned
+        )
+    }
+
+    /// What `count` of it are, for a sentence.
+    fn says(self, count: u64) -> String {
+        let (one, more) = match self {
+            Why::TrackedDiffer => ("tracked file differs", "tracked files differ"),
+            Why::TrackedMissing => ("tracked file was missing", "tracked files were missing"),
+            Why::FoldersDiffer => ("folder differs", "folders differ"),
+            Why::PackagesAltered => ("npm package was altered", "npm packages were altered"),
+            Why::PackagesNotSigned => (
+                "npm package is not the one npm signed",
+                "npm packages are not the ones npm signed",
+            ),
+            Why::OtherFiles => (
+                "path is neither the commit's nor a package's",
+                "paths are neither the commit's nor a package's",
+            ),
+            Why::PackagesUnproven => (
+                "npm package has no proof of being the published one",
+                "npm packages have no proof of being the published ones",
+            ),
+            Why::WorkspacesUnknown => (
+                "workspace is not known to be the commit's",
+                "workspaces are not known to be the commit's",
+            ),
+            Why::Submodules => ("submodule is not compared", "submodules are not compared"),
+        };
+        format!("{count} {}", if count == 1 { one } else { more })
+    }
+}
+
+/// The most places the summary names of the files that nothing vouches for.
+const MAX_NAMED: usize = 5;
+/// The most places a reason names.
+const MAX_PLACES: usize = 10;
+
+/// Some paths, and how many there are.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct Paths {
+    pub count: u64,
+    /// The first 1000.
+    pub paths: Vec<String>,
+}
+
+impl Paths {
+    fn add(&mut self, path: &[u8]) {
+        self.count += 1;
+        if self.paths.len() < MAX_LISTED {
+            self.paths.push(String::from_utf8_lossy(path).into_owned());
+        }
+    }
+}
+
+/// What a run had at a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Had {
+    At(Mode, Id),
+    /// A package, by the hash of its own files.
+    Package(Id),
+    Absent,
+}
+
+/// What a run started from, as its members say.
+#[derive(Debug, Default)]
+struct Content {
+    /// The commit under the rest, and the project's folder in it.
+    commit: Option<(Id, Vec<u8>)>,
+    /// The hash of all of it, when that is the only member.
+    root: Option<Id>,
+    /// The members that say of a package that it was altered.
+    altered: u64,
+    /// And of one that nothing confirms.
+    unconfirmed: u64,
+    /// The packages that a signature can speak for, by their folder: those that were as npm's cache had them, and those it had
+    /// nothing of that the lockfile has from the public registry.
+    named: BTreeMap<Vec<u8>, (Package, Id)>,
+    /// The files that were let through for what they are.
+    tolerated: BTreeSet<Vec<u8>>,
+    /// What replaces the commit's, or is all there is, by path.
+    at: BTreeMap<Vec<u8>, Had>,
+}
+
+/// Why no registry is asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Offline {
+    Requested,
+    Policy,
+    NotApproved,
+}
+
+impl Offline {
+    /// Its name in the answer, and in the sentence.
+    fn says(self) -> (&'static str, &'static str) {
+        match self {
+            Offline::Requested => ("requested", "as `--offline` says"),
+            Offline::Policy => ("policy", "by the policy's `verifyNetwork`"),
+            Offline::NotApproved => (
+                "not-approved",
+                "since the policy's `verifyNetwork` is `ask` and no user was asked",
+            ),
+        }
+    }
+}
+
+/// Who asks for a comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asker {
+    /// The user, by a command.
+    User,
+    /// A client of the MCP server, for a model.
+    Client,
+}
+
+/// Why the user's policy at `path` keeps a comparison for `asker` offline, if it does. Under `ask` a command is the asking, and nobody can say for
+/// the user that a client may. A policy that is not there says nothing, and one that cannot be read keeps the network out.
+pub(crate) fn kept_offline(path: &Path, asker: Asker) -> Option<Offline> {
+    use crate::policy::{Policy, VerifyNetwork};
+    if std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return None;
+    }
+    match Policy::load(path).map(|policy| policy.verify_network) {
+        Ok(VerifyNetwork::Allow) => None,
+        Ok(VerifyNetwork::Ask) if asker == Asker::User => None,
+        Ok(VerifyNetwork::Ask) => Some(Offline::NotApproved),
+        Ok(VerifyNetwork::Never) | Err(_) => Some(Offline::Policy),
+    }
+}
+
+/// Asks, until `stop()`, after which there is no answer and none is kept, about the run `name` of the data directory of this process as [`verify`] does, with the user's npm cache, and asks npm's registry unless
+/// `offline`.
+pub(crate) fn of_user(
+    name: &str,
+    project: &Path,
+    rev: Option<&str>,
+    offline: Option<Offline>,
+    stop: signed::Stop,
+) -> (Result<Report, Refusal>, Option<Verification>) {
+    let cache = crate::packages::npm_cache();
+    let npm = Npm {
+        cache: cache.as_deref(),
+        registry: match offline {
+            Some(why) => Err(why),
+            None => Ok(signed::Registry {
+                ask: &|packages| signed::ask_registry(packages, stop),
+                fetch: &signed::fetch_from_registry,
+            }),
+        },
+        keys: signed::KEYS,
+        stop,
+    };
+    match crate::data::data_dir() {
+        Ok(data) => verify(&data, name, project, rev, npm),
+        Err(refusal) => (Err(refusal), None),
+    }
+}
+
+/// Where npm's signatures and archives are to be had: its cache, and its registry unless that is not to be asked.
+#[derive(Clone, Copy)]
+pub(crate) struct Npm<'a> {
+    pub cache: Option<&'a Path>,
+    pub registry: Result<signed::Registry<'a>, Offline>,
+    pub keys: &'a [(&'a str, &'a str)],
+    pub stop: signed::Stop<'a>,
+}
+
+/// Compares the run `name` of the data directory `data`, by its local name or its identifier, with the commit `rev`
+/// of the repository that holds `project`, at that folder of it; without a `rev`, with the commit the run started from. The answer is kept
+/// beside the journal, also that there is none when the cause is the run's.
+///
+/// Refuses a run that is not in the journal, one no command of which ran, one of another folder of the repository, one of which no list of files was kept, a commit that cannot be read, and
+/// a repository that lacks the commit the run started from.
+pub(crate) fn verify(
+    data: &Path,
+    name: &str,
+    project: &Path,
+    rev: Option<&str>,
+    npm: Npm,
+) -> (Result<Report, Refusal>, Option<Verification>) {
+    let entry = || {
+        crate::data::check_private(&crate::data::canonical(data))?;
+        journal::find(data, name)
+            .map_err(|e| Refusal::unkeyed(format!("cannot read the journal: {e}")))?
+            .ok_or_else(|| {
+                Refusal::unkeyed("the journal has no such run; it keeps the latest ones")
+            })
+    };
+    let entry = match entry() {
+        Ok(entry) => entry,
+        Err(refusal) => return (Err(refusal), None),
+    };
+    let answer = compare(&entry, project, rev, npm);
+    if (npm.stop)() {
+        let refusal = Refusal::unkeyed("the comparison was cancelled");
+        return (Err(refusal), None);
+    }
+    // A refusal that is about what was asked, a folder or a commit that is not there for one, says nothing of the run.
+    let is_the_runs = || match content_of(&entry) {
+        Ok(content) => rev.is_none() && content.commit.is_none(),
+        Err(_) => true,
+    };
+    let about_run = answer.is_ok() || is_the_runs();
+    let kept = about_run.then(|| kept(&entry, &answer, npm.registry.err()));
+    if let Some(kept) = &kept
+        && let Err(e) = journal::record_verification(data, kept)
+    {
+        eprintln!("journal: the answer is not kept: {e}");
+    }
+    (answer, kept)
+}
+
+/// What is kept of `answer` about the run of `entry`.
+fn kept(
+    entry: &StoredEntry,
+    answer: &Result<Report, Refusal>,
+    offline: Option<Offline>,
+) -> Verification {
+    let name = entry.data.get("localName").and_then(|name| name.as_str());
+    let none = Verification {
+        format_version: VERIFICATION_VERSION,
+        run: entry.id.clone(),
+        local_name: name.unwrap_or_default().to_owned(),
+        at: Timestamp::now().rfc3339(),
+        by: env!("CARGO_PKG_VERSION").to_owned(),
+        offline: offline.is_some(),
+        offline_because: offline.map(|why| why.says().0.to_owned()),
+        commit: None,
+        own_commit: false,
+        result: VerifyResult::None,
+        refusal: None,
+        summary: String::new(),
+        reasons: Vec::new(),
+        signed: 0,
+        excepted: 0,
+    };
+    let report = match answer {
+        Ok(report) => report,
+        Err(refusal) => {
+            return Verification {
+                refusal: Some(refusal.reason.clone()),
+                ..none
+            };
+        }
+    };
+    let reason = |reason: &Reason| VerifyReason {
+        why: reason.why.name(),
+        count: reason.count,
+        at: reason.at.clone(),
+    };
+    Verification {
+        commit: Some(report.commit.clone()),
+        own_commit: report.run_commit.as_ref() == Some(&report.commit),
+        result: match report.result {
+            Outcome::Verified => VerifyResult::Verified,
+            Outcome::Differs => VerifyResult::Differs,
+            Outcome::Unconfirmed => VerifyResult::Unconfirmed,
+        },
+        summary: report.summary.clone(),
+        reasons: report.reasons.iter().map(reason).collect(),
+        signed: report.signatures.signed,
+        excepted: report.excepted.count,
+        ..none
+    }
+}
+
+fn compare(
+    entry: &StoredEntry,
+    project: &Path,
+    rev: Option<&str>,
+    npm: Npm,
+) -> Result<Report, Refusal> {
+    let refuse = |why: &str| Refusal::unkeyed(why.to_owned());
+    let content = content_of(entry).map_err(refuse)?;
+    if rev.is_none() && content.commit.is_none() {
+        return Err(no_commit(entry));
+    }
+    let repo = Repo::of(project, BUDGET).map_err(|e| unread("the repository", e))?;
+    if let Some((_, inside)) = &content.commit
+        && inside != repo.inside().as_bytes()
+    {
+        return Err(Refusal::unkeyed(format!(
+            "the run was of the folder {:?} of its repository, and --repo is {:?}",
+            String::from_utf8_lossy(inside),
+            repo.inside()
+        )));
+    }
+    let commit = match (rev, &content.commit) {
+        (Some(rev), _) => repo
+            .resolve(rev)
+            .map_err(|e| unread("the commit asked for", e))?,
+        (None, Some((commit, _))) => *commit,
+        (None, None) => return Err(no_commit(entry)),
+    };
+    let tree = |commit| repo.tree_of(commit);
+    let target = tree(commit).map_err(|e| unread("the commit asked for", e))?;
+    let base = content
+        .commit
+        .as_ref()
+        .map(|(commit, _)| tree(*commit))
+        .transpose()
+        .map_err(|e| unread("the commit the run started from", e))?;
+    let mut report = Report {
+        run: entry.id.clone(),
+        verdict: entry
+            .data
+            .pointer("/verdict/verdict")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned(),
+        commit: hex(&commit),
+        run_commit: content.commit.as_ref().map(|(c, _)| hex(c)),
+        ..Default::default()
+    };
+    let packages = packages_of(entry)?;
+    let linked = packages.iter().flat_map(|p| p.linked_list.iter().flatten());
+    let linked = linked.map(|link| link.path.clone().into_bytes()).collect();
+    let mut unknown = BTreeMap::new();
+    let mut to_prove = Vec::new();
+    let mut compare = Compare {
+        unknown: &mut unknown,
+        linked: &linked,
+        to_prove: &mut to_prove,
+        repo: &repo,
+        content: &content,
+        report: &mut report,
+        left: MAX_ENTRIES,
+    };
+    let done = match content.root {
+        Some(root) if root != target => {
+            compare.report.folders.add(b".");
+            Ok(())
+        }
+        Some(_) => compare.all_match(target),
+        None => compare.folder(Some(target), base, b""),
+    };
+    done.map_err(|e| unread("a folder of the repository", e))?;
+    // A folder can stand for packages in the list, and the counts are not under the identifier.
+    let altered = packages.as_ref().map_or(0, |p| p.altered);
+    let altered = altered.max(content.altered);
+    let links = compare
+        .links(target, packages.as_ref())
+        .map_err(|e| unread("a folder of the repository", e))?;
+    report.packages = entry.data.get("packages").cloned();
+    let (at, asked): (Vec<_>, Vec<_>) = to_prove.into_iter().unzip();
+    // The packages whose one difference is known for what it is.
+    let mut explained = BTreeSet::new();
+    let proofs = signed::prove(&asked, npm.cache, npm.registry.ok(), npm.keys, npm.stop);
+    for ((path, (package, _)), proof) in at.iter().zip(&asked).zip(proofs) {
+        match proof {
+            Proof::Signed => report.signatures.signed += 1,
+            Proof::SignedWith(from) => {
+                explained.insert(&path[..]);
+                report.signatures.signed += 1;
+                let with = format!("{}, with a file from {}", package, asked[from].0);
+                if !report.signatures.with.contains(&with) {
+                    report.signatures.with.push(with);
+                }
+            }
+            Proof::Other => report.signatures.other.add(path),
+            Proof::OtherInCache => {
+                report.signatures.other.add(path);
+                report.signatures.other_in_cache += 1;
+            }
+            Proof::Unproven(why) => {
+                *report.signatures.unproven.entry(why).or_default() += 1;
+                report.signatures.unproven_paths.add(path);
+            }
+        }
+    }
+    report.reasons = [
+        (Why::TrackedDiffer, report.differing.count),
+        (Why::TrackedMissing, report.missing.count),
+        (Why::FoldersDiffer, report.folders.count),
+        (Why::PackagesAltered, altered),
+        (Why::PackagesNotSigned, report.signatures.other.count),
+        (Why::OtherFiles, unknown.values().sum()),
+        (
+            Why::PackagesUnproven,
+            // Those in a folder that is one member are counted with that folder.
+            content.unconfirmed + report.signatures.unproven_paths.count,
+        ),
+        (Why::WorkspacesUnknown, links),
+        (Why::Submodules, report.submodules.count),
+    ]
+    .into_iter()
+    .filter(|(_, count)| *count > 0)
+    .map(|(why, count)| Reason {
+        why,
+        count,
+        at: match why {
+            Why::OtherFiles => places(&unknown),
+            _ => Vec::new(),
+        },
+    })
+    .collect();
+    report.result = match &report.reasons[..] {
+        [] => Outcome::Verified,
+        [first, ..] if first.why.differs() => Outcome::Differs,
+        _ => Outcome::Unconfirmed,
+    };
+    let coarse = entry
+        .data
+        .pointer("/files/coarse")
+        .and_then(|c| c.as_bool())
+        == Some(true);
+    let excepted = excepted(&report.excepted, &content);
+    let offline = npm.registry.err().filter(|_| !asked.is_empty());
+    report.summary = summary(
+        &report,
+        unknown.len(),
+        &excepted,
+        (content.unconfirmed, coarse),
+        packages.as_ref(),
+    );
+    let listed = packages
+        .iter()
+        .flat_map(|p| p.altered_list.iter().flatten());
+    let changed = |p: &&PackageAltered| {
+        let path = p.path.as_bytes();
+        content.named.contains_key(path) && !explained.contains(path)
+    };
+    let changed = listed.filter(changed).count();
+    if changed > 0 {
+        report.summary += &format!(
+            " Not as npm's cache has them, as `packages.alteredList` says, and perhaps by their own install script: {changed}."
+        );
+    }
+    if let Some(why) = offline {
+        let (name, says) = why.says();
+        report.offline_because = Some(name);
+        report.summary += &format!(" npm's registry was not asked, {says}.");
+    }
+    Ok(report)
+}
+
+/// Those of `unknown` with most, by name when as many.
+fn places(unknown: &BTreeMap<Vec<u8>, u64>) -> Vec<VerifyPlace> {
+    let mut places: Vec<_> = unknown.iter().collect();
+    places.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
+    let places = places.into_iter().take(MAX_PLACES);
+    let at = |(path, count): (&Vec<u8>, &u64)| VerifyPlace {
+        path: String::from_utf8_lossy(path).into_owned(),
+        count: *count,
+    };
+    places.map(at).collect()
+}
+
+/// The sentence of `report`, whose result and reasons are set: they come first, and of the `all` places three are named.
+/// `unmatched` packages are not known to come from the public registry.
+fn summary(
+    report: &Report,
+    all: usize,
+    excepted: &str,
+    (unmatched, coarse): (u64, bool),
+    packages: Option<&PackagesFound>,
+) -> String {
+    let because: Vec<String> = report
+        .reasons
+        .iter()
+        .map(|reason| {
+            let mut says = reason.why.says(reason.count);
+            for (n, at) in reason.at.iter().take(3).enumerate() {
+                // Quoted and cut, since the project chose it.
+                let name: String = at.path.chars().take(40).collect();
+                says += &format!("{}{name:?}", if n == 0 { ", in " } else { ", " });
+            }
+            if !reason.at.is_empty() && all > 3 {
+                says += &format!(" and {} more", all - 3);
+            }
+            says
+        })
+        .collect();
+    let signed = report.signatures.signed;
+    let result = match report.result {
+        Outcome::Verified => {
+            let whose = match signed {
+                0 => "every file is the commit's",
+                _ => "every file is the commit's or of a package npm signed",
+            };
+            match excepted {
+                "" => format!("verified: {whose}"),
+                _ => format!(
+                    "verified, except {excepted}: every other file is{}",
+                    &whose["every file is".len()..]
+                ),
+            }
+        }
+        Outcome::Unconfirmed => "unconfirmed: nothing differs, and ".to_owned(),
+        Outcome::Differs => "differs: ".to_owned(),
+    };
+    let mut says = format!("{result}{}.", because.join("; "));
+    says += &format!(
+        " Tracked files with the commit's content: {}.",
+        report.matched
+    );
+    if signed > 0 {
+        says += &format!(" npm packages with npm's signature: {signed}.");
+        for with in &report.signatures.with {
+            says += &format!(" {with}.");
+        }
+    }
+    if report.signatures.other_in_cache > 0 {
+        let n = report.signatures.other_in_cache;
+        says += &format!(" Not as signed already in npm's cache: {n}.");
+    }
+    let each = report.signatures.unproven.iter();
+    let mut each: Vec<_> = each.map(|(why, n)| format!("{n} {}", why.says())).collect();
+    if unmatched > 0 {
+        each.push(format!(
+            "{unmatched} not known to come from the public registry"
+        ));
+    }
+    if !each.is_empty() {
+        says += &format!(" Without proof: {}.", each.join(", "));
+    }
+    if report.result != Outcome::Verified && !excepted.is_empty() {
+        says += &format!(" Besides, {excepted}.");
+    }
+    if let Some(doubted) = packages.map(|p| p.doubted).filter(|n| *n > 0) {
+        says += &format!(" To look at, packages whose name or source does not agree: {doubted}.");
+    }
+    if coarse {
+        says += " The run had too many files for a list of each, and whole folders stand for what is in them.";
+    }
+    if report.run_commit.is_none() {
+        says += " The run started from no commit, and was compared by its hashes alone.";
+    }
+    says + " The project's .git is not covered."
+}
+
+/// How many files `paths` are, and the first places, a package's by its name; empty for none.
+fn excepted(paths: &Paths, content: &Content) -> String {
+    if paths.count == 0 {
+        return String::new();
+    }
+    let mut places: BTreeMap<String, u64> = BTreeMap::new();
+    for path in &paths.paths {
+        let above = path.match_indices('/').map(|(end, _)| &path[..end]);
+        let package = above
+            .rev()
+            .find_map(|folder| content.named.get(folder.as_bytes()));
+        let package = package.filter(|(p, _)| is_name(&p.name) && is_version(&p.version));
+        // The name of the file, which is one of a few, comes first; the folder is the project's text, quoted and cut.
+        let (folder, name) = split(path);
+        let place = match package {
+            Some((package, _)) => format!("{package} + {name}"),
+            None if folder.is_empty() => name.to_owned(),
+            None => format!(
+                "{name} in {:?}",
+                folder.chars().take(40).collect::<String>()
+            ),
+        };
+        *places.entry(place).or_default() += 1;
+    }
+    let first = places.iter().take(MAX_NAMED);
+    let named: u64 = first.clone().map(|(_, n)| n).sum();
+    let first: Vec<_> = first
+        .map(|(place, n)| match n {
+            1 => place.clone(),
+            _ => format!("{place} ({n})"),
+        })
+        .collect();
+    let more = match paths.count - named {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    let files = if paths.count == 1 { "file" } else { "files" };
+    format!(
+        "{} {files} not checked, {}{more}",
+        paths.count,
+        first.join(", ")
+    )
+}
+
+/// The counts of packages in `entry`; `None` when it has none.
+fn packages_of(entry: &StoredEntry) -> Result<Option<PackagesFound>, Refusal> {
+    let packages = entry.data.get("packages").cloned();
+    packages
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| Refusal::unkeyed(UNKNOWN_FORM.to_owned()))
+}
+
+/// The two forms of a repository that are not read.
+const SHA256: &str = "this version does not read repositories with SHA-256 object names";
+const REFTABLE: &str =
+    "this version does not read repositories that keep their references in reftables";
+
+/// Why a run that is to be compared with its own commit has no answer.
+fn no_commit(entry: &StoredEntry) -> Refusal {
+    let why = entry.data.pointer("/files/noCommit");
+    let why = why.and_then(|why| serde_json::from_value(why.clone()).ok());
+    Refusal::unkeyed(match why {
+        Some(NoCommit::Sha256Repository) => format!("the run's commit is not known: {SHA256}"),
+        Some(NoCommit::ReftableRefs) => format!("the run's commit is not known: {REFTABLE}"),
+        _ => NO_COMMIT.to_owned(),
+    })
+}
+
+const NO_COMMIT: &str = "the run started from no commit, so there is none to compare it with";
+
+/// Why an entry that says something this version does not know is not judged.
+const UNKNOWN_FORM: &str = "the list of the run's files is not one this version reads";
+
+fn unread(what: &str, why: NoCommit) -> Refusal {
+    Refusal::unkeyed(match why {
+        NoCommit::NoRepository => "the folder is in no git repository".to_owned(),
+        NoCommit::NoSuchCommit => format!("{what} is not in the repository, or has no such folder"),
+        NoCommit::Unreadable => format!("{what} cannot be read, or is not in the repository"),
+        NoCommit::OutOfTime => format!("{what} could not be read within {BUDGET:?}"),
+        NoCommit::Sha256Repository => format!("{what} cannot be read: {SHA256}"),
+        NoCommit::ReftableRefs => format!("{what} cannot be read: {REFTABLE}"),
+    })
+}
+
+/// What the members of `entry` say, or why they say nothing.
+fn content_of(entry: &StoredEntry) -> Result<Content, &'static str> {
+    let data = &entry.data;
+    if data.pointer("/verdict/verdict").and_then(|v| v.as_str()) == Some("refused") {
+        return Err("the run was refused: no command ran on any file");
+    }
+    if data.pointer("/files/root").is_some() {
+        return Err(
+            "the run was secure: only one hash over all its files was kept, and no list of them",
+        );
+    }
+    let broken = UNKNOWN_FORM;
+    let Some(members) = entry.sets.as_ref().and_then(|sets| sets.get("over")) else {
+        return Err(
+            "no list of files was kept for the run: it was refused before it had them, they were not read whole, or an earlier version recorded it",
+        );
+    };
+    let ours = data.get("formatVersion").and_then(|v| v.as_u64()) == Some(FORMAT_VERSION.into());
+    if !ours || !entry.id.contains(";over=sha256:") || data.pointer("/files/incomplete").is_some() {
+        return Err(broken);
+    }
+    let line = serde_json::to_value(entry).map_err(|_| broken)?;
+    if !ref_id::validate_envelope(&entry.id, &line).is_ok_and(|v| v.admissible) {
+        return Err("the run's list of files is not the one its identifier was made from");
+    }
+    let mut content = Content::default();
+    for (n, member) in members.iter().enumerate() {
+        read_member(member, n == 0, &mut content).ok_or(broken)?;
+    }
+    // A folder that is one member says all there is in it, and the root of all says everything.
+    let above = |path: &[u8]| {
+        let mut ends = (0..path.len()).filter(|i| path[*i] == b'/');
+        // A package's hash says nothing of those installed in it.
+        ends.any(|end| !matches!(content.at.get(&path[..end]), None | Some(Had::Package(_))))
+    };
+    if content.root.is_some() && members.len() > 1 || content.at.keys().any(|p| above(p)) {
+        return Err(broken);
+    }
+    Ok(content)
+}
+
+fn package_of(named: &str) -> Option<Package> {
+    let (name, version) = named
+        .rsplit_once('@')
+        .filter(|(name, _)| !name.is_empty())?;
+    Some(Package {
+        name: name.to_owned(),
+        version: version.to_owned(),
+    })
+}
+
+/// Adds what `member` says to `content`; `None` when it has another form than the composition writes.
+fn read_member(member: &str, first: bool, content: &mut Content) -> Option<()> {
+    let parsed = ref_id::parse(member).ok().filter(|p| p.status == "ok")?;
+    let qualifier = |key: &str| {
+        let found = parsed.qualifiers.iter().find(|q| q.key == key);
+        found.map(|q| q.value.as_str())
+    };
+    let state = qualifier("state")?;
+    let id = |form: &str| crate::repo::id_of(state.strip_prefix(form)?);
+    let (path, had) = if let Some(file) = qualifier("corpus") {
+        let path = file.strip_suffix("/package.json")?.as_bytes().to_vec();
+        let content_id = id("swh:1:dir:")?;
+        let named = member.strip_prefix("ref:pkg:npm/")?.split(';').next()?;
+        let named = named.replacen("%40", "@", 1);
+        let package = package_of(&named)?;
+        content.named.insert(path.clone(), (package, content_id));
+        (path, Had::Package(content_id))
+    } else if let Some(fragment) = &parsed.fragment {
+        let kind = fragment.refinements.iter().find(|r| r.key == "kind");
+        let claims = fragment.refinements.iter().find(|r| r.key == "claims");
+        let claims = claims.map(|c| c.value.as_str());
+        let had = match kind.map(|k| k.value.as_str()) {
+            None => Had::At(Mode::File { exec: false }, id("swh:1:cnt:")?),
+            Some("exec") => Had::At(Mode::File { exec: true }, id("swh:1:cnt:")?),
+            Some("link") => Had::At(Mode::Link, id("swh:1:cnt:")?),
+            Some("tolerated") => {
+                content.tolerated.insert(decode(&fragment.path)?);
+                Had::At(Mode::File { exec: false }, id("swh:1:cnt:")?)
+            }
+            Some("dir") => Had::At(Mode::Dir, id("swh:1:dir:")?),
+            Some("links") => return id("swh:1:dir:").map(|_| ()),
+            Some(standing @ ("intact" | "claimed" | "altered" | "unconfirmed")) => {
+                content.altered += u64::from(standing == "altered");
+                content.unconfirmed += u64::from(standing == "unconfirmed");
+                let content_id = id("swh:1:dir:")?;
+                if matches!(standing, "intact" | "claimed") {
+                    let named = String::from_utf8(decode(claims?)?).ok()?;
+                    let at = decode(&fragment.path)?;
+                    content.named.insert(at, (package_of(&named)?, content_id));
+                }
+                Had::Package(content_id)
+            }
+            Some("absent") => Had::Absent,
+            Some("base") if first => {
+                content.commit = Some((id("git:")?, decode(&fragment.path)?));
+                return Some(());
+            }
+            _ => return None,
+        };
+        (decode(&fragment.path)?, had)
+    } else if first && state.starts_with("git:") {
+        content.commit = Some((id("git:")?, Vec::new()));
+        return Some(());
+    } else {
+        content.root = Some(id("swh:1:dir:").filter(|_| first)?);
+        return Some(());
+    };
+    content.at.insert(path, had).is_none().then_some(())
+}
+
+/// An error for a path over the bounds.
+fn within(path: &[u8]) -> Result<(), NoCommit> {
+    let depth = path.iter().filter(|b| **b == b'/').count();
+    if depth > MAX_DEPTH || path.len() > MAX_PATH {
+        return Err(NoCommit::Unreadable);
+    }
+    Ok(())
+}
+
+fn is_own_list(path: &[u8], mode: Mode) -> bool {
+    let kind = match mode {
+        Mode::File { exec } => Kind::File { exec },
+        _ => return false,
+    };
+    std::str::from_utf8(path).is_ok_and(|path| packages::is_own_list(path, kind))
+}
+
+struct Compare<'a> {
+    repo: &'a Repo,
+    content: &'a Content,
+    report: &'a mut Report,
+    /// How many of the untracked are not known to be anyone's, neither a published package nor npm's own, by the first
+    /// step of their path.
+    unknown: &'a mut BTreeMap<Vec<u8>, u64>,
+    /// The links the run took for ones to a workspace.
+    linked: &'a BTreeSet<Vec<u8>>,
+    /// The packages that are not the commit's own, by their folder.
+    to_prove: &'a mut Vec<(Vec<u8>, (Package, Id))>,
+    /// The entries of trees that may still be read.
+    left: usize,
+}
+
+impl Compare<'_> {
+    /// Compares the folder at `prefix`, which ends in a slash or is empty: `target` is the tree the commit has there,
+    /// `base` the one the run's own commit has.
+    fn folder(
+        &mut self,
+        target: Option<Id>,
+        base: Option<Id>,
+        prefix: &[u8],
+    ) -> Result<(), NoCommit> {
+        // Each name with what the commit has at it, and what the run had by its own commit.
+        within(prefix)?;
+        let mut names: BTreeMap<Vec<u8>, [Option<(Mode, Id)>; 2]> = BTreeMap::new();
+        for (side, tree) in [target, base].into_iter().enumerate() {
+            for entry in tree.map_or(Ok(Vec::new()), |tree| self.read(tree))? {
+                names.entry(entry.name).or_default()[side] = Some((entry.mode, entry.id));
+            }
+        }
+        for path in self.under(prefix) {
+            let rest = &path[prefix.len()..];
+            let name = rest.split(|b| *b == b'/').next().unwrap_or(rest);
+            names.entry(name.to_vec()).or_default();
+        }
+        for (name, [want, base]) in names {
+            self.repo.in_time()?;
+            within(&name)?;
+            let path = [prefix, &name].concat();
+            let had = match self.content.at.get(&path) {
+                Some(had) => *had,
+                None => base.map_or(Had::Absent, |(mode, id)| Had::At(mode, id)),
+            };
+            let recorded = self.content.at.contains_key(&path);
+            let inside = [&path[..], b"/"].concat();
+            // A folder that is not one member has its parts compared, unless both commits have it and nothing in it
+            // is recorded apart.
+            let is_package = matches!(had, Had::Package(_));
+            let apart = (!recorded || is_package) && self.under(&inside).next().is_some();
+            let tree = |entry: Option<(Mode, Id)>| {
+                entry
+                    .filter(|(mode, _)| *mode == Mode::Dir)
+                    .map(|(_, id)| id)
+            };
+            let is = match had {
+                Had::At(mode, id) => Some((mode, id)),
+                Had::Absent => None,
+                Had::Package(id) => {
+                    match want {
+                        // It is the commit's when nothing is installed in it, on either side.
+                        Some((Mode::Dir, tracked)) if tracked == id && !apart => {
+                            self.all_match(id)?;
+                        }
+                        Some(_) => self.report.folders.add(&path),
+                        // Each has been counted by its level.
+                        None => {
+                            self.report.untracked.add(&path);
+                            if let Some((package, id)) = self.content.named.get(&path) {
+                                self.to_prove.push((path.clone(), (package.clone(), *id)));
+                            }
+                        }
+                    }
+                    if apart {
+                        self.folder(None, None, &inside)?;
+                    }
+                    continue;
+                }
+            };
+            if apart {
+                if want.is_some() && tree(want).is_none() {
+                    self.report.differing.add(&path);
+                }
+                self.folder(tree(want), tree(is), &inside)?;
+                continue;
+            }
+            match (want, is) {
+                (None, None) => {}
+                (None, Some((mode, _))) => {
+                    self.report.untracked.add(&path);
+                    // Let through with nothing to vouch for it, and named; nothing else is. In a `.bin` neither is that.
+                    let in_bin = prefix.ends_with(b"/.bin/");
+                    let is_let = self.content.tolerated.contains(&path) || is_own_list(&path, mode);
+                    if is_let && !in_bin {
+                        self.report.excepted.add(&path);
+                    } else if !self.is_linked(&path, mode) {
+                        let top = path.split(|b| *b == b'/').next().unwrap_or(&path);
+                        *self.unknown.entry(top.to_vec()).or_default() += 1;
+                    }
+                }
+                (Some((Mode::Submodule, _)), _) => self.report.submodules.add(&path),
+                (Some((Mode::Dir, id)), None) => self.each(id, &inside, false)?,
+                (Some(_), None) => self.report.missing.add(&path),
+                (Some((Mode::Dir, a)), Some((Mode::Dir, b))) if a == b => self.all_match(a)?,
+                (Some((Mode::Dir, _)), Some((Mode::Dir, _))) if recorded => {
+                    self.report.folders.add(&path);
+                }
+                (Some((Mode::Dir, a)), Some((Mode::Dir, b))) => {
+                    self.folder(Some(a), Some(b), &inside)?;
+                }
+                (Some(want), Some(is)) if want == is => self.report.matched += 1,
+                // A folder where the commit has a file, or the other way round, differs as one path.
+                (Some(_), Some(_)) => self.report.differing.add(&path),
+            }
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, tree: Id) -> Result<Vec<TreeEntry>, NoCommit> {
+        let entries = self.repo.tree(tree)?;
+        self.left = self
+            .left
+            .checked_sub(entries.len())
+            .ok_or(NoCommit::Unreadable)?;
+        Ok(entries)
+    }
+
+    /// Whether `path` is a link the run took for one to a workspace: [`Compare::links`] judges each of these.
+    fn is_linked(&self, path: &[u8], mode: Mode) -> bool {
+        mode == Mode::Link && self.linked.contains(path)
+    }
+
+    /// How many of the links of `packages`, but for those in a folder that is one member, are not known to lead to a folder
+    /// the commit tracks: the target is not the
+    /// one the list of files has, or it was recorded apart, or it is not in the tree `target`.
+    fn links(&mut self, target: Id, packages: Option<&PackagesFound>) -> Result<u64, NoCommit> {
+        let Some(packages) = packages else {
+            return Ok(0);
+        };
+        let mut known = 0;
+        for link in packages.linked_list.iter().flatten() {
+            let written = object("blob", link.target.as_bytes()).ok();
+            // One in a folder that is one member is counted with that folder.
+            let folder = split(&link.path).0;
+            let mut above = folder
+                .match_indices('/')
+                .map(|(at, _)| at)
+                .chain([folder.len()]);
+            let is_dir = |had: &Had| matches!(had, Had::At(Mode::Dir, _));
+            if above.any(|end| {
+                self.content
+                    .at
+                    .get(&folder.as_bytes()[..end])
+                    .is_some_and(is_dir)
+            }) {
+                known += 1;
+                continue;
+            }
+            // One with no member of its own is the commit's.
+            let at = self.content.at.get(link.path.as_bytes());
+            let is_it =
+                written.is_some_and(|id| at.is_none_or(|had| *had == Had::At(Mode::Link, id)));
+            let Some(to) = led_to(&link.path, &link.target).filter(|_| is_it) else {
+                continue;
+            };
+            let mut ends = to.match_indices('/').map(|(at, _)| at).chain([to.len()]);
+            let apart = ends.any(|end| self.content.at.contains_key(&to.as_bytes()[..end]));
+            if !apart && !to.is_empty() && self.is_folder(target, &to)? {
+                known += 1;
+            }
+        }
+        // One the list has no room for is a path like any other.
+        let listed = packages.linked_list.as_ref().map_or(0, Vec::len);
+        Ok((listed as u64).saturating_sub(known))
+    }
+
+    /// Whether `path` is a folder in the tree `tree`.
+    fn is_folder(&mut self, mut tree: Id, path: &str) -> Result<bool, NoCommit> {
+        for step in path.split('/') {
+            let entry = self.read(tree)?;
+            let below = entry.into_iter().find(|e| e.name == step.as_bytes());
+            let Some(below) = below.filter(|e| e.mode == Mode::Dir) else {
+                return Ok(false);
+            };
+            tree = below.id;
+        }
+        Ok(true)
+    }
+
+    /// The paths recorded apart that start with `prefix`.
+    fn under<'b>(&'b self, prefix: &'b [u8]) -> impl Iterator<Item = &'b Vec<u8>> {
+        self.content
+            .at
+            .range(prefix.to_vec()..)
+            .map(|(path, _)| path)
+            .take_while(move |path| path.starts_with(prefix))
+    }
+
+    /// Counts the files of `tree` as matched.
+    fn all_match(&mut self, tree: Id) -> Result<(), NoCommit> {
+        self.each(tree, b"", true)
+    }
+
+    /// Counts every file of `tree`, which is at `prefix`, as matched or adds it as missing. A submodule in it is a
+    /// folder that cannot be compared.
+    fn each(&mut self, tree: Id, prefix: &[u8], matched: bool) -> Result<(), NoCommit> {
+        within(prefix)?;
+        for entry in self.read(tree)? {
+            self.repo.in_time()?;
+            within(&entry.name)?;
+            let path = [prefix, &entry.name].concat();
+            match entry.mode {
+                Mode::Dir => self.each(entry.id, &[&path[..], b"/"].concat(), matched)?,
+                Mode::Submodule => self.report.submodules.add(&path),
+                _ if matched => self.report.matched += 1,
+                _ => self.report.missing.add(&path),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

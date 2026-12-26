@@ -1,29 +1,67 @@
-[package]
-name = "explosive-sandbox"
+[workspace]
+members = ["crates/core", "crates/ffi"]
+# What plain `cargo test` covers. `crates/ffi` is left out: only the app needs UniFFI, so a build of the binary
+# never compiles it, and `cargo test --workspace` tests it.
+default-members = [".", "crates/core"]
+# Worktrees made under a checkout are repositories of their own; the spikes are throwaway projects.
+exclude = [".claude/worktrees", "spikes"]
+
+# One version for every crate: the core names the product and its version in each run's identifier. The
+# release workflow reads the first `version = "…"` line of this file, which must stay this one.
+[workspace.package]
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
-description = "Run untrusted code in a disposable, memory-capped sandbox and get back a typed verdict of how it ended."
 publish = false
 
-[dependencies]
-clap = { version = "4.6", features = ["derive"] }
+[workspace.dependencies]
 glob = "0.3"
 jsonschema = { version = "0.64", default-features = false }
 libc = "0.2.191"
-libproc = "0.15"
-ref-id = "0.8"
-rmcp = { version = "3.12", features = ["server", "macros", "transport-io"] }
+ref-id = "0.9"
 schemars = "1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+tempfile = "3.27.0"
+uniffi = { version = "=0.33.0", default-features = false, features = ["macro-scaffolding"] }
+
+[package]
+name = "explosive-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Run untrusted code in a disposable, memory-capped sandbox and get back a typed verdict of how it ended."
+publish.workspace = true
+
+[dependencies]
+base64 = "0.22"
+clap = { version = "4.6", features = ["derive"] }
+explosive-sandbox-core = { path = "crates/core" }
+flate2 = "1"
+# Reads git's packs. No later: 0.78 asks for Rust 1.95.
+gix-hash = { version = "0.28", default-features = false, features = ["sha1"] }
+gix-pack = { version = "0.77", default-features = false, features = ["sha1"] }
+gix-zlib = "0.4"
+glob.workspace = true
+libc.workspace = true
+libproc = "0.15"
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8"] }
+ref-id.workspace = true
+rmcp = { version = "3.12", features = ["server", "macros", "transport-io"] }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1-checked = "0.10"
 sha2 = "0.11.3"
+tar = { version = "0.4", default-features = false }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "io-std", "sync"] }
-toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
 [dev-dependencies]
-tempfile = "3.27.0"
+jsonschema.workspace = true
+p256 = { version = "0.14", default-features = false, features = ["alloc"] }
+tempfile.workspace = true
 
 [features]
 # Tests that build and sign launchers, or start containers: cargo test --features integration

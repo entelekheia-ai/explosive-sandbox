@@ -34,9 +34,9 @@ fn run(disk: DiskMode) -> ResolvedRun {
 #[test]
 fn a_hard_run_is_built_like_a_soft_one_on_the_directory_it_is_given() {
     let dir = PathBuf::from("/data/work/container/r1-a-0/disk/project");
-    let hard = invocations(&run(DiskMode::Hard), "es-r1", &dir)
+    let hard = invocations(&run(DiskMode::Hard), "es-r1", &dir, None)
         .unwrap_or_else(|r| panic!("a hard run was refused: {r:?}"));
-    let soft = invocations(&run(DiskMode::Soft), "es-r1", &dir).unwrap();
+    let soft = invocations(&run(DiskMode::Soft), "es-r1", &dir, None).unwrap();
     assert_eq!(hard, soft);
     assert!(
         hard[START]
@@ -147,13 +147,12 @@ mod on_container {
                 r.project.as_deref(),
                 &r.files,
                 None,
-                r.limits.output_bytes,
                 &[],
                 r.limits.disk_mib,
             )
             .unwrap();
             let backend = ContainerBackend::new("alpine");
-            let report = backend.run(&r, &stage).unwrap();
+            let report = backend.run(&r, &stage, &|| ()).unwrap();
             let v = Verdict::finished(
                 &report.observations,
                 BackendId::AppleContainer,
@@ -221,7 +220,6 @@ mod on_container {
                 None,
                 &r.files,
                 None,
-                r.limits.output_bytes,
                 &[],
                 r.limits.disk_mib,
             )
@@ -251,9 +249,9 @@ mod on_container {
 #[test]
 fn a_hard_run_on_a_stage_without_an_image_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
-    let stage = Stage::create(tmp.path(), "r1-a-0", None, &BTreeMap::new(), None, 1 << 20).unwrap();
+    let stage = Stage::create(tmp.path(), "r1-a-0", None, &BTreeMap::new(), None).unwrap();
     let refusal = ContainerBackend::new("alpine")
-        .run(&run(DiskMode::Hard), &stage)
+        .run(&run(DiskMode::Hard), &stage, &|| ())
         .expect_err("a hard run on a plain stage was not refused");
     assert!(refusal.reason.contains("disk image"), "{refusal:?}");
     assert_eq!(refusal.key, None);

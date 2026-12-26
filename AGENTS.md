@@ -9,9 +9,14 @@ shaped for Linux and Windows later.
 | What | Where |
 |---|---|
 | Why it exists, the approaches considered, the measured platform facts | [`docs/explanation/sandbox-verdict-design.md`](docs/explanation/sandbox-verdict-design.md), and the decisions since in [Plan-001](./project/plans/shipped/001-sandbox-verdict-milestone-1.md) |
-| The run spec and the verdict | the Rust types in `src/spec` — the published JSON Schema is generated from them, never hand-edited |
-| The journal of ended runs: what is written, where, rotation and reading back | `src/journal.rs`; the line's format is `JournalEntry` in `src/state.rs` |
-| The status document: the queue and the last runs as one view, and what of an entry it leaves out | `src/status.rs` |
+| The run spec and the verdict | the Rust types in `crates/core/src/spec.rs` and `verdict.rs` — the published JSON Schema is generated from them, never hand-edited |
+| The journal of ended runs: what is written, where, rotation and reading back | `crates/core/src/journal.rs`; the line's format is `JournalEntry` in `crates/core/src/state.rs`, and that of the answers of `verify` kept beside it is `Verification` |
+| What a run started from: the hashes of its files, the commit and what differs from it | `src/stage/tree.rs`, `src/repo.rs`, `src/packages.rs`, `src/pnpm.rs` and `src/compose.rs`, compared with a commit in `src/verify.rs` and with npm's signatures in `src/signed.rs`, the one place that uses the network; the fields are `FilesRead` and `FilesChanged` in `crates/core/src/state.rs`, and why is [ADR-0002](project/adr/0002-the-commit-and-what-differs-from-it.md) |
+| The status document: the queue and the last runs as one view, and what of an entry it leaves out | `crates/core/src/status.rs` |
+| One run by its name, with its command and what it printed, which the status leaves out | `crates/core/src/run_data.rs` |
+| What is portable and what is macOS's | `crates/core` builds with no Darwin-only API and names no backend; stages, launchers, `container`, `setup`, the CLI and the MCP server are in `src/` |
+| What the macOS app calls of the core, and the shape it gets it in | `crates/ffi/src/`, the one crate that knows UniFFI; the Swift source and the XCFramework under `crates/ffi/swift/generated/` are built from it, never edited or committed |
+| What the macOS app knows and decides: reading the state, untrusted text, its link, the notice, Orchard | the library `SandboxKit` of the Swift package `apps/macos/SandboxKit`; its library `SandboxUI` draws, and the app target in `apps/macos/App` only wires |
 | Decisions | [`project/adr/`](project/adr/) |
 | Work in flight | [`project/plans/`](project/plans/) and [`project/tasks/`](project/tasks/) |
 
@@ -41,7 +46,7 @@ shaped for Linux and Windows later.
 - **`bin/explosive-sandbox` is a committed `sh` shim, never a built binary.** It downloads the release
   tarball for its `VERSION` and execs it only if the tarball's sha256 is pinned in `bin/release.sha256`
   and `codesign` and `spctl` accept the binary. Never hand-edit `release.sha256`: the release workflow
-  commits its lines. `VERSION`, `Cargo.toml` and `.claude-plugin/plugin.json` carry one version, and the
+  commits its lines. `VERSION`, `Cargo.toml` (`[workspace.package]`, the one version of every crate) and `.claude-plugin/plugin.json` carry one version, and the
   tag `v<version>` must match all three or the release fails.
 - **The data directory has one resolver, `data::data_dir`.** `--data <dir>` (global flag) sets
   `EXPLOSIVE_SANDBOX_DATA` for the process; add no other way to find it. It must be absolute: a relative
@@ -49,7 +54,10 @@ shaped for Linux and Windows later.
 
 ## Commands
 
-- `cargo test` — unit tests; needs nothing installed.
+- `cargo test` — unit tests of the binary and of `crates/core`; needs nothing installed. `cargo test
+  --workspace` adds those of `crates/ffi`.
+- `cargo check -p explosive-sandbox-core --target aarch64-unknown-linux-gnu` — that the core is still
+  portable; needs the target from `rustup target add`.
 - `cargo test --features integration` adds the tests that build and sign real launchers (needs a C
   compiler and `codesign`) or start containers (needs Apple `container` running with `alpine` pulled, and
   `debian:trixie-slim` for the one test of an image whose `sh` is dash, which skips itself without it);
@@ -62,6 +70,14 @@ shaped for Linux and Windows later.
   the container system, and the `/sandbox-status` pane); `cargo test` does not run them.
 - `scripts/package-plugin.sh [out-dir]` builds the release tree (real binary under `bin/`), not the
   plugin tree the repository holds; `.github/workflows/release.yml` runs it on a `v*` tag.
+- `scripts/build-xcframework.sh`, then `swift test --package-path crates/ffi/swift` — the binding as Swift
+  calls it; needs Xcode and the Rust targets `aarch64-apple-darwin` and `x86_64-apple-darwin`. Run the script
+  again after any change to `crates/core` or `crates/ffi`: the Swift tests run over what it last built.
+- After that script and `cargo build`, `swift test --package-path apps/macos/SandboxKit`: the tests over the
+  binary skip themselves without it, and the one over a real panel while the screen is off or locked.
+  `SANDBOX_SHOTS=<dir>` makes it write each view there as an image. Then `xcodebuild -project apps/macos/ExplosiveSandbox.xcodeproj -scheme
+  ExplosiveSandbox -destination 'generic/platform=macOS' -derivedDataPath apps/macos/build build`: always with
+  that `-derivedDataPath`. An uncommitted `apps/macos/Local.xcconfig` sets one's own identifier and team.
 - `./scripts/check.sh` — the governance gate; needs the `vibe-ops` CLI on `PATH`.
 
 ## Agent config layout
@@ -79,12 +95,12 @@ Rules live in [`.agents/rules/`](.agents/rules/) and reach Claude Code through r
   // SPDX-License-Identifier: Apache-2.0
   ```
 
-  `./scripts/check.sh` refuses a source file without it.
+  `./scripts/check.sh` refuses a source file without it. Swift files carry it too, and nothing checks them.
 
 ## Keeping this file current
 
 1. When you list the repository, compare it with this file.
-2. Update it when a backend is added, a module under `src/` becomes authoritative for something, an
+2. Update it when a backend is added, a module under `src/` or `crates/` becomes authoritative for something, an
    invariant above stops being true, a cargo feature gates a new class of test, or a rule or skill is
    added under `.agents/`.
 3. Edit the one affected line, and mention the edit in the task that caused it.

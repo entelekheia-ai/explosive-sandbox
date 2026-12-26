@@ -1,0 +1,1078 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The status document: who holds a queue slot, who waits and the last runs that ended, as a view over
+//! the queue and the journal computed when asked and never stored.
+
+use std::path::{Path, PathBuf};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::context::{Timestamp, UNNAMED_PREFIX};
+use crate::data;
+use crate::journal;
+use crate::policy::{Policy, Refusal};
+use crate::queue::{self, QueueError};
+use crate::state::{
+    MAX_ID_BYTES, NpmSetting, Omitted, StoredEntry, Verification, VerificationBrief,
+};
+
+/// The version of the document. It rises when a field is removed or changes meaning; a new field keeps
+/// it, and a reader ignores what it does not know.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// How many ended runs the document has when the caller does not say.
+pub const DEFAULT_RECENT: usize = 20;
+
+/// The most ended runs a caller of the `status` command or of `sandbox_status` can ask for.
+pub const MAX_RECENT: usize = 100;
+
+/// The most ended runs [`read`] gives.
+pub const MAX_READ: usize = 250;
+
+/// The most bytes of JSON the view shows of an entry's `data`, and of its `sets`.
+const MAX_DATA_BYTES: usize = 8 * 1024;
+
+/// The longest string, in bytes, and the longest list an entry's `data` is cut to: the first pair always,
+/// each next one only while the entry is over [`MAX_DATA_BYTES`].
+const CUTS: [(usize, usize); 3] = [(1024, 32), (256, 16), (64, 8)];
+
+/// The members of a verdict, of its refusal and of its `enforced` that are text and are shown. Text
+/// anywhere else in a verdict, or in one of these when it is no plain string, could be the run's output in
+/// the form of a later version.
+const VERDICT_TEXT: [&str; 3] = ["verdict", "interruption", "backend"];
+const REFUSAL_TEXT: [&str; 2] = ["key", "reason"];
+const ENFORCED_TEXT: [&str; 6] = ["memory", "network", "filesystem", "pids", "disk", "tree"];
+
+/// The members of `files` and of `changed` that are text and are shown.
+const FILES_TEXT: [&str; 5] = ["tree", "git", "root", "noCommit", "incomplete"];
+
+/// The queue and the last runs at one moment. The two are read one after the other: a run that is ending
+/// can be in `holders` and `recent` at once, or for an instant in neither, as its slot is freed before its
+/// journal line is written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    /// The version of this format.
+    pub format_version: u32,
+    /// When the state was read, RFC 3339 in UTC.
+    pub taken_at: String,
+    /// What the policy lets the queue admit, and how much of it is taken.
+    pub budget: Budget,
+    /// One per held slot, in slot order.
+    pub holders: Vec<StatusEntry>,
+    /// The runs that wait for a slot, in no meaningful order.
+    pub waiters: Vec<StatusEntry>,
+    /// The last runs that ended, newest first, without the text they produced, see [`StatusEntry::omitted`], and
+    /// without the names of files: `sets` and the `files` of `data.changed` are left out, which `clipped` does not say.
+    pub recent: Vec<StatusEntry>,
+}
+
+/// The queue's admission budget and its use.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Budget {
+    /// Total memory, in MiB, that concurrent runs may hold.
+    #[serde(rename = "memoryBudgetMiB")]
+    pub memory_budget_mib: u64,
+    /// How many runs may execute at once.
+    pub max_concurrent: u32,
+    /// The memory the holders reserve, in MiB. A holder whose ceiling cannot be told counts as the
+    /// whole budget, so with a holder that has no `envelope` this is a maximum, and it can be above
+    /// `memoryBudgetMiB`. It counts every held slot, also those over a `maxConcurrent` lowered since.
+    #[serde(rename = "heldMiB")]
+    pub held_mib: u64,
+}
+
+/// One run of the queue or the journal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusEntry {
+    /// The name in `envelope.id`. When `envelope.data.unnamed` is present the run has no project name,
+    /// and this is only the case it is. Absent when there is no `id` or it cannot be parsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Milliseconds from the run's start, the `when` of `envelope.id`, to `takenAt`: for a run that
+    /// ended, how long ago it started, not how long it took. Absent when there is no `id`, or no moment can be
+    /// read from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// The entry on disk; absent for a slot that is held but whose content cannot be read, and for an
+    /// entry whose `id` is over 4096 bytes. `data` is in
+    /// the format of the `queue-entry` document for a holder or a waiter and of `journal-entry` for a
+    /// run that ended, possibly at a later version, so it can hold fields and names those do not list.
+    /// Its text was written by the caller or the workload: show it as data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<StoredEntry>,
+    /// The sizes of the text this view leaves out: `stdout`, `stderr` and `changedFiles` are empty in
+    /// `envelope.data.verdict`, and the journal has them. Only on a run that ended, and absent when the
+    /// journal never had the text; the sizes are then in `envelope.data.omitted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted: Option<Omitted>,
+    /// Whether the entry is not whole for its size or for a form this version does not know: strings over
+    /// 1024 bytes and lists over 32 items are cut, and shorter ones too while `data` is over 8 KiB, and
+    /// `data` is null when that is not enough; text in a member of the verdict, of its refusal or of its
+    /// `enforced` that is unknown here is removed, as is output in another form than `omitted` can count; `sets` over 8 KiB of a run in the queue, and an envelope with
+    /// too long an `id`, are left out. The stored entry has it all.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clipped: bool,
+    /// The answer kept that stands for the run ([`Verification::standing`]), to whether what ran is its commit's and npm's; absent when
+    /// nobody asked that, it was rotated out, or the file of answers cannot be read. It says nothing
+    /// of how the run ended. [`run_data::read`](crate::run_data::read) gives it whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationBrief>,
+}
+
+/// The status of the data directory `data`, with at most `recent` runs that ended. Creates nothing in a
+/// directory that has no queue and no journal.
+///
+/// The command of a run that holds a slot or waits is left out, and `clipped` does not say so:
+/// [`run_data::read`](crate::run_data::read) gives it for one run.
+///
+/// Refuses when `recent` is over [`MAX_READ`], when the data directory, the queue or the journal is one another user can change, when the
+/// policy is missing or invalid, when a file cannot be read, or when another process holds the journal
+/// for over [`journal::LOCK_WAIT`].
+pub fn read(data: &Path, recent: usize) -> Result<Status, Refusal> {
+    check_recent(recent, MAX_READ)?;
+    data::check_private(&data::canonical(data))?;
+    let policy = Policy::load(&data::policy_path(data))?.queue;
+    // The queue first: a run recorded between the two reads is then shown twice, never missed.
+    let queue = queue::snapshot(&data::queue_dir(data)).map_err(no_queue)?;
+    let last = journal::recent(data, recent).map_err(no_journal)?;
+    let ids: Vec<&str> = last.iter().map(|e| e.id.as_str()).collect();
+    // Beside what is asked: a file of answers that cannot be read hides no run.
+    let verified = journal::verifications(data, &ids).unwrap_or_default();
+    let taken_at = Timestamp::now();
+    let with_answer = |entry: StoredEntry| {
+        let all = verified.get(&entry.id);
+        let brief = all.and_then(|all| Verification::standing(all));
+        let brief = brief.map(VerificationBrief::from);
+        StatusEntry {
+            verification: brief,
+            ..ended(entry, &taken_at)
+        }
+    };
+    let ceiling = |entry: &Option<StoredEntry>| entry.as_ref()?.data.get("ceilingMiB")?.as_u64();
+    let held_mib = queue
+        .holders
+        .iter()
+        .map(|h| ceiling(h).unwrap_or(policy.memory_budget_mib))
+        .fold(0, u64::saturating_add);
+    Ok(Status {
+        format_version: FORMAT_VERSION,
+        taken_at: taken_at.rfc3339(),
+        budget: Budget {
+            memory_budget_mib: policy.memory_budget_mib,
+            max_concurrent: policy.max_concurrent,
+            held_mib,
+        },
+        holders: queue
+            .holders
+            .into_iter()
+            .map(|e| queued(e, &taken_at))
+            .collect(),
+        waiters: queue
+            .waiters
+            .into_iter()
+            .map(|e| queued(Some(e), &taken_at))
+            .collect(),
+        recent: last.into_iter().map(with_answer).collect(),
+    })
+}
+
+/// Refuses to give `recent` ended runs when that is more than `most`.
+fn check_recent(recent: usize, most: usize) -> Result<(), Refusal> {
+    if recent > most {
+        return Err(Refusal::unkeyed(format!(
+            "recent is {recent}; at most {most} ended runs can be asked for"
+        )));
+    }
+    Ok(())
+}
+
+/// The refusal for a queue that cannot be read.
+pub(crate) fn no_queue(e: QueueError) -> Refusal {
+    Refusal::unkeyed(format!("cannot read the queue: {e}"))
+}
+
+/// The refusal for a journal that cannot be read.
+pub(crate) fn no_journal(e: std::io::Error) -> Refusal {
+    Refusal::unkeyed(format!("cannot read the journal: {e}"))
+}
+
+/// The view of a run that holds a slot or waits, without its command; `None` is a slot that cannot be read.
+pub(crate) fn queued(mut entry: Option<StoredEntry>, taken_at: &Timestamp) -> StatusEntry {
+    if let Some(data) = entry.as_mut().and_then(|e| e.data.as_object_mut()) {
+        data.remove("argv");
+        data.remove("argvCut");
+    }
+    view(entry, taken_at)
+}
+
+/// The view of a run that ended, with the sizes of what it printed in place of the text.
+pub(crate) fn ended(mut entry: StoredEntry, taken_at: &Timestamp) -> StatusEntry {
+    let (omitted, removed) = take_text(&mut entry.data);
+    // The names of files are text of the project and of the workload, and the view is read by a model too.
+    entry.sets = None;
+    if let Some(changed) = entry.data.get_mut("changed").and_then(Value::as_object_mut) {
+        changed.remove("files");
+    }
+    if let Some(packages) = entry
+        .data
+        .get_mut("packages")
+        .and_then(Value::as_object_mut)
+    {
+        packages.remove("alteredList");
+        packages.remove("doubtedList");
+        packages.remove("looseList");
+        packages.remove("linkedList");
+    }
+    // What a later version adds to these may be a name too.
+    let mut unknown = false;
+    for (name, shown) in [("files", &FILES_TEXT[..]), ("changed", &FILES_TEXT[..])] {
+        if let Some(map) = entry.data.get_mut(name).and_then(Value::as_object_mut) {
+            unknown |= drop_unknown_text(map, shown);
+        }
+    }
+    if let Some(packages) = entry
+        .data
+        .get_mut("packages")
+        .and_then(Value::as_object_mut)
+    {
+        // The names of settings are ours; any other text is not known to be.
+        let ours = |name: &str, value: &mut Value| match (name, value) {
+            ("npmrc", settings) => {
+                let known = serde_json::from_value::<Vec<NpmSetting>>(settings.clone()).is_ok();
+                known.then_some(false)
+            }
+            _ => None,
+        };
+        packages.retain(|name, value| match ours(name, value) {
+            Some(cut) => {
+                unknown |= cut;
+                true
+            }
+            None => {
+                let keep = !holds_text(value);
+                unknown |= !keep;
+                keep
+            }
+        });
+    }
+    let shown = view(Some(entry), taken_at);
+    StatusEntry {
+        omitted,
+        clipped: shown.clipped || removed || unknown,
+        ..shown
+    }
+}
+
+/// The output of `status` and `sandbox_status` over this process's data directory, and whether it is a
+/// document: a [`Status`], or [`refused`], which also answers a `recent` over [`MAX_RECENT`].
+pub fn output(recent: Option<usize>) -> (Value, bool) {
+    let recent = recent.unwrap_or(DEFAULT_RECENT);
+    let read_checked = |dir: PathBuf| {
+        check_recent(recent, MAX_RECENT)?;
+        read(&dir, recent)
+    };
+    match data::data_dir().and_then(read_checked) {
+        Ok(status) => (
+            serde_json::to_value(status).expect("a status is always JSON"),
+            true,
+        ),
+        Err(refusal) => (refused(&refusal), false),
+    }
+}
+
+/// What stands in place of the document when it cannot be read.
+pub fn refused(refusal: &Refusal) -> Value {
+    serde_json::json!({ "ok": false, "refusal": refusal })
+}
+
+/// `entry` with what its identifier says beside it, cut to a bounded size.
+fn view(entry: Option<StoredEntry>, taken_at: &Timestamp) -> StatusEntry {
+    let had_one = entry.is_some();
+    let mut entry = entry.filter(|e| e.id.len() <= MAX_ID_BYTES);
+    let mut clipped = had_one && entry.is_none();
+    let (mut project, mut elapsed_ms) = (None, None);
+    if let Some(e) = &mut entry {
+        (project, elapsed_ms) = derived(&e.id, taken_at);
+        clipped |= clip(&mut e.data);
+        if json_len(&e.sets) > MAX_DATA_BYTES {
+            e.sets = None;
+            clipped = true;
+        }
+    }
+    StatusEntry {
+        project,
+        elapsed_ms,
+        envelope: entry,
+        omitted: None,
+        clipped,
+        verification: None,
+    }
+}
+
+/// The name in `id`, and the milliseconds from its `when` to `taken_at`, zero when the clock went back.
+fn derived(id: &str, taken_at: &Timestamp) -> (Option<String>, Option<u64>) {
+    let Some(parsed) = ref_id::parse(id).ok().filter(|p| p.status == "ok") else {
+        return (None, None);
+    };
+    let elapsed = parsed
+        .qualifiers
+        .iter()
+        .find(|q| q.key == "when")
+        .and_then(|q| Timestamp::parse(&q.value))
+        .map(|when| taken_at.millis_since(&when));
+    let name = match parsed.locator.strip_prefix(UNNAMED_PREFIX) {
+        Some(case) if parsed.r#type == "unknown" => case.to_owned(),
+        _ => parsed.locator,
+    };
+    (Some(name), elapsed)
+}
+
+/// Empties the text a run produced in a journal entry's `data`, as `--secure` does, and returns its
+/// sizes; `None` when there is no verdict, or the entry was stored without the text. The second value
+/// says whether text under a name this version does not know was removed as well.
+fn take_text(data: &mut Value) -> (Option<Omitted>, bool) {
+    let stored_without = data.get("omitted").is_some_and(|o| !o.is_null());
+    let Some(verdict) = data.get_mut("verdict") else {
+        return (None, false);
+    };
+    let Some(members) = verdict.as_object_mut() else {
+        let removed = holds_text(verdict);
+        if removed {
+            *verdict = Value::Null;
+        }
+        return (None, removed);
+    };
+    let size = |v: &Value| v.as_str().map_or(0, |s| s.len() as u64);
+    let mut take = |name: &str, empty: Value| {
+        members
+            .get_mut(name)
+            .map_or(Value::Null, |v| std::mem::replace(v, empty))
+    };
+    let known = |v: &Value, right: bool| v.is_null() || right;
+    let stdout = take("stdout", Value::String(String::new()));
+    let stderr = take("stderr", Value::String(String::new()));
+    let files = take("changedFiles", Value::Array(Vec::new()));
+    let counted = known(&stdout, stdout.is_string())
+        && known(&stderr, stderr.is_string())
+        && known(&files, files.is_array());
+    let files = files.as_array().map_or(&[][..], Vec::as_slice);
+    let counted = counted
+        && files.iter().all(|f| {
+            f.is_object()
+                && f.get("content")
+                    .is_none_or(|c| c.is_null() || c.is_string())
+        });
+    let omitted = Omitted {
+        stdout_bytes: size(&stdout),
+        stderr_bytes: size(&stderr),
+        changed_files: files.len() as u64,
+        changed_files_bytes: files
+            .iter()
+            .filter_map(|f| f.get("content"))
+            .map(size)
+            .sum(),
+    };
+    let mut nested = Vec::new();
+    let mut unknown = false;
+    for (name, shown) in [
+        ("refusal", &REFUSAL_TEXT[..]),
+        ("enforced", &ENFORCED_TEXT[..]),
+    ] {
+        if members.get(name).is_some_and(Value::is_object) {
+            let mut value = members.remove(name).expect("it is there");
+            unknown |= drop_unknown_text(value.as_object_mut().expect("it is one"), shown);
+            nested.push((name.to_owned(), value));
+        }
+    }
+    unknown |= drop_unknown_text(members, &VERDICT_TEXT);
+    members.extend(nested);
+    // An entry stored without its text has none to take: `data.omitted` does not count what is found.
+    let odd =
+        stored_without && omitted.stdout_bytes + omitted.stderr_bytes + omitted.changed_files > 0;
+    (
+        (!stored_without).then_some(omitted),
+        unknown || odd || !counted,
+    )
+}
+
+/// Removes the members of `map` that hold text, except the strings in `shown`, and says whether there was one.
+fn drop_unknown_text(map: &mut serde_json::Map<String, Value>, shown: &[&str]) -> bool {
+    let before = map.len();
+    map.retain(|name, v| (v.is_string() && shown.contains(&name.as_str())) || !holds_text(v));
+    map.len() < before
+}
+
+/// Whether a string that is not empty, or an object's key, is anywhere in `value`.
+fn holds_text(value: &Value) -> bool {
+    match value {
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => items.iter().any(holds_text),
+        Value::Object(map) => !map.is_empty(),
+        _ => false,
+    }
+}
+
+/// The length of `value` as JSON.
+fn json_len(value: &impl Serialize) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |v| v.len())
+}
+
+/// Cuts `data` until it fits [`MAX_DATA_BYTES`], and says whether it cut anything. It names no field, so
+/// what a later version adds is bounded too; what no cut makes fit, such as countless keys, becomes null.
+fn clip(data: &mut Value) -> bool {
+    let mut clipped = false;
+    for (bytes, items) in CUTS {
+        clipped |= cut(data, bytes, items);
+        if json_len(data) <= MAX_DATA_BYTES {
+            return clipped;
+        }
+    }
+    *data = Value::Null;
+    true
+}
+
+/// Cuts every string in `value` to `bytes` and every list to `items`, and says whether it cut one.
+fn cut(value: &mut Value, bytes: usize, items: usize) -> bool {
+    match value {
+        Value::String(text) if text.len() > bytes => {
+            text.truncate(truncate(text, bytes).len());
+            true
+        }
+        Value::Array(list) => {
+            let long = list.len() > items;
+            list.truncate(items);
+            list.iter_mut().fold(long, |c, v| cut(v, bytes, items) | c)
+        }
+        Value::Object(map) => map
+            .values_mut()
+            .fold(false, |c, v| cut(v, bytes, items) | c),
+        _ => false,
+    }
+}
+
+/// The start of `text` that is at most `bytes` long and ends at a character.
+pub(crate) fn truncate(text: &str, bytes: usize) -> &str {
+    let mut end = bytes.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::context::RunContext;
+    use crate::document::{Document, schema_errors, schema_of};
+    use crate::queue::{Queue, Slot};
+    use crate::spec::BackendId;
+    use crate::state::{Entry, QueueEntry};
+
+    const FIXTURES: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/run-state"
+    );
+
+    fn data() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let data = data::create_layout(&t.path().join("data")).unwrap();
+        let policy = serde_json::to_string(&Policy::default()).unwrap();
+        std::fs::write(data::policy_path(&data), policy).unwrap();
+        (t, data)
+    }
+
+    fn fixture(name: &str) -> Value {
+        let text = std::fs::read_to_string(Path::new(FIXTURES).join(name)).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// Writes the journal as another version of the binary could have: `lines`, oldest first.
+    fn write_journal(data: &Path, lines: &[Value]) {
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(data.join("journal/runs.jsonl"), text).unwrap();
+        std::fs::write(data.join("journal/journal.lock"), "").unwrap();
+    }
+
+    fn hold(data: &Path, ceiling_mib: u64) -> (Slot, QueueEntry) {
+        let run = RunContext::mint(Entry::Cli, None, false);
+        let entry = QueueEntry::waiting(&run, BackendId::AppleContainer, ceiling_mib);
+        let queue = Queue::new(data::queue_dir(data), 4096, 1);
+        (queue.acquire(&entry, None).unwrap().0, entry)
+    }
+
+    /// [`read`], checked against the printed schema.
+    fn read_valid(data: &Path) -> Status {
+        let status = read(data, 20).unwrap();
+        let errors = schema_errors(
+            &schema_of(Document::Status),
+            &serde_json::to_value(&status).unwrap(),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        status
+    }
+
+    #[test]
+    fn the_status_fixture_holds() {
+        let committed = fixture("status.json");
+        let errors = schema_errors(&schema_of(Document::Status), &committed);
+        assert!(errors.is_empty(), "{errors:?}");
+        let status: Status = serde_json::from_value(committed.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&status).unwrap(), committed);
+        let taken_at = Timestamp::parse(&status.taken_at).unwrap();
+        for e in status
+            .holders
+            .iter()
+            .chain(&status.waiters)
+            .chain(&status.recent)
+        {
+            let Some(envelope) = &e.envelope else {
+                continue;
+            };
+            assert_eq!(
+                derived(&envelope.id, &taken_at),
+                (e.project.clone(), e.elapsed_ms)
+            );
+            assert!(e.project.is_some() && e.elapsed_ms.is_some());
+        }
+        let ended: Vec<_> = status
+            .recent
+            .iter()
+            .map(|e| {
+                e.envelope.as_ref().unwrap().data["endedAt"]
+                    .as_str()
+                    .unwrap()
+            })
+            .collect();
+        assert!(ended.is_sorted_by(|a, b| a > b), "{ended:?}");
+        // Every shape a reader has to draw is shown.
+        assert!(status.holders.iter().any(|e| e.envelope.is_some()));
+        assert!(status.holders.iter().any(|e| e.envelope.is_none()));
+        assert!(!status.waiters.is_empty());
+        assert!(status.recent.iter().any(|e| e.clipped));
+        // Both ways text can be missing are shown.
+        assert!(status.recent.iter().any(|e| e.omitted.is_some()));
+        assert!(status.recent.iter().any(|e| e.omitted.is_none()));
+    }
+
+    #[test]
+    fn a_holder_and_two_ended_runs_are_shown() {
+        let (_t, data) = data();
+        let (older, newer) = (fixture("journal-ok.json"), fixture("journal-oom.json"));
+        write_journal(&data, &[older.clone(), newer.clone()]);
+        let (_slot, held) = hold(&data, 512);
+        let status = read_valid(&data);
+
+        let [holder] = &status.holders[..] else {
+            panic!("{:?}", status.holders)
+        };
+        let envelope = holder.envelope.as_ref().unwrap();
+        assert_eq!(envelope.id, held.id);
+        assert_eq!(holder.project.as_deref(), Some("unreadable-spec"));
+        let taken_at = Timestamp::parse(&status.taken_at).unwrap();
+        assert_eq!(holder.elapsed_ms, derived(&held.id, &taken_at).1);
+        assert!(holder.elapsed_ms.unwrap() < 60_000);
+        assert_eq!(holder.omitted, None);
+        assert_eq!(
+            status.budget,
+            Budget {
+                memory_budget_mib: 4096,
+                max_concurrent: 1,
+                held_mib: 512
+            }
+        );
+        assert!(status.waiters.is_empty());
+
+        let ids: Vec<_> = status
+            .recent
+            .iter()
+            .map(|e| json!(e.envelope.as_ref().unwrap().id))
+            .collect();
+        assert_eq!(ids, [newer["id"].clone(), older["id"].clone()]);
+        assert_eq!(status.recent[0].project.as_deref(), Some("handbook"));
+        let verdict = &status.recent[0].envelope.as_ref().unwrap().data["verdict"];
+        assert_eq!(verdict["enforced"], newer["data"]["verdict"]["enforced"]);
+    }
+
+    #[test]
+    fn an_empty_data_directory_has_an_empty_status_and_one_never_set_up_is_refused() {
+        let (t, data) = data();
+        let status = read_valid(&data);
+        assert!(status.holders.is_empty() && status.waiters.is_empty() && status.recent.is_empty());
+        assert_eq!(status.budget.held_mib, 0);
+        let e = read(&t.path().join("absent"), 20).unwrap_err();
+        assert_eq!(e.key.as_deref(), Some("setup"));
+    }
+
+    #[test]
+    fn a_slot_that_cannot_be_read_is_still_a_holder_and_counts_as_the_whole_budget() {
+        let (_t, data) = data();
+        let _slot = hold(&data, 10);
+        std::fs::write(data.join("queue/slot-0"), "not an entry").unwrap();
+        let status = read_valid(&data);
+        assert_eq!(status.budget.held_mib, 4096);
+        let most = json!({"id": "x", "data": {"ceilingMiB": u64::MAX}});
+        for (slot, text) in [("slot-0", most.to_string()), ("slot-1", String::new())] {
+            let path = data.join("queue").join(slot);
+            std::fs::write(&path, text).unwrap();
+        }
+        let file = std::fs::File::open(data.join("queue/slot-1")).unwrap();
+        file.lock().unwrap();
+        assert_eq!(read_valid(&data).budget.held_mib, u64::MAX);
+        drop(file);
+        std::fs::write(data.join("queue/slot-0"), "not an entry").unwrap();
+        let status = read_valid(&data);
+        assert_eq!(status.holders.len(), 1);
+        assert_eq!(serde_json::to_value(&status.holders[0]).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn a_runs_output_is_replaced_by_its_sizes() {
+        let (_t, data) = data();
+        let mut line = fixture("journal-ok.json");
+        line["data"]["verdict"]["stdout"] = json!("sécret");
+        line["data"]["verdict"]["stderr"] = json!("secret");
+        line["data"]["verdict"]["changedFiles"] = json!([
+            {"path": "secret-a", "content": "secret", "truncated": false},
+            {"path": "b", "content": null, "truncated": true},
+        ]);
+        write_journal(&data, std::slice::from_ref(&line));
+        let status = read_valid(&data);
+        let omitted = Omitted {
+            stdout_bytes: 7,
+            stderr_bytes: 6,
+            changed_files: 2,
+            changed_files_bytes: 6,
+        };
+        assert_eq!(status.recent[0].omitted, Some(omitted));
+        let shown = serde_json::to_string(&status).unwrap();
+        assert!(!shown.contains("cret"), "{shown}");
+        // Everything else of the entry is as stored.
+        line["data"]["verdict"]["stdout"] = json!("");
+        line["data"]["verdict"]["stderr"] = json!("");
+        line["data"]["verdict"]["changedFiles"] = json!([]);
+        assert_eq!(
+            serde_json::to_value(&status.recent[0].envelope).unwrap(),
+            line
+        );
+    }
+
+    #[test]
+    fn a_secure_entry_keeps_the_sizes_the_journal_has() {
+        let (_t, data) = data();
+        let line = fixture("journal-secure.json");
+        write_journal(&data, std::slice::from_ref(&line));
+        let status = read_valid(&data);
+        assert_eq!(status.recent[0].omitted, None);
+        assert_eq!(
+            serde_json::to_value(&status.recent[0].envelope).unwrap(),
+            line
+        );
+    }
+
+    /// Class: a line this binary does not fully know. None is dropped and none makes the status fail.
+    #[test]
+    fn an_entry_of_a_later_version_or_an_odd_shape_is_still_shown() {
+        let (_t, data) = data();
+        let mut later = fixture("journal-oom.json");
+        later["data"]["verdict"]["verdict"] = json!("a-later-kind");
+        later["data"]["verdict"]["interruption"] = json!("the VM went away");
+        for null in ["exitCode", "signal", "peakMiB", "diskPeakMiB"] {
+            later["data"]["verdict"][null] = Value::Null;
+        }
+        let odd = [
+            json!({"id": "not an identifier", "data": {}}),
+            json!({"id": "ref:folder:x;state=none;when=yesterday", "data": 7}),
+            json!({"id": "ref:folder:x;state=none", "data": {"verdict": "ok"}}),
+            json!({"id": "", "data": {"verdict": {"stdout": 5, "changedFiles": "x"}, "omitted": null}}),
+        ];
+        write_journal(&data, &[&[later.clone()][..], &odd].concat());
+        let status = read_valid(&data);
+        assert_eq!(status.recent.len(), 5);
+        // A null `omitted` is not a record of text that was never stored.
+        assert!(status.recent[0].omitted.is_some());
+        let shown = status.recent[4].envelope.as_ref().unwrap();
+        assert_eq!(shown.data, later["data"]);
+        assert!(status.recent[..4].iter().all(|e| e.elapsed_ms.is_none()));
+        assert_eq!(status.recent[3].project, None);
+    }
+
+    #[test]
+    fn a_waiting_run_is_shown() {
+        let (_t, data) = data();
+        let _slot = hold(&data, 512);
+        let run = RunContext::mint(Entry::Mcp, None, false);
+        let entry = QueueEntry::waiting(&run, BackendId::AppleContainer, 256);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let queue = Queue::new(data::queue_dir(&data), 4096, 1);
+                let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
+                assert!(queue.acquire_unless(&entry, None, &stopped).is_err());
+            });
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut status = read(&data, 20);
+            while status.as_ref().is_ok_and(|s| s.waiters.is_empty())
+                && std::time::Instant::now() < end
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                status = read(&data, 20);
+            }
+            // Before any assertion, so a failure does not leave the thread waiting.
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let status = status.unwrap();
+            assert_eq!(status.holders.len(), 1);
+            assert_eq!(status.waiters.len(), 1);
+            let waiter = &status.waiters[0];
+            assert_eq!(waiter.envelope.as_ref().unwrap().id, run.id);
+            assert_eq!(waiter.project.as_deref(), Some("unreadable-spec"));
+            assert!(waiter.elapsed_ms.is_some());
+            assert_eq!(status.budget.held_mib, 512);
+        });
+    }
+
+    /// The document serves readers that did not ask for the command of a live run; one of a later version,
+    /// longer than any here, does not make the rest of the entry shorter either.
+    #[test]
+    fn the_command_of_a_live_run_is_left_out_and_clips_nothing() {
+        let (_t, data) = data();
+        let _slot = hold(&data, 512);
+        let mut entry = fixture("queue-holder-started.json");
+        entry["data"]["argv"] = json!(vec!["SECRET"; 3000]);
+        entry["data"]["argvCut"] = json!(true);
+        std::fs::write(data.join("queue/slot-0"), entry.to_string()).unwrap();
+        let live = format!("r{}-0-20261210T140311123456789Z", std::process::id());
+        entry["data"]["localName"] = json!(live);
+        let waiting = data.join("queue/waiting").join(format!("{live}.json"));
+        std::fs::write(&waiting, entry.to_string()).unwrap();
+        // As the run that waits does.
+        let lock = std::fs::File::open(&waiting).unwrap();
+        lock.lock().unwrap();
+
+        let status = read_valid(&data);
+        assert_eq!((status.holders.len(), status.waiters.len()), (1, 1));
+        assert_eq!(status.budget.held_mib, 512);
+        for shown in status.holders.iter().chain(&status.waiters) {
+            assert!(!shown.clipped);
+            let data = &shown.envelope.as_ref().unwrap().data;
+            assert!(data.get("argv").is_none() && data.get("argvCut").is_none());
+            assert_eq!(data["timeoutMs"], 60000);
+            assert_eq!(data["startedAt"], "2026-12-10T14:03:13.123456789Z");
+        }
+        assert!(!serde_json::to_string(&status).unwrap().contains("SECRET"));
+    }
+
+    #[test]
+    fn an_entry_0_2_0_wrote_is_shown_whole() {
+        let (_t, data) = data();
+        let _slot = hold(&data, 1);
+        let entry = fixture("queue-holder.json");
+        std::fs::write(data.join("queue/slot-0"), entry.to_string()).unwrap();
+        let status = read_valid(&data);
+        assert_eq!(status.budget.held_mib, 512);
+        let shown = serde_json::to_value(&status.holders[0].envelope).unwrap();
+        assert_eq!(shown, entry);
+    }
+
+    #[test]
+    fn a_read_gives_250_ended_runs_at_most() {
+        let (_t, data) = data();
+        write_journal(&data, &vec![fixture("journal-ok.json"); 260]);
+        assert_eq!(read(&data, 250).unwrap().recent.len(), 250);
+        let refused = read(&data, 251).unwrap_err();
+        assert_eq!(
+            refused.reason,
+            "recent is 251; at most 250 ended runs can be asked for"
+        );
+    }
+
+    /// Class: output under a name this version does not know.
+    /// Every member this version writes is shown: a new one that is text goes in the lists too.
+    #[test]
+    fn a_verdict_of_this_version_loses_nothing_but_its_output() {
+        for name in ["journal-ok.json", "journal-refused-before-a-backend.json"] {
+            let mut data = fixture(name)["data"].clone();
+            let before = data.clone();
+            let (_, removed) = take_text(&mut data);
+            assert!(!removed, "{name}");
+            for member in ["verdict", "refusal", "interruption", "backend", "enforced"] {
+                assert_eq!(data["verdict"][member], before["verdict"][member], "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_text_in_a_verdict_is_removed_and_the_entry_stays() {
+        let (_t, data) = data();
+        let mut named = fixture("journal-ok.json");
+        named["data"]["verdict"]["outputTail"] = json!("SECRET");
+        named["data"]["verdict"]["nested"] = json!([{"SECRET": 1}]);
+        named["data"]["verdict"]["cores"] = json!(4);
+        let mut refused = fixture("journal-refused-before-a-backend.json");
+        refused["data"]["verdict"]["refusal"]["output"] = json!("SECRET");
+        let mut odd = fixture("journal-ok.json");
+        odd["data"]["verdict"]["stdout"] = json!(["SECRET"]);
+        let mut secure = fixture("journal-secure.json");
+        secure["data"]["verdict"]["stdout"] = json!("SECRET");
+        let mut listed = fixture("journal-ok.json");
+        listed["data"]["verdict"] = json!([{"stdout": "SECRET"}]);
+        let mut entries = vec![refused, odd, secure, named, listed];
+        let ok = || fixture("journal-ok.json");
+        for (at, value) in [
+            ("/data/verdict/backend", json!({"x": "SECRET"})),
+            ("/data/verdict/enforced", json!(["SECRET"])),
+            ("/data/verdict/enforced/memory", json!(["SECRET"])),
+            ("/data/verdict/changedFiles", json!(["SECRET"])),
+            (
+                "/data/verdict/changedFiles",
+                json!([{"path": "a", "content": {"x": "SECRET"}}]),
+            ),
+        ] {
+            let mut entry = ok();
+            *entry.pointer_mut(at).expect(at) = value;
+            entries.insert(0, entry);
+        }
+        for (name, value) in [
+            ("interruption", json!({"x": "SECRET"})),
+            ("refusal", json!(["SECRET"])),
+            ("refusal", json!({"key": null, "reason": {"x": "SECRET"}})),
+        ] {
+            let mut entry = ok();
+            entry["data"]["verdict"][name] = value;
+            entries.insert(0, entry);
+        }
+        let mut entry = ok();
+        entry["data"]["verdict"]["enforced"]["output"] = json!("SECRET");
+        entries.insert(0, entry);
+        write_journal(&data, &entries);
+        let status = read_valid(&data);
+        assert!(!serde_json::to_string(&status).unwrap().contains("SECRET"));
+        assert!(status.recent.iter().all(|e| e.clipped));
+        assert_eq!(status.recent[0].omitted, None);
+        let verdict = &status.recent[1].envelope.as_ref().unwrap().data["verdict"];
+        assert_eq!(
+            (&verdict["verdict"], &verdict["cores"]),
+            (&json!("ok"), &json!(4))
+        );
+    }
+
+    #[test]
+    fn a_long_string_is_cut_at_a_character() {
+        let (_t, data) = data();
+        let mut line = fixture("journal-ok.json");
+        line["data"]["argv"] = json!([format!("a{}", "é".repeat(2000))]);
+        write_journal(&data, &[line, fixture("journal-ok.json")]);
+        let status = read_valid(&data);
+        assert!(!status.recent[0].clipped);
+        assert!(status.recent[1].clipped);
+        let shown = &status.recent[1].envelope.as_ref().unwrap().data;
+        assert_eq!(shown["argv"][0], format!("a{}", "é".repeat(511)));
+    }
+
+    /// Class: a file's name, which the workload chooses, in a view a model reads.
+    #[test]
+    fn no_name_of_a_file_is_shown_and_the_counts_are() {
+        let (_t, data) = data();
+        let mut line = fixture("journal-ok.json");
+        line["id"] = json!(format!("{};over=unknown", line["id"].as_str().unwrap()));
+        line["sets"] = json!({"over": ["ref:folder:x;state=none#MARK"]});
+        line["data"]["files"] = json!({"count": 7, "bytes": 1, "hashMs": 1});
+        line["data"]["changed"] = json!({"created": 1, "modified": 0, "deleted": 0, "files": [
+            {"path": "MARK", "kind": "created", "size": 1},
+        ]});
+        line["data"]["packages"] = json!({"intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1, "loose": 1, "npmrc": ["proxy"],
+            "looseList": ["MARK"],
+            "alteredList": [{"path": "MARK", "published": "MARK", "integrity": "", "count": 0, "differences": []}],
+            "doubtedList": [{"path": "MARK", "why": ["no-name"]}],
+        });
+        let mut later = line.clone();
+        later["data"]["files"]["largest"] = json!("MARK");
+        later["data"]["packages"]["npmrc"] = json!(["MARK"]);
+        later["data"]["changed"]["renamed"] = json!([{"from": "MARK"}]);
+        let mut unnamed = fixture("journal-refused-unnamed-project.json");
+        let id = unnamed["id"].as_str().unwrap();
+        unnamed["id"] = json!(id.replace("ref:folder:", "ref:unknown:explosive-sandbox:"));
+        write_journal(&data, &[unnamed, later, line]);
+        let status = read_valid(&data);
+        assert!(!serde_json::to_string(&status).unwrap().contains("MARK"));
+        let shown = &status.recent[0];
+        assert!(!shown.clipped);
+        let data = &shown.envelope.as_ref().unwrap().data;
+        assert_eq!(
+            data["packages"],
+            json!({"intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1, "loose": 1, "npmrc": ["proxy"]})
+        );
+        assert_eq!(
+            (&data["files"]["count"], &data["changed"]["created"]),
+            (&json!(7), &json!(1))
+        );
+        assert!(status.recent[1].clipped);
+        assert_eq!(status.recent[2].project.as_deref(), Some("unnamed-project"));
+    }
+
+    /// Class: an entry of any size, in any member, known or not.
+    #[test]
+    fn no_entry_makes_the_document_large() {
+        let (_t, data) = data();
+        let base = fixture("journal-refused-before-a-backend.json");
+        let with = |change: &dyn Fn(&mut Value)| {
+            let mut line = base.clone();
+            change(&mut line);
+            line
+        };
+        let lines = [
+            with(&|l| l["data"]["argv"] = json!(vec!["\u{1}".repeat(2000); 100])),
+            with(&|l| l["data"]["verdict"]["refusal"]["reason"] = json!("r".repeat(20_000))),
+            with(&|l| l["data"]["verdict"]["interruption"] = json!("i".repeat(20_000))),
+            with(&|l| l["data"]["later"] = json!({"deep": vec![vec!["x".repeat(2000); 40]; 40]})),
+            with(&|l| {
+                for i in 0..2000 {
+                    l["data"][format!("key-{i}")] = json!(i);
+                }
+            }),
+            with(&|l| {
+                l["id"] = json!(format!("{};over=unknown", l["id"].as_str().unwrap()));
+                l["sets"] = json!({"over": vec!["m".repeat(5000); 10]});
+            }),
+            with(&|l| l["id"] = json!(format!("ref:folder:{}", "n".repeat(20_000)))),
+        ];
+        write_journal(&data, &lines);
+        let status = read_valid(&data);
+        assert_eq!(status.recent.len(), lines.len());
+        for entry in &status.recent {
+            // The members of a run that ended are left out at any size.
+            let members = entry
+                .envelope
+                .as_ref()
+                .is_some_and(|e| e.id.contains(";over="));
+            assert_eq!(entry.clipped, !members);
+            let size = serde_json::to_vec(entry).unwrap().len();
+            assert!(size < 2 * MAX_DATA_BYTES, "{size}");
+        }
+        let shown = |i: usize| status.recent[lines.len() - 1 - i].envelope.as_ref();
+        // What is cut leaves the rest of the entry.
+        assert_eq!(shown(0).unwrap().data["verdict"]["verdict"], "refused");
+        assert!(
+            !shown(0).unwrap().data["argv"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            shown(2).unwrap().data["verdict"]["interruption"],
+            "i".repeat(1024)
+        );
+        assert_eq!(shown(4).unwrap().data, Value::Null);
+        assert_eq!(shown(5).unwrap().sets, None);
+        assert_eq!(shown(6), None);
+    }
+
+    #[test]
+    fn a_directory_others_can_change_is_refused() {
+        for (part, says) in [
+            ("", "writable by group"),
+            ("queue", "cannot read the queue"),
+            ("journal", "cannot read the journal"),
+        ] {
+            let (_t, data) = data();
+            let path = data.join(part);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o770)).unwrap();
+            let e = read(&data, 20).unwrap_err();
+            assert!(e.reason.contains(says), "{part}: {}", e.reason);
+        }
+    }
+
+    /// The last answer kept for a run is beside it, with nothing the project wrote.
+    #[test]
+    fn the_last_answer_kept_for_a_run_is_shown_without_its_text() {
+        use crate::context::RunContext;
+        use crate::state::{Entry, JournalEntry, VERIFICATION_VERSION, VerifyResult};
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let data = std::fs::canonicalize(root.path()).unwrap();
+        let policy = serde_json::to_string(&Policy::default()).unwrap();
+        std::fs::write(data.join("policy.json"), policy).unwrap();
+        std::fs::set_permissions(
+            data.join("policy.json"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let journal = data.join("journal");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&journal)
+            .unwrap();
+        let write = |name: &str, text: &str| {
+            std::fs::write(journal.join(name), text).unwrap();
+            let mode = std::fs::Permissions::from_mode(0o600);
+            std::fs::set_permissions(journal.join(name), mode).unwrap();
+        };
+        let run = RunContext::mint(Entry::Cli, None, false);
+        let ended = crate::verdict::Verdict::refused(Refusal::unkeyed("x"), None, None);
+        let entry = JournalEntry::ended(&run, None, ended).to_line().unwrap();
+        write("journal.lock", "");
+        write("runs.jsonl", &format!("{entry}\n"));
+        let shown = || read(&data, 5).unwrap().recent.remove(0);
+        assert_eq!(shown().verification, None);
+        let mut one = Verification {
+            format_version: VERIFICATION_VERSION,
+            run: shown().envelope.unwrap().id,
+            local_name: run.local_name.clone(),
+            at: "2026-12-23T00:00:00Z".into(),
+            by: "0.0.0".into(),
+            offline: true,
+            offline_because: None,
+            own_commit: true,
+            commit: Some("c".into()),
+            result: VerifyResult::Verified,
+            refusal: None,
+            summary: "MARK".into(),
+            reasons: Vec::new(),
+            signed: 1,
+            excepted: 0,
+        };
+        journal::record_verification(&data, &one).unwrap();
+        one.result = VerifyResult::Differs;
+        journal::record_verification(&data, &one).unwrap();
+        one.run = "ref:folder:other".into();
+        journal::record_verification(&data, &one).unwrap();
+        let entry = shown();
+        assert_eq!(
+            entry.verification.as_ref().unwrap().result,
+            VerifyResult::Differs
+        );
+        assert!(!serde_json::to_string(&entry).unwrap().contains("MARK"));
+        let whole = crate::run_data::read(&data, &run.local_name)
+            .unwrap()
+            .unwrap();
+        assert_eq!(whole.verification.unwrap().summary, "MARK");
+        assert_eq!(whole.entry.verification, entry.verification);
+        // A word of a later version is no answer, and never a good one.
+        let path = journal.join("verifications.jsonl");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            text.replace(r#""differs""#, r#""attested""#)
+                .replace(r#""verified""#, r#""attested""#),
+        )
+        .unwrap();
+        assert_eq!(shown().verification.unwrap().result, VerifyResult::None);
+        // Nor is a word of a later form taken in the sense it has here.
+        let later = text.replace(r#""formatVersion":1"#, r#""formatVersion":2"#);
+        assert_ne!(later, text);
+        std::fs::write(&path, later).unwrap();
+        assert_eq!(shown().verification.unwrap().result, VerifyResult::None);
+        // Answers that cannot be read hide no run.
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("/nowhere", &path).unwrap();
+        assert_eq!(shown().verification, None);
+    }
+}

@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: Apache-2.0
+import ExplosiveSandboxCore
+import SwiftUI
+import XCTest
+
+@testable import SandboxKit
+@testable import SandboxUI
+
+func menu(
+  _ state: QueueState, offered: Set<String> = [], note: String? = nil, maxHeight: CGFloat = 900,
+  system: StartOffer? = nil, actions: MenuView.Actions? = nil
+) -> MenuView {
+  MenuView(
+    state: state, system: system, now: Samples.now, offered: offered, note: note, maxHeight: maxHeight, isAnimated: false,
+    actions: actions ?? .init(openRun: { _ in }, openInOrchard: { _ in }, openHistory: {}, openSettings: {}, startSystem: { _ in }, quit: {}))
+}
+
+func history(
+  _ state: QueueState = .current(Samples.status()), run: RunState = .none, selection: Int? = nil,
+  range: TimelineRange = .halfHour, part: RunPart = .details, orchard: OrchardAction = OrchardAction(),
+  system: StartOffer? = nil
+) -> HistoryView {
+  HistoryView(
+    state: state, system: system, run: run, selection: selection.map(Samples.name), now: Samples.now, range: range, part: part,
+    orchard: orchard)
+}
+
+/// Every view over made-up data. Each is drawn; the images are written where SANDBOX_SHOTS says.
+@MainActor final class ShotTests: XCTestCase {
+  private func shoot(_ name: String, _ view: some View, size: CGSize? = nil) throws {
+    for isDark in [false, true] {
+      let drawing = Drawing(view, size: size, isDark: isDark)
+      let image = drawing.image()
+      XCTAssertGreaterThan(image.pixelsWide, 0)
+      guard let shots else { continue }
+      try FileManager.default.createDirectory(atPath: shots, withIntermediateDirectories: true)
+      let png = try XCTUnwrap(image.representation(using: .png, properties: [:]))
+      try png.write(to: URL(fileURLWithPath: "\(shots)/\(name)-\(isDark ? "dark" : "light").png"))
+    }
+  }
+
+  private let states: [(String, QueueState)] = [
+    ("reading", .reading), ("unanswered", .unanswered(since: Samples.now)),
+    (
+      "refused",
+      .refused(
+        key: "policy", reason: "The policy file is not valid JSON at line 3: expected a comma or a closing brace.")
+    ),
+  ]
+
+  func testTheMenu() throws {
+    let all = QueueState.current(Samples.status())
+    try shoot("menu", menu(all, offered: [Samples.name(1)]))
+    try shoot("menu-note", menu(all, note: "handbook: the container is gone."))
+    try shoot("menu-empty", menu(.current(Samples.status(holders: [], waiters: [], recent: []))))
+    try shoot("menu-idle", menu(.current(Samples.status(holders: [], waiters: []))))
+    let many = Samples.status(
+      holders: (0..<12).map { Samples.entry($0 + 100, "holder \($0)", ceiling: 256, held: 5) },
+      waiters: (0..<40).map { Samples.entry($0 + 200, "waiter \($0)", elapsed: UInt64($0) * 1000) }, slots: 13)
+    try shoot("menu-many", menu(.current(many), maxHeight: 700))
+    for (name, state) in states { try shoot("menu-\(name)", menu(state)) }
+  }
+
+  func testTheWindow() throws {
+    let least = CGSize(width: 760, height: 560)
+    let e = Samples.ended
+    let files = [
+      ChangedFile(path: "target/report.txt", content: "12 passed\n", whole: true),
+      ChangedFile(path: "logo.png", content: nil, whole: true), ChangedFile(path: nil, content: "x", whole: false),
+    ]
+    try shoot("window-none", history(), size: least)
+    try shoot(
+      "window-live",
+      history(
+        run: Samples.run(Samples.running[0], argv: ["cargo", "test"]), selection: 1,
+        orchard: OrchardAction(offered: [Samples.name(1)])), size: least)
+    let reserved = QueueState.current(Samples.status(holders: [Samples.reserved], waiters: []))
+    try shoot("window-reserved", history(reserved, run: Samples.run(Samples.reserved), selection: 4), size: least)
+    try shoot("menu-reserved", menu(reserved))
+    try shoot(
+      "window-waiting", history(run: Samples.run(Samples.waiting[0], argv: ["npm", "test"]), selection: 3), size: least)
+    try shoot("window-failed", history(run: Samples.run(e[1], stderr: "npm ERR!\n"), selection: 11), size: least)
+    try shoot("window-cut", history(run: Samples.run(e[2]), selection: 12), size: least)
+    try shoot("window-refused-run", history(run: Samples.run(e[3]), selection: 13), size: least)
+    try shoot("window-secure", history(run: Samples.run(e[4]), selection: 14, range: .twoHours), size: least)
+    try shoot("window-secure-output", history(run: Samples.run(e[4]), selection: 14, part: .output), size: least)
+    try shoot("window-unknown", history(run: Samples.run(e[5]), selection: 15), size: least)
+    try shoot("window-interrupted", history(run: Samples.run(e[7]), selection: 17, range: .day), size: least)
+    try shoot("window-hostile", history(run: Samples.run(e[8]), selection: 18), size: least)
+    try shoot(
+      "window-output",
+      history(run: Samples.run(e[0], stdout: Samples.megabyte, whole: false), selection: 10, part: .output),
+      size: least)
+    try shoot(
+      "window-files", history(run: Samples.run(e[0], files: files, leftOut: 4), selection: 10, part: .files),
+      size: least)
+    try shoot(
+      "window-large", history(run: Samples.run(e[0], stdout: Samples.output), selection: 10, part: .output),
+      size: CGSize(width: 1300, height: 900))
+    try shoot("window-empty", history(.current(Samples.status(holders: [], waiters: [], recent: []))), size: least)
+    try shoot("window-not-found", history(run: .notFound(wasLive: false)), size: least)
+    try shoot("window-gone", history(run: .notFound(wasLive: true)), size: least)
+    try shoot("window-unanswered-run", history(run: .unanswered, selection: 10), size: least)
+    try shoot("window-loading", history(run: .loading, selection: 10), size: least)
+    for (name, state) in states { try shoot("window-\(name)", history(state), size: least) }
+  }
+
+  func testTheOfferToStartTheContainerSystem() throws {
+    func offer(
+      _ state: ContainerSystem.State, kernel: Bool = true, starting: Bool = false, failure: String? = nil
+    ) throws -> StartOffer {
+      try XCTUnwrap(
+        StartOffer(state: state, hasKernel: kernel, isStarting: starting, failure: failure, isUsed: true))
+    }
+    let stopped = try offer(.stopped)
+    try shoot("menu-stopped", menu(.current(Samples.status(holders: [], waiters: [])), system: stopped))
+    try shoot("window-stopped", history(system: stopped), size: CGSize(width: 760, height: 560))
+    for (name, offer) in [
+      ("stopped", stopped), ("stopped-no-kernel", try offer(.stopped, kernel: false)),
+      ("starting", try offer(.stopped, kernel: false, starting: true)),
+      ("failed", try offer(.stopped, failure: "Error: the service did not answer\nin time")),
+      ("no-kernel", try offer(.running, kernel: false)),
+    ] {
+      try shoot("start-\(name)", StartSystemView(offer: offer, start: { _ in }).padding(12).frame(width: 320))
+    }
+  }
+
+  func testOneClickStartsAndDownloadsNothingUnasked() throws {
+    for hasKernel in [true, false] {
+      var started: [Bool] = []
+      let offer = try XCTUnwrap(
+        StartOffer(state: .stopped, hasKernel: hasKernel, isStarting: false, failure: nil, isUsed: true))
+      let drawing = Drawing(StartSystemView(offer: offer, start: { started.append($0) }).padding(12).frame(width: 320))
+      drawing.click(CGPoint(x: 285, y: 22))
+      XCTAssertEqual(started, [false])
+    }
+  }
+
+  func testTheOfferIsMadeOnlyWhenAStartWouldHelp() {
+    func isOffered(_ state: ContainerSystem.State?, kernel: Bool = true, isUsed: Bool = true) -> Bool {
+      StartOffer(state: state, hasKernel: kernel, isStarting: false, failure: nil, isUsed: isUsed) != nil
+    }
+    XCTAssertTrue(isOffered(.stopped))
+    XCTAssertTrue(isOffered(.running, kernel: false))
+    XCTAssertFalse(isOffered(.running))
+    XCTAssertFalse(isOffered(.unknown))
+    XCTAssertFalse(isOffered(.notInstalled))
+    XCTAssertFalse(isOffered(nil))
+    XCTAssertFalse(isOffered(.stopped, isUsed: false))
+  }
+
+  func testTheSuggestions() throws {
+    let pick = SuggestionPick()
+    pick.at = 1
+    let words: [Exact] = ["debian:trixie-slim", "node:22-alpine", "rust:1-trixie"]
+    try shoot(
+      "suggestions", SuggestionList(title: "On this Mac", words: words, pick: pick, choose: { _ in }),
+      size: CGSize(width: 440, height: SuggestionList.height(of: words.count)))
+  }
+
+  func testThePolicy() throws {
+    let text = """
+      { "memoryMiB": {"default": 512, "max": 2048}, "timeoutMs": {"default": 30000, "max": 300000},
+        "outputBytes": {"default": 1048576, "max": 8388608}, "pids": {"default": 256, "max": 1024},
+        "cpus": {"default": 2, "max": 4}, "diskMiB": {"default": 2048, "max": 8192},
+        "queue": {"memoryBudgetMiB": 4096}, "backends": {"default": "apple-container", "allowed": ["apple-container"]},
+        "images": {"default": "alpine", "allowed": ["alpine", "debian:trixie-slim"]}, "networks": ["offline"],
+        "projectPaths": ["/Users/someone/Development"], "nativePaths": [], "masks": [".env", "**/*.pem"],
+        "containerService": "refuse", "disk": "soft" }
+      """
+    let draft = try XCTUnwrap(PolicyDraft(opened: text, applied: text))
+    var bad = draft
+    bad.type("5 min", for: .usual(.time))
+    let actions = PolicyView.Actions(
+      edit: { _ in }, save: {}, confirm: { _ in }, keepEditing: {}, reopen: {}, showFile: {}, chooseFolder: { nil })
+    let refusal = "timeoutMs: default (600000) exceeds max (300000)"
+    let size = CGSize(width: 580, height: 600)
+    for (name, state, status) in [
+      ("open", PolicyState.open(draft), PolicyView.Status()), ("refused", .open(bad), .init(refusal: refusal)),
+      ("unreadable", .open(bad), .init()), ("invalid", .invalid(reason: refusal), .init()),
+      ("none", .refused(key: "setup", reason: "no policy file at /x/policy.json: `setup` has not run"), .init()),
+    ] {
+      try shoot("policy-\(name)", PolicyView(state: state, status: status, actions: actions), size: size)
+    }
+    try shoot(
+      "policy-pending",
+      PolicyView(
+        state: .open(draft), status: .init(canSave: true), actions: actions, pending: [.masks: ".npmrc"]), size: size)
+    let images = ImageList(names: ["alpine:latest", "node:22-alpine", "node:24-trixie-slim"])
+    try shoot(
+      "policy-long", PolicyView(
+        state: .open(draft), status: .init(images: images), actions: actions, pending: [.images: "no"]),
+      size: CGSize(width: 580, height: 1900))
+    XCTAssertEqual(
+      PolicyView.suggestions(images, allowed: ["alpine"], typed: ""), ["node:22-alpine", "node:24-trixie-slim"])
+    XCTAssertEqual(PolicyView.suggestions(images, allowed: ["alpine"], typed: " NODE:22 "), ["node:22-alpine"])
+    XCTAssertEqual(PolicyView.suggestions(images, allowed: [], typed: "debian"), [])
+    XCTAssertEqual(PolicyView.suggestions(nil, allowed: [], typed: ""), [])
+    XCTAssertEqual(
+      PolicyView.missingNote("node:22"), "Not on this Mac. To download it: container image pull node:22")
+    XCTAssertFalse(PolicyView.missingNote("node@sha256:abc").contains("pull"))
+    for hostile: Exact in ["a; rm -rf x", "$(x)", "-x", "a\nb", "a\n", "é"] {
+      XCTAssertEqual(PolicyView.missingNote(hostile), "Not on this Mac.")
+    }
+    let more: [PolicyLoosening] = [
+      .more(.most(.memory), from: 2048, to: 8192), .added(.projectPaths, ["/Users/someone/Development/storefront"]),
+      .added(.backends, ["macos-native"]), .unmasked([".env"]), .softDisk, .startsContainers,
+      .usualBackend("macos-native"), .opensNative(["/Users/someone/Development"]),
+    ]
+    XCTAssertEqual(
+      PolicyLoosening.added(.projectPaths, ["/a  b\u{200B}\u{202E}\n"]).words,
+      "New folder for projects: /a  b⟨U+200B⟩⟨U+202E⟩⟨U+000A⟩")
+    XCTAssertEqual((" a\u{A0}b c " as Exact).shown, "⟨U+0020⟩a⟨U+00A0⟩b c⟨U+0020⟩")
+    try shoot("policy-loosens", PolicyQuestionView(question: .init(kind: .loosens(more), about: ""), actions: actions))
+    try shoot("policy-changed", PolicyQuestionView(question: .init(kind: .changedElsewhere, about: ""), actions: actions))
+  }
+
+  func testTheSettings() throws {
+    func settings(_ isOn: Bool, isRefused: Bool) -> SettingsView {
+      SettingsView(
+        dockIcon: .constant(.withWindow), isOn: .constant(isOn), thresholdMs: .constant(60_000), isRefused: isRefused,
+        openSystemSettings: {})
+    }
+    try shoot("settings", settings(false, isRefused: false))
+    try shoot("settings-refused", settings(true, isRefused: true))
+  }
+
+  func testTheBarIconSaysWhatIsKnownInItsFormAndInWords() throws {
+    let idle = QueueState.current(Samples.status(holders: []))
+    let all: [(QueueState, String)] = [
+      (idle, "Sandbox, nothing running"), (.current(Samples.status()), "Sandbox, slots in use: 2"),
+      (states[0].1, "Sandbox, reading the queue"), (states[1].1, "Sandbox, the queue does not answer"),
+      (states[2].1, "Sandbox, the queue cannot be read"),
+    ]
+    for (state, words) in all {
+      XCTAssertEqual(BarIcon.words(state), words)
+      XCTAssertTrue(BarIcon.image(state).isTemplate)
+    }
+    XCTAssertEqual(Set(all.map { BarIcon.image($0.0).tiffRepresentation }).count, 3)
+    try shoot(
+      "bar-icon",
+      HStack(spacing: 10) {
+        ForEach(0..<3, id: \.self) { Image(nsImage: BarIcon.image(all[$0].0)).foregroundStyle(.primary) }
+      }
+      .padding(8))
+  }
+}

@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Who the app is and how it is signed. The identifier is the released app's: macOS keeps the preferences and the
+// permission for notices under it, so another one starts with neither. The signature is ad hoc, so anyone can build
+// it. Local.xcconfig, which git ignores, sets one's own: PRODUCT_BUNDLE_IDENTIFIER, DEVELOPMENT_TEAM and
+// CODE_SIGN_IDENTITY. The project sets none of them, since what it sets wins over this file.
+PRODUCT_BUNDLE_IDENTIFIER = ai.entelekheia.explosive-sandbox
+CODE_SIGN_STYLE = Manual
+CODE_SIGN_IDENTITY = -
+
+#include? "Local.xcconfig"

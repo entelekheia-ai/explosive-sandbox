@@ -1,0 +1,1069 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The published format of the run state: the queue entry and the journal entry.
+//!
+//! Both are envelopes of the `ref:` scheme: the run's identifier, and our data beside it. Two versions
+//! of the binary can share one data directory, so what is stored is read as a [`StoredEntry`], never
+//! into the types it was written from: those refuse a field or an enum value of a later version.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::context::{RunContext, Timestamp};
+use crate::policy::{Refusal, ResolvedRun};
+use crate::spec::{BackendId, Limits, RunSpec};
+use crate::verdict::Verdict;
+
+/// The version both entries are written at. It rises when a field is removed or changes meaning; a new
+/// field or a new enum value keeps it, and a reader passes over what it does not know.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// The longest identifier a run gets: [`context`](crate::context) bounds each part the project supplies.
+pub const MAX_ID_BYTES: usize = 4096;
+
+/// The version a [`Verification`] is written at; it rises as [`FORMAT_VERSION`] does.
+pub const VERIFICATION_VERSION: u32 = 1;
+
+/// What a comparison of a run with a commit and with npm's signatures answered. Kept beside the journal, whose line for the run is
+/// never written again: a later comparison is another one of these.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Verification {
+    pub format_version: u32,
+    /// The run's whole identifier, with the `over=` that fixes the files it started from: an answer is of these files.
+    pub run: String,
+    pub local_name: String,
+    /// When it was answered, in RFC 3339.
+    pub at: String,
+    /// The version of the binary that answered.
+    pub by: String,
+    /// Whether no registry was asked: a package can be without proof for that alone.
+    pub offline: bool,
+    /// Why none was: `requested`, `policy` for the policy's `verifyNetwork`, or `not-approved` when that one is `ask`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_because: Option<String>,
+    /// The commit it was compared with; absent when there was none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// Whether that is the commit the run started from. An answer about another says nothing of what the run was.
+    #[serde(default)]
+    pub own_commit: bool,
+    pub result: VerifyResult,
+    /// Why there is no answer; only with [`VerifyResult::None`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
+    /// The answer in a sentence. It can hold names the project chose: show it as data. Empty with no answer.
+    #[serde(default)]
+    pub summary: String,
+    /// Why the run is not verified.
+    #[serde(default)]
+    pub reasons: Vec<VerifyReason>,
+    /// How many packages npm signed as they ran.
+    #[serde(default)]
+    pub signed: u64,
+    /// How many files nothing vouches for, that leave a run verified and that the summary names.
+    #[serde(default)]
+    pub excepted: u64,
+}
+
+impl Verification {
+    /// The one of `all`, the answers about one run with the newest first, that stands for the run. Only one about the run's own commit does, and
+    /// what a run started from does not change: so the newest that proved something, `verified` or `differs`, stands before any that could
+    /// not tell, and that before none at all. A run nobody compared with its own commit has none.
+    pub fn standing(all: &[Verification]) -> Option<&Verification> {
+        let own = || {
+            let is_own = |one: &&Verification| one.own_commit || one.result == VerifyResult::None;
+            all.iter().filter(is_own)
+        };
+        let proved = |one: &&Verification| {
+            matches!(one.result, VerifyResult::Verified | VerifyResult::Differs)
+        };
+        let compared = |one: &&Verification| one.result != VerifyResult::None;
+        own()
+            .find(proved)
+            .or_else(|| own().find(compared))
+            .or_else(|| own().next())
+    }
+}
+
+/// The answer in a word. A reader takes one it does not know for no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum VerifyResult {
+    Verified,
+    Differs,
+    Unconfirmed,
+    /// The run cannot be compared.
+    #[serde(other)]
+    None,
+}
+
+/// One reason a run is not verified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VerifyReason {
+    /// Its name, as `verify` prints it. A later version can have others.
+    pub why: String,
+    pub count: u64,
+    /// The folders and files at the project's root that hold what was counted, ten at most.
+    #[serde(rename = "in", default, skip_serializing_if = "Vec::is_empty")]
+    pub at: Vec<VerifyPlace>,
+}
+
+/// A path at the project's root, and how much of what was counted is in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VerifyPlace {
+    pub path: String,
+    pub count: u64,
+}
+
+/// What the status shows of a [`Verification`]: nothing the project wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct VerificationBrief {
+    pub result: VerifyResult,
+    /// When it was answered, in RFC 3339.
+    pub at: String,
+    /// Whether no registry was asked.
+    pub offline: bool,
+    /// The commit it was compared with; absent when there was none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
+impl From<&Verification> for VerificationBrief {
+    fn from(one: &Verification) -> VerificationBrief {
+        VerificationBrief {
+            result: one.result,
+            at: one.at.clone(),
+            offline: one.offline,
+            commit: one.commit.clone(),
+        }
+    }
+}
+
+/// The entrance a run came through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Entry {
+    /// The `run` command.
+    Cli,
+    /// The `sandbox_run` tool.
+    Mcp,
+}
+
+/// Why a run's identifier names no project. The identifier is then `ref:unknown:explosive-sandbox:<case>`; versions
+/// up to 0.2.0 wrote `ref:folder:<case>`, which can equal a real folder's name: read this field, never the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Unnamed {
+    /// The spec has no project, only inline files.
+    InlineFiles,
+    /// The project has no `origin` remote and no manifest name the scheme accepts.
+    UnnamedProject,
+    /// The spec could not be read.
+    UnreadableSpec,
+}
+
+impl Unnamed {
+    /// The wire name, which is also the name in the identifier.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Unnamed::InlineFiles => "inline-files",
+            Unnamed::UnnamedProject => "unnamed-project",
+            Unnamed::UnreadableSpec => "unreadable-spec",
+        }
+    }
+}
+
+/// A record in the `ref:` scheme's envelope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "EnvelopeOf{T}")]
+pub struct Envelope<T> {
+    /// The run's `ref:` identifier; its `when=` is the run's start.
+    #[schemars(length(max = MAX_ID_BYTES))]
+    pub id: String,
+    /// The members of each qualifier of `id` whose value is a digest; absent when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sets: Option<BTreeMap<String, Vec<String>>>,
+    /// What this binary records about the run.
+    pub data: T,
+}
+
+impl<T: Serialize> Envelope<T> {
+    /// The envelope as one line of JSON, without its newline. Errors with the scheme's reason when it
+    /// would refuse the envelope, so such a record is never stored.
+    pub fn to_line(&self) -> Result<String, String> {
+        let value = serde_json::to_value(self).map_err(|e| e.to_string())?;
+        let checked = ref_id::validate_envelope(&self.id, &value).map_err(|e| format!("{e:?}"))?;
+        if !checked.admissible {
+            return Err(checked.reason.unwrap_or_default());
+        }
+        serde_json::to_string(self).map_err(|e| e.to_string())
+    }
+}
+
+/// An entry as it is on disk, whichever version wrote it: a reader takes from `data` only the fields it
+/// needs. An entry read and passed on keeps every field.
+pub type StoredEntry = Envelope<serde_json::Value>;
+
+/// Drops `additionalProperties: false` everywhere in a schema: the entries embed the verdict and the
+/// limits, whose own documents are closed, and a stored entry can hold a later version's fields.
+pub fn open_schema(schema: &mut serde_json::Value) {
+    match schema {
+        serde_json::Value::Object(map) => {
+            if map.get("additionalProperties") == Some(&serde_json::Value::Bool(false)) {
+                map.remove("additionalProperties");
+            }
+            map.values_mut().for_each(open_schema);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(open_schema),
+        _ => {}
+    }
+}
+
+/// A run that holds a queue slot, in `queue/slot-<n>`, or waits for one, in
+/// `queue/waiting/<localName>.json`. The file describes the run; only the slot's lock says it is held.
+pub type QueueEntry = Envelope<QueueData>;
+
+/// The data of a [`QueueEntry`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueData {
+    /// The version of this format. A new field or enum value keeps it: a reader ignores what it does
+    /// not know.
+    pub format_version: u32,
+    /// The run's name inside the data directory.
+    pub local_name: String,
+    /// The process that runs or waits.
+    pub pid: u32,
+    /// The entrance the run came through.
+    pub entry: Entry,
+    /// Why `id` names no project; absent when it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unnamed: Option<Unnamed>,
+    /// The backend the run goes to.
+    pub backend: BackendId,
+    /// The memory the run reserves from the queue's budget, in MiB.
+    #[serde(rename = "ceilingMiB")]
+    pub ceiling_mib: u64,
+    /// When the run got its slot, RFC 3339 in UTC; absent while it waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_since: Option<String>,
+    /// How long the command may run, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// When the command started and its timeout began to count, RFC 3339 in UTC; absent while the run waits
+    /// or is prepared, and when it could not be written in time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    /// The command, at most 8 KiB as JSON; absent when the run asked that no text of it be kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv: Option<Vec<String>>,
+    /// True when `argv` is not the whole command; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv_cut: Option<bool>,
+}
+
+/// The most bytes a bounded command has as JSON, its brackets and escapes included.
+pub const MAX_ARGV_BYTES: usize = 8 * 1024;
+
+/// `argv` cut to [`MAX_ARGV_BYTES`] as JSON, and whether anything is missing: the items from the first while
+/// they fit, then the start of the one that does not, up to a character and unless nothing of it fits. The
+/// items after that one are left out.
+pub fn bounded_argv<T: AsRef<str>>(argv: &[T]) -> (Vec<String>, bool) {
+    let mut kept = Vec::new();
+    let mut left = MAX_ARGV_BYTES - "[]".len();
+    for item in argv {
+        let item = item.as_ref();
+        let around = if kept.is_empty() { 2 } else { 3 }; // Its quotes, and a comma before it.
+        let Some(mut room) = left.checked_sub(around) else {
+            return (kept, true);
+        };
+        let fits = |c: char| {
+            let cost = json_bytes(c);
+            let fits = cost <= room;
+            room -= if fits { cost } else { 0 };
+            fits
+        };
+        let end = item.len() - item.trim_start_matches(fits).len();
+        if end < item.len() {
+            if end > 0 {
+                kept.push(item[..end].to_owned());
+            }
+            return (kept, true);
+        }
+        kept.push(item.to_owned());
+        left = room;
+    }
+    (kept, false)
+}
+
+/// The bytes `c` takes inside a JSON string as `serde_json` writes it.
+fn json_bytes(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        '\0'..='\u{1f}' => 6,
+        _ => c.len_utf8(),
+    }
+}
+
+impl QueueEntry {
+    /// The entry of `run` while it waits to be carried out as `resolved`. It holds the command, bounded by
+    /// [`bounded_argv`], unless the run is [`secure`](RunContext::secure).
+    pub fn of_run(run: &RunContext, resolved: &ResolvedRun) -> QueueEntry {
+        let mut entry = QueueEntry::waiting(run, resolved.backend, resolved.limits.memory_mib);
+        entry.data.timeout_ms = Some(resolved.limits.timeout_ms);
+        if !run.secure {
+            let (argv, cut) = bounded_argv(&resolved.argv);
+            entry.data.argv = Some(argv);
+            entry.data.argv_cut = cut.then_some(true);
+        }
+        entry
+    }
+
+    /// The entry of a run that waits, with no command and no timeout.
+    pub fn waiting(run: &RunContext, backend: BackendId, ceiling_mib: u64) -> QueueEntry {
+        Envelope {
+            id: run.id.clone(),
+            sets: None,
+            data: QueueData {
+                format_version: FORMAT_VERSION,
+                local_name: run.local_name.clone(),
+                pid: std::process::id(),
+                entry: run.entry,
+                unnamed: run.unnamed,
+                backend,
+                ceiling_mib,
+                held_since: None,
+                timeout_ms: None,
+                started_at: None,
+                argv: None,
+                argv_cut: None,
+            },
+        }
+    }
+}
+
+/// One run that ended, a line of `journal/runs.jsonl`.
+pub type JournalEntry = Envelope<JournalData>;
+
+/// The data of a [`JournalEntry`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalData {
+    /// The version of this format. A new field or enum value keeps it: a reader ignores what it does
+    /// not know.
+    pub format_version: u32,
+    /// The run's name inside the data directory; it opens with the pid of the process that ran it.
+    pub local_name: String,
+    /// The entrance the run came through.
+    pub entry: Entry,
+    /// Why `id` names no project; absent when it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unnamed: Option<Unnamed>,
+    /// When the verdict existed, RFC 3339 in UTC.
+    pub ended_at: String,
+    /// The backend; absent when the refusal came before one was chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<BackendId>,
+    /// The spec's command; absent when the spec could not be read or the entry has `omitted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv: Option<Vec<String>>,
+    /// The spec's project path; absent when it has none or could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<PathBuf>,
+    /// The limits the spec asked for, before the policy filled the rest; absent when it could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Limits>,
+    /// How long the run's working copy took to make, in milliseconds, its hashing not counted; absent when the run
+    /// ended before it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_ms: Option<u64>,
+    /// The project's files as the run started from them; absent when the run ended before it had a working copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<FilesRead>,
+    /// How the installed npm packages compare with the published ones; absent when there is none, or the files were not
+    /// read whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packages: Option<PackagesFound>,
+    /// What the run did to the files; absent when no command ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<FilesChanged>,
+    /// The verdict the caller received. When the entry has `omitted`, its `stdout`, `stderr` and
+    /// `changedFiles` are empty, and a refusal's reason and an `interruption` are a fixed sentence.
+    pub verdict: Verdict,
+    /// The sizes of what `--secure` left out of the entry; absent when the entry holds the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted: Option<Omitted>,
+}
+
+/// The files a run started from. Their content is fixed by the `over` of the entry's `id`, the digest of the members
+/// in `sets.over`. It covers the project's files, inline ones included, and not the project's own `.git`, which the
+/// run could read too.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FilesRead {
+    /// The files and symlinks, those of the project's own `.git` not counted.
+    pub count: u64,
+    /// Their size in bytes.
+    pub bytes: u64,
+    /// How long it took to hash them, in milliseconds.
+    pub hash_ms: u64,
+    /// The SWHID of the project's folder, its own `.git` aside. The same files give the same one, whatever is known of
+    /// them; `over` changes too when the project gets a commit, or npm's cache a package. Absent when they were not read
+    /// whole, and when the entry has `omitted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
+    /// The hash of the project's own `.git`, a folder's or a file's SWHID; absent when there is none or it was not
+    /// read whole, and, when the entry has `omitted`, when it is a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<String>,
+    /// The value `over` would have, when the entry has `omitted`: the members are names of files, and are not kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    /// Why the members do not start from a commit; absent when they do, and when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_commit: Option<NoCommit>,
+    /// Whether a member stands for a folder because the members in it did not fit; absent when none does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub coarse: bool,
+    /// Why the files were not read whole; `over` is then `unknown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<Incomplete>,
+}
+
+/// Why a project's repository gives no commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum NoCommit {
+    /// The project is in no repository, or the run has no project.
+    NoRepository,
+    /// The name asked for, `HEAD` for a run, leads to no commit, or the commit has no such folder.
+    NoSuchCommit,
+    /// An object is missing, broken, over a bound, or in a format this does not read.
+    Unreadable,
+    /// The time ran out.
+    OutOfTime,
+    /// The repository names its objects by SHA-256, which this version does not read.
+    Sha256Repository,
+    /// The repository keeps its references in reftables, which this version does not read.
+    ReftableRefs,
+}
+
+/// Why files were not read whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Incomplete {
+    /// The time ran out, or the run was cancelled.
+    OutOfTime,
+    /// A folder is nested deeper than the walk goes.
+    TooDeep,
+    /// There are more entries, or longer paths, than are listed.
+    TooMany,
+    /// An entry cannot be read, or is no file, symlink or folder of the project's volume.
+    Unreadable,
+    /// The bytes of a file are made to collide with others under SHA-1.
+    Collision,
+}
+
+/// The installed npm packages of a project. A package is every folder that a `node_modules` holds, what is installed in
+/// it apart. The reference is the archive npm keeps in the user's own cache, as its index says it came from the public
+/// registry: the project's word is not taken for it, but npm's is, and a project can have led npm astray before. Names, versions and paths are text of the project.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PackagesFound {
+    /// Every file is that of the published package, with none missing and none more.
+    pub intact: u64,
+    /// Something differs: it is not the published package, whatever its name.
+    pub altered: u64,
+    /// There was no published package at hand to compare with. Nothing is known against it, nor for it.
+    pub unconfirmed: u64,
+    /// Those of any kind of which something does not agree about who they are.
+    pub doubted: u64,
+    /// What Node can load as a package, or in the place of one, that is no package's folder: a file or a link in a
+    /// `node_modules`, a folder there whose name starts with a dot, or Yarn's table of packages kept elsewhere. There is
+    /// nothing to compare one with.
+    pub loose: u64,
+    /// Links in a `node_modules` that the lockfile has as links to a folder of the project, which has the link's name:
+    /// npm's workspaces.
+    pub linked: u64,
+    /// Settings in a `.npmrc` of the project by which npm can have been given another archive than the registry's, by
+    /// name; absent when there is none. That there is none proves nothing: it can have been there when npm ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub npmrc: Vec<NpmSetting>,
+    /// The altered ones, at most some 64 KiB with the next lists; absent when the entry has `omitted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub altered_list: Option<Vec<PackageAltered>>,
+    /// The doubted ones; absent when the entry has `omitted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doubted_list: Option<Vec<PackageDoubted>>,
+    /// The paths of the loose ones; absent when the entry has `omitted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loose_list: Option<Vec<String>>,
+    /// The linked ones; absent when the entry has `omitted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_list: Option<Vec<PackageLinked>>,
+    /// Whether packages are counted and not in the lists; absent when none is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+}
+
+/// A link in a `node_modules` to a folder of the project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageLinked {
+    /// The link's path.
+    pub path: String,
+    /// Its target as it is written, from the folder the link is in.
+    pub target: String,
+}
+
+/// A setting of npm by which it can be given another archive than the public registry's.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum NpmSetting {
+    /// Another registry.
+    Registry,
+    /// A proxy, for either protocol.
+    Proxy,
+    /// Certificates are not checked.
+    StrictSsl,
+    /// Certificates are checked against others than the system's.
+    Ca,
+    /// Another file with settings.
+    OtherFile,
+    /// Something in them could not be read: a file over 1 MiB, one of too many, or a key npm makes of something else.
+    Unread,
+}
+
+/// An installed package that is not as it was published.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageAltered {
+    /// Its folder. The hash of what is there is in the member of that path.
+    pub path: String,
+    /// The name and version its manifest declares, which prove nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claims: Option<String>,
+    /// The name and version it was compared with.
+    pub published: String,
+    /// The hash of the published archive.
+    pub integrity: String,
+    /// How many paths differ.
+    pub count: u64,
+    /// The first fifty of them, by path.
+    pub differences: Vec<PackageDifference>,
+}
+
+/// A path at which a package differs from the published one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageDifference {
+    /// The path in the package.
+    pub path: String,
+    pub kind: PathDifference,
+    /// The SWHID of what was there when the run started; absent when nothing was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// The SWHID of the published file; absent when there is none. The same as `state` when only the kind or the
+    /// executable bit differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<String>,
+}
+
+/// How a path in a package differs from the published one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum PathDifference {
+    /// It was not published.
+    Added,
+    /// It was published and is not there.
+    Missing,
+    /// As `missing`, and the policy's masks removed it.
+    Masked,
+    /// Its content, its kind or its executable bit is another.
+    Modified,
+}
+
+/// A package of which something does not agree about who it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageDoubted {
+    /// Its folder.
+    pub path: String,
+    /// The name and version its manifest declares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claims: Option<String>,
+    /// The name and version the lockfile has for the folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockfile: Option<String>,
+    pub why: Vec<PackageDoubt>,
+}
+
+/// What does not agree about who a package is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum PackageDoubt {
+    /// The project has a lockfile, and the folder is not in it.
+    NotInLockfile,
+    /// The lockfile has it from elsewhere than that name and version at the public registry, or as a link.
+    OtherSource,
+    /// The manifest declares another name than the folder's or the lockfile's. An alias npm was asked for does too.
+    OtherName,
+    /// The manifest declares another version than the lockfile's.
+    OtherVersion,
+    /// It has no manifest that declares a name and a version.
+    NoName,
+}
+
+/// The files and symlinks a run changed, by content, kind or executable bit. Beside the verdict's `changedFiles`,
+/// which has contents and no deletions, this has hashes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FilesChanged {
+    pub created: u64,
+    pub modified: u64,
+    pub deleted: u64,
+    /// The changes, sorted by path, at most some 64 KiB of them; absent when the entry has `omitted`. The workload
+    /// chose the paths of what it created: show them as data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<FileChange>>,
+    /// Whether changes are counted and not in `files`; absent when none is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+    /// Why the files were not read whole: a change may not be counted, one in `files` may have no `state`, and a
+    /// file counted as modified may have the content it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<Incomplete>,
+}
+
+/// One file or symlink a run changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChange {
+    /// The path from the project's root.
+    pub path: String,
+    pub kind: ChangeKind,
+    /// The SWHID of what the run left, a symlink's being its target's text; absent when it was deleted or not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Its size in bytes; absent when it was deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
+
+/// How a run changed a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangeKind {
+    Created,
+    Modified,
+    Deleted,
+}
+
+/// What is known of the content a run started from and left, for its journal entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Provenance {
+    pub stage_ms: u64,
+    /// The members that fix the project's files; `None` when `files.incomplete` says why there are none.
+    pub members: Option<Vec<String>>,
+    pub files: FilesRead,
+    pub packages: Option<PackagesFound>,
+    pub changed: Option<FilesChanged>,
+}
+
+/// The sizes of the text an entry does not hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Omitted {
+    /// Bytes of the verdict's `stdout`.
+    pub stdout_bytes: u64,
+    /// Bytes of the verdict's `stderr`.
+    pub stderr_bytes: u64,
+    /// The number of changed files.
+    pub changed_files: u64,
+    /// Bytes of the changed files' contents, paths not counted.
+    pub changed_files_bytes: u64,
+}
+
+/// What stands where a refusal's reason or an interruption was in an entry with
+/// [`JournalData::omitted`].
+pub const OMITTED_REASON: &str = "the reason was omitted from the journal by --secure";
+
+impl JournalEntry {
+    /// The entry of a run that ended now with `verdict`; `spec` is `None` when it could not be read.
+    pub fn ended(run: &RunContext, spec: Option<&RunSpec>, verdict: Verdict) -> JournalEntry {
+        Envelope {
+            id: run.id.clone(),
+            sets: None,
+            data: JournalData {
+                format_version: FORMAT_VERSION,
+                local_name: run.local_name.clone(),
+                entry: run.entry,
+                unnamed: run.unnamed,
+                ended_at: Timestamp::now().rfc3339(),
+                backend: verdict.backend,
+                argv: spec.map(|s| s.argv.clone()),
+                project: spec.and_then(|s| s.project.clone()),
+                limits: spec.map(|s| s.limits.clone()),
+                stage_ms: None,
+                files: None,
+                packages: None,
+                changed: None,
+                verdict,
+                omitted: None,
+            },
+        }
+    }
+
+    /// [`JournalEntry::ended`] keeping no text the caller or the workload wrote: no `argv`, the
+    /// verdict's `stdout`, `stderr` and `changedFiles` empty, a refusal keeping its `key` with
+    /// [`OMITTED_REASON`] for its reason, that same sentence for an `interruption`, and their sizes in
+    /// `omitted`. The project's path and the identifier stay. `verdict` is not changed.
+    pub fn ended_without_text(
+        run: &RunContext,
+        spec: Option<&RunSpec>,
+        verdict: &Verdict,
+    ) -> JournalEntry {
+        let size = |n: usize| n as u64;
+        let omitted = Omitted {
+            stdout_bytes: size(verdict.stdout.len()),
+            stderr_bytes: size(verdict.stderr.len()),
+            changed_files: size(verdict.changed_files.len()),
+            changed_files_bytes: verdict
+                .changed_files
+                .iter()
+                .filter_map(|f| f.content.as_ref())
+                .map(|c| size(c.len()))
+                .sum(),
+        };
+        // Every field is named, so a field added to the verdict has to be judged here.
+        let bare = Verdict {
+            verdict: verdict.verdict,
+            exit_code: verdict.exit_code,
+            signal: verdict.signal,
+            peak_mib: verdict.peak_mib,
+            disk_peak_mib: verdict.disk_peak_mib,
+            duration_ms: verdict.duration_ms,
+            queued_ms: verdict.queued_ms,
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: verdict.truncated,
+            changed_files: Vec::new(),
+            refusal: verdict.refusal.as_ref().map(|r| Refusal {
+                key: r.key.clone(),
+                reason: OMITTED_REASON.to_owned(),
+            }),
+            interruption: verdict
+                .interruption
+                .as_ref()
+                .map(|_| OMITTED_REASON.to_owned()),
+            backend: verdict.backend,
+            enforced: verdict.enforced,
+        };
+        let mut entry = JournalEntry::ended(run, spec, bare);
+        entry.data.argv = None;
+        entry.data.omitted = Some(omitted);
+        entry
+    }
+
+    /// The entry with `provenance`: the digest of the members as `over` in the identifier, and the members in `sets`. An
+    /// entry with `omitted` gets the digest in its data and no name of a file. The identifier still opens as the queue
+    /// entry's, and covers it in the scheme's sense.
+    pub fn with_provenance(mut self, provenance: Provenance) -> JournalEntry {
+        let Provenance {
+            stage_ms,
+            members,
+            mut files,
+            mut packages,
+            mut changed,
+        } = provenance;
+        let root = members.as_deref().and_then(|m| ref_id::digest(m).ok());
+        if self.data.omitted.is_some() {
+            files.root = root;
+            // Of a clean checkout it is a name anyone can look up.
+            files.tree = None;
+            // The `.git` of a linked worktree is a file, and no hash of one file is kept.
+            files.git = files.git.filter(|git| git.starts_with("swh:1:dir:"));
+            if let Some(changed) = &mut changed {
+                changed.files = None;
+            }
+            if let Some(packages) = &mut packages {
+                packages.altered_list = None;
+                packages.doubted_list = None;
+                packages.loose_list = None;
+                packages.linked_list = None;
+                packages.cut = false;
+            }
+        } else if let (Some(root), Some(members)) = (root, members) {
+            self.id.push_str(&format!(";over={root}"));
+            self.sets = Some(BTreeMap::from([("over".to_owned(), members)]));
+        } else {
+            self.id.push_str(";over=unknown");
+        }
+        self.data.stage_ms = Some(stage_ms);
+        self.data.files = Some(files);
+        self.data.packages = packages;
+        self.data.changed = changed;
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verdict::{
+        Enforced, FilesystemEnforcement, NetworkEnforcement, Observations, RunOutcome, Strength,
+        TreeEnforcement, VerdictKind,
+    };
+
+    #[test]
+    fn a_character_is_counted_as_it_is_written() {
+        for c in '\0'..=char::MAX {
+            let written = serde_json::to_string(&c.to_string()).unwrap().len() - 2;
+            assert_eq!(json_bytes(c), written, "{c:?}");
+        }
+    }
+
+    /// Class: commands past the bound, in every way they get there. What is kept is as much as fits.
+    #[test]
+    fn a_bounded_command_is_the_start_of_the_command_as_far_as_it_fits() {
+        let size = |argv: &[String]| serde_json::to_vec(argv).unwrap().len();
+        let huge = |unit: &str| vec!["sh".to_owned(), "-c".to_owned(), unit.repeat(1 << 20)];
+        for (what, argv, spare) in [
+            ("one huge item", huge("a"), 0),
+            ("control characters", huge("\u{1}"), 5),
+            ("quotes and newlines", huge("\"\n"), 1),
+            ("two-byte characters", huge("é"), 1),
+            ("four-byte characters", huge("𝄞"), 3),
+            ("countless items", vec!["ab".to_owned(); 100_000], 4),
+            ("countless empty items", vec![String::new(); 100_000], 2),
+        ] {
+            let (kept, cut) = bounded_argv(&argv);
+            assert!(cut, "{what}");
+            let size = size(&kept);
+            assert!(size <= MAX_ARGV_BYTES, "{what}: {size}");
+            assert!(size + spare >= MAX_ARGV_BYTES, "{what}: {size}");
+            let last = kept.len() - 1;
+            assert_eq!(kept[..last], argv[..last], "{what}");
+            assert!(!kept[last].is_empty() || argv[last].is_empty(), "{what}");
+            assert!(argv[last].starts_with(&kept[last]), "{what}");
+            let (again, cut) = bounded_argv(&kept);
+            assert_eq!((again, cut), (kept, false), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_just_fits_is_whole_and_one_byte_more_is_not() {
+        let fits = vec!["a".repeat(MAX_ARGV_BYTES - 9), "bc".to_owned()];
+        assert_eq!(bounded_argv(&fits), (fits.clone(), false));
+        let mut over = fits.clone();
+        over[1].push('d');
+        assert_eq!(bounded_argv(&over), (fits, true));
+        // An item nothing of which fits is not shown as an empty one.
+        let full = vec!["a".repeat(MAX_ARGV_BYTES - 7), "bc".to_owned()];
+        assert_eq!(bounded_argv(&full), (full[..1].to_vec(), true));
+        assert_eq!(bounded_argv::<&str>(&[]), (Vec::new(), false));
+    }
+
+    fn resolved(argv: Vec<String>) -> ResolvedRun {
+        let policy = crate::policy::Policy::default();
+        let spec = serde_json::json!({"argv": argv, "files": {"a": "b"}});
+        crate::policy::resolve(&serde_json::from_value(spec).unwrap(), &policy).unwrap()
+    }
+
+    /// A reader counts a slot over 64 KiB as the whole budget.
+    #[test]
+    fn an_entry_with_the_longest_command_and_identifier_stays_far_below_what_a_reader_takes() {
+        let mut run = RunContext::mint(Entry::Cli, None, false);
+        let resolved = resolved(vec!["\u{1}\"é".repeat(100_000); 3]);
+        let plain = QueueEntry::of_run(&run, &resolved);
+        assert_eq!(plain.data.argv_cut, Some(true));
+        assert!(plain.to_line().unwrap().len() < 10 * 1024);
+        run.id = "i".repeat(MAX_ID_BYTES);
+        let line = serde_json::to_string(&QueueEntry::of_run(&run, &resolved)).unwrap();
+        assert!(line.len() < 16 * 1024, "{}", line.len());
+    }
+
+    #[test]
+    fn a_secure_run_has_no_command_in_its_entry_whoever_asked() {
+        let spec = |secure: bool| -> RunSpec {
+            serde_json::from_value(serde_json::json!({
+                "argv": ["MARK"], "files": {"a": "b"}, "secure": secure
+            }))
+            .unwrap()
+        };
+        let resolved = resolved(vec!["MARK".into()]);
+        for (asked, in_spec) in [(false, false), (true, false), (false, true), (true, true)] {
+            let run = RunContext::mint(Entry::Cli, Some(&spec(in_spec)), asked);
+            assert_eq!(run.secure, asked || in_spec);
+            let entry = QueueEntry::of_run(&run, &resolved);
+            assert_eq!(entry.data.argv.is_none(), run.secure);
+            assert_eq!(entry.data.argv_cut, None);
+            assert_eq!(entry.data.timeout_ms, Some(resolved.limits.timeout_ms));
+            assert_eq!(entry.to_line().unwrap().contains("MARK"), !run.secure);
+        }
+        assert!(RunContext::mint(Entry::Cli, None, true).secure);
+    }
+
+    fn provenance(members: Option<Vec<String>>) -> Provenance {
+        Provenance {
+            stage_ms: 5,
+            files: FilesRead {
+                count: 2,
+                incomplete: members.is_none().then_some(Incomplete::OutOfTime),
+                ..Default::default()
+            },
+            members,
+            packages: None,
+            changed: Some(FilesChanged {
+                created: 1,
+                files: Some(vec![FileChange {
+                    path: "MARK-made".into(),
+                    kind: ChangeKind::Created,
+                    state: None,
+                    size: Some(3),
+                }]),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// The journal's identifier is the queue's with the content added, and the queue's covers it, whether or not the
+    /// run has a project.
+    #[test]
+    fn an_entrys_identifier_gains_the_digest_of_its_members() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("package.json"), r#"{"name":"named"}"#).unwrap();
+        let named = serde_json::json!({"argv": ["x"], "project": t.path()});
+        let inline = serde_json::json!({"argv": ["x"], "files": {"a": "b"}});
+        for (spec, subject) in [
+            (named, ("folder", "named")),
+            (inline, ("unknown", "explosive-sandbox:inline-files")),
+        ] {
+            let run = RunContext::mint(
+                Entry::Cli,
+                Some(&serde_json::from_value(spec).unwrap()),
+                false,
+            );
+            assert_eq!(run.subject(), subject);
+            let members = ["#MARK-a", "#MARK-b"]
+                .map(|f| format!("ref:{}:{};state=none{f}", subject.0, subject.1))
+                .to_vec();
+            let refused = Verdict::refused(Refusal::unkeyed("x"), None, None);
+            let ended = |provenance: Provenance| {
+                JournalEntry::ended(&run, None, refused.clone()).with_provenance(provenance)
+            };
+            let entry = ended(provenance(Some(members.clone())));
+            let root = ref_id::digest(&members).unwrap();
+            assert_eq!(entry.id, format!("{};over={root}", run.id));
+            assert_eq!(entry.sets.as_ref().unwrap()["over"], members);
+            assert!(ref_id::covers(&run.id, &entry.id));
+            entry.to_line().unwrap();
+
+            let unread = ended(provenance(None));
+            assert_eq!(unread.id, format!("{};over=unknown", run.id));
+            assert_eq!(unread.sets, None);
+            assert!(ref_id::covers(&run.id, &unread.id));
+            unread.to_line().unwrap();
+
+            let secure = JournalEntry::ended_without_text(&run, None, &refused)
+                .with_provenance(provenance(Some(members)));
+            assert_eq!((&secure.id, &secure.sets), (&run.id, &None));
+            let line = secure.to_line().unwrap();
+            assert!(!line.contains("MARK"), "{line}");
+            assert_eq!(secure.data.files.unwrap().root, Some(root));
+            assert_eq!(secure.data.changed.unwrap().created, 1);
+        }
+    }
+
+    /// An interruption quotes what a tool of the host printed, so `--secure` replaces it as it does a
+    /// refusal's reason; the kind and what was enforced stay.
+    #[test]
+    fn a_secure_entry_keeps_the_interrupted_kind_and_not_its_text() {
+        let enforced = Enforced {
+            memory: Strength::Hard,
+            network: NetworkEnforcement::Blocked,
+            filesystem: FilesystemEnforcement::Clone,
+            pids: Strength::Hard,
+            disk: Strength::Soft,
+            tree: TreeEnforcement::Contained,
+        };
+        let verdict = Verdict::finished(
+            &Observations {
+                interruption: Some("reading the counters failed: MARK".into()),
+                ..Default::default()
+            },
+            BackendId::AppleContainer,
+            enforced,
+            RunOutcome::default(),
+        );
+        let run = RunContext::mint(Entry::Cli, None, false);
+        let kept = JournalEntry::ended_without_text(&run, None, &verdict);
+        assert!(!kept.to_line().unwrap().contains("MARK"));
+        assert_eq!(kept.data.verdict.verdict, VerdictKind::Interrupted);
+        assert_eq!(
+            kept.data.verdict.interruption.as_deref(),
+            Some(OMITTED_REASON)
+        );
+        assert_eq!(kept.data.verdict.enforced, Some(enforced));
+        let whole = JournalEntry::ended(&run, None, verdict.clone());
+        assert_eq!(whole.data.verdict, verdict);
+    }
+
+    /// Class: an answer that hides a better one, or that is about something else.
+    #[test]
+    fn the_answer_that_stands_for_a_run_is_about_its_commit_and_proved() {
+        use super::VerifyResult::{Differs, None as No, Unconfirmed, Verified};
+        let one = |result, own_commit, at: usize| Verification {
+            format_version: VERIFICATION_VERSION,
+            run: String::new(),
+            local_name: String::new(),
+            at: at.to_string(),
+            by: String::new(),
+            offline: false,
+            offline_because: None,
+            commit: None,
+            own_commit,
+            result,
+            refusal: None,
+            summary: String::new(),
+            reasons: Vec::new(),
+            signed: 0,
+            excepted: 0,
+        };
+        // Newest first, with the place of the one that stands.
+        for (all, stands) in [
+            (vec![], None),
+            (vec![(Verified, true)], Some(0)),
+            // Another commit, whatever it says.
+            (vec![(Differs, false), (Verified, true)], Some(1)),
+            (vec![(Verified, false)], None),
+            // Offline after one with the network.
+            (
+                vec![(Unconfirmed, true), (No, false), (Verified, true)],
+                Some(2),
+            ),
+            (vec![(Unconfirmed, true), (Differs, true)], Some(1)),
+            // Two that proved something.
+            (vec![(Differs, true), (Verified, true)], Some(0)),
+            (vec![(Verified, true), (Differs, true)], Some(0)),
+            // None that did.
+            (vec![(Unconfirmed, true), (No, false)], Some(0)),
+            (vec![(No, false), (Unconfirmed, true)], Some(1)),
+            (vec![(No, false)], Some(0)),
+        ] {
+            let all: Vec<_> = all
+                .into_iter()
+                .enumerate()
+                .map(|(n, (r, own))| one(r, own, n))
+                .collect();
+            let got = Verification::standing(&all).map(|one| one.at.clone());
+            assert_eq!(got, stands.map(|n: usize| n.to_string()), "{all:?}");
+        }
+    }
+}

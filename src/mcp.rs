@@ -19,6 +19,7 @@ use crate::spec::RunSpec;
 use crate::state::Entry;
 use crate::status;
 use crate::verdict::Verdict;
+use crate::verify::{self, Asker, Offline};
 
 /// The most `sandbox_run` calls in flight, waiting or running. Each holds a blocking thread while it
 /// waits for a queue slot, so an unbounded burst would use up the pool `sandbox_validate` needs; the
@@ -37,6 +38,47 @@ struct StatusArgs {
     #[serde(default)]
     #[schemars(range(max = 100))]
     recent: Option<usize>,
+}
+
+/// The input of `sandbox_run`: a spec, and what is asked beside the run.
+struct RunArgs {
+    spec: RunSpec,
+    /// Whether to compare the run once it has ended.
+    verify: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for RunArgs {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<RunArgs, D::Error> {
+        use serde::de::Error;
+        let mut all = serde_json::Map::deserialize(from)?;
+        let verify = match all.remove("verify") {
+            None => false,
+            Some(serde_json::Value::Bool(verify)) => verify,
+            Some(_) => return Err(D::Error::custom("verify is not true or false")),
+        };
+        let spec = serde_json::from_value(all.into()).map_err(D::Error::custom)?;
+        Ok(RunArgs { spec, verify })
+    }
+}
+
+impl schemars::JsonSchema for RunArgs {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        RunSpec::schema_name()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let mut schema = RunSpec::json_schema(generator);
+        let verify = serde_json::json!({
+            "type": "boolean",
+            "default": false,
+            "description": "Once the run has ended, compare the files it started from with the commit the project was at and its npm packages with npm's signatures, and return the answer beside the verdict, as `verification`. This sends the names and versions of the project's npm packages to npm's public registry, unless the user's policy keeps it offline, and can take minutes. The verdict does not change.",
+        });
+        let properties = schema.ensure_object().get_mut("properties");
+        if let Some(properties) = properties.and_then(|p| p.as_object_mut()) {
+            properties.insert("verify".to_owned(), verify);
+        }
+        schema
+    }
 }
 
 /// One counted `sandbox_run` in flight; dropping it frees the place.
@@ -69,7 +111,7 @@ struct Sandbox {
     capped: Arc<tokio::sync::Mutex<()>>,
     /// Held by the one read of the status in progress, also after its caller got no answer in time.
     reading: Arc<tokio::sync::Mutex<()>>,
-    /// Whether the journal keeps sizes in place of text.
+    /// Whether no text of a run is kept, in the queue or in the journal.
     secure: bool,
 }
 
@@ -114,9 +156,10 @@ impl Sandbox {
     )]
     async fn sandbox_run(
         &self,
-        Parameters(spec): Parameters<RunSpec>,
+        Parameters(args): Parameters<RunArgs>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let RunArgs { spec, verify } = args;
         let text = spec_text(&spec)?;
         let secure = self.secure;
         let Some(place) = Pending::take(&self.pending_runs) else {
@@ -134,8 +177,8 @@ impl Sandbox {
             };
             let verdict = blocking(move || {
                 let _turn = turn;
-                let run = RunContext::mint(Entry::Mcp, Some(&spec));
-                journal::record_ended(&run, Some(&spec), &verdict, secure);
+                let run = RunContext::mint(Entry::Mcp, Some(&spec), secure);
+                journal::record_ended(&run, Some(&spec), &verdict, None);
                 verdict
             })
             .await?;
@@ -145,18 +188,41 @@ impl Sandbox {
         let cancel = context.ct;
         let verdict = blocking(move || {
             let _place = place;
-            let context = RunContext::mint(Entry::Mcp, Some(&spec));
-            let verdict = match crate::data::policy_path_from_env() {
+            let context = RunContext::mint(Entry::Mcp, Some(&spec), secure);
+            let ended = match crate::data::policy_path_from_env() {
                 Ok(policy) => {
                     crate::run::run_text_unless(&text, &policy, &context, &|| cancel.is_cancelled())
                 }
-                Err(refusal) => Verdict::refused(refusal, None, None),
+                Err(refusal) => Verdict::refused(refusal, None, None).into(),
             };
-            journal::record_ended(&context, Some(&spec), &verdict, secure);
-            verdict
+            journal::record_ended(&context, Some(&spec), &ended.verdict, ended.provenance);
+            // The run has let go of its slot, and its line is written.
+            let answer = (verify && !cancel.is_cancelled()).then(|| {
+                let policy = crate::data::policy_path_from_env();
+                let offline = policy.map_or(Some(Offline::Policy), |path| {
+                    verify::kept_offline(&path, Asker::Client)
+                });
+                // One with no project has no commit either, which the answer says.
+                let project = spec.project.as_deref().unwrap_or(std::path::Path::new("/"));
+                verify::of_user(&context.local_name, project, None, offline, &|| {
+                    cancel.is_cancelled()
+                })
+            });
+            (ended.verdict, answer)
         })
         .await?;
-        structured(verdict)
+        let (verdict, answer) = verdict;
+        let mut result = structured(verdict)?;
+        if let (Some((report, kept)), Some(content)) = (answer, &mut result.structured_content) {
+            // The short form: the lists of a report can have thousands of paths.
+            content["verification"] = match (kept, report) {
+                (Some(kept), _) => serde_json::to_value(kept).unwrap_or_default(),
+                (None, Err(refusal)) => status::refused(&refusal),
+                (None, Ok(_)) => serde_json::Value::Null,
+            };
+            result = CallToolResult::structured(content.take());
+        }
+        Ok(result)
     }
 
     /// Checks a run spec against the user's policy without running it.
@@ -171,9 +237,9 @@ impl Sandbox {
         let text = spec_text(&spec)?;
         let value = blocking(move || {
             let resolved = crate::data::policy_path_from_env()
-                .and_then(|policy| crate::validate_text(&text, &policy))
+                .and_then(|policy| crate::document::validate_text(&text, &policy))
                 .map(|(_, resolved)| resolved);
-            crate::validate_output(resolved).0
+            crate::document::validate_output(resolved).0
         })
         .await?;
         Ok(CallToolResult::structured(value))
@@ -232,4 +298,24 @@ pub async fn serve(secure: bool) -> Result<(), String> {
         .await
         .map(|_| ())
         .map_err(|e| format!("the MCP server ended abnormally: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_takes_one_argument_beside_its_spec() {
+        let schema = serde_json::to_string(&schemars::schema_for!(RunArgs)).unwrap();
+        assert!(schema.contains(r#""verify":"#));
+        let of = |more: &str| {
+            let text = format!(r#"{{"argv":["true"]{more}}}"#);
+            serde_json::from_str::<RunArgs>(&text).map(|args| args.verify)
+        };
+        assert!(!of("").unwrap());
+        assert!(of(r#","verify":true"#).unwrap());
+        assert!(of(r#","verify":"yes""#).is_err());
+        // A model cannot say for the user that the network is approved.
+        assert!(of(r#","verify":true,"verifyApproved":true"#).is_err());
+    }
 }

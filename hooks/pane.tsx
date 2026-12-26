@@ -158,9 +158,23 @@ export function times(e: Entry, takenAt: unknown): { held: string; waited: strin
  * that has one, and only from a name of the form this binary gives: the entry is a file other processes write.
  */
 export function orchardAddress(e: Entry): string | undefined {
-  const data = e?.envelope?.data
-  if (data?.backend !== 'apple-container' || typeof data.localName !== 'string') return undefined
-  return /^r[0-9A-Za-z-]{1,80}$/.test(data.localName) ? `orchard://container/es-${data.localName}` : undefined
+  const name = runName(e)
+  return name && e.envelope?.data?.backend === 'apple-container' ? `orchard://container/es-${name}` : undefined
+}
+
+/** The address that shows a run in this plugin's app, whatever its backend and whether or not it ended. */
+export function appAddress(e: Entry): string | undefined {
+  const name = runName(e)
+  return name && `explosive-sandbox://run/${name}`
+}
+
+/** A run's name as this binary gives it, and as its versions up to 0.1.2 did: `owner` in `crates/core/src/context.rs`. */
+const RUN_NAME = /^r[1-9]\d{0,9}-(\d{1,20}-\d{8}T\d{15}Z|[0-9A-Fa-f]{1,32}-\d{1,20})$/
+
+/** The run's name, only in a form a run has: it goes into an address. */
+function runName(e: Entry): string | undefined {
+  const name = e?.envelope?.data?.localName
+  return typeof name === 'string' && RUN_NAME.test(name) ? name : undefined
 }
 
 /** The burst of the app's icon, on nothing. It holds no text of a run. */
@@ -185,6 +199,9 @@ const MAX_SEGMENTS = 12
 
 const waitedMs = (e: Entry) => (typeof e?.elapsedMs === 'number' ? e.elapsedMs : -1)
 
+/** Shows an address in an application; absent when that is not installed. */
+type Opener = ((address: string) => void) | undefined
+
 /**
  * The pane where text is proportional and boxes are drawn as an app's: the desktop app, VS Code and mobile.
  * What runs now comes first and large. The terminal has a drawing of its own, in the render hook.
@@ -192,7 +209,8 @@ const waitedMs = (e: Entry) => (typeof e?.elapsedMs === 'number' ? e.elapsedMs :
 function drawApp(
   { Box, Text, Button, Svg }: Pick<Elements['desktop'], 'Box' | 'Text' | 'Button' | 'Svg'>,
   status: Status,
-  open: ((address: string) => void) | undefined,
+  openOrchard: Opener,
+  openApp: Opener,
 ) {
   const { budget, holders, waiters, recent } = status
   const atMost = holders.some(held => !held?.envelope) ? 'up to ' : ''
@@ -213,10 +231,15 @@ function drawApp(
     )
   const name = (e: Entry) => (e?.envelope ? nameOf(e) : '(a run that cannot be read)')
   const what = (e: Entry) => join(plain(e?.envelope?.data?.backend), mib(e?.envelope?.data?.ceilingMiB)) || 'no details'
+  const button = (key: string, label: string, open: Opener, address: string | undefined) =>
+    open && address && <Button key={key} label={label} onPress={() => open(address)} />
   const alone = holders.length === 1
   const card = (held: Entry, at: number) => {
     const { held: running, waited } = times(held, status.takenAt)
-    const address = open && orchardAddress(held)
+    const buttons = [
+      button(`orchard-${at}`, 'Open in Orchard', openOrchard, orchardAddress(held)),
+      button(`app-${at}`, 'Open in app', openApp, appAddress(held)),
+    ].filter(Boolean)
     return (
       <Box flexDirection="column" gap={0.6} borderStyle="round" borderColor="promptBorder" paddingX={1.2} paddingY={0.7}>
         <Box flexDirection="row" alignItems="center" gap={1}>
@@ -234,9 +257,9 @@ function drawApp(
           </Text>,
           small(waited),
         )}
-        {address && (
-          <Box flexDirection="row">
-            <Button key={`orchard-${at}`} label="Open in Orchard" onPress={() => open(address)} />
+        {buttons.length > 0 && (
+          <Box flexDirection="row" gap={1}>
+            {buttons}
           </Box>
         )}
       </Box>
@@ -283,7 +306,7 @@ function drawApp(
       <Box flexDirection="column" gap={0.5}>
         <Text weight="semibold">Last runs</Text>
         {recent.length === 0 && small('No run has ended yet.')}
-        {recent.map(run => {
+        {recent.map((run, at) => {
           const data = run?.envelope?.data
           const verdict = data?.verdict
           const kind = plain(verdict?.verdict) || 'unknown'
@@ -307,7 +330,10 @@ function drawApp(
                   </Text>,
                   <Text wrap="truncate-end">{name(run)}</Text>,
                 ],
-                small(why ? kind : join(kind, ago)),
+                <Box flexDirection="row" alignItems="center" gap={1}>
+                  {small(why ? kind : join(kind, ago))}
+                  {button(`app-ended-${at}`, 'Open in app', openApp, appAddress(run))}
+                </Box>,
               )}
               {why && <Box paddingLeft={1.8}>{small(join(why, ago))}</Box>}
             </Box>
@@ -318,25 +344,29 @@ function drawApp(
   )
 }
 
-/** Where a person installs Orchard. */
+/** Where a person installs Orchard, and this plugin's own app. */
 const ORCHARD = '/Applications/Orchard.app'
+const APP = '/Applications/Explosive Sandbox.app'
 
-async function hasOrchard($: EngineInterface): Promise<boolean> {
+async function isInstalled($: EngineInterface, application: string): Promise<boolean> {
   try {
-    return await $.fs.exists(ORCHARD)
+    return await $.fs.exists(application)
   } catch {
     return false
   }
 }
 
-/** Shows a run's container in Orchard. `open` is the system's; the address has passed [`orchardAddress`]. */
-async function openInOrchard($: EngineInterface, address: string): Promise<void> {
+/**
+ * Shows a run in `application`. `open` is the system's; the address is one of [`orchardAddress`] or
+ * [`appAddress`].
+ */
+async function openIn($: EngineInterface, application: string, address: string): Promise<void> {
   try {
-    if ((await $.process.run(['/usr/bin/open', '-a', ORCHARD, address], { timeoutMs: BINARY_MS })).exitCode === 0) return
+    if ((await $.process.run(['/usr/bin/open', '-a', application, address], { timeoutMs: BINARY_MS })).exitCode === 0) return
   } catch {
     // Said below.
   }
-  $.ui.toast('Orchard could not be opened.')
+  $.ui.toast(`${application.slice('/Applications/'.length, -'.app'.length)} could not be opened.`)
 }
 
 /**
@@ -376,6 +406,7 @@ let timer: { cancel: () => void } | undefined
 let busy = false
 let calling = false
 let isOrchardHere = false
+let isAppHere = false
 let restUntil = 0
 
 function stop(): void {
@@ -408,7 +439,10 @@ async function tick($: EngineInterface): Promise<void> {
     if (timer !== mine) return
     got ??= await askServer($)
     if (timer !== mine) return
-    if (!asked) isOrchardHere = await hasOrchard($)
+    if (!asked) {
+      isOrchardHere = await isInstalled($, ORCHARD)
+      isAppHere = await isInstalled($, APP)
+    }
     if (timer !== mine) return
     answer = got
     asked = true
@@ -474,8 +508,9 @@ export function registerPane(on: On): void {
       )
     }
     if (e.surface !== 'terminal') {
-      const open = isOrchardHere ? (address: string) => void openInOrchard($, address) : undefined
-      return drawApp($.ui.resolve(e), answer.status, open)
+      const opener = (isHere: boolean, application: string): Opener =>
+        isHere ? address => void openIn($, application, address) : undefined
+      return drawApp($.ui.resolve(e), answer.status, opener(isOrchardHere, ORCHARD), opener(isAppHere, APP))
     }
     const { budget, holders, waiters, recent } = answer.status
     // A slot whose entry cannot be read counts as the whole budget, so the sum is then a maximum.

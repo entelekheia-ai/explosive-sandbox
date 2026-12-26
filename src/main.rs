@@ -2,35 +2,35 @@
 //! explosive-sandbox: run a command in a disposable, memory-capped sandbox and get a typed verdict.
 
 mod backend;
-mod context;
-mod data;
-mod journal;
+mod compose;
 mod mcp;
-mod policy;
-mod project_name;
-mod queue;
+mod packages;
+mod pnpm;
+mod repo;
 mod run;
 mod setup;
-mod spec;
+mod signed;
 mod stage;
-mod state;
-mod status;
 #[cfg(all(test, feature = "integration"))]
 mod testkit;
-mod verdict;
+mod verify;
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use schemars::{JsonSchema, schema_for};
+// At the root, so every module here names a core module as `crate::<module>`.
+use explosive_sandbox_core::{
+    capture, context, data, dirs, document, drive, journal, policy, project_name, queue, spec,
+    state, status, verdict,
+};
 
 use crate::context::RunContext;
-use crate::policy::{Policy, Refusal, resolve};
+use crate::document::{schema_of, validate_output, validate_text};
+use crate::policy::Refusal;
 use crate::spec::{BackendId, RunSpec};
-use crate::state::{Entry, JournalEntry, QueueEntry};
-use crate::status::Status;
+use crate::state::{Entry, QueueEntry};
 use crate::verdict::Verdict;
 
 /// The command line.
@@ -84,12 +84,39 @@ enum Command {
         /// Keep no text of the run in the journal, only sizes; the printed verdict is complete.
         #[arg(long)]
         secure: bool,
+        /// When the run has ended, compare what it started from with its own commit and with npm's signatures, print the answer as a second
+        /// line, as `verify` does, and keep it. Neither the verdict nor the exit code changes.
+        #[arg(long)]
+        verify: bool,
+        /// With `--verify`, ask no registry.
+        #[arg(long, requires = "verify")]
+        offline: bool,
     },
     /// Print the queue and the last ended runs as JSON; the exit code is 2 when they cannot be read.
     Status {
         /// How many ended runs to show, 100 at most.
         #[arg(long, default_value_t = status::DEFAULT_RECENT)]
         recent: usize,
+    },
+    /// Compare the files a recorded run started from with a git commit, running no git, and print a report as JSON. The
+    /// exit code is 0 when it is verified, 1 when something differs, 2 when there is no answer, and 3 when nothing differs
+    /// but something is not known to be the commit's or a published package's. Asks npm's public registry for the
+    /// signatures and the archives that npm's cache does not have; the archives are read and thrown away.
+    Verify {
+        /// The run: its local name, as `status` shows it, or its identifier.
+        #[arg(long)]
+        run: String,
+        /// The project's folder in a checkout that has the commit, and the one the run started from.
+        #[arg(long)]
+        repo: PathBuf,
+        /// The commit: `HEAD`, a branch, a tag, or an object name of at least seven digits. Without it, the one the run started
+        /// from.
+        #[arg(long)]
+        commit: Option<String>,
+        /// Ask no registry: the names of the packages stay on this machine, and those whose signature and archive are not
+        /// both in npm's cache are not verified.
+        #[arg(long)]
+        offline: bool,
     },
     /// Serve the `sandbox_run`, `sandbox_validate` and `sandbox_status` tools over MCP on standard input
     /// and output.
@@ -119,6 +146,7 @@ enum Command {
     },
 }
 
+/// The names `schema` takes.
 #[derive(Clone, Copy, ValueEnum)]
 enum Document {
     RunSpec,
@@ -129,39 +157,21 @@ enum Document {
     Status,
 }
 
-/// The JSON Schema of a document, as a JSON value.
-fn schema_of(document: Document) -> serde_json::Value {
-    fn render<T: JsonSchema>() -> serde_json::Value {
-        serde_json::to_value(schema_for!(T)).expect("a schema is always JSON")
-    }
-    match document {
-        Document::RunSpec => render::<RunSpec>(),
-        Document::Verdict => render::<Verdict>(),
-        Document::Policy => render::<Policy>(),
-        Document::QueueEntry => render::<QueueEntry>(),
-        Document::JournalEntry => {
-            let mut schema = render::<JournalEntry>();
-            state::open_schema(&mut schema);
-            schema
+impl From<Document> for document::Document {
+    fn from(name: Document) -> Self {
+        match name {
+            Document::RunSpec => Self::RunSpec,
+            Document::Verdict => Self::Verdict,
+            Document::Policy => Self::Policy,
+            Document::QueueEntry => Self::QueueEntry,
+            Document::JournalEntry => Self::JournalEntry,
+            Document::Status => Self::Status,
         }
-        Document::Status => render::<Status>(),
     }
-}
-
-/// Checks `instance` against `schema`, returning one `path: message` line per error.
-fn schema_errors(schema: &serde_json::Value, instance: &serde_json::Value) -> Vec<String> {
-    let validator = jsonschema::validator_for(schema).expect("a generated schema compiles");
-    validator
-        .iter_errors(instance)
-        .map(|e| format!("{}: {e}", e.instance_path()))
-        .collect()
 }
 
 /// The largest spec the CLI reads; a bigger one is refused, never truncated.
 const MAX_SPEC_BYTES: u64 = 16 << 20;
-
-/// The most schema errors a refusal lists.
-const MAX_SCHEMA_ERRORS: usize = 10;
 
 fn default_policy_path() -> Result<PathBuf, Refusal> {
     data::policy_path_from_env()
@@ -188,74 +198,6 @@ fn read_spec(source: &str) -> Result<String, Refusal> {
         .map_err(|e| Refusal::unkeyed(format!("spec {source} is not valid UTF-8: {e}")))
 }
 
-/// Joins the first [`MAX_SCHEMA_ERRORS`] errors, then `(+N more)`.
-fn cap_errors(errors: &[String]) -> String {
-    let mut text = errors
-        .iter()
-        .take(MAX_SCHEMA_ERRORS)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("; ");
-    if errors.len() > MAX_SCHEMA_ERRORS {
-        text.push_str(&format!(" (+{} more)", errors.len() - MAX_SCHEMA_ERRORS));
-    }
-    text
-}
-
-/// Reads spec text, then `check()`s and `resolve()`s it against the policy; returns the policy too,
-/// because a run needs its masks and queue budget.
-///
-/// The text is deserialized first, so serde rejects a repeated key; only when that fails is the
-/// schema pass run, to name the instance paths of what is wrong.
-fn validate_text(text: &str, policy_path: &Path) -> Result<(Policy, policy::ResolvedRun), Refusal> {
-    let spec: RunSpec = match serde_json::from_str(text) {
-        Ok(spec) => spec,
-        Err(read_error) => {
-            let Ok(instance) = serde_json::from_str::<serde_json::Value>(text) else {
-                return Err(Refusal::unkeyed(format!(
-                    "spec is not valid JSON: {read_error}"
-                )));
-            };
-            let errors = schema_errors(&schema_of(Document::RunSpec), &instance);
-            return Err(Refusal::unkeyed(if errors.is_empty() {
-                format!("spec cannot be read: {read_error}")
-            } else {
-                format!("spec does not match the schema: {}", cap_errors(&errors))
-            }));
-        }
-    };
-    let instance: serde_json::Value = serde_json::from_str(text).expect("it just parsed as a spec");
-    let errors = schema_errors(&schema_of(Document::RunSpec), &instance);
-    if !errors.is_empty() {
-        return Err(Refusal::unkeyed(format!(
-            "spec does not match the schema: {}",
-            cap_errors(&errors)
-        )));
-    }
-    spec.check()?;
-    let policy = Policy::load(policy_path)?;
-    // Refused here, with the malformed policy, so `run`, `validate` and every MCP call refuse an
-    // unknown variable alike.
-    policy::ContainerService::effective(&policy)?;
-    let resolved = resolve(&spec, &policy)?;
-    Ok((policy, resolved))
-}
-
-/// The output of `validate` and `sandbox_validate`: `{ok: true, resolved}` or `{ok: false, refusal}`,
-/// and whether it is the first.
-fn validate_output(result: Result<policy::ResolvedRun, Refusal>) -> (serde_json::Value, bool) {
-    match result {
-        Ok(resolved) => (
-            serde_json::json!({ "ok": true, "resolved": resolved }),
-            true,
-        ),
-        Err(refusal) => (
-            serde_json::json!({ "ok": false, "refusal": refusal }),
-            false,
-        ),
-    }
-}
-
 /// Prints one line to standard output; `false` when it could not be written (a closed pipe).
 fn print_line(line: &str) -> bool {
     use std::io::Write;
@@ -278,8 +220,8 @@ fn main() -> ExitCode {
     }
     match cli.command {
         Command::Schema { document } => {
-            let text =
-                serde_json::to_string_pretty(&schema_of(document)).expect("schema serializes");
+            let text = serde_json::to_string_pretty(&schema_of(document.into()))
+                .expect("schema serializes");
             if print_line(&text) {
                 ExitCode::SUCCESS
             } else {
@@ -331,6 +273,8 @@ fn main() -> ExitCode {
             spec,
             policy,
             secure,
+            verify,
+            offline,
         } => {
             let text = read_spec(&spec);
             let parsed: Option<RunSpec> = text
@@ -343,21 +287,33 @@ fn main() -> ExitCode {
                     && text
                         .as_ref()
                         .is_ok_and(|t| journal::unreadable_asks_for_secure(t));
-            let context = RunContext::mint(Entry::Cli, parsed.as_ref());
-            let verdict = match text.and_then(|text| {
+            let context = RunContext::mint(Entry::Cli, parsed.as_ref(), secure);
+            let asked_policy = policy.clone();
+            let ended = match text.and_then(|text| {
                 let policy_path = match policy {
                     Some(p) => p,
                     None => default_policy_path()?,
                 };
                 Ok(run::run_text(&text, &policy_path, &context))
             }) {
-                Ok(verdict) => verdict,
-                Err(refusal) => Verdict::refused(refusal, None, None),
+                Ok(ended) => ended,
+                Err(refusal) => Verdict::refused(refusal, None, None).into(),
             };
+            let verdict = ended.verdict;
             // Before printing, so a reader that has closed the pipe still leaves a line.
-            journal::record_ended(&context, parsed.as_ref(), &verdict, secure);
+            journal::record_ended(&context, parsed.as_ref(), &verdict, ended.provenance);
             let text = serde_json::to_string(&verdict).expect("a verdict serializes");
-            if print_line(&text) {
+            let printed = print_line(&text);
+            if verify {
+                // The run has ended, and let go of its slot. Its verdict and exit code stay as they are.
+                let project = parsed.as_ref().and_then(|spec| spec.project.as_deref());
+                // One with no project has no commit either, which the answer says.
+                let project = project.unwrap_or(std::path::Path::new("/"));
+                let (answer, _) =
+                    verified(&context.local_name, project, None, offline, asked_policy);
+                print_line(&answer.to_string());
+            }
+            if printed {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
@@ -369,6 +325,19 @@ fn main() -> ExitCode {
                 (true, true) => ExitCode::SUCCESS,
                 (true, false) => ExitCode::from(2),
                 (false, _) => ExitCode::FAILURE,
+            }
+        }
+        Command::Verify {
+            run,
+            repo,
+            commit,
+            offline,
+        } => {
+            let (out, code) = verified(&run, &repo, commit.as_deref(), offline, None);
+            if print_line(&out.to_string()) {
+                ExitCode::from(code)
+            } else {
+                ExitCode::FAILURE
             }
         }
         Command::Mcp { secure } => {
@@ -396,7 +365,7 @@ fn main() -> ExitCode {
             hold_ms,
         } => {
             let queue = queue::Queue::new(dir, budget_mib, max_concurrent);
-            let context = RunContext::mint(Entry::Cli, None);
+            let context = RunContext::mint(Entry::Cli, None, false);
             let entry = QueueEntry::waiting(&context, BackendId::AppleContainer, ceiling_mib);
             match queue.acquire(&entry, None) {
                 Ok((_slot, queued_ms)) => {
@@ -415,229 +384,29 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use serde::Serialize;
-    use serde::de::DeserializeOwned;
-
-    use super::*;
-    use crate::spec::{Limits, NetworkProfile};
-    use crate::verdict::*;
-
-    /// Serializes, validates against the generated schema, deserializes, and compares.
-    fn round_trip<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(
-        doc: Document,
-        value: &T,
-    ) -> serde_json::Value {
-        let json = serde_json::to_value(value).unwrap();
-        let errors = schema_errors(&schema_of(doc), &json);
-        assert!(errors.is_empty(), "{errors:?}");
-        let back: T = serde_json::from_value(json.clone()).unwrap();
-        assert_eq!(&back, value);
-        json
-    }
-
-    fn assert_rejects_unknown_field<T: DeserializeOwned>(
-        doc: Document,
-        mut json: serde_json::Value,
-    ) {
-        json["bogus"] = serde_json::json!(1);
-        assert!(
-            !schema_errors(&schema_of(doc), &json).is_empty(),
-            "schema accepted it"
-        );
-        assert!(
-            serde_json::from_value::<T>(json).is_err(),
-            "serde accepted it"
-        );
-    }
-
-    #[test]
-    fn run_spec_round_trips() {
-        let spec = RunSpec {
-            secure: false,
-            argv: vec!["python".into(), "-c".into(), "1".into()],
-            project: Some("/abs/project".into()),
-            files: BTreeMap::from([("a.py".into(), "x".into())]),
-            cwd: Some("sub".into()),
-            env: BTreeMap::from([("K".into(), "V".into())]),
-            backend: Some(BackendId::AppleContainer),
-            network: Some(NetworkProfile::NetClient),
-            image: Some("alpine".into()),
-            limits: Limits {
-                memory_mib: Some(256),
-                timeout_ms: Some(1000),
-                output_bytes: Some(1024),
-                pids: Some(8),
-                cpus: Some(1),
-                disk_mib: Some(512),
-                disk: Some(crate::spec::DiskMode::Hard),
+/// Compares the run `name` and gives the answer to print, and its exit code. The policy at `policy` can keep it offline.
+fn verified(
+    name: &str,
+    repo: &std::path::Path,
+    commit: Option<&str>,
+    offline: bool,
+    policy: Option<PathBuf>,
+) -> (serde_json::Value, u8) {
+    let policy = policy.map_or_else(default_policy_path, Ok);
+    let kept_offline = |path: PathBuf| verify::kept_offline(&path, verify::Asker::User);
+    let offline = match offline {
+        true => Some(verify::Offline::Requested),
+        false => policy.map_or(Some(verify::Offline::Policy), kept_offline),
+    };
+    match verify::of_user(name, repo, commit, offline, &|| false).0 {
+        Ok(report) => (
+            serde_json::to_value(&report).expect("a report is always JSON"),
+            match report.result {
+                verify::Outcome::Verified => 0,
+                verify::Outcome::Differs => 1,
+                verify::Outcome::Unconfirmed => 3,
             },
-        };
-        let json = round_trip(Document::RunSpec, &spec);
-        assert_eq!(json["limits"]["memoryMiB"], 256);
-        assert_rejects_unknown_field::<RunSpec>(Document::RunSpec, json);
-    }
-
-    #[test]
-    fn run_spec_schema_rejects_empty_argv() {
-        let json = serde_json::json!({"argv": [], "files": {"a": "b"}});
-        assert!(!schema_errors(&schema_of(Document::RunSpec), &json).is_empty());
-    }
-
-    #[test]
-    fn policy_round_trips() {
-        let json = round_trip(Document::Policy, &Policy::default());
-        assert_eq!(json["memoryMiB"]["max"], 2048);
-        assert_rejects_unknown_field::<Policy>(Document::Policy, json);
-    }
-
-    #[test]
-    fn verdict_round_trips() {
-        let v = Verdict::finished(
-            &Observations {
-                exit_code: Some(2),
-                ..Default::default()
-            },
-            BackendId::MacosNative,
-            Enforced {
-                memory: Strength::Soft,
-                network: NetworkEnforcement::Blocked,
-                filesystem: FilesystemEnforcement::Clone,
-                pids: Strength::None,
-                disk: Strength::None,
-                tree: TreeEnforcement::BestEffort,
-            },
-            RunOutcome {
-                peak_mib: Some(12),
-                disk_peak_mib: None,
-                duration_ms: 5,
-                queued_ms: 1,
-                stdout: "o".into(),
-                stderr: "e".into(),
-                truncated: true,
-                changed_files: vec![ChangedFile {
-                    path: "a".into(),
-                    content: None,
-                    truncated: false,
-                }],
-            },
-        );
-        let json = round_trip(Document::Verdict, &v);
-        assert_eq!(json["verdict"], "exit_nonzero");
-        assert_eq!(json["enforced"]["tree"], "best-effort");
-        assert_eq!(json["peakMiB"], 12);
-        assert_rejects_unknown_field::<Verdict>(Document::Verdict, json);
-    }
-
-    #[test]
-    fn refused_verdict_round_trips() {
-        let v = Verdict::refused(Refusal::keyed("memoryMiB.max", "too much"), None, None);
-        let json = round_trip(Document::Verdict, &v);
-        assert_eq!(json["verdict"], "refused");
-        assert_eq!(json["refusal"]["key"], "memoryMiB.max");
-    }
-
-    /// Every committed example of the run state is what the types write, the schema admits and the
-    /// scheme stores; together they show every kind of verdict and every case with no project name.
-    #[test]
-    fn the_run_state_fixtures_hold() {
-        fn check<T>(doc: Document, text: &str) -> state::Envelope<T>
-        where
-            T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
-        {
-            let value: state::Envelope<T> = serde_json::from_str(text).unwrap();
-            let json = round_trip(doc, &value);
-            let committed: serde_json::Value = serde_json::from_str(text).unwrap();
-            assert_eq!(json, committed);
-            value.to_line().unwrap();
-            value
-        }
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run-state");
-        let mut seen = std::collections::BTreeSet::new();
-        for file in std::fs::read_dir(dir).unwrap() {
-            let path = file.unwrap().path();
-            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
-            if name == "status.json" {
-                continue; // A view over entries, checked beside `status::read`.
-            }
-            let text = std::fs::read_to_string(&path).unwrap();
-            if name.starts_with("queue-") {
-                let e = check::<state::QueueData>(Document::QueueEntry, &text);
-                seen.insert(format!("held {}", e.data.held_since.is_some()));
-            } else {
-                let e = check::<state::JournalData>(Document::JournalEntry, &text);
-                let v = &e.data.verdict;
-                assert_eq!(v.enforced.is_some(), v.backend.is_some(), "{name}");
-                assert_eq!(e.data.backend, v.backend, "{name}");
-                seen.insert(format!("{:?}", v.verdict));
-                seen.extend(e.data.unnamed.map(|u| u.as_str().to_owned()));
-                seen.extend(e.data.omitted.map(|_| "omitted".to_owned()));
-            }
-        }
-        for want in [
-            "held true",
-            "held false",
-            "Ok",
-            "ExitNonzero",
-            "Oom",
-            "Timeout",
-            "DiskLimit",
-            "PidLimit",
-            "Interrupted",
-            "Refused",
-            "inline-files",
-            "unnamed-project",
-            "unreadable-spec",
-            "omitted",
-        ] {
-            assert!(seen.contains(want), "no fixture shows {want}");
-        }
-    }
-
-    /// Class: an entry a later version wrote. A field added to any object at any depth passes the schema,
-    /// and it and a new enum value are read and kept.
-    #[test]
-    fn an_entry_of_a_later_version_is_still_read() {
-        fn add_everywhere(v: &mut serde_json::Value) {
-            match v {
-                serde_json::Value::Object(map) => {
-                    map.values_mut().for_each(add_everywhere);
-                    map.insert("later".into(), serde_json::json!(1));
-                }
-                serde_json::Value::Array(items) => items.iter_mut().for_each(add_everywhere),
-                _ => {}
-            }
-        }
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/run-state");
-        for (doc, name) in [
-            (Document::QueueEntry, "queue-holder.json"),
-            (Document::JournalEntry, "journal-ok.json"),
-            (
-                Document::JournalEntry,
-                "journal-refused-before-a-backend.json",
-            ),
-        ] {
-            let text = std::fs::read_to_string(dir.join(name)).unwrap();
-            let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
-            add_everywhere(&mut json["data"]);
-            let errors = schema_errors(&schema_of(doc), &json);
-            assert!(errors.is_empty(), "{name}: {errors:?}");
-            json["data"]["backend"] = serde_json::json!("a-later-backend");
-            let stored: state::StoredEntry = serde_json::from_value(json.clone()).unwrap();
-            assert_eq!(serde_json::to_value(&stored).unwrap(), json);
-        }
-    }
-
-    #[test]
-    fn a_new_entry_round_trips() {
-        let run = RunContext::mint(Entry::Mcp, None);
-        let verdict = Verdict::refused(Refusal::unkeyed("no"), None, None);
-        round_trip(
-            Document::JournalEntry,
-            &JournalEntry::ended(&run, None, verdict),
-        );
+        ),
+        Err(refusal) => (status::refused(&refusal), 2),
     }
 }

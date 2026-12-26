@@ -10,14 +10,11 @@ use crate::backend::Backend;
 use crate::backend::container::ContainerBackend;
 use crate::backend::native::sign_launchers;
 use crate::data;
-use crate::policy::Policy;
+use crate::policy::{MAX_POLICY_BYTES, Policy};
 
 /// The read-only prefixes the launchers are signed with: where Homebrew keeps its tools, which the
 /// native backend's `PATH` includes.
 const RUNTIME_PREFIXES: [&str; 1] = ["/opt/homebrew/"];
-
-/// The most bytes of a policy `setup` adopts.
-const MAX_POLICY_BYTES: u64 = 1 << 20;
 
 /// What one `setup` step did.
 #[derive(Debug, Clone, PartialEq, Eq)]
