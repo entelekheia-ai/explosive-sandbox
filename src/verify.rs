@@ -11,10 +11,10 @@ use serde::Serialize;
 use crate::compose::decode;
 use crate::context::Timestamp;
 use crate::journal;
-use crate::packages::{self, Package, is_name, is_version, led_to};
+use crate::packages::{Managers, Package, led_to};
 use crate::policy::Refusal;
 use crate::repo::{Mode, NoCommit, Repo, TreeEntry, hex};
-use crate::signed::{self, Proof, Unproven};
+use crate::signed::{self, Asked, Proved, Unproven};
 use crate::stage::tree::{Id, Kind, object, split};
 use crate::state::{
     FORMAT_VERSION, PackageAltered, PackagesFound, StoredEntry, VERIFICATION_VERSION, Verification,
@@ -158,24 +158,24 @@ impl Why {
         )
     }
 
-    /// What `count` of it are, for a sentence.
-    fn says(self, count: u64) -> String {
+    /// What `count` of it are, for a sentence; the packages are those of `manager`.
+    fn says(self, count: u64, manager: &str) -> String {
         let (one, more) = match self {
             Why::TrackedDiffer => ("tracked file differs", "tracked files differ"),
             Why::TrackedMissing => ("tracked file was missing", "tracked files were missing"),
             Why::FoldersDiffer => ("folder differs", "folders differ"),
-            Why::PackagesAltered => ("npm package was altered", "npm packages were altered"),
+            Why::PackagesAltered => ("{} package was altered", "{} packages were altered"),
             Why::PackagesNotSigned => (
-                "npm package is not the one npm signed",
-                "npm packages are not the ones npm signed",
+                "{} package is not the one {} signed",
+                "{} packages are not the ones {} signed",
             ),
             Why::OtherFiles => (
                 "path is neither the commit's nor a package's",
                 "paths are neither the commit's nor a package's",
             ),
             Why::PackagesUnproven => (
-                "npm package has no proof of being the published one",
-                "npm packages have no proof of being the published ones",
+                "{} package has no proof of being the published one",
+                "{} packages have no proof of being the published ones",
             ),
             Why::WorkspacesUnknown => (
                 "workspace is not known to be the commit's",
@@ -183,7 +183,8 @@ impl Why {
             ),
             Why::Submodules => ("submodule is not compared", "submodules are not compared"),
         };
-        format!("{count} {}", if count == 1 { one } else { more })
+        let says = if count == 1 { one } else { more };
+        format!("{count} {}", says.replace("{}", manager))
     }
 }
 
@@ -229,9 +230,9 @@ struct Content {
     altered: u64,
     /// And of one that nothing confirms.
     unconfirmed: u64,
-    /// The packages that a signature can speak for, by their folder: those that were as npm's cache had them, and those it had
-    /// nothing of that the lockfile has from the public registry.
-    named: BTreeMap<Vec<u8>, (Package, Id)>,
+    /// The packages that a signature can speak for, by their folder: those that were as the user's cache had them, and those it had
+    /// nothing of that their host may be asked about.
+    named: BTreeMap<Vec<u8>, Asked>,
     /// The files that were let through for what they are.
     tolerated: BTreeSet<Vec<u8>>,
     /// What replaces the commit's, or is all there is, by path.
@@ -284,7 +285,7 @@ pub(crate) fn kept_offline(path: &Path, asker: Asker) -> Option<Offline> {
     }
 }
 
-/// Asks, until `stop()`, after which there is no answer and none is kept, about the run `name` of the data directory of this process as [`verify`] does, with the user's npm cache, and asks npm's registry unless
+/// Asks, until `stop()`, after which there is no answer and none is kept, about the run `name` of the data directory of this process as [`verify`] does, with the user's caches, and asks the hosts of the packages unless
 /// `offline`.
 pub(crate) fn of_user(
     name: &str,
@@ -293,31 +294,28 @@ pub(crate) fn of_user(
     offline: Option<Offline>,
     stop: signed::Stop,
 ) -> (Result<Report, Refusal>, Option<Verification>) {
-    let cache = crate::packages::npm_cache();
-    let npm = Npm {
-        cache: cache.as_deref(),
-        registry: match offline {
+    let with = With {
+        managers: &Managers::of_user(),
+        network: match offline {
             Some(why) => Err(why),
-            None => Ok(signed::Registry {
-                ask: &|packages| signed::ask_registry(packages, stop),
-                fetch: &signed::fetch_from_registry,
+            None => Ok(signed::Network {
+                ask: &|urls| signed::ask_hosts(urls, stop),
+                fetch: &signed::fetch_from_host,
             }),
         },
-        keys: signed::KEYS,
         stop,
     };
     match crate::data::data_dir() {
-        Ok(data) => verify(&data, name, project, rev, npm),
+        Ok(data) => verify(&data, name, project, rev, with),
         Err(refusal) => (Err(refusal), None),
     }
 }
 
-/// Where npm's signatures and archives are to be had: its cache, and its registry unless that is not to be asked.
+/// Where signatures and archives are to be had: the caches of the package managers, and their hosts unless none is to be asked.
 #[derive(Clone, Copy)]
-pub(crate) struct Npm<'a> {
-    pub cache: Option<&'a Path>,
-    pub registry: Result<signed::Registry<'a>, Offline>,
-    pub keys: &'a [(&'a str, &'a str)],
+pub(crate) struct With<'a> {
+    pub managers: &'a Managers,
+    pub network: Result<signed::Network<'a>, Offline>,
     pub stop: signed::Stop<'a>,
 }
 
@@ -332,7 +330,7 @@ pub(crate) fn verify(
     name: &str,
     project: &Path,
     rev: Option<&str>,
-    npm: Npm,
+    with: With,
 ) -> (Result<Report, Refusal>, Option<Verification>) {
     let entry = || {
         crate::data::check_private(&crate::data::canonical(data))?;
@@ -346,18 +344,18 @@ pub(crate) fn verify(
         Ok(entry) => entry,
         Err(refusal) => return (Err(refusal), None),
     };
-    let answer = compare(&entry, project, rev, npm);
-    if (npm.stop)() {
+    let answer = compare(&entry, project, rev, with);
+    if (with.stop)() {
         let refusal = Refusal::unkeyed("the comparison was cancelled");
         return (Err(refusal), None);
     }
     // A refusal that is about what was asked, a folder or a commit that is not there for one, says nothing of the run.
-    let is_the_runs = || match content_of(&entry) {
+    let is_the_runs = || match content_of(&entry, with.managers) {
         Ok(content) => rev.is_none() && content.commit.is_none(),
         Err(_) => true,
     };
     let about_run = answer.is_ok() || is_the_runs();
-    let kept = about_run.then(|| kept(&entry, &answer, npm.registry.err()));
+    let kept = about_run.then(|| kept(&entry, &answer, with.network.err()));
     if let Some(kept) = &kept
         && let Err(e) = journal::record_verification(data, kept)
     {
@@ -424,10 +422,10 @@ fn compare(
     entry: &StoredEntry,
     project: &Path,
     rev: Option<&str>,
-    npm: Npm,
+    with: With,
 ) -> Result<Report, Refusal> {
     let refuse = |why: &str| Refusal::unkeyed(why.to_owned());
-    let content = content_of(entry).map_err(refuse)?;
+    let content = content_of(entry, with.managers).map_err(refuse)?;
     if rev.is_none() && content.commit.is_none() {
         return Err(no_commit(entry));
     }
@@ -479,6 +477,7 @@ fn compare(
         to_prove: &mut to_prove,
         repo: &repo,
         content: &content,
+        managers: with.managers,
         report: &mut report,
         left: MAX_ENTRIES,
     };
@@ -501,24 +500,24 @@ fn compare(
     let (at, asked): (Vec<_>, Vec<_>) = to_prove.into_iter().unzip();
     // The packages whose one difference is known for what it is.
     let mut explained = BTreeSet::new();
-    let proofs = signed::prove(&asked, npm.cache, npm.registry.ok(), npm.keys, npm.stop);
-    for ((path, (package, _)), proof) in at.iter().zip(&asked).zip(proofs) {
-        match proof {
-            Proof::Signed => report.signatures.signed += 1,
-            Proof::SignedWith(from) => {
+    let proofs = signed::prove(&asked, with.managers, with.network.ok(), with.stop);
+    for ((path, one), proof) in at.iter().zip(&asked).zip(proofs) {
+        match proof.is() {
+            Proved::Signed => report.signatures.signed += 1,
+            Proved::SignedWith(from) => {
                 explained.insert(&path[..]);
                 report.signatures.signed += 1;
-                let with = format!("{}, with a file from {}", package, asked[from].0);
+                let with = format!("{}, with a file from {}", one.package, asked[from].package);
                 if !report.signatures.with.contains(&with) {
                     report.signatures.with.push(with);
                 }
             }
-            Proof::Other => report.signatures.other.add(path),
-            Proof::OtherInCache => {
+            Proved::Other => report.signatures.other.add(path),
+            Proved::OtherInCache => {
                 report.signatures.other.add(path);
                 report.signatures.other_in_cache += 1;
             }
-            Proof::Unproven(why) => {
+            Proved::Unproven(why) => {
                 *report.signatures.unproven.entry(why).or_default() += 1;
                 report.signatures.unproven_paths.add(path);
             }
@@ -560,10 +559,13 @@ fn compare(
         .pointer("/files/coarse")
         .and_then(|c| c.as_bool())
         == Some(true);
-    let excepted = excepted(&report.excepted, &content);
-    let offline = npm.registry.err().filter(|_| !asked.is_empty());
+    let excepted = excepted(&report.excepted, &content, with.managers);
+    let offline = with.network.err().filter(|_| !asked.is_empty());
+    // Whose they are, the record does not say yet.
+    let manager = with.managers.unnamed();
     report.summary = summary(
         &report,
+        manager,
         unknown.len(),
         &excepted,
         (content.unconfirmed, coarse),
@@ -579,13 +581,13 @@ fn compare(
     let changed = listed.filter(changed).count();
     if changed > 0 {
         report.summary += &format!(
-            " Not as npm's cache has them, as `packages.alteredList` says, and perhaps by their own install script: {changed}."
+            " Not as {manager}'s cache has them, as `packages.alteredList` says, and perhaps by their own install script: {changed}."
         );
     }
     if let Some(why) = offline {
         let (name, says) = why.says();
         report.offline_because = Some(name);
-        report.summary += &format!(" npm's registry was not asked, {says}.");
+        report.summary += &format!(" {manager}'s registry was not asked, {says}.");
     }
     Ok(report)
 }
@@ -606,6 +608,7 @@ fn places(unknown: &BTreeMap<Vec<u8>, u64>) -> Vec<VerifyPlace> {
 /// `unmatched` packages are not known to come from the public registry.
 fn summary(
     report: &Report,
+    manager: &str,
     all: usize,
     excepted: &str,
     (unmatched, coarse): (u64, bool),
@@ -615,7 +618,7 @@ fn summary(
         .reasons
         .iter()
         .map(|reason| {
-            let mut says = reason.why.says(reason.count);
+            let mut says = reason.why.says(reason.count, manager);
             for (n, at) in reason.at.iter().take(3).enumerate() {
                 // Quoted and cut, since the project chose it.
                 let name: String = at.path.chars().take(40).collect();
@@ -631,8 +634,8 @@ fn summary(
     let result = match report.result {
         Outcome::Verified => {
             let whose = match signed {
-                0 => "every file is the commit's",
-                _ => "every file is the commit's or of a package npm signed",
+                0 => "every file is the commit's".to_owned(),
+                _ => format!("every file is the commit's or of a package {manager} signed"),
             };
             match excepted {
                 "" => format!("verified: {whose}"),
@@ -651,17 +654,19 @@ fn summary(
         report.matched
     );
     if signed > 0 {
-        says += &format!(" npm packages with npm's signature: {signed}.");
+        says += &format!(" {manager} packages with {manager}'s signature: {signed}.");
         for with in &report.signatures.with {
             says += &format!(" {with}.");
         }
     }
     if report.signatures.other_in_cache > 0 {
         let n = report.signatures.other_in_cache;
-        says += &format!(" Not as signed already in npm's cache: {n}.");
+        says += &format!(" Not as signed already in {manager}'s cache: {n}.");
     }
     let each = report.signatures.unproven.iter();
-    let mut each: Vec<_> = each.map(|(why, n)| format!("{n} {}", why.says())).collect();
+    let mut each: Vec<_> = each
+        .map(|(why, n)| format!("{n} {}", why.says(manager)))
+        .collect();
     if unmatched > 0 {
         each.push(format!(
             "{unmatched} not known to come from the public registry"
@@ -686,7 +691,7 @@ fn summary(
 }
 
 /// How many files `paths` are, and the first places, a package's by its name; empty for none.
-fn excepted(paths: &Paths, content: &Content) -> String {
+fn excepted(paths: &Paths, content: &Content, managers: &Managers) -> String {
     if paths.count == 0 {
         return String::new();
     }
@@ -696,11 +701,14 @@ fn excepted(paths: &Paths, content: &Content) -> String {
         let package = above
             .rev()
             .find_map(|folder| content.named.get(folder.as_bytes()));
-        let package = package.filter(|(p, _)| is_name(&p.name) && is_version(&p.version));
+        let package = package.filter(|one| {
+            let manager = managers.get(one.manager);
+            manager.is_some_and(|manager| manager.adapter().is_package(&one.package))
+        });
         // The name of the file, which is one of a few, comes first; the folder is the project's text, quoted and cut.
         let (folder, name) = split(path);
         let place = match package {
-            Some((package, _)) => format!("{package} + {name}"),
+            Some(one) => format!("{} + {name}", one.package),
             None if folder.is_empty() => name.to_owned(),
             None => format!(
                 "{name} in {:?}",
@@ -771,7 +779,7 @@ fn unread(what: &str, why: NoCommit) -> Refusal {
 }
 
 /// What the members of `entry` say, or why they say nothing.
-fn content_of(entry: &StoredEntry) -> Result<Content, &'static str> {
+fn content_of(entry: &StoredEntry, managers: &Managers) -> Result<Content, &'static str> {
     let data = &entry.data;
     if data.pointer("/verdict/verdict").and_then(|v| v.as_str()) == Some("refused") {
         return Err("the run was refused: no command ran on any file");
@@ -797,7 +805,7 @@ fn content_of(entry: &StoredEntry) -> Result<Content, &'static str> {
     }
     let mut content = Content::default();
     for (n, member) in members.iter().enumerate() {
-        read_member(member, n == 0, &mut content).ok_or(broken)?;
+        read_member(member, n == 0, managers, &mut content).ok_or(broken)?;
     }
     // A folder that is one member says all there is in it, and the root of all says everything.
     let above = |path: &[u8]| {
@@ -822,7 +830,12 @@ fn package_of(named: &str) -> Option<Package> {
 }
 
 /// Adds what `member` says to `content`; `None` when it has another form than the composition writes.
-fn read_member(member: &str, first: bool, content: &mut Content) -> Option<()> {
+fn read_member(
+    member: &str,
+    first: bool,
+    managers: &Managers,
+    content: &mut Content,
+) -> Option<()> {
     let parsed = ref_id::parse(member).ok().filter(|p| p.status == "ok")?;
     let qualifier = |key: &str| {
         let found = parsed.qualifiers.iter().find(|q| q.key == key);
@@ -831,12 +844,19 @@ fn read_member(member: &str, first: bool, content: &mut Content) -> Option<()> {
     let state = qualifier("state")?;
     let id = |form: &str| crate::repo::id_of(state.strip_prefix(form)?);
     let (path, had) = if let Some(file) = qualifier("corpus") {
-        let path = file.strip_suffix("/package.json")?.as_bytes().to_vec();
+        let (manager, named) = member.strip_prefix("ref:pkg:")?.split_once('/')?;
+        let adapter = managers.get(manager)?.adapter();
+        let path = file.strip_suffix(adapter.manifest())?.strip_suffix('/')?;
+        let path = path.as_bytes().to_vec();
         let content_id = id("swh:1:dir:")?;
-        let named = member.strip_prefix("ref:pkg:npm/")?.split(';').next()?;
+        let named = named.split(';').next()?;
         let named = named.replacen("%40", "@", 1);
-        let package = package_of(&named)?;
-        content.named.insert(path.clone(), (package, content_id));
+        let one = Asked {
+            manager: adapter.name(),
+            package: package_of(&named)?,
+            id: content_id,
+        };
+        content.named.insert(path.clone(), one);
         (path, Had::Package(content_id))
     } else if let Some(fragment) = &parsed.fragment {
         let kind = fragment.refinements.iter().find(|r| r.key == "kind");
@@ -859,7 +879,13 @@ fn read_member(member: &str, first: bool, content: &mut Content) -> Option<()> {
                 if matches!(standing, "intact" | "claimed") {
                     let named = String::from_utf8(decode(claims?)?).ok()?;
                     let at = decode(&fragment.path)?;
-                    content.named.insert(at, (package_of(&named)?, content_id));
+                    let one = Asked {
+                        // The member does not say it yet.
+                        manager: managers.unnamed(),
+                        package: package_of(&named)?,
+                        id: content_id,
+                    };
+                    content.named.insert(at, one);
                 }
                 Had::Package(content_id)
             }
@@ -890,25 +916,27 @@ fn within(path: &[u8]) -> Result<(), NoCommit> {
     Ok(())
 }
 
-fn is_own_list(path: &[u8], mode: Mode) -> bool {
+/// Whether what is at `path` is a list that a package manager keeps for itself.
+fn is_own_list(managers: &Managers, path: &[u8], mode: Mode) -> bool {
     let kind = match mode {
         Mode::File { exec } => Kind::File { exec },
         _ => return false,
     };
-    std::str::from_utf8(path).is_ok_and(|path| packages::is_own_list(path, kind))
+    std::str::from_utf8(path).is_ok_and(|path| managers.is_own_list(path, kind))
 }
 
 struct Compare<'a> {
     repo: &'a Repo,
     content: &'a Content,
+    managers: &'a Managers,
     report: &'a mut Report,
-    /// How many of the untracked are not known to be anyone's, neither a published package nor npm's own, by the first
+    /// How many of the untracked are not known to be anyone's, neither a published package nor a package manager's own, by the first
     /// step of their path.
     unknown: &'a mut BTreeMap<Vec<u8>, u64>,
     /// The links the run took for ones to a workspace.
     linked: &'a BTreeSet<Vec<u8>>,
     /// The packages that are not the commit's own, by their folder.
-    to_prove: &'a mut Vec<(Vec<u8>, (Package, Id))>,
+    to_prove: &'a mut Vec<(Vec<u8>, Asked)>,
     /// The entries of trees that may still be read.
     left: usize,
 }
@@ -967,8 +995,8 @@ impl Compare<'_> {
                         // Each has been counted by its level.
                         None => {
                             self.report.untracked.add(&path);
-                            if let Some((package, id)) = self.content.named.get(&path) {
-                                self.to_prove.push((path.clone(), (package.clone(), *id)));
+                            if let Some(one) = self.content.named.get(&path) {
+                                self.to_prove.push((path.clone(), one.clone()));
                             }
                         }
                     }
@@ -989,10 +1017,12 @@ impl Compare<'_> {
                 (None, None) => {}
                 (None, Some((mode, _))) => {
                     self.report.untracked.add(&path);
-                    // Let through with nothing to vouch for it, and named; nothing else is. In a `.bin` neither is that.
-                    let in_bin = prefix.ends_with(b"/.bin/");
-                    let is_let = self.content.tolerated.contains(&path) || is_own_list(&path, mode);
-                    if is_let && !in_bin {
+                    // Let through with nothing to vouch for it, and named; nothing else is. Among commands neither is that.
+                    let folder =
+                        String::from_utf8_lossy(prefix.strip_suffix(b"/").unwrap_or(prefix));
+                    let is_let = self.content.tolerated.contains(&path)
+                        || is_own_list(self.managers, &path, mode);
+                    if is_let && !self.managers.is_commands(&folder) {
                         self.report.excepted.add(&path);
                     } else if !self.is_linked(&path, mode) {
                         let top = path.split(|b| *b == b'/').next().unwrap_or(&path);

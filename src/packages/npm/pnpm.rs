@@ -2,11 +2,11 @@
 //! What pnpm writes: its lockfile, the scripts it makes of commands, and what says which registry it installed from.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use sha2::{Digest, Sha256};
 
-use crate::packages::REGISTRY;
+use super::signatures::REGISTRY;
 
 /// The lockfile. As npm's, the nearest one above a package's outermost `node_modules` speaks for it.
 pub(crate) const LOCK: &str = "pnpm-lock.yaml";
@@ -130,11 +130,11 @@ const RECORDS: &[(&str, &str)] = &[
     ("v12/metadata-full/https%3A+registry.npmjs.org", "jsonl"),
 ];
 
-/// The files in pnpm's cache at `cache` that can have what the public registry said of the package `name`. One that has the hash the
+/// The files in pnpm's cache that can have what the public registry said of the package `name`. One that has the hash the
 /// lockfile gives says that the package is there, and that the registry was asked for it before. A later version keeps nothing else that
 /// tells the registry when the one for all names is another.
-pub(crate) fn records<'a>(cache: &'a Path, name: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
-    let file = move |(folder, end): &(&str, &str)| cache.join(folder).join(format!("{name}.{end}"));
+pub(crate) fn records(name: &str) -> impl Iterator<Item = String> {
+    let file = move |(folder, end): &(&str, &str)| format!("{folder}/{name}.{end}");
     RECORDS.iter().map(file)
 }
 

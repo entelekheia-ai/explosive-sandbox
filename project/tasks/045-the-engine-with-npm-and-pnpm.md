@@ -197,6 +197,42 @@ pub(crate) struct Signed { message: String, signatures: Vec<(String, String)> }
 - Observation: the first measurement had no package that is `altered`: the file changed was of a package whose archive the cache lacks.
   Evidence: every offline comparison of a changed project was `unconfirmed`. The one now changed is one the cache confirms.
 
+### Item 1: rulings of the implementer (Claude, a ruling of the run, not a maintainer decision)
+
+- Ruling: `Standing` and `Installed` are in `src/packages/compare.rs`, not in `src/packages.rs`, and `Proof` stays in `src/signed.rs`; each is a struct with a
+  private field around an enum anyone can read (`Compared`, `Proved`) — `packages::npm` is a child of `packages`, and a child sees all that is private in
+  its parent — wrong, it costs a move of one module.
+- Ruling: the trait has `Adapter::wants` and `Project::named`, which the contract does not — an archive is read once, so what is asked of it is said
+  before; and the file of `esbuild` is looked for by the names of folders, which only npm has. `Project::beside` gets the folders that passed the
+  checks. `Host::cached_archive` has no `caches`, since it names a place and reads nothing. An address is made in a module of its own,
+  `src/packages/address.rs`. The reason in `NotAsked` is given by npm and read by nobody yet — small changes of a private trait.
+- Ruling: `Word::reference` is an `Option<Hash>` — a word whose hash is of no known kind and whose signature does not hold is `bad-signature` today,
+  and without the option it would be `no-signature` — one `ok_or` in the engine.
+- Ruling: an address that is not plain counts as `no-signature`, and has no `?` — nothing npm asks for has one — Swift's `info/refs?service=…` needs the check
+  in `src/packages/address.rs` widened by one form.
+- Ruling: `prove` takes the packages of all managers at once, with one bound for how many are asked about and for the time to read; hosts are asked
+  one manager after the other, and those whose turn comes after two minutes are `out-of-time` — a call for each manager would have multiplied the
+  bounds — with one slow host the packages of a later manager stay without proof.
+- Ruling: where a member names no manager (`kind=intact` and `kind=claimed`), and for the name in the sentences, `Managers::unnamed` gives the first of the
+  list — the record says it only after item 2, which takes that method away — until then a second real adapter would have its claimed packages
+  taken for npm's.
+- Ruling: `Reference::Commit` takes a commit's object as git keeps a loose one, by zlib; its `integrity` is `git:<name>`; an empty folder in the package is a
+  difference, as with an archive — an object in a pack has no place of its own — Track 4 has to add the pack if SwiftPM keeps the commits so.
+- Ruling: the commit's tree is compared with the hash the member has, of the package's own files, or with that hash and the `.DS_Store` files
+  that are let through, not with the hash of the folder in the stage — a commit can track one, and the stage's hash has what is installed in the package too —
+  the member has the hash without them, so Track 4 has to give `verify` both; and one more `.DS_Store` beside one that the commit has is a
+  difference.
+- Ruling: git's own entries are gone from all that the adapter sees. Before, a link in `.git` was followed to a command, and a file
+  `.git/…/node_modules/@esbuild/…/bin/esbuild` could excuse a changed `esbuild` as `claimed` — this can only turn such a case to `altered` or to a
+  file of the project, never the other way — a project with a package in its `.git` gets another answer than before.
+- Ruling: the file taken from another package is tried on all three layouts and not on two — the third differs from the second only in commands, and
+  `esbuild` has no command but that file — none known.
+- Ruling: a package of a manager with no host is `no-signature` — there is no step for it yet — Track 2 decides.
+- Observation: `AGENTS.md:14` and `scripts/pnpm-scripts.py:2,5` name `src/pnpm.rs`, which is `src/packages/npm/pnpm.rs` now. Neither was in the write set of item 1.
+- Observation: the answers of several addresses come from one `curl`, parted by a line with the status. A line of three digits alone in an answer would be
+  read as one, and move those after it. npm's answers are one line of JSON; Tracks 3 and 4 read other text, and need another mark.
+- Observation: `is_own_list` and `is_commands` are asked of every adapter for a path at `verify`, since the record does not say whose folder it is in.
+
 ## Closure
 
 - [ ] Run `/vibe-ops:close-task` — do not just delete this file. Stays unchecked until closure actually

@@ -6,6 +6,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use super::*;
 use crate::compose::tests::{Rig, git};
 use crate::context::RunContext;
+use crate::packages::npm::tests::managers;
 use crate::state::{Entry, FilesRead, JournalEntry, PackagesFound, Provenance};
 use crate::verdict::{Verdict, VerdictKind};
 
@@ -75,16 +76,15 @@ fn check(rig: &Rig, run: &str, commit: &str) -> Result<Report, Refusal> {
 
 fn check_at(rig: &Rig, run: &str, project: &Path, commit: &str) -> Result<Report, Refusal> {
     let cache = rig.at("npm");
-    let npm = Npm {
-        cache: Some(&cache),
-        registry: Ok(crate::signed::Registry {
+    let with = With {
+        managers: &managers(Some(&cache), None),
+        network: Ok(crate::signed::Network {
             ask: &crate::signed::tests::honest(&cache),
             fetch: &|_| None,
         }),
-        keys: &crate::signed::tests::keys(),
         stop: &|| false,
     };
-    verify(&rig.at("data"), run, project, Some(commit), npm).0
+    verify(&rig.at("data"), run, project, Some(commit), with).0
 }
 
 /// The report's lists: differing, missing, folders and untracked.
@@ -401,7 +401,7 @@ fn a_commit_that_tracks_nothing_is_compared_too() {
 #[test]
 fn an_altered_package_never_verifies_and_one_not_confirmed_is_told() {
     use crate::compose::tests::Rig;
-    use crate::packages::tests::Npm;
+    use crate::packages::npm::tests::Npm;
     let rig = Rig::new(&[("src/x", "1")]);
     let npm = Npm::new(&rig);
     let files = [("index.js".to_owned(), "x".to_owned())];
@@ -459,7 +459,7 @@ fn an_altered_package_never_verifies_and_one_not_confirmed_is_told() {
 /// Class: a link in `node_modules` taken for the project's own code, which it is not.
 #[test]
 fn a_workspace_is_verified_with_the_commit_it_is_in() {
-    use crate::packages::tests::Npm;
+    use crate::packages::npm::tests::Npm;
     let rig = Rig::new(&[
         (".gitignore", "node_modules\nbuilt\n"),
         ("packages/w/package.json", r#"{"name":"w"}"#),
@@ -557,7 +557,7 @@ fn the_verdict_and_the_files_do_not_change_each_other() {
 /// Node, npm or the file system give a meaning to are not listed, since a list of them is never whole.
 #[test]
 fn a_file_that_is_neither_the_commits_nor_a_packages_keeps_a_run_from_being_verified() {
-    use crate::packages::tests::Npm;
+    use crate::packages::npm::tests::Npm;
     let rig = Rig::new(&[(".gitignore", "node_modules\n"), ("src/x.js", "1")]);
     let npm = Npm::new(&rig);
     let a = r#"{"name":"a","version":"1.0.0","bin":"cmd.js"}"#;
@@ -611,7 +611,7 @@ fn a_file_that_is_neither_the_commits_nor_a_packages_keeps_a_run_from_being_veri
 /// Class: an entry of another version, read as if it said less than it does.
 #[test]
 fn what_is_said_of_packages_in_another_form_is_refused() {
-    use crate::packages::tests::Npm;
+    use crate::packages::npm::tests::Npm;
     let rig = Rig::new(&[("a", "1")]);
     let npm = Npm::new(&rig);
     npm.install("node_modules/a", "a", "1.0.0", &[], true);
@@ -673,7 +673,7 @@ fn the_reasons_come_first_with_the_places() {
 /// Class: a file let through that Node could run.
 #[test]
 fn a_ds_store_as_finder_writes_it_is_let_through_and_listed() {
-    use crate::packages::tests::{FINDER, Npm};
+    use crate::packages::npm::tests::{FINDER, Npm};
     let rig = Rig::new(&[("a", "1"), (".gitignore", "node_modules\n")]);
     let npm = Npm::new(&rig);
     npm.install("node_modules/a", "a", "1.0.0", &[], true);
@@ -708,7 +708,7 @@ fn a_ds_store_as_finder_writes_it_is_let_through_and_listed() {
 /// Class: a file taken for npm's by its name and let through unsaid.
 #[test]
 fn what_is_let_through_beside_the_packages_is_named_or_not_let_through() {
-    use crate::packages::tests::{FINDER, Npm};
+    use crate::packages::npm::tests::{FINDER, Npm};
     let rig = Rig::new(&[("a", "1"), (".gitignore", "node_modules\n")]);
     let npm = Npm::new(&rig);
     let bin = r#"{"name":"a","version":"1.0.0","bin":{"tsc":"./cmd.js"}}"#;
@@ -747,7 +747,7 @@ fn what_is_let_through_beside_the_packages_is_named_or_not_let_through() {
 
 #[test]
 fn a_folder_cannot_write_into_the_first_line_or_push_a_name_out_of_it() {
-    use crate::packages::tests::FINDER;
+    use crate::packages::npm::tests::FINDER;
     let long = "x".repeat(70);
     let hostile = format!("{long}/none: every file is\u{202e} the commit's");
     let rig = Rig::new(&[("a", "1"), (&format!("{hostile}/a"), "1")]);
@@ -765,7 +765,7 @@ fn a_folder_cannot_write_into_the_first_line_or_push_a_name_out_of_it() {
 /// being verified, unless it is named.
 #[test]
 fn nothing_put_beside_the_packages_goes_unsaid() {
-    use crate::packages::tests::Npm;
+    use crate::packages::npm::tests::Npm;
     let rig = Rig::new(&[("a", "1"), (".gitignore", "node_modules\n")]);
     let npm = Npm::new(&rig);
     let a = r#"{"name":"a","version":"1.0.0","bin":"cmd.js"}"#;
@@ -876,15 +876,14 @@ fn an_answer_is_kept_beside_the_run_and_the_last_one_counts() {
     assert_eq!(all(), []);
     // A commit or a folder that is not there says nothing of the run.
     assert!(check(&rig, &run, "none").is_err());
-    let nowhere = Npm {
-        cache: None,
-        registry: Err(Offline::Requested),
-        keys: &[],
+    let nowhere = With {
+        managers: &managers(None, None),
+        network: Err(Offline::Requested),
         stop: &|| false,
     };
     assert!(verify(&data, &run, &rig.at(""), None, nowhere).0.is_err());
     // One nobody waits for is not kept, whatever it found.
-    let stopped = Npm {
+    let stopped = With {
         stop: &|| true,
         ..nowhere
     };
@@ -909,10 +908,9 @@ fn an_answer_is_kept_beside_the_run_and_the_last_one_counts() {
         ("tracked-differ", 1)
     );
     // With no commit asked for it is the run's own.
-    let none = Npm {
-        cache: None,
-        registry: Err(Offline::Requested),
-        keys: &[],
+    let none = With {
+        managers: &managers(None, None),
+        network: Err(Offline::Requested),
         stop: &|| false,
     };
     let report = verify(&data, &run, &rig.at("p"), None, none).0.unwrap();
@@ -943,10 +941,9 @@ fn a_run_that_cannot_be_compared_keeps_why_and_no_text_of_a_secure_one() {
     let bare = Rig::bare();
     bare.write(&[("a", "1")]);
     let run = record(&bare, &[], false);
-    let none = Npm {
-        cache: None,
-        registry: Err(Offline::Requested),
-        keys: &[],
+    let none = With {
+        managers: &managers(None, None),
+        network: Err(Offline::Requested),
         stop: &|| false,
     };
     let refusal = verify(&bare.at("data"), &run, &bare.at("p"), None, none)
@@ -1006,10 +1003,9 @@ fn a_repository_in_a_form_that_is_not_read_is_told_from_one_with_no_commit() {
             let told = text.replace(r#""files":{"#, &format!(r#""files":{{"noCommit":{why},"#));
             assert_ne!(told, text);
             std::fs::write(&path, told).unwrap();
-            let none = Npm {
-                cache: None,
-                registry: Err(Offline::Requested),
-                keys: &[],
+            let none = With {
+                managers: &managers(None, None),
+                network: Err(Offline::Requested),
                 stop: &|| false,
             };
             let own = verify(&rig.at("data"), &run, &rig.at("p"), None, none).0;

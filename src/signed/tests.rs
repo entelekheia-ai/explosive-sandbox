@@ -4,10 +4,17 @@
 use p256::ecdsa::SigningKey;
 use p256::ecdsa::signature::Signer;
 use p256::pkcs8::EncodePublicKey;
+use std::path::Path;
 
+use super::Proved as Proof;
 use super::*;
 use crate::compose::tests::Rig;
-use crate::packages::tests::{archive, integrity};
+use crate::packages::npm::NPM;
+use crate::packages::npm::signatures::{
+    Dist, REGISTRY, Record, Signature as Signed, came_as, url_of,
+};
+use crate::packages::npm::tests::{archive, content_of, integrity, managers};
+use crate::packages::{Adapter, npm::signatures::sha512_of};
 
 /// What the registry said of `react@19.0.0` on 2026-12-23.
 const REACT: &str = r#"{"name": "react", "version": "19.0.0", "dist": {"integrity": "sha512-V8AVnmPIICiWpGfm6GLzCR/W5FXLchHop40W4nXBmdlEceh16rCN8O8LNWm5bh5XUX91fh7KpA+W0TgMKmgTpQ==", "signatures": [{"sig": "MEUCIQD6MgQp7aoIJifs55bSi1ltm8adajf82MUSHQnuhdKnoAIgBon/T6FHtXQHG33bRopiZQcqVdQwZW1+KDGJhWKlF/U=", "keyid": "SHA256:jl3bwswu80PjjokCgh0o2w5c2U4LhQAE57gj9cz1kzA"}]}}"#;
@@ -15,6 +22,14 @@ const REACT: &str = r#"{"name": "react", "version": "19.0.0", "dist": {"integrit
 const KEY: &str = "SHA256:test";
 
 type Ask<'a> = &'a dyn Fn(&[&Package]) -> Vec<Answer>;
+type Fetch<'a> = &'a (dyn Fn(&Package) -> Option<Box<dyn Read>> + Sync);
+
+/// A registry, by the packages it is asked about.
+#[derive(Clone, Copy)]
+struct Registry<'a> {
+    ask: Ask<'a>,
+    fetch: Fetch<'a>,
+}
 
 /// A registry that is asked and gives no archive.
 fn only(ask: Ask) -> Registry {
@@ -24,21 +39,74 @@ fn only(ask: Ask) -> Registry {
     }
 }
 
+/// The path of an address of npm's registry, which every one that is asked has to be.
+fn path(url: &Url) -> String {
+    let path = url.as_str().strip_prefix(REGISTRY).unwrap();
+    path[1..].replace("%2f", "/").replace("%2b", "+")
+}
+
+/// The package that `url` asks about.
+fn asked(url: &Url) -> Package {
+    let path = path(url);
+    let (name, version) = path.rsplit_once('/').unwrap();
+    package(name, version)
+}
+
+/// The package whose archive is at `url`.
+fn archived(url: &Url) -> Package {
+    let path = path(url);
+    let (name, file) = path.split_once("/-/").unwrap();
+    let base = format!("{}-", name.rsplit('/').next().unwrap());
+    let version = file.strip_prefix(&base).unwrap().strip_suffix(".tgz");
+    package(name, version.unwrap())
+}
+
+/// What is known of packages of npm's, with the cache at `cache` and a registry that signs with the key made here.
+fn prove(
+    packages: &[(Package, Id)],
+    cache: Option<&Path>,
+    registry: Option<Registry>,
+    stop: Stop,
+) -> Vec<Proof> {
+    let one = |(package, id): &(Package, Id)| Asked {
+        manager: "npm",
+        package: package.clone(),
+        id: *id,
+    };
+    let packages: Vec<_> = packages.iter().map(one).collect();
+    let all = managers(cache, None);
+    let of = |network| {
+        let proofs = super::prove(&packages, &all, network, stop);
+        proofs.into_iter().map(super::Proof::is).collect()
+    };
+    let Some(Registry { ask, fetch }) = registry else {
+        return of(None);
+    };
+    of(Some(Network {
+        ask: &|urls| {
+            let packages: Vec<_> = urls.iter().map(asked).collect();
+            ask(&packages.iter().collect::<Vec<_>>())
+        },
+        fetch: &|url| fetch(&archived(url)),
+    }))
+}
+
+fn signed_hash(package: &Package, dist: &Dist, keys: &[(&str, &str)]) -> Result<Hash, Unproven> {
+    super::signed_hash(&dist.clone().word(package), keys)
+}
+
 fn signer() -> SigningKey {
     SigningKey::from_slice(&[7; 32]).unwrap()
 }
 
 /// The keys of the registry made here.
-pub(crate) fn keys() -> Vec<(&'static str, &'static str)> {
-    static KEYS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let key = KEYS.get_or_init(|| {
-        let der = signer().verifying_key().to_public_key_der().unwrap();
-        STANDARD.encode(der.as_bytes())
-    });
-    vec![(KEY, key)]
+pub(crate) fn keys() -> &'static [(&'static str, &'static str)] {
+    let der = signer().verifying_key().to_public_key_der().unwrap();
+    let key = STANDARD.encode(der.as_bytes());
+    Box::leak(Box::new([(KEY, &*key.leak())]))
 }
 
-fn record(package: &Package, integrity: &str) -> Record {
+fn record_of(package: &Package, integrity: &str) -> Record {
     let sig: Signature = signer().sign(format!("{package}:{integrity}").as_bytes());
     Record {
         name: package.name.clone(),
@@ -53,15 +121,30 @@ fn record(package: &Package, integrity: &str) -> Record {
     }
 }
 
+/// The registry's answer about `package`, whose archive has this hash.
+fn record(package: &Package, integrity: &str) -> Answer {
+    let Record {
+        name,
+        version,
+        dist,
+    } = record_of(package, integrity);
+    let signed = &dist.signatures[0];
+    let answer = serde_json::json!({"name": name, "version": version, "dist": {
+        "integrity": dist.integrity, "signatures": [{"keyid": signed.keyid, "sig": signed.sig}],
+    }});
+    Answer::Text(answer.to_string())
+}
+
 /// A registry that signed what the cache at `npm` has for each version.
-pub(crate) fn honest(npm: &Path) -> impl Fn(&[&Package]) -> Vec<Answer> {
-    let cache = npm.join("_cacache");
-    move |packages| {
-        let answer = |p: &&Package| match came_as(&cache, &url_of(p)) {
-            Some(hash) => Answer::Record(record(p, &format!("sha512-{}", STANDARD.encode(hash)))),
-            None => Answer::None,
+pub(crate) fn honest(npm: &Path) -> impl Fn(&[Url]) -> Vec<Answer> {
+    let managers = managers(Some(npm), None);
+    move |urls| {
+        let files = managers.get("npm").unwrap().files();
+        let answer = |p: Package| match came_as(&files, &url_of(&p)) {
+            Some(Hash::Sha512(hash)) => record(&p, &format!("sha512-{}", STANDARD.encode(hash))),
+            _ => Answer::None,
         };
-        packages.iter().map(answer).collect()
+        urls.iter().map(asked).map(answer).collect()
     }
 }
 
@@ -80,7 +163,7 @@ fn packed(text: &str) -> (Vec<u8>, Id) {
         0o644,
         text.as_bytes(),
     )]);
-    let content = crate::packages::content_of(&bytes);
+    let content = content_of(&bytes);
     (bytes, content)
 }
 
@@ -90,19 +173,19 @@ fn the_signature_npm_gave_holds_for_that_name_version_and_hash_alone() {
     let react = package("react", "19.0.0");
     let integrity = record.dist.integrity.clone().unwrap();
     assert_eq!(
-        signed_hash(&react, &record.dist, KEYS),
+        signed_hash(&react, &record.dist, NPM.host().unwrap().keys()),
         Ok(sha512_of(&integrity).unwrap())
     );
     for other in [package("react", "19.0.1"), package("reactt", "19.0.0")] {
         assert_eq!(
-            signed_hash(&other, &record.dist, KEYS),
+            signed_hash(&other, &record.dist, NPM.host().unwrap().keys()),
             Err(Unproven::BadSignature)
         );
     }
     let spoilt = |spoil: fn(&mut Dist)| {
         let mut dist = record.dist.clone();
         spoil(&mut dist);
-        signed_hash(&react, &dist, KEYS).unwrap_err()
+        signed_hash(&react, &dist, NPM.host().unwrap().keys()).unwrap_err()
     };
     let swap = |dist: &mut Dist| dist.integrity = Some(super::tests::integrity(b"x"));
     assert_eq!(spoilt(swap), Unproven::BadSignature);
@@ -121,24 +204,17 @@ fn the_signature_npm_gave_holds_for_that_name_version_and_hash_alone() {
 #[test]
 fn a_content_is_proved_by_the_signed_archive_and_by_nothing_else() {
     let rig = Rig::bare();
-    let npm = crate::packages::tests::Npm::new(&rig);
+    let npm = crate::packages::npm::tests::Npm::new(&rig);
     let (good, content) = packed("good");
     let (bad, bad_content) = packed("bad");
     let a = package("a", "1.0.0");
-    let keys = keys();
     let cache = rig.at("npm");
     let signs_good = |asked: &[&Package]| -> Vec<Answer> {
-        let answer = |p: &&Package| Answer::Record(record(p, &integrity(&good)));
+        let answer = |p: &&Package| record(p, &integrity(&good));
         asked.iter().map(answer).collect()
     };
     let one = |id: Id, ask: Option<Ask>| {
-        prove(
-            &[(a.clone(), id)],
-            Some(&cache),
-            ask.map(only),
-            &keys,
-            &|| false,
-        )[0]
+        prove(&[(a.clone(), id)], Some(&cache), ask.map(only), &|| false)[0]
     };
     let unproven = Proof::Unproven;
     assert_eq!(
@@ -161,12 +237,7 @@ fn a_content_is_proved_by_the_signed_archive_and_by_nothing_else() {
     let none = |asked: &[&Package]| asked.iter().map(|_| Answer::None).collect();
     assert_eq!(one(content, Some(&none)), unproven(Unproven::NoSignature));
     // An answer about another version, whose signature holds for that one.
-    let other = |_: &[&Package]| {
-        vec![Answer::Record(record(
-            &package("a", "2.0.0"),
-            &integrity(&good),
-        ))]
-    };
+    let other = |_: &[&Package]| vec![record(&package("a", "2.0.0"), &integrity(&good))];
     assert_eq!(one(content, Some(&other)), unproven(Unproven::NoSignature));
 }
 
@@ -177,7 +248,7 @@ fn an_archive_that_is_fetched_counts_only_with_the_signed_hash() {
     let (bad, bad_content) = packed("bad");
     let a = package("a", "1.0.0");
     let ask = |asked: &[&Package]| -> Vec<Answer> {
-        let answer = |p: &&Package| Answer::Record(record(p, &integrity(&good)));
+        let answer = |p: &&Package| record(p, &integrity(&good));
         asked.iter().map(answer).collect()
     };
     let one = |id: Id, given: &[u8]| {
@@ -189,7 +260,7 @@ fn an_archive_that_is_fetched_counts_only_with_the_signed_hash() {
             ask: &ask,
             fetch: &fetch,
         };
-        prove(&[(a.clone(), id)], None, Some(registry), &keys(), &|| false)[0]
+        prove(&[(a.clone(), id)], None, Some(registry), &|| false)[0]
     };
     assert_eq!(one(content, &good), Proof::Signed);
     assert_eq!(one(bad_content, &good), Proof::Other);
@@ -202,11 +273,11 @@ fn an_archive_that_is_fetched_counts_only_with_the_signed_hash() {
 #[test]
 fn a_signature_in_the_cache_is_used_and_no_one_is_asked() {
     let rig = Rig::bare();
-    let npm = crate::packages::tests::Npm::new(&rig);
+    let npm = crate::packages::npm::tests::Npm::new(&rig);
     let (good, content) = packed("good");
     let scoped = package("@s/a", "1.0.0");
     npm.cache(&url_of(&scoped), &good);
-    let word = record(&scoped, &integrity(&good));
+    let word = record_of(&scoped, &integrity(&good));
     let signed = &word.dist.signatures[0];
     let all = |sig: &str| {
         serde_json::json!({"versions": {"1.0.0": {"dist": {
@@ -224,7 +295,7 @@ fn a_signature_in_the_cache_is_used_and_no_one_is_asked() {
     let cache = rig.at("npm");
     // Installed twice, it is asked about once.
     let twice = [(scoped.clone(), content), (scoped.clone(), content)];
-    let proofs = || prove(&twice, Some(&cache), Some(only(&ask)), &keys(), &|| false);
+    let proofs = || prove(&twice, Some(&cache), Some(only(&ask)), &|| false);
     assert_eq!(proofs(), [Proof::Signed; 2]);
     assert_eq!(*asked.lock().unwrap(), 0);
     npm.cache(&address, all("eA==").as_bytes());
@@ -242,10 +313,11 @@ fn no_name_that_is_none_is_asked_about() {
         package("a", "../../b"),
     ];
     for one in hostile {
-        let proof = prove(&[(one, [0; 20])], None, Some(only(&ask)), KEYS, &|| false);
+        let proof = prove(&[(one, [0; 20])], None, Some(only(&ask)), &|| false);
         assert_eq!(proof, [Proof::Unproven(Unproven::NoSignature)]);
     }
-    let config = config(&[&package("@s/a", "1.0.0+b")]);
+    let at = NPM.host().unwrap().word_at(&package("@s/a", "1.0.0+b"));
+    let config = config(&[at.url().unwrap()]);
     assert_eq!(
         config,
         "url = \"https://registry.npmjs.org/@s%2fa/1.0.0%2bb\"\n"
@@ -260,7 +332,11 @@ fn each_answer_is_of_the_one_asked_in_its_place() {
     let kinds: Vec<_> = answers
         .iter()
         .map(|a| match a {
-            Answer::Record(r) => &r.name[..],
+            // What is no answer about it says as much as none.
+            Answer::Text(text) => {
+                let word = NPM.host().unwrap().word(&package("react", "19.0.0"), text);
+                word.map_or("none", |_| "react")
+            }
             Answer::None => "none",
             Answer::Unreachable => "unreachable",
         })
@@ -288,7 +364,7 @@ fn what_an_archive_holds_is_the_same_however_npm_lays_it_out() {
         ("package/test/node_modules/foo.js", r, 0o644, b"x"),
     ]);
     let rig = Rig::bare();
-    let npm = crate::packages::tests::Npm::new(&rig);
+    let npm = crate::packages::npm::tests::Npm::new(&rig);
     npm.cache(&url_of(&package("a", "1.0.0")), &bytes);
     let installed: &[(&str, &str, u32)] = &[
         (
@@ -303,7 +379,11 @@ fn what_an_archive_holds_is_the_same_however_npm_lays_it_out() {
         ("cmd.js", "#!/usr/bin/env node\nx", 0o755),
         (".npmignore", "x", 0o644),
         ("any", "x", 0o644),
-        ("notes/.DS_Store", crate::packages::tests::FINDER, 0o644),
+        (
+            "notes/.DS_Store",
+            crate::packages::npm::tests::FINDER,
+            0o644,
+        ),
     ];
     let by_pnpm: &[(&str, &str, u32)] = &[
         ("cmd.js", "#!/usr/bin/env node\r\nx", 0o644),
@@ -312,7 +392,7 @@ fn what_an_archive_holds_is_the_same_however_npm_lays_it_out() {
         ("notes/.DS_Store", "text", 0o644),
     ];
     let ask = |asked: &[&Package]| -> Vec<Answer> {
-        let answer = |p: &&Package| Answer::Record(record(p, &integrity(&bytes)));
+        let answer = |p: &&Package| record(p, &integrity(&bytes));
         asked.iter().map(answer).collect()
     };
     for (n, files) in [by_npm, by_pnpm].into_iter().enumerate() {
@@ -331,7 +411,6 @@ fn what_an_archive_holds_is_the_same_however_npm_lays_it_out() {
                 &[(package("a", "1.0.0"), id)],
                 Some(&rig.at("npm")),
                 Some(only(&ask)),
-                &keys(),
                 &|| false,
             )
         };
@@ -369,7 +448,7 @@ fn a_file_taken_from_another_signed_package_is_told_and_any_other_is_a_differenc
             .map(|(_, a)| a.clone())
     };
     let ask = |asked: &[&Package]| -> Vec<Answer> {
-        let answer = |p: &&Package| Answer::Record(record(p, &integrity(&of(p).unwrap())));
+        let answer = |p: &&Package| record(p, &integrity(&of(p).unwrap()));
         asked.iter().map(answer).collect()
     };
     let fetch =
@@ -379,7 +458,7 @@ fn a_file_taken_from_another_signed_package_is_told_and_any_other_is_a_differenc
         fetch: &fetch,
     };
     let installed = |text: &[u8]| {
-        crate::packages::content_of(&archive(&[
+        content_of(&archive(&[
             ("package/package.json", r, 0o644, manifest),
             ("package/bin/esbuild", r, 0o755, text),
         ]))
@@ -387,9 +466,9 @@ fn a_file_taken_from_another_signed_package_is_told_and_any_other_is_a_differenc
     let judge = |text: &[u8], beside: &[(Package, Id)]| {
         let mut packages = vec![(package("esbuild", "1.0.0"), installed(text))];
         packages.extend(beside.iter().cloned());
-        prove(&packages, None, Some(registry), &keys(), &|| false)[0]
+        prove(&packages, None, Some(registry), &|| false)[0]
     };
-    let content = |n: usize| (all[n].0.clone(), crate::packages::content_of(&all[n].1));
+    let content = |n: usize| (all[n].0.clone(), content_of(&all[n].1));
     let beside = [content(3), content(2), content(1)];
     assert_eq!(judge(b"script", &[]), Proof::Signed);
     assert_eq!(judge(b"native", &beside), Proof::SignedWith(3));
@@ -409,7 +488,7 @@ fn a_file_taken_from_another_signed_package_is_told_and_any_other_is_a_differenc
             }
         };
         let ask = |asked: &[&Package]| -> Vec<Answer> {
-            let answer = |p: &&Package| Answer::Record(record(p, &integrity(&of(p).unwrap())));
+            let answer = |p: &&Package| record(p, &integrity(&of(p).unwrap()));
             asked.iter().map(answer).collect()
         };
         let fetch =
@@ -418,7 +497,7 @@ fn a_file_taken_from_another_signed_package_is_told_and_any_other_is_a_differenc
             ask: &ask,
             fetch: &fetch,
         };
-        prove(&packages, None, Some(registry), &keys(), &|| false)[0]
+        prove(&packages, None, Some(registry), &|| false)[0]
     };
     assert_eq!(other("esbuild"), Proof::SignedWith(1));
     assert_eq!(other("esbuilt"), Proof::Other);
@@ -436,12 +515,12 @@ fn a_file_taken_from_another_signed_package_is_told_and_any_other_is_a_differenc
         (package("esbuild", "1.0.0"), installed(b"native")),
         content(1),
     ];
-    let proof = prove(&packages, None, Some(registry_lost), &keys(), &|| false)[0];
+    let proof = prove(&packages, None, Some(registry_lost), &|| false)[0];
     assert_eq!(proof, Proof::Unproven(Unproven::NoArchive));
     // One that the registry does not have is no excuse.
     let known = |asked: &[&Package]| -> Vec<Answer> {
         let answer = |p: &&Package| match of(p) {
-            Some(archive) => Answer::Record(record(p, &integrity(&archive))),
+            Some(archive) => record(p, &integrity(&archive)),
             None => Answer::None,
         };
         asked.iter().map(answer).collect()
@@ -454,7 +533,7 @@ fn a_file_taken_from_another_signed_package_is_told_and_any_other_is_a_differenc
         (package("esbuild", "1.0.0"), installed(b"evil")),
         (package("@esbuild/invented", "1.0.0"), [0; 20]),
     ];
-    let proofs = prove(&packages, None, Some(registry_known), &keys(), &|| false);
+    let proofs = prove(&packages, None, Some(registry_known), &|| false);
     assert_eq!(
         proofs,
         [Proof::Other, Proof::Unproven(Unproven::NoSignature)]
@@ -468,7 +547,7 @@ fn a_file_taken_from_another_signed_package_is_told_and_any_other_is_a_differenc
 fn each_archive_is_fetched_once_and_nothing_when_it_was_stopped() {
     let (good, content) = packed("good");
     let ask = |asked: &[&Package]| -> Vec<Answer> {
-        let answer = |p: &&Package| Answer::Record(record(p, &integrity(&good)));
+        let answer = |p: &&Package| record(p, &integrity(&good));
         asked.iter().map(answer).collect()
     };
     let fetched = AtomicUsize::new(0);
@@ -484,7 +563,7 @@ fn each_archive_is_fetched_once_and_nothing_when_it_was_stopped() {
     let one = |name: &str, id: Id| (package(name, "1.0.0"), id);
     let mut packages = vec![one("esbuild", [0; 20]); 20];
     packages.extend(vec![one("@esbuild/x", content); 20]);
-    let proofs = prove(&packages, None, Some(registry), &keys(), &|| false);
+    let proofs = prove(&packages, None, Some(registry), &|| false);
     assert_eq!((proofs[0], proofs[20]), (Proof::Other, Proof::Signed));
     assert_eq!(fetched.swap(0, Ordering::Relaxed), 2);
     let asked = AtomicBool::new(false);
@@ -496,7 +575,7 @@ fn each_archive_is_fetched_once_and_nothing_when_it_was_stopped() {
         ask: &ask,
         fetch: &fetch,
     };
-    prove(&packages, None, Some(registry), &keys(), &|| true);
+    prove(&packages, None, Some(registry), &|| true);
     assert!(!asked.load(Ordering::Relaxed) && fetched.load(Ordering::Relaxed) == 0);
     // Stopped while one is fetched, it is not fetched again.
     let stopped = AtomicBool::new(false);
@@ -507,15 +586,95 @@ fn each_archive_is_fetched_once_and_nothing_when_it_was_stopped() {
         None
     };
     let ask = |asked: &[&Package]| -> Vec<Answer> {
-        let answer = |p: &&Package| Answer::Record(record(p, &integrity(&good)));
+        let answer = |p: &&Package| record(p, &integrity(&good));
         asked.iter().map(answer).collect()
     };
     let registry = Registry {
         ask: &ask,
         fetch: &fetch,
     };
-    prove(&packages[..1], None, Some(registry), &keys(), &|| {
+    prove(&packages[..1], None, Some(registry), &|| {
         stopped.load(Ordering::Relaxed)
     });
     assert_eq!(fetched.load(Ordering::Relaxed), 1);
+}
+
+/// Class: the name of a package told to a host that is not its own.
+#[test]
+fn each_host_is_asked_about_its_own_packages_alone() {
+    use crate::packages::address::Address;
+    use crate::packages::cache::Files;
+    use crate::packages::tests::Made;
+    use crate::packages::{Host, Place};
+    /// One that signs nothing, at the host it has for a name.
+    struct Other(&'static str);
+    impl Host for Other {
+        fn keys(&self) -> &[(&str, &str)] {
+            &[]
+        }
+        fn word_at(&self, package: &Package) -> Address {
+            Address {
+                host: self.0.to_owned(),
+                path: format!("/{}", package.name),
+            }
+        }
+        fn archive_at(&self, package: &Package) -> Address {
+            self.word_at(package)
+        }
+        fn word(&self, _: &Package, _: &str) -> Option<Word> {
+            Some(Word {
+                reference: Some(Hash::Sha256([0; 32])),
+                signed: None,
+                withdrawn: false,
+            })
+        }
+        fn cached_word(&self, _: &Files, package: &Package) -> Option<Word> {
+            self.word(package, "")
+        }
+        fn cached_archive(&self, _: &Hash) -> Option<Place> {
+            None
+        }
+        fn cached_as(&self, _: &Files, _: &Package) -> Option<Hash> {
+            None
+        }
+    }
+    let made = |name, host| -> (&'static dyn Adapter, _) {
+        let mut made = Made::new(name, &[], &[]);
+        made.host = host;
+        (Box::leak(Box::new(made)), vec![])
+    };
+    let all = Managers::new([
+        (&NPM as &dyn Adapter, vec![None, None]),
+        made("other", Some(&Other("other.example"))),
+        made("hostile", Some(&Other("u@evil.example:80"))),
+        made("mute", None),
+    ]);
+    let one = |manager| Asked {
+        manager,
+        package: package("a", "1.0.0"),
+        id: [0; 20],
+    };
+    let packages = ["other", "npm", "hostile", "mute", "unknown", "npm"].map(one);
+    let asked = Mutex::new(Vec::new());
+    let ask = |urls: &[Url]| {
+        let urls: Vec<_> = urls.iter().map(|url| url.as_str().to_owned()).collect();
+        let answers = urls.iter().map(|_| Answer::Text(String::new())).collect();
+        asked.lock().unwrap().push(urls);
+        answers
+    };
+    let network = Network {
+        ask: &ask,
+        fetch: &|_| panic!("nothing is signed"),
+    };
+    let proofs = super::prove(&packages, &all, Some(network), &|| false);
+    // A word with no signature gives nothing, wherever it is from.
+    for proof in proofs {
+        assert_eq!(proof.is(), Proof::Unproven(Unproven::NoSignature));
+    }
+    let asked = asked.into_inner().unwrap();
+    let want = [
+        ["https://registry.npmjs.org/a/1.0.0"],
+        ["https://other.example/a"],
+    ];
+    assert_eq!(asked, want);
 }

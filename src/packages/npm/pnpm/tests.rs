@@ -5,7 +5,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 
 use super::*;
 use crate::compose::tests::Rig;
-use crate::packages::tests::{Npm, integrity};
+use crate::packages::npm::tests::{Npm, integrity};
 
 #[test]
 fn a_lockfile_gives_the_packages_that_have_no_address_of_their_own() {

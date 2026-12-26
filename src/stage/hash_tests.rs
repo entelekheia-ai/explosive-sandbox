@@ -49,7 +49,7 @@ impl Rig {
     fn hash<'a>(&self, stage: &'a Stage) -> (&'a Contents, usize) {
         let before = reads();
         (
-            stage.hash(crate::packages::Caches::default(), NEVER),
+            stage.hash(&crate::packages::npm::tests::managers(None, None), NEVER),
             reads() - before,
         )
     }
@@ -168,7 +168,11 @@ fn every_file_is_read_at_every_run_and_only_once_when_the_run_leaves_it() {
 fn a_part_that_was_not_read_leaves_no_hash_above_it() {
     let rig = Rig::new(&[("a", "1"), ("d/b", "2")]);
     let stage = rig.stage(&[]);
-    let late = stage.hash_now(crate::packages::Caches::default(), NEVER, Duration::ZERO);
+    let late = stage.hash_now(
+        &crate::packages::npm::tests::managers(None, None),
+        NEVER,
+        Duration::ZERO,
+    );
     assert_eq!(late.gap, Some(Gap::OutOfTime));
     assert!(!late.ids.contains_key(""));
     drop(stage);
@@ -177,7 +181,11 @@ fn a_part_that_was_not_read_leaves_no_hash_above_it() {
     let shut = |path: &str| {
         let stage = rig.stage(&[]);
         std::fs::set_permissions(stage.dir().join(path), PermissionsExt::from_mode(0o000)).unwrap();
-        stage.hash_now(crate::packages::Caches::default(), NEVER, tree::BUDGET)
+        stage.hash_now(
+            &crate::packages::npm::tests::managers(None, None),
+            NEVER,
+            tree::BUDGET,
+        )
     };
     rig.write("d/c", "new");
     let unread = shut("d/c");

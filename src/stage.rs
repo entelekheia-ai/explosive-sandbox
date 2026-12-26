@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 use crate::compose::{self, Members};
 use crate::dirs::{list_names, own};
 pub(crate) use crate::dirs::{names_in, open_dir};
-use crate::packages::{self, Standing};
+use crate::packages::compare::Compared;
+use crate::packages::{self, Managers};
 use crate::policy::Refusal;
 use crate::repo::{self, NoCommit, Repo, hex};
 use crate::state::{ChangeKind, FileChange, FilesChanged, FilesRead, PackagesFound, Provenance};
@@ -74,8 +75,8 @@ pub struct Stage {
 /// The hashes of what a stage held before its run.
 #[derive(Debug, Default)]
 pub(crate) struct Contents {
-    /// The installed packages, as they compare with what was published, and what stands beside them.
-    pub packages: packages::Found,
+    /// The installed packages of each manager, as they compare with what was published, and what stands beside them.
+    pub packages: Vec<packages::Found>,
     /// The files that are let through wherever they are ([`packages::is_tolerated`]).
     pub tolerated: HashSet<String>,
     /// By path, of every file, symlink and folder that has one. The root's, under the empty path, does not
@@ -137,37 +138,38 @@ impl Changes {
     }
 }
 
-/// What the journal says of `packages`; `None` when there is none.
-fn packages_found(found: &packages::Found) -> Option<PackagesFound> {
-    let packages::Found {
-        packages,
-        loose,
-        linked,
-        npmrc,
-        placed: _,
-    } = found;
-    let count = |standing| packages.values().filter(|p| p.standing == standing).count() as u64;
+/// What the journal says of the packages of all managers; `None` when there is none.
+fn packages_found(found: &[packages::Found]) -> Option<PackagesFound> {
+    let packages = || found.iter().flat_map(|found| found.packages.values());
+    let linked = || found.iter().flat_map(|found| &found.linked);
+    let loose = || found.iter().flat_map(|found| &found.loose);
+    let settings = found.iter().flat_map(|found| &found.settings);
+    let count = |is| packages().filter(|p| p.standing.is() == is).count() as u64;
     let mut left = MAX_PACKAGES;
-    let altered = packages.values().filter_map(|p| p.altered.clone());
+    let altered = packages().filter_map(|p| p.altered.clone());
     let (altered, cut) = packages::fit(altered.collect(), &mut left);
-    let doubted = packages.values().filter_map(|p| p.doubted.clone());
+    let doubted = packages().filter_map(|p| p.doubted.clone());
     let (doubted, cut_too) = packages::fit(doubted.collect(), &mut left);
     // What `verify` needs to follow the links goes before what is only shown.
-    let (linked_list, cut_links) = packages::fit(linked.clone(), &mut left);
-    let (loose_list, cut_last) = packages::fit(loose.clone(), &mut left);
-    let any = !packages.is_empty() || !loose.is_empty() || !linked.is_empty();
+    let (linked_list, cut_links) = packages::fit(linked().cloned().collect(), &mut left);
+    let (loose_list, cut_last) = packages::fit(loose().cloned().collect(), &mut left);
+    let mut any = packages().map(|_| ()).chain(loose().map(|_| ()));
+    let any = any.next().is_some() || linked().next().is_some();
     any.then(|| PackagesFound {
-        intact: count(Standing::Intact),
-        altered: count(Standing::Altered),
-        unconfirmed: count(Standing::Unconfirmed) + count(Standing::Claimed),
-        doubted: packages.values().filter(|p| p.doubted.is_some()).count() as u64,
-        loose: loose.len() as u64,
+        intact: count(Compared::Intact),
+        altered: count(Compared::Altered),
+        unconfirmed: count(Compared::Unconfirmed) + count(Compared::Claimed),
+        doubted: packages().filter(|p| p.doubted.is_some()).count() as u64,
+        loose: loose().count() as u64,
         altered_list: Some(altered),
         doubted_list: Some(doubted),
         loose_list: Some(loose_list),
-        linked: linked.len() as u64,
+        linked: linked().count() as u64,
         linked_list: Some(linked_list),
-        npmrc: npmrc.clone(),
+        // The words the record has for them.
+        npmrc: settings
+            .filter_map(|word| serde_json::from_value((*word).into()).ok())
+            .collect(),
         cut: cut || cut_too || cut_last || cut_links,
     })
 }
@@ -417,20 +419,20 @@ impl Stage {
     /// Reads and hashes what the stage holds, once, before its run: a second call gives what the first read. Nothing is
     /// kept for another run, since a program that has a file mapped can change it and leave no trace in what the system
     /// says of it. Gives up after [`tree::BUDGET`] or when cancelled.
-    pub(crate) fn hash(&self, caches: packages::Caches, cancelled: &dyn Fn() -> bool) -> &Contents {
+    pub(crate) fn hash(&self, managers: &Managers, cancelled: &dyn Fn() -> bool) -> &Contents {
         self.read
-            .get_or_init(|| self.hash_now(caches, cancelled, tree::BUDGET))
+            .get_or_init(|| self.hash_now(managers, cancelled, tree::BUDGET))
     }
 
     fn hash_now(
         &self,
-        caches: packages::Caches,
+        managers: &Managers,
         cancelled: &dyn Fn() -> bool,
         budget: Duration,
     ) -> Contents {
         let started = Instant::now();
         let mut gaps = self.unlisted;
-        let mut packages = packages::Found::default();
+        let mut packages = Vec::new();
         let late = || started.elapsed() >= budget || cancelled();
         let tolerated: HashSet<String> = self
             .before
@@ -465,10 +467,10 @@ impl Stage {
                 ids: &ids,
                 masked: &self.masked,
                 tolerated: &tolerated,
-                text: &|path, most| self.text(path, most),
+                open: &|path| self.open(path),
                 target: &|path| self.target(path),
             };
-            match packages::inspect(&stage, caches, &|| started.elapsed() >= budget, cancelled) {
+            match packages::inspect(&stage, managers, &|| started.elapsed() >= budget, cancelled) {
                 Ok(found) => packages = found,
                 Err(gap) => gaps.add("", gap),
             }
@@ -545,13 +547,12 @@ impl Stage {
         })
     }
 
-    /// The text of the file at `path` in `project/`, following no link; `None` when it is not one of at most `most` bytes.
-    fn text(&self, path: &str, most: u64) -> Option<String> {
+    /// Opens the regular file at `path` in `project/`, following no link.
+    fn open(&self, path: &str) -> Option<File> {
         let parts = components(path).ok()?;
         let (name, dirs) = parts.split_last()?;
         let dir = descend(&self.project_fd().ok()?, dirs, false).ok()?;
-        let (bytes, cut) = read_at(&dir, name, most)?;
-        String::from_utf8(bytes).ok().filter(|_| !cut)
+        open_regular(&dir, name)
     }
 
     /// The first bytes of the file at `path` in `project/`, as many as [`packages::is_tolerated`] looks at.

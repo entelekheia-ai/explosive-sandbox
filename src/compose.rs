@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ref_id::{BuildParts, FragmentParts, Pair, QualifierValue};
 
-use crate::packages::{Installed, Package, Standing, is_nested};
+use crate::packages::compare::{Compared, Installed};
+use crate::packages::{Found, Package};
 use crate::repo::{Mode, NoCommit, Repo, hex};
 use crate::stage::tree::{Entries, Id, Kind, folder_of, in_git, split};
 use crate::stage::{Contents, json_len, swhid};
@@ -45,7 +46,7 @@ enum What {
     Package(Id),
     /// A file that is let through wherever it is.
     Tolerated(Id),
-    /// What npm or pnpm put beside the packages in a `node_modules` and below it, as a folder that has nothing else.
+    /// What a package manager put beside its packages in a folder of them and below it, as a folder that has nothing else.
     Links(Id),
     Absent,
 }
@@ -64,10 +65,10 @@ type Difference = (Vec<u8>, What);
 struct Tree<'a> {
     entries: &'a Entries,
     ids: &'a HashMap<String, Id>,
-    packages: &'a BTreeMap<String, Installed>,
+    /// The packages, by their manager.
+    found: &'a [Found],
     tolerated: &'a HashSet<String>,
-    placed: &'a HashSet<String>,
-    /// Those of [`Tree::placed`] that are not tracked, met on the way.
+    /// Those of [`Found::placed`] that are not tracked, met on the way.
     folded: RefCell<Vec<String>>,
     /// The names in each folder.
     names: HashMap<&'a str, Vec<&'a str>>,
@@ -83,19 +84,24 @@ impl<'a> Tree<'a> {
         Tree {
             entries,
             ids: &contents.ids,
-            packages: &contents.packages.packages,
+            found: &contents.packages,
             tolerated: &contents.tolerated,
-            placed: &contents.packages.placed,
             folded: RefCell::default(),
             names,
         }
     }
 
+    /// The package at `path`, and what is known of those of its manager.
+    fn package_at(&self, path: &str) -> Option<(&'a Found, &'a Installed)> {
+        let mut each = self.found.iter();
+        each.find_map(|found| Some((found, found.packages.get(path)?)))
+    }
+
     /// `None` for a path that is not in the stage, and for one with no hash: a stage read whole has them all.
     fn what(&self, path: &str) -> Option<What> {
         let id = *self.ids.get(path)?;
-        if self.packages.contains_key(path) {
-            return self.own(path).map(What::Package);
+        if let Some((found, _)) = self.package_at(path) {
+            return self.own(found, path).map(What::Package);
         }
         Some(match self.entries.get(path)?.kind {
             _ if self.tolerated.contains(path) => What::Tolerated(id),
@@ -105,16 +111,16 @@ impl<'a> Tree<'a> {
         })
     }
 
-    /// The hash of the package's folder at `path`, by its files alone: without the `node_modules` it was installed with, the
+    /// The hash of the package's folder at `path`, by its files alone: without the packages installed in it, the
     /// files that are tolerated anywhere and empty folders, so that a package has one hash wherever it is and whatever is
     /// installed in it. The first two have members of their own.
-    fn own(&self, path: &str) -> Option<Id> {
+    fn own(&self, found: &Found, path: &str) -> Option<Id> {
         let below = format!("{path}/");
         let inside = self.entries.range(below.clone()..);
         let inside = inside.take_while(|(path, _)| path.starts_with(&below));
         let own = inside.filter(|(path, e)| {
             let rest = &path[below.len()..];
-            e.kind != Kind::Dir && !is_nested(rest) && !self.tolerated.contains(path.as_str())
+            e.kind != Kind::Dir && !found.is_nested(rest) && !self.tolerated.contains(path.as_str())
         });
         let files: Option<Vec<_>> = own
             .map(|(path, e)| {
@@ -142,25 +148,25 @@ impl<'a> Tree<'a> {
         let Some(what) = self.what(&path) else {
             return;
         };
-        if !tracked && self.placed.contains(&path) {
+        if !tracked && self.found.iter().any(|found| found.placed.contains(&path)) {
             self.folded.borrow_mut().push(path);
             return;
         }
-        if matches!(what, What::Package(_)) {
-            let installed = format!("{path}/node_modules");
-            if self.entries.contains_key(&installed) {
+        if let Some((found, _)) = self.package_at(&path) {
+            let installed = found.nested_in(&path);
+            if let Some(installed) = installed.filter(|at| self.entries.contains_key(at)) {
                 self.add(installed, tracked, out);
             }
             let below = format!("{path}/");
             let inside = self.entries.range(below.clone()..);
             let inside = inside.take_while(|(path, _)| path.starts_with(&below));
             for (path, _) in inside.filter(|(path, _)| self.tolerated.contains(path.as_str())) {
-                if !is_nested(&path[below.len()..]) {
+                if !found.is_nested(&path[below.len()..]) {
                     self.add(path.clone(), tracked, out);
                 }
             }
         }
-        if matches!(what, What::Dir(_)) && holds_packages(&path) {
+        if matches!(what, What::Dir(_)) && self.found.iter().any(|f| f.holds.contains(&path)) {
             let before = (out.len(), self.folded.borrow().len());
             for name in self.names.get(path.as_str()).into_iter().flatten() {
                 self.add(format!("{path}/{name}"), tracked, out);
@@ -172,16 +178,15 @@ impl<'a> Tree<'a> {
         out.push((path.into_bytes(), what));
     }
 
-    /// One difference for the links noted below each outermost `node_modules`.
+    /// One difference for the links noted below each outermost folder of packages.
     fn links(&self, out: &mut Vec<Difference>) {
         let mut tops: BTreeMap<String, Vec<(String, Kind, Id)>> = BTreeMap::new();
         for path in self.folded.take() {
-            let mut ends = path.match_indices('/').map(|(end, _)| end);
-            let top = ends.find(|end| split(&path[..*end]).1 == "node_modules");
+            let top = self.found.iter().find_map(|found| found.top_of(&path));
             let what = self.ids.get(&path).zip(self.entries.get(&path));
             if let Some((top, (id, entry))) = top.zip(what) {
-                let one = (path[top + 1..].to_owned(), entry.kind, *id);
-                tops.entry(path[..top].to_owned()).or_default().push(one);
+                let one = (path[top.len() + 1..].to_owned(), entry.kind, *id);
+                tops.entry(top.to_owned()).or_default().push(one);
             }
         }
         for (top, links) in tops {
@@ -287,21 +292,22 @@ impl<'a> Tree<'a> {
         build(subject, &state, Some(&encode(path)), kind, None)
     }
 
-    /// The member of the package at `path`. Only one that is as published is named as the registry's; any other is a folder of the
+    /// The member of the package at `path`. Only one that is as published is named as its host's; any other is a folder of the
     /// project, with what is known of it and the name its manifest declares.
     fn package(&self, subject: (&str, &str), path: &str, state: &str) -> Option<String> {
-        let installed = self.packages.get(path)?;
-        if installed.standing == Standing::Intact
+        let (found, installed) = self.package_at(path)?;
+        let standing = installed.standing.is();
+        if standing == Compared::Intact
             && let Some(package) = &installed.package
-            && let Some(member) = package_member(path, state, package)
+            && let Some(member) = package_member(found, path, state, package)
         {
             return Some(member);
         }
-        let kind = match installed.standing {
-            Standing::Intact => "intact",
-            Standing::Altered => "altered",
-            Standing::Claimed => "claimed",
-            Standing::Unconfirmed => "unconfirmed",
+        let kind = match standing {
+            Compared::Intact => "intact",
+            Compared::Altered => "altered",
+            Compared::Claimed => "claimed",
+            Compared::Unconfirmed => "unconfirmed",
         };
         let claims = installed.package.as_ref();
         let claims = claims.map(|package| encode(package.to_string().as_bytes()));
@@ -316,16 +322,6 @@ fn join(folder: &str, name: &str) -> String {
     } else {
         format!("{folder}/{name}")
     }
-}
-
-/// Whether the folder at `path` has packages in it and is none: a `node_modules`, a scope in one, the folder of
-/// commands, pnpm's store and each folder in it.
-fn holds_packages(path: &str) -> bool {
-    let (above, name) = split(path);
-    let in_modules = split(above).1 == "node_modules";
-    let in_store = split(above).1 == ".pnpm" && split(split(above).0).1 == "node_modules";
-    let is_open = name.starts_with('@') || matches!(name, ".pnpm" | ".bin");
-    name == "node_modules" || in_modules && is_open || in_store
 }
 
 /// Composes the members of a stage read whole. `subject` is the type and the locator of the run's identifier,
@@ -471,17 +467,17 @@ fn build(
     .ok()
 }
 
-/// The member of the folder at `path` as the registry's `package`; `None` when the scheme does not take it.
-fn package_member(path: &str, state: &str, package: &Package) -> Option<String> {
+/// The member of the folder at `path` as the published `package` of the manager of `found`; `None` when the scheme does not take it.
+fn package_member(found: &Found, path: &str, state: &str, package: &Package) -> Option<String> {
     let Package { name, version } = package;
-    let file = format!("{path}/package.json");
+    let file = format!("{path}/{}", found.manifest);
     let name = match name.strip_prefix('@') {
         Some(rest) => format!("%40{rest}"),
         None => name.to_owned(),
     };
     let built = ref_id::build(&BuildParts {
         r#type: "pkg".into(),
-        locator: format!("npm/{name}@{version}"),
+        locator: format!("{}/{name}@{version}", found.manager),
         qualifiers: vec![
             ("state".into(), QualifierValue::Plain(state.into())),
             ("corpus".into(), QualifierValue::Plain(file.clone())),

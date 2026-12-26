@@ -1,0 +1,923 @@
+// SPDX-License-Identifier: Apache-2.0
+//! npm's packages and pnpm's: one adapter, since they share the layout, the registry and the evidence of where a package came from.
+//!
+//! The archive is the one npm keeps in the user's cache, where npm's own index says that it came from the public registry under that
+//! name and version. That is as good as npm was when it fetched it: a project's `.npmrc` can send npm through a proxy that answers for
+//! the registry.
+
+pub(crate) mod pnpm;
+pub(crate) mod signatures;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+
+use super::archive::{Archive, File, Wants};
+use super::compare::MAX_CLAIM;
+use super::{
+    Adapter, Beside, Claim, Host, Layout, Look, NotAsked, Package, Place, Project, Reference, Swap,
+    led_to,
+};
+use crate::stage::tree::{Kind, split};
+use crate::state::{Incomplete, NpmSetting, PackageDoubt, PackageLinked};
+use pnpm::Registries;
+use signatures::{
+    KEYS, REGISTRY, Registry, came_as, content, is_name, is_version, sha512_of, url_of,
+};
+
+/// The lockfile. The nearest one above a package's outermost `node_modules` speaks for it.
+const LOCK: &str = "package-lock.json";
+/// The most bytes read of all of them, and of a package's manifest.
+const MAX_LOCK: u64 = 32 << 20;
+const MAX_MANIFEST: u64 = 1 << 20;
+/// The most lockfiles read, those nearest the root.
+const MAX_LOCKS: usize = 64;
+const MODULES: &str = "node_modules";
+const MANIFEST: &str = "package.json";
+/// Where pnpm keeps the packages, in the `node_modules` at the root.
+const PNPM: &str = ".pnpm";
+/// The most bytes of a script pnpm makes of a command, and the most links followed to the file it runs.
+const MAX_SCRIPT: u64 = 64 * 1024;
+const MAX_LINKS: usize = 16;
+/// The most bytes read of what pnpm keeps of the registry's word on a package, for all its versions.
+const MAX_RECORD: u64 = 64 << 20;
+/// The places of the two caches in [`Adapter::caches`].
+const NPM_CACHE: usize = 0;
+const PNPM_CACHE: usize = 1;
+
+/// The adapter of the public registry's packages.
+pub(crate) static NPM: Npm = Npm::signed_by(KEYS);
+
+/// npm and pnpm, with a registry that signs with some keys.
+pub(crate) struct Npm {
+    registry: Registry,
+}
+
+impl Npm {
+    /// With the registry whose keys are these.
+    pub(crate) const fn signed_by(keys: &'static [(&'static str, &'static str)]) -> Npm {
+        Npm {
+            registry: Registry { keys },
+        }
+    }
+}
+
+impl Adapter for Npm {
+    fn name(&self) -> &'static str {
+        "npm"
+    }
+
+    fn manifest(&self) -> &'static str {
+        MANIFEST
+    }
+
+    fn caches(&self) -> Vec<Option<PathBuf>> {
+        vec![npm_cache(), pnpm::cache()]
+    }
+
+    fn is_package(&self, package: &Package) -> bool {
+        is_name(&package.name) && is_version(&package.version)
+    }
+
+    fn tops(&self, look: &Look) -> Vec<String> {
+        let folders = look.entries().filter(|(path, kind)| {
+            *kind == Kind::Dir && split(path).1 == MODULES && outermost(path) == Some(path)
+        });
+        folders.map(|(path, _)| path.to_owned()).collect()
+    }
+
+    fn project<'a>(&'a self, look: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete> {
+        Ok(Box::new(Tree::read(look)?))
+    }
+
+    fn wants(&self) -> Wants {
+        Wants {
+            without: Some(MODULES),
+            texts: &[MANIFEST],
+            apart: Some(".gitignore"),
+            sha256: false,
+            commands: true,
+        }
+    }
+
+    /// As npm leaves it, then as pnpm does, with its commands executable and before they are.
+    fn layouts(&self, archive: &Archive) -> Vec<Layout> {
+        let mut files = archive.files().clone();
+        // pnpm keeps every name, and makes a command executable only where it is one of something.
+        let mut as_pnpm = files.clone();
+        as_pnpm.extend(archive.apart().iter().cloned());
+        for file in as_pnpm.values_mut() {
+            file.set_exec(file.is_exec_for_any());
+        }
+        let before = as_pnpm.clone();
+        // npm installs a `.gitignore` under the other name, unless there is one of that name.
+        for (path, file) in archive.apart() {
+            let other = format!("{}.npmignore", &path[..path.len() - ".gitignore".len()]);
+            files.entry(other).or_insert_with(|| file.clone());
+        }
+        let manifest = archive.text(MANIFEST);
+        let manifest = manifest.and_then(|text| serde_json::from_slice::<Manifest>(text).ok());
+        if let Some(manifest) = manifest {
+            for files in [&mut files, &mut as_pnpm] {
+                for command in commands(&manifest, files) {
+                    if let Some(file) = files.get_mut(&command) {
+                        file.make_command();
+                    }
+                }
+            }
+        }
+        [files, as_pnpm, before].map(Layout).into()
+    }
+
+    /// What npm or pnpm keeps for itself of what it installed. What it holds is not looked at.
+    fn is_own_list(&self, path: &str, kind: Kind) -> bool {
+        is_own_list(path, kind)
+    }
+
+    fn is_commands(&self, folder: &str) -> bool {
+        folder.ends_with("/.bin")
+    }
+
+    fn swap(&self) -> Option<&'static Swap> {
+        Some(&Swap {
+            name: "esbuild",
+            path: "bin/esbuild",
+            from: "@esbuild/",
+        })
+    }
+
+    fn host(&self) -> Option<&dyn Host> {
+        Some(&self.registry)
+    }
+}
+
+/// What is known of the packages of a project.
+struct Tree<'a> {
+    look: &'a Look<'a>,
+    /// The lockfiles, by their folder.
+    npm: BTreeMap<String, Lock>,
+    pnpm: pnpm::Locks,
+    /// Where pnpm installed from, by the `node_modules` it installed in.
+    registries: BTreeMap<String, Registries>,
+    /// The settings in the project's `.npmrc` files by which npm can have been given another archive than the registry's.
+    settings: Vec<NpmSetting>,
+    /// Whether the project sends npm to another registry: the lockfile can then have the public address for a package of that one.
+    npm_elsewhere: bool,
+}
+
+impl<'a> Tree<'a> {
+    fn read(look: &'a Look<'a>) -> Result<Tree<'a>, Incomplete> {
+        let mut npm = BTreeMap::new();
+        let mut left = MAX_LOCK;
+        let files = named(look, |name| name == LOCK);
+        let files = files.into_iter();
+        let is_file = |path: &&str| matches!(look.kind(path), Some(Kind::File { .. }));
+        for path in files.filter(is_file).take(MAX_LOCKS) {
+            if look.is_late() {
+                return Err(Incomplete::OutOfTime);
+            }
+            let Some(text) = look.text(path, left) else {
+                continue;
+            };
+            left -= text.len() as u64;
+            let above = split(path).0;
+            let is_there = |folder: &str| {
+                let path = join(above, folder);
+                owner(&path) == Some(&path) && look.kind(&path).is_some()
+            };
+            if let Some(lock) = Lock::read(&text, &is_there) {
+                npm.insert(above.to_owned(), lock);
+            }
+        }
+        let settings = npm_settings(look);
+        let is_elsewhere =
+            |s: &NpmSetting| matches!(s, NpmSetting::Registry | NpmSetting::OtherFile);
+        Ok(Tree {
+            look,
+            npm,
+            pnpm: pnpm_locks(look, &mut left),
+            registries: registries(look),
+            npm_elsewhere: settings.iter().any(is_elsewhere),
+            settings,
+        })
+    }
+
+    /// Whether pnpm's lockfile has `package`, which is at `folder`, from the public registry.
+    fn is_pnpms(&self, folder: &str, package: &Package) -> bool {
+        let lock = lock_of(&self.pnpm, folder);
+        let Some(hash) = lock.and_then(|(_, lock)| lock.packages.get(&package.to_string())) else {
+            return false;
+        };
+        let from = outermost(folder).and_then(|top| self.registries.get(top));
+        // Without the name of the registry, the public one's own word on this archive.
+        let is_told = || {
+            let files = self.look.files();
+            is_name(&package.name)
+                && pnpm::records(&package.name).any(|file| {
+                    let text = files.read(PNPM_CACHE, &file, MAX_RECORD);
+                    holds(&text.unwrap_or_default(), format!("\"{hash}\"").as_bytes())
+                })
+        };
+        from.is_some_and(|from| from.has_public(&package.name)) || is_told()
+    }
+}
+
+impl Project for Tree<'_> {
+    fn packages(&self) -> Vec<String> {
+        let entries = self.look.entries();
+        let folders =
+            entries.filter(|(path, kind)| *kind == Kind::Dir && owner(path) == Some(path));
+        folders.map(|(path, _)| path.to_owned()).collect()
+    }
+
+    /// A `node_modules`, a scope in one, the folder of commands, pnpm's store and each folder in it.
+    fn holds(&self, path: &str) -> bool {
+        let (above, name) = split(path);
+        let in_modules = split(above).1 == MODULES;
+        let in_store = split(above).1 == PNPM && split(split(above).0).1 == MODULES;
+        let is_open = name.starts_with('@') || matches!(name, PNPM | ".bin");
+        name == MODULES || in_modules && is_open || in_store
+    }
+
+    fn nested(&self) -> Option<&'static str> {
+        Some(MODULES)
+    }
+
+    fn named<'b>(&self, folder: &'b str) -> Option<&'b str> {
+        named_by(folder)
+    }
+
+    /// Links to the folder of a package under its name, and in a `.bin` the links and the scripts for the commands of packages, are npm's or
+    /// pnpm's own work. A file or a link in a `node_modules`, a folder whose name starts with a dot, or Yarn's table of packages kept
+    /// elsewhere is what Node can load. A link that the lockfile has as one to a folder of the project, whose manifest has the link's
+    /// name, is one to a workspace.
+    fn beside(
+        &self,
+        packages: &BTreeSet<String>,
+        late: &dyn Fn() -> bool,
+    ) -> Result<Beside, Incomplete> {
+        beside(self, packages, late)
+    }
+
+    fn settings(&self) -> Vec<&'static str> {
+        let word = |setting: &NpmSetting| match setting {
+            NpmSetting::Registry => "registry",
+            NpmSetting::Proxy => "proxy",
+            NpmSetting::StrictSsl => "strict-ssl",
+            NpmSetting::Ca => "ca",
+            NpmSetting::OtherFile => "other-file",
+            NpmSetting::Unread => "unread",
+        };
+        self.settings.iter().map(word).collect()
+    }
+
+    fn claim(&self, folder: &str) -> Claim {
+        let text = self
+            .look
+            .text(&format!("{folder}/{MANIFEST}"), MAX_MANIFEST);
+        let manifest: Option<Manifest> = text.and_then(|text| serde_json::from_str(&text).ok());
+        let short = |text: &String| text.len() <= MAX_CLAIM;
+        let declared = manifest.and_then(|m| {
+            Some(Package {
+                name: m.name.filter(short)?,
+                version: m.version.filter(short)?,
+            })
+        });
+        let lock = lock_of(&self.npm, folder);
+        let locked = lock.and_then(|(at, lock)| lock.packages.get(key_in(at, folder)));
+        let source = locked.and_then(|locked| Source::of(folder, locked));
+        let doubts = doubts(
+            folder,
+            declared.as_ref(),
+            lock.is_some(),
+            locked,
+            source.as_ref(),
+        );
+        let is_elsewhere = source.as_ref().is_some_and(|s| !s.from_registry) || self.npm_elsewhere;
+        let from_registry = source.as_ref().filter(|s| s.from_registry);
+        let public = from_registry
+            .filter(|_| !self.npm_elsewhere)
+            .map(|s| &s.package);
+        let by_pnpm = || declared.as_ref().filter(|p| self.is_pnpms(folder, p));
+        let ask = match public.or_else(by_pnpm) {
+            Some(p) if is_name(&p.name) && is_version(&p.version) => Ok(p.clone()),
+            Some(_) => Err(NotAsked::NoName),
+            None if is_elsewhere => Err(NotAsked::Elsewhere),
+            None => Err(NotAsked::NoEvidence),
+        };
+        let reference = from_registry.and_then(|source| {
+            let hash = sha512_of(&source.integrity)?;
+            let given = came_as(&self.look.files(), &source.url);
+            (given == Some(hash)).then_some(())?;
+            Some(Reference::Archive {
+                package: source.package.clone(),
+                at: Place::Cache(NPM_CACHE, content(&hash)?),
+                hash,
+                integrity: source.integrity.clone(),
+            })
+        });
+        Claim {
+            declared,
+            lockfile: source.map(|source| source.package),
+            ask,
+            doubts,
+            reference,
+        }
+    }
+}
+
+/// What a lockfile says, by the package's folder, of the folders the stage has. Only one of version 2 or later says so.
+#[derive(Default)]
+struct Lock {
+    packages: HashMap<String, Locked>,
+}
+
+impl Lock {
+    /// Reads `text`, keeping only what is of a folder or link that `is_there`: a lockfile can have any number more.
+    fn read(text: &str, is_there: &dyn Fn(&str) -> bool) -> Option<Lock> {
+        let mut lock = Lock::default();
+        let mut json = serde_json::Deserializer::from_str(text);
+        let whole = Whole {
+            is_there,
+            lock: &mut lock,
+        };
+        whole.deserialize(&mut json).ok()?;
+        json.end().ok()?;
+        Some(lock)
+    }
+}
+
+struct Whole<'a> {
+    is_there: &'a dyn Fn(&str) -> bool,
+    lock: &'a mut Lock,
+}
+
+impl<'de> DeserializeSeed<'de> for Whole<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<(), D::Error> {
+        from.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Whole<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a lockfile")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "packages" {
+                let packages = Packages {
+                    is_there: self.is_there,
+                    lock: self.lock,
+                };
+                map.next_value_seed(packages)?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Packages<'a> {
+    is_there: &'a dyn Fn(&str) -> bool,
+    lock: &'a mut Lock,
+}
+
+impl<'de> DeserializeSeed<'de> for Packages<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<(), D::Error> {
+        from.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Packages<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the packages of a lockfile")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(folder) = map.next_key::<String>()? {
+            if (self.is_there)(&folder) {
+                let locked = map.next_value()?;
+                self.lock.packages.insert(folder, locked);
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What the lockfile says of one folder.
+#[derive(Default, Deserialize)]
+struct Locked {
+    /// Only when it is not the folder's.
+    name: Option<String>,
+    version: Option<String>,
+    resolved: Option<String>,
+    integrity: Option<String>,
+    #[serde(default)]
+    link: bool,
+}
+
+/// The parts of a manifest that are read.
+#[derive(Deserialize)]
+struct Manifest {
+    name: Option<String>,
+    version: Option<String>,
+    bin: Option<serde_json::Value>,
+    directories: Option<serde_json::Value>,
+}
+
+/// The package folder `path` is or is in, the innermost one. A name that starts with a dot, `.bin` for one, is npm's own
+/// and no package's. Packages are installed in the `node_modules` of the project's folders and in the one at the root of a
+/// package: any deeper in a package came with it, and is a folder of its own files.
+fn owner(path: &str) -> Option<&str> {
+    let mut package = None;
+    let mut ends = path
+        .match_indices('/')
+        .map(|(at, _)| at)
+        .chain([path.len()]);
+    let mut start = 0;
+    while let Some(end) = ends.next() {
+        let step = &path[start..end];
+        start = end + 1;
+        if step != MODULES {
+            if package.is_some() {
+                return package;
+            }
+            continue;
+        }
+        let Some(first) = ends.next() else {
+            return package;
+        };
+        let name = &path[start..first];
+        start = first + 1;
+        package = if name.starts_with('.') {
+            None
+        } else if name.starts_with('@') {
+            let end = ends.next()?;
+            start = end + 1;
+            Some(&path[..end])
+        } else {
+            Some(&path[..first])
+        };
+    }
+    package
+}
+
+/// The folder of the lockfile that speaks for the package at `folder`, among those of `locks`.
+fn lock_of<'a, L>(locks: &'a BTreeMap<String, L>, folder: &str) -> Option<(&'a str, &'a L)> {
+    let mut above = match folder.find("/node_modules/") {
+        Some(at) => &folder[..at],
+        None => "",
+    };
+    loop {
+        if let Some((at, lock)) = locks.get_key_value(above) {
+            return Some((at, lock));
+        }
+        if above.is_empty() {
+            return None;
+        }
+        above = split(above).0;
+    }
+}
+
+/// Whether `rest`, a path in a package, is of what is installed in it.
+fn is_nested(rest: &str) -> bool {
+    rest.split('/').next() == Some(MODULES)
+}
+
+/// Whether `path` is in a `node_modules`, or is one.
+fn in_modules(path: &str) -> bool {
+    path.split('/').any(|step| step == MODULES)
+}
+
+/// npm's cache of this user, by the variable npm reads, else in the home directory.
+fn npm_cache() -> Option<PathBuf> {
+    let set = ["npm_config_cache", "NPM_CONFIG_CACHE"]
+        .iter()
+        .find_map(std::env::var_os)
+        .map(PathBuf::from);
+    set.or_else(|| Some(std::env::home_dir()?.join(".npm")))
+        .filter(|path| path.is_absolute())
+}
+
+/// The files of the project's own folders with this name, those nearest the root first.
+fn named<'a>(look: &Look<'a>, is: impl Fn(&str) -> bool) -> Vec<&'a str> {
+    let files = look
+        .entries()
+        .filter(|(path, kind)| is(split(path).1) && *kind != Kind::Dir && !in_modules(path));
+    let mut files: Vec<_> = files.map(|(path, _)| path).collect();
+    files.sort_by_key(|path| (path.matches('/').count(), *path));
+    files
+}
+
+fn pnpm_locks(look: &Look, left: &mut u64) -> pnpm::Locks {
+    let mut locks = BTreeMap::new();
+    for path in named(look, |name| name == pnpm::LOCK)
+        .into_iter()
+        .take(MAX_LOCKS)
+    {
+        let Some(text) = look.text(path, *left) else {
+            continue;
+        };
+        *left -= text.len() as u64;
+        if let Some(lock) = pnpm::locked(&text) {
+            locks.insert(split(path).0.to_owned(), lock);
+        }
+    }
+    locks
+}
+
+/// What pnpm keeps of each installation in the project's own folders.
+fn registries(look: &Look) -> BTreeMap<String, Registries> {
+    let files = look.entries().map(|(path, _)| path).filter(|path| {
+        let (folder, name) = split(path);
+        name == pnpm::MODULES_FILE && outermost(folder) == Some(folder)
+    });
+    let read = |path: &str| {
+        let text = look.text(path, MAX_LOCK)?;
+        Some((split(path).0.to_owned(), Registries::read(&text)))
+    };
+    files.take(MAX_LOCKS).filter_map(read).collect()
+}
+
+/// The first `node_modules` on the way to `path`, or `path` itself.
+fn outermost(path: &str) -> Option<&str> {
+    let ends = path.match_indices('/').map(|(end, _)| end);
+    let mut above = ends.chain([path.len()]).map(|end| &path[..end]);
+    above.find(|above| split(above).1 == MODULES)
+}
+
+/// The path of `path` from the folder `above` it.
+fn key_in<'a>(above: &str, path: &'a str) -> &'a str {
+    if above.is_empty() {
+        path
+    } else {
+        &path[above.len() + 1..]
+    }
+}
+
+fn join(folder: &str, name: &str) -> String {
+    if folder.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{folder}/{name}")
+    }
+}
+
+/// What is beside `packages`. npm's own list in a `node_modules` is nothing that can be loaded, nor are its links in `.bin` to a command that
+/// a package declares by that name. An entry of the stage is never reached through a link, so what a link leads to is looked up as it is.
+fn beside(
+    tree: &Tree,
+    packages: &BTreeSet<String>,
+    late: &dyn Fn() -> bool,
+) -> Result<Beside, Incomplete> {
+    let look = tree.look;
+    // Of the packages, each read once.
+    let mut manifests: HashMap<String, Option<Manifest>> = HashMap::new();
+    let mut in_manifest = |folder: &str, is: &dyn Fn(&Manifest) -> bool| {
+        let manifest = manifests.entry(folder.to_owned()).or_insert_with(|| {
+            let text = look.text(&format!("{folder}/{MANIFEST}"), MAX_MANIFEST)?;
+            serde_json::from_str(&text).ok()
+        });
+        manifest.as_ref().is_some_and(is)
+    };
+    // The names the manifests of the project's folders declare, each read once.
+    let mut names: HashMap<String, Option<String>> = HashMap::new();
+    let mut to_project = |path: &str| {
+        let target = look.target(path)?;
+        let to = led_to(path, &target)?;
+        let is_locked = lock_of(&tree.pnpm, path).is_some()
+            || lock_of(&tree.npm, path).is_some_and(|(above, lock)| {
+                let locked = lock.packages.get(key_in(above, path)).filter(|l| l.link);
+                let to_there = |l: &Locked| Some(join(above, l.resolved.as_deref()?));
+                locked.and_then(to_there).as_ref() == Some(&to)
+            });
+        let is_own = look.kind(&to)? == Kind::Dir && !in_modules(&to) && !to.is_empty();
+        if !is_locked || !is_own {
+            return None;
+        }
+        let name = names.entry(to).or_insert_with_key(|to| {
+            let text = look.text(&format!("{to}/{MANIFEST}"), MAX_MANIFEST)?;
+            serde_json::from_str::<Manifest>(&text).ok()?.name
+        });
+        (name.as_deref() == named_by(path)).then(|| PackageLinked {
+            path: path.to_owned(),
+            target,
+        })
+    };
+    let mut found = Beside::default();
+    for (n, (path, kind)) in look.entries().enumerate() {
+        // What a package came with is compared with it.
+        let own = owner(path).is_some_and(|package| {
+            let rest = path.get(package.len() + 1..);
+            packages.contains(package) && rest.is_some_and(|rest| !is_nested(rest))
+        });
+        if own {
+            continue;
+        }
+        let (folder, name) = split(path);
+        let is_folder = kind == Kind::Dir;
+        let modules = split(folder).1 == MODULES;
+        let scoped = split(folder).1.starts_with('@') && split(split(folder).0).1 == MODULES;
+        let in_bin = split(folder).1 == ".bin" && split(split(folder).0).1 == MODULES;
+        let counts = if name == MODULES && !in_bin {
+            !is_folder
+        } else if matches!(name, ".pnp.cjs" | ".pnp.js") {
+            true
+        } else if modules && name == ".bin" && is_folder {
+            false
+        } else if in_bin {
+            let to = match kind {
+                Kind::Link => look.target(path).and_then(|target| led_to(path, &target)),
+                Kind::File { exec: true } => look.text(path, MAX_SCRIPT).and_then(|text| {
+                    let script = pnpm::script(&text)?;
+                    // Node looks in no folder but those the packages are in.
+                    let in_place = |folder: &String| {
+                        let to = led_to(path, folder);
+                        to.is_some_and(|to| split(&to).1 == MODULES)
+                    };
+                    let target = script.folders.iter().all(in_place).then_some(script.target);
+                    followed(look, led_to(path, target?)?)
+                }),
+                _ => None,
+            };
+            // The file is one a package has for a command of that name.
+            let is_file = |to: &String| matches!(look.kind(to), Some(Kind::File { .. }));
+            let is_command = to.filter(is_file).is_some_and(|to| {
+                let folder = owner(&to).filter(|folder| packages.contains(*folder));
+                folder.is_some_and(|folder| {
+                    in_manifest(folder, &|m| declares(m, name, &to[folder.len() + 1..]))
+                })
+            });
+            if is_command {
+                found.placed.insert(path.to_owned());
+            }
+            !is_command
+        } else if split(folder).1 == PNPM && split(split(folder).0).1 == MODULES {
+            !is_folder && !is_own_list(path, kind)
+        } else if modules {
+            let own_list = is_own_list(path, kind);
+            let scope = is_folder && name.starts_with('@');
+            let store = is_folder && name == PNPM;
+            !(own_list || store || scope || is_folder && packages.contains(path))
+        } else {
+            scoped && !packages.contains(path)
+        };
+        // Beside links to commands a file is let through on no ground: what looks there runs what it finds.
+        if !counts || look.is_tolerated(path) && !in_bin {
+            continue;
+        }
+        let is_link = kind == Kind::Link && (modules || scoped);
+        if (is_link || n % 1024 == 0) && late() {
+            return Err(Incomplete::OutOfTime);
+        }
+        let to = is_link.then(|| led_to(path, &look.target(path)?)).flatten();
+        let to = to.filter(|to| packages.contains(to.as_str()));
+        let lock = lock_of(&tree.pnpm, path).map(|(_, lock)| lock);
+        let is_so = |m: &Manifest| {
+            let (Some(name), Some(under)) = (&m.name, named_by(path)) else {
+                return false;
+            };
+            // Under another name when the lockfile has it so.
+            let package = || Some(format!("{name}@{}", m.version.as_ref()?));
+            let alias = || {
+                lock.zip(package())
+                    .is_some_and(|(lock, p)| lock.aliases.contains(&(under.to_owned(), p)))
+            };
+            name == under || alias()
+        };
+        if to.is_some_and(|to| in_manifest(&to, &is_so)) {
+            found.placed.insert(path.to_owned());
+            continue;
+        }
+        match is_link.then(|| to_project(path)).flatten() {
+            Some(link) => found.linked.push(link),
+            None => found.loose.push(path.to_owned()),
+        }
+    }
+    Ok(found)
+}
+
+/// Where `path` leads when each link on the way is followed; `None` when one leaves the project, or there are too many.
+fn followed(look: &Look, mut path: String) -> Option<String> {
+    for _ in 0..MAX_LINKS {
+        let mut ends = path.match_indices('/').map(|(end, _)| end);
+        let is_link = |at: &str| look.kind(at) == Some(Kind::Link);
+        let Some(end) = ends.find(|end| is_link(&path[..*end])) else {
+            return Some(path);
+        };
+        let to = led_to(&path[..end], &look.target(&path[..end])?)?;
+        path = format!("{to}{}", &path[end..]);
+    }
+    None
+}
+
+/// The settings of [`Tree::settings`], by name alone: a value can hold a password.
+fn npm_settings(look: &Look) -> Vec<NpmSetting> {
+    let is_npmrc = |path: &str| split(path).1.eq_ignore_ascii_case(".npmrc");
+    let mut files = look
+        .entries()
+        .filter(|(path, kind)| is_npmrc(path) && *kind != Kind::Dir && !in_modules(path));
+    let mut found = HashSet::new();
+    if look.masked().iter().any(|path| is_npmrc(path)) {
+        found.insert(NpmSetting::Unread);
+    }
+    for (path, _) in files.by_ref().take(MAX_LOCKS) {
+        let Some(text) = look.text(path, MAX_MANIFEST) else {
+            found.insert(NpmSetting::Unread);
+            continue;
+        };
+        // npm ends a line at a lone CR too, and trims a mark of byte order.
+        for line in text.split(['\n', '\r']) {
+            let (key, value) = line.split_once('=').unwrap_or((line, "true"));
+            let blank = |c: char| c.is_whitespace() || c == '\u{feff}';
+            let plain = |text: &str| {
+                text.trim_matches(blank)
+                    .trim_matches(['"', '\''])
+                    .to_ascii_lowercase()
+            };
+            let value = plain(value);
+            let setting = match plain(key).replace('_', "-").as_str() {
+                "registry" if value.trim_end_matches('/') != REGISTRY => NpmSetting::Registry,
+                "proxy" | "http-proxy" | "https-proxy" => NpmSetting::Proxy,
+                "strict-ssl" if value != "true" => NpmSetting::StrictSsl,
+                "ca" | "ca[]" | "cafile" => NpmSetting::Ca,
+                "userconfig" | "globalconfig" => NpmSetting::OtherFile,
+                // A key that npm makes of a variable or of an escape could be any of them.
+                key if key.contains(['$', '\\']) => NpmSetting::Unread,
+                _ => continue,
+            };
+            found.insert(setting);
+        }
+    }
+    if files.next().is_some() {
+        found.insert(NpmSetting::Unread);
+    }
+    let mut found: Vec<_> = found.into_iter().collect();
+    found.sort_unstable();
+    found
+}
+
+/// Where the lockfile says a folder came from.
+struct Source {
+    package: Package,
+    url: String,
+    /// The hash of the archive, as `sha512-` and base64.
+    integrity: String,
+    /// Whether the address is that of this name and version at the public registry.
+    from_registry: bool,
+}
+
+impl Source {
+    fn of(folder: &str, locked: &Locked) -> Option<Source> {
+        let name = locked.name.clone();
+        let name = name.or_else(|| named_by(folder).map(str::to_owned))?;
+        let version = locked.version.clone()?;
+        let url = locked.resolved.clone()?;
+        let package = Package { name, version };
+        let from_registry = !locked.link
+            && is_name(&package.name)
+            && is_version(&package.version)
+            && url == url_of(&package);
+        Some(Source {
+            package,
+            url,
+            integrity: locked.integrity.clone().unwrap_or_default(),
+            from_registry,
+        })
+    }
+}
+
+/// The name a package folder has by its path.
+fn named_by(folder: &str) -> Option<&str> {
+    folder.rsplit_once("node_modules/").map(|(_, name)| name)
+}
+
+/// What does not agree about who a package is.
+fn doubts(
+    folder: &str,
+    declared: Option<&Package>,
+    has_lock: bool,
+    locked: Option<&Locked>,
+    source: Option<&Source>,
+) -> Vec<PackageDoubt> {
+    let mut why = Vec::new();
+    match locked {
+        None if has_lock => why.push(PackageDoubt::NotInLockfile),
+        // One that came in its parent's archive has no address.
+        Some(locked) if locked.link || locked.resolved.is_some() => {
+            let elsewhere = source.is_none_or(|s| !s.from_registry);
+            why.extend(elsewhere.then_some(PackageDoubt::OtherSource));
+        }
+        _ => {}
+    }
+    let by_lock = locked.and_then(|l| l.name.as_deref());
+    match declared {
+        None => why.push(PackageDoubt::NoName),
+        Some(declared) => {
+            let names = [named_by(folder), by_lock];
+            if names.iter().flatten().any(|name| *name != declared.name) {
+                why.push(PackageDoubt::OtherName);
+            }
+            let version = locked.and_then(|l| l.version.as_ref());
+            if version.is_some_and(|version| *version != declared.version) {
+                why.push(PackageDoubt::OtherVersion);
+            }
+        }
+    }
+    why
+}
+
+/// The paths of the files npm makes commands of: those `bin` names, else all in the folder `directories.bin` names.
+fn commands(manifest: &Manifest, files: &BTreeMap<String, File>) -> Vec<String> {
+    match &manifest.bin {
+        Some(serde_json::Value::String(one)) => vec![plain(one)],
+        Some(serde_json::Value::Object(map)) => map
+            .values()
+            .filter_map(|path| Some(plain(path.as_str()?)))
+            .collect(),
+        _ => {
+            let folder = manifest
+                .directories
+                .as_ref()
+                .and_then(|d| d.get("bin")?.as_str());
+            let Some(folder) = folder.map(plain).filter(|folder| !folder.is_empty()) else {
+                return Vec::new();
+            };
+            let below = format!("{folder}/");
+            files
+                .keys()
+                .filter(|path| path.starts_with(&below))
+                .cloned()
+                .collect()
+        }
+    }
+}
+
+/// Whether `part` is in `text`.
+fn holds(text: &[u8], part: &[u8]) -> bool {
+    // The hash is long and hardly anything else starts as it does.
+    let (first, rest) = part.split_at(1);
+    let mut from = 0;
+    while let Some(at) = text[from..].iter().position(|b| *b == first[0]) {
+        from += at + 1;
+        if text[from..].starts_with(rest) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a package with this `manifest` has the command `name` in its file `file`.
+fn declares(manifest: &Manifest, name: &str, file: &str) -> bool {
+    let is = |path: &serde_json::Value| path.as_str().is_some_and(|path| plain(path) == file);
+    match &manifest.bin {
+        Some(one @ serde_json::Value::String(_)) => {
+            let own = manifest.name.as_deref().map(|own| split(own).1);
+            own == Some(name) && is(one)
+        }
+        Some(serde_json::Value::Object(map)) => map
+            .iter()
+            .any(|(key, path)| split(key).1 == name && is(path)),
+        _ => {
+            let folder = manifest.directories.as_ref();
+            let folder = folder.and_then(|d| d.get("bin")?.as_str()).map(plain);
+            folder.is_some_and(|folder| {
+                !folder.is_empty()
+                    && file.starts_with(&format!("{folder}/"))
+                    && split(file).1 == name
+            })
+        }
+    }
+}
+
+/// Whether what is at `path` can be what npm or pnpm keeps for itself of what it installed. What it holds is not looked at.
+fn is_own_list(path: &str, kind: Kind) -> bool {
+    let (folder, name) = split(path);
+    let of_pnpm = split(folder).1 == PNPM && split(split(folder).0).1 == MODULES;
+    let own = [
+        ".package-lock.json",
+        ".modules.yaml",
+        ".package-map.json",
+        ".pnpm-workspace-state.json",
+        ".pnpm-workspace-state-v1.json",
+    ];
+    kind == Kind::File { exec: false }
+        && (split(folder).1 == MODULES && own.contains(&name) || of_pnpm && name == "lock.yaml")
+}
+
+/// A path as npm reads it in a manifest.
+fn plain(path: &str) -> String {
+    let steps = path.split('/').filter(|step| !matches!(*step, "" | "."));
+    steps.collect::<Vec<_>>().join("/")
+}
+
+#[cfg(test)]
+pub(crate) mod tests;
