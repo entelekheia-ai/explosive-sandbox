@@ -37,7 +37,7 @@ const SHRINKWRAP: &str = "npm-shrinkwrap.json";
 /// The most bytes read of all of them, and of a package's manifest.
 const MAX_LOCK: u64 = 32 << 20;
 const MAX_MANIFEST: u64 = 1 << 20;
-/// The most lockfiles read, those nearest the root.
+/// The most lockfiles read of npm, and of pnpm. A project with more above its packages, or with too large ones, is not read.
 const MAX_LOCKS: usize = 64;
 /// The most entries of one that are told apart. One with more vouches for nothing, whatever it says.
 const MAX_ENTRIES: usize = 1 << 18;
@@ -195,6 +195,10 @@ struct Tree<'a> {
     /// The lockfiles, by their folder.
     npm: BTreeMap<String, Lock>,
     pnpm: pnpm::Locks,
+    /// Those that have the name of one in other letters. A disk that ignores case opens them as the tool's, so a package that no other has is compared by them.
+    /// They vouch for none: the engine finds no lockfile under the path that is given for one.
+    npm_in_other_letters: BTreeMap<String, Lock>,
+    pnpm_in_other_letters: pnpm::Locks,
     /// Where pnpm installed from, by the `node_modules` it installed in.
     registries: BTreeMap<String, Registries>,
     /// The settings in the project's `.npmrc` files by which npm can have been given another archive than the registry's.
@@ -205,33 +209,53 @@ struct Tree<'a> {
 
 impl<'a> Tree<'a> {
     fn read(look: &'a Look<'a>) -> Result<Tree<'a>, Incomplete> {
-        let mut npm = BTreeMap::new();
-        let mut left = MAX_LOCK;
+        // By whether the name is in other letters.
+        let (mut npm, mut pnpm) = (
+            <[BTreeMap<_, _>; 2]>::default(),
+            <[BTreeMap<_, _>; 2]>::default(),
+        );
         // The folders of packages, as a disk that ignores case has them.
         let folders = look.entries().map(|(path, _)| path);
         let folders = folders.filter(|path| owner(path) == Some(path));
         let folders: HashSet<String> = folders.map(folded).collect();
-        let files = named(look, |name| name == LOCK);
-        let files = files.into_iter();
-        let is_file = |path: &&str| matches!(look.kind(path), Some(Kind::File { .. }));
-        for path in files.filter(is_file).take(MAX_LOCKS) {
-            if look.is_late() {
-                return Err(Incomplete::OutOfTime);
+        let mut bytes = MAX_LOCK;
+        let (mut npms, mut pnpms) = (MAX_LOCKS, MAX_LOCKS);
+        let governing = governing(look);
+        let [of_npm, of_pnpm] = [LOCK, pnpm::LOCK].map(|name| lockfiles(look, name));
+        // First those that govern a package: without one of these nothing can be said. Another says at most what a link leads to.
+        for governs in [true, false] {
+            let is_next = |(path, _): &&(&str, bool)| governing.contains(split(path).0) == governs;
+            let mut read = |path: &str, files: &mut usize| {
+                if look.is_late() {
+                    return Err(Incomplete::OutOfTime);
+                }
+                match look.lockfile(path, &mut bytes, files) {
+                    Err(_) if !governs => Ok(None),
+                    text => text,
+                }
+            };
+            for (path, is_other) in of_npm.iter().filter(is_next) {
+                let Some(text) = read(path, &mut npms)? else {
+                    continue;
+                };
+                let above = split(path).0;
+                let is_there = |folder: &str| {
+                    let path = join(above, folder);
+                    owner(&path) == Some(&path) && look.kind(&path).is_some()
+                };
+                let is_known = |folder: &str| folders.contains(&folded(&join(above, folder)));
+                if let Some(lock) = Lock::read(&text, &is_there, &is_known) {
+                    npm[usize::from(*is_other)].insert(above.to_owned(), lock);
+                }
             }
-            let Some(text) = look.text(path, left) else {
-                continue;
-            };
-            left -= text.len() as u64;
-            let above = split(path).0;
-            let is_there = |folder: &str| {
-                let path = join(above, folder);
-                owner(&path) == Some(&path) && look.kind(&path).is_some()
-            };
-            let is_known = |folder: &str| folders.contains(&folded(&join(above, folder)));
-            if let Some(lock) = Lock::read(&text, &is_there, &is_known) {
-                npm.insert(above.to_owned(), lock);
+            for (path, is_other) in of_pnpm.iter().filter(is_next) {
+                if let Some(lock) = read(path, &mut pnpms)?.and_then(|text| pnpm::locked(&text)) {
+                    pnpm[usize::from(*is_other)].insert(split(path).0.to_owned(), lock);
+                }
             }
         }
+        let [npm, npm_in_other_letters] = npm;
+        let [pnpm, pnpm_in_other_letters] = pnpm;
         let settings = npm_settings(look);
         // What is not read could name one.
         let is_elsewhere =
@@ -239,7 +263,9 @@ impl<'a> Tree<'a> {
         Ok(Tree {
             look,
             npm,
-            pnpm: pnpm_locks(look, &mut left),
+            pnpm,
+            npm_in_other_letters,
+            pnpm_in_other_letters,
             registries: registries(look),
             npm_elsewhere: settings.iter().any(is_elsewhere),
             settings,
@@ -271,8 +297,11 @@ impl<'a> Tree<'a> {
     fn named_by_pnpms(&self, folder: &str, package: &Package) -> Option<(Named, bool)> {
         let (step, name) = in_store(folder)?.split_once("/node_modules/")?;
         (name == package.name && pnpm::is_kept_in(step, package)).then_some(())?;
-        let (at, lock) = lock_of(&self.pnpm, folder)?;
         let package_at = package.to_string();
+        let has = |(_, lock): &(&str, &pnpm::Lock)| lock.packages.contains_key(&package_at);
+        let own = lock_of(&self.pnpm, folder).filter(has);
+        let other = || lock_of(&self.pnpm_in_other_letters, folder);
+        let (at, lock) = own.or_else(other)?;
         let hash = lock.packages.get(&package_at)?;
         let vouches = |lock: &pnpm::Lock, has_to: bool| match &lock.archives {
             Some(all) => match all.get(&package_at) {
@@ -421,7 +450,10 @@ impl Project for Tree<'_> {
                 version: m.version.filter(short)?,
             })
         });
-        let lock = lock_of(&self.npm, folder);
+        let has = |(at, lock): &(&str, &Lock)| lock.packages.contains_key(key_in(at, folder));
+        let own = lock_of(&self.npm, folder);
+        let other = || lock_of(&self.npm_in_other_letters, folder).filter(has);
+        let lock = own.filter(has).or_else(other).or(own);
         let locked = lock.and_then(|(at, lock)| lock.packages.get(key_in(at, folder)));
         let source = locked.and_then(|locked| Source::of(folder, locked));
         let doubts = doubts(
@@ -770,31 +802,41 @@ fn npm_cache() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-/// The files of the project's own folders with this name, those nearest the root first.
-fn named<'a>(look: &Look<'a>, is: impl Fn(&str) -> bool) -> Vec<&'a str> {
-    let files = look
-        .entries()
-        .filter(|(path, kind)| is(split(path).1) && *kind != Kind::Dir && !in_modules(path));
-    let mut files: Vec<_> = files.map(|(path, _)| path).collect();
-    files.sort_by_key(|path| (path.matches('/').count(), *path));
-    files
+/// The folders above a `node_modules` with a package in it: a lockfile in one of them governs that, or an outer one that can say otherwise.
+fn governing<'a>(look: &Look<'a>) -> HashSet<&'a str> {
+    let folders = look.entries().filter(|(_, kind)| *kind == Kind::Dir);
+    let packages = folders.filter(|(path, _)| owner(path) == Some(path));
+    let tops: HashSet<&str> = packages.filter_map(|(path, _)| outermost(path)).collect();
+    tops.into_iter()
+        .flat_map(|top| above(top).chain([""]))
+        .collect()
 }
 
-fn pnpm_locks(look: &Look, left: &mut u64) -> pnpm::Locks {
-    let mut locks = BTreeMap::new();
-    for path in named(look, |name| name == pnpm::LOCK)
-        .into_iter()
-        .take(MAX_LOCKS)
-    {
-        let Some(text) = look.text(path, *left) else {
-            continue;
-        };
-        *left -= text.len() as u64;
-        if let Some(lock) = pnpm::locked(&text) {
-            locks.insert(split(path).0.to_owned(), lock);
-        }
+/// The lockfiles with this name in the project's own folders, those nearest the root first, and whether each has it in other letters. Only one that is alone
+/// so is taken.
+fn lockfiles<'a>(look: &Look<'a>, name: &str) -> Vec<(&'a str, bool)> {
+    // Asked of every entry of a project.
+    let first = name.as_bytes()[0];
+    let is_so = |path: &str| {
+        let own = split(path).1;
+        let starts = { own.bytes().next() }.is_some_and(|b| b.to_ascii_lowercase() == first);
+        starts && folded(own) == name
+    };
+    let files = look
+        .entries()
+        .filter(|(path, kind)| *kind != Kind::Dir && is_so(path) && !in_modules(path));
+    let mut by_folder: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (path, _) in files {
+        by_folder.entry(split(path).0).or_default().push(path);
     }
-    locks
+    let one = |all: Vec<&'a str>| {
+        let own = all.iter().find(|path| split(path).1 == name);
+        let own = own.map(|path| (*path, false));
+        own.or_else(|| Some((*all.first()?, true)).filter(|_| all.len() == 1))
+    };
+    let mut files: Vec<_> = by_folder.into_values().filter_map(one).collect();
+    files.sort_by_key(|(path, _)| (path.matches('/').count(), *path));
+    files
 }
 
 /// What pnpm keeps of each installation in the project's own folders.

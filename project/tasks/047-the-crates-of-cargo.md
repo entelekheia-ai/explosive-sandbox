@@ -55,8 +55,8 @@ The gate is that of [045](./045-the-engine-with-npm-and-pnpm.md). The contracts 
 - **Where crates are.** A folder that has, right in it, a folder with a `.cargo-checksum.json` is one that holds crates, whatever its name. A crate is a folder right in it
   that has that file or a `Cargo.toml`, so that taking the file out does not make a crate a folder like any other. What else is there is a file like any other.
 - **What it is.** The name and the version of its `Cargo.toml`, a claim. The folder's name is the crate's, or that and the version: else a doubt.
-- **The lockfile** is the nearest `Cargo.lock` above, by the rules the engine has. It is read by the form cargo writes, versions 1 to 4, and what does not fit names nothing. A name
-  and version that is there twice, from two places, names nothing. Only an entry with a `checksum` names an archive.
+- **The lockfile** is the nearest `Cargo.lock` above, by the rules the engine has. It is read by the form cargo writes, versions 1 to 4, and what does not fit names nothing. Of a name
+  and version that is there twice, from two places, the one entry with a `checksum` is what the crate is compared with, and gives no `locked`; with two of them, or none, it names nothing. Only an entry with a `checksum` names an archive.
 - **The archive** is the `.crate` of that name and version in cargo's cache on this machine, from whichever registry; its hash is the lockfile's or there is nothing to compare with.
 - **What `cargo vendor` makes of it**: `.gitignore` and `.gitattributes` left out at any depth, and `.cargo-checksum.json` made anew from the archive: `files` by path, sorted, and
   `package`, in one line with no blank and no end of line. Nothing in the file that is there is believed. Where versions of cargo differ, each is a layout.
@@ -213,6 +213,18 @@ With the adapter: all 25 as published, named by the lockfile, and such that may 
 - Observation: 1,200 made-up runs of overlapping trees (600 trees, each with a host for npm alone and with one for both; seeds 1, 77, 4242 and 31337): each file has one member, 1,968 altered packages, 284 of them in a compared package of the other manager,
   and none untold. 148 claims that can be asked about stood.
 - Observation: each new test was seen to fail, on the code before it or against one fault planted in a copy.
+
+### What the last review found, mended
+
+- Ruling (the coordinator, after the last review; it takes the place of "a name and version that is there twice names nothing"): of two entries for a name and version of which exactly one has a checksum, that one is what the crate is compared with, and it gives no
+  `locked` — cargo writes such a lockfile itself, for a crate of the project beside one of a registry, and an altered crate was told of by nobody — a crate of the project's own that is vendored under that name is held against the other's archive.
+- Ruling (the coordinator): a lockfile above packages that a bound leaves unread, the 32 MiB for all or the 64, is an error of the whole reading, `too-many`: the run goes on and has no list, and `verify`, the status and a declaration have no answer. For
+  cargo's, npm's and pnpm's alike, and the outer ones as the nearest. The bounds go first to those — a planted lockfile made an altered package one that nothing is known of — a project with more than 64 of them, or larger ones, has no answer at all.
+- Ruling (the implementer): `governs` is told by the folders above an outermost `node_modules` that has a package's folder in it, and above a folder of crates; npm's and pnpm's lockfiles have a bound of 64 each, as before, and the bytes together. One that is no
+  text, a link or in a form that is not read is read, and names nothing — none.
+- Ruling (the implementer): the doubt for a crate that is in the lockfile twice is `other-source`, and never `not-in-lockfile` — the lockfile has it from elsewhere too, and which of them the folder is it does not say — none.
+- Ruling (the implementer): cargo's lockfile is read by the name it has and gives `locked` under that, `lock=cargo.lock`. npm's and pnpm's in other letters is only what a package is compared by, where the ones with their own name do not have it: it gives no `locked`, and
+  still takes the word of an outer one — the tests of 045 have it so, and the hole was the same: an altered package in the commit was not told — a project on a disk that ignores case has no `locked` by it.
 
 ## Closure
 

@@ -93,7 +93,7 @@ pub(crate) trait Adapter: Sync {
     /// The outermost folders that hold packages. Another adapter can have the same ones: only a package is of one adapter alone.
     fn tops(&self, look: &Look) -> Vec<String>;
     /// What is known of the packages in them. `look` has nothing that is in a package of another adapter's. It can be read twice, the first time with
-    /// what is in those too.
+    /// what is in those too. An error when a lockfile above one of the folders that hold packages is past a bound ([`Look::lockfile`]).
     fn project<'a>(&'a self, look: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete>;
     /// What it needs of an archive.
     fn wants(&self) -> Wants;
@@ -529,6 +529,24 @@ impl<'a> Look<'a> {
         file.read_to_end(&mut bytes).ok()?;
         (bytes.len() as u64 <= most).then_some(())?;
         String::from_utf8(bytes).ok()
+    }
+
+    /// The text of the lockfile at `path`, taken off what is left of the bytes and the files that are read; `None` for one that is no regular file or no text.
+    /// An error when it is past one of the two. What one that governs a package says is then not known, and to go on without it would tell of
+    /// no contradiction: the whole reading has to fail by that.
+    pub(crate) fn lockfile(
+        &self,
+        path: &str,
+        bytes: &mut u64,
+        files: &mut usize,
+    ) -> Result<Option<String>, Incomplete> {
+        let meta = self.open(path).and_then(|file| file.metadata().ok());
+        let Some(meta) = meta.filter(|meta| meta.is_file()) else {
+            return Ok(None);
+        };
+        let left = bytes.checked_sub(meta.len()).zip(files.checked_sub(1));
+        (*bytes, *files) = left.ok_or(Incomplete::TooMany)?;
+        Ok(self.text(path, meta.len()))
     }
 
     /// The lockfiles of this kind that are in `folder`, empty for the root: whatever has the name of one, in any case.

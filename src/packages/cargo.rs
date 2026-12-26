@@ -24,10 +24,10 @@ use super::{
     Adapter, Beside, Claim, Hash, Host, Layout, Layouts, Lock as Named, Look, NotAsked, Package,
     Place, Project, Reference, above, folded,
 };
-use crate::stage::tree::{Kind, split};
+use crate::stage::tree::split;
 use crate::state::{Incomplete, PackageDoubt};
 use index::{CratesIo, OWN_FOLDERS, path_of, sum_in};
-use written::{Lock, Locked, Manifest, Source};
+use written::{Lock, Manifest, Source};
 
 const LOCK: &str = "Cargo.lock";
 const MANIFEST: &str = "Cargo.toml";
@@ -41,7 +41,7 @@ const MAX_MANIFEST: u64 = 1 << 20;
 const MAX_INDEX: u64 = 64 << 20;
 /// The most bytes read of cargo's list in a crate, which has a line for each of its files.
 const MAX_LIST: u64 = 32 << 20;
-/// The most lockfiles read, those nearest the root.
+/// The most lockfiles read. With more above the folders of crates, or too large ones, the project is not read.
 const MAX_LOCKS: usize = 64;
 /// The most registries that are looked in, and the most entries that are looked at to find them.
 const MAX_REGISTRIES: usize = 16;
@@ -283,8 +283,10 @@ struct Tree<'a> {
     look: &'a Look<'a>,
     tops: BTreeSet<&'a str>,
     crates: BTreeMap<&'a str, Crate<'a>>,
-    /// The lockfiles above the folders of crates, by their folder; `None` for one that is not read as cargo writes one, or is not alone.
+    /// The lockfiles above the folders of crates, by their folder; `None` for one that is not as cargo writes one, or is not alone.
     locks: BTreeMap<&'a str, Option<Lock>>,
+    /// The path of each that is alone, by the name it has: a disk that ignores case opens it as cargo's.
+    paths: BTreeMap<&'a str, &'a str>,
     /// The name of the package whose manifest is beside a lockfile, by their folder.
     beside: BTreeMap<&'a str, String>,
     hashes: Hashes,
@@ -300,20 +302,28 @@ impl<'a> Tree<'a> {
         let mut at: Vec<&str> = above_all.into_iter().filter(has_lock).collect();
         at.sort_by_key(|at| (!at.is_empty(), at.matches('/').count(), *at));
         let (mut locks, mut beside) = (BTreeMap::new(), BTreeMap::new());
-        let mut left = MAX_LOCK;
-        for (n, at) in at.into_iter().enumerate() {
+        let mut paths = BTreeMap::new();
+        let (mut bytes, mut files) = (MAX_LOCK, MAX_LOCKS);
+        for at in at {
             if look.is_late() {
                 return Err(Incomplete::OutOfTime);
             }
-            let path = join(at, LOCK);
-            let is_file = matches!(look.kind(&path), Some(Kind::File { .. }));
-            let is_good = is_file && look.lockfiles_in(at, LOCK).all(|other| other == path);
-            let text = (is_good && n < MAX_LOCKS).then(|| look.text(&path, left));
-            let text = text.flatten();
-            left -= text.as_ref().map_or(0, |text| text.len() as u64);
-            locks.insert(at, text.and_then(|text| Lock::read(&text)));
-            let text = (n < MAX_LOCKS).then(|| look.text(&join(at, MANIFEST), MAX_MANIFEST));
-            let text = text.flatten().unwrap_or_default();
+            let mut all = look.lockfiles_in(at, LOCK);
+            let Some(path) = all.next().filter(|_| all.next().is_none()) else {
+                locks.insert(at, None);
+                continue;
+            };
+            let text = look.lockfile(path, &mut bytes, &mut files)?;
+            let lock = text.and_then(|text| Lock::read(&text));
+            let is_read = lock.is_some();
+            locks.insert(at, lock);
+            // Only of one that names something is it asked whose it is.
+            if !is_read {
+                continue;
+            }
+            paths.insert(at, path);
+            let text = look.text(&join(at, MANIFEST), MAX_MANIFEST);
+            let text = text.unwrap_or_default();
             if let Some(name) = Manifest::read(&text).and_then(|manifest| manifest.name) {
                 beside.insert(at, name.to_owned());
             }
@@ -323,6 +333,7 @@ impl<'a> Tree<'a> {
             tops,
             crates: BTreeMap::new(),
             locks,
+            paths,
             beside,
             hashes: Hashes::default(),
             by_sum: Mutex::default(),
@@ -454,7 +465,8 @@ impl<'a> Tree<'a> {
             None => true,
             Some(None) => false,
             Some(Some(lock)) if lock.has(package) => {
-                lock.get(package).and_then(|locked| locked.sum) == Some(sum)
+                let locked = lock.get(package).filter(|_| !lock.has_other(package));
+                locked.and_then(|locked| locked.sum) == Some(sum)
             }
             Some(Some(lock)) => {
                 let own = self.beside.get(at);
@@ -521,12 +533,19 @@ impl Project for Tree<'_> {
         let package =
             package.and_then(|(at, lock)| self.taken_for(at, lock, folder, one, declared.as_ref()));
         let locked = lock.and_then(|lock| lock.get(package.as_ref()?));
+        let is_twice = lock
+            .zip(package.as_ref())
+            .is_some_and(|(lock, package)| lock.has_other(package));
+        let from = match is_twice {
+            true => Some(Source::Elsewhere),
+            false => locked.map(|locked| locked.source),
+        };
         let doubts = doubts(
             name,
             declared.as_ref(),
             lock.is_some(),
             package.as_ref(),
-            locked,
+            from,
         );
         let good = package.as_ref().filter(|package| CARGO.is_package(package));
         let from_crates_io = locked.is_some_and(|locked| locked.source == Source::CratesIo);
@@ -550,11 +569,14 @@ impl Project for Tree<'_> {
         });
         let lock = at
             .zip(named)
-            .filter(|(at, (package, sum))| self.is_alone(at, package, *sum));
-        let lock = lock.map(|(at, (package, sum))| Named {
-            path: join(at, LOCK),
-            package: package.clone(),
-            hash: Hash::Sha256(sum),
+            // Of two entries it is not known which one the folder is.
+            .filter(|(at, (package, sum))| !is_twice && self.is_alone(at, package, *sum));
+        let lock = lock.and_then(|(at, (package, sum))| {
+            Some(Named {
+                path: (*self.paths.get(at)?).to_owned(),
+                package: package.clone(),
+                hash: Hash::Sha256(sum),
+            })
         });
         Claim {
             from_host: sum.is_some_and(|sum| asked_for.contains(&sum)),
@@ -580,18 +602,19 @@ fn declared(text: &str) -> Option<Package> {
     })
 }
 
-/// What does not agree about who the crate in the folder `name` is. `package` is the one it is taken for, and `locked` what the lockfile has of that.
+/// What does not agree about who the crate in the folder `name` is. `package` is the one it is taken for, and `from` where the lockfile has that
+/// from: elsewhere too when it has it twice.
 fn doubts(
     name: &str,
     declared: Option<&Package>,
     has_lock: bool,
     package: Option<&Package>,
-    locked: Option<&Locked>,
+    from: Option<Source>,
 ) -> Vec<PackageDoubt> {
     let mut why = Vec::new();
-    match locked {
+    match from {
         None if has_lock => why.push(PackageDoubt::NotInLockfile),
-        Some(locked) if locked.source != Source::CratesIo => why.push(PackageDoubt::OtherSource),
+        Some(from) if from != Source::CratesIo => why.push(PackageDoubt::OtherSource),
         _ => {}
     }
     let Some(declared) = declared else {

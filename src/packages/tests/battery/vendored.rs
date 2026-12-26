@@ -188,6 +188,18 @@ fn an_altered_crate_that_the_lockfile_has_is_told_whatever_is_around_it() {
                 one
             },
         ),
+        ("a crate of the project with its name and version", || {
+            let one = Altered::new("vendor");
+            one.locks(&entry("zebra", "1.0.0", ""));
+            one
+        }),
+        ("and one from a repository", || {
+            let one = Altered::new("vendor");
+            let git = "source = \"git+https://a.example/zebra#1\"\n";
+            let more = [entry("zebra", "1.0.0", ""), entry("zebra", "1.0.0", git)];
+            one.locks(&more.concat());
+            one
+        }),
     ];
     let mut untold = Vec::new();
     for (what, make) in cases {

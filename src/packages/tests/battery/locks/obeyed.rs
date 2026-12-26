@@ -544,12 +544,12 @@ fn an_outer_entry_with_an_address_of_gits_takes_the_word_of_the_inner_one() {
 }
 
 /// Zebra where pnpm keeps it, in the store folder `step` below `folder`.
-fn kept(w: &World, s: &Sample, folder: &str, step: &str) {
+pub(super) fn kept(w: &World, s: &Sample, folder: &str, step: &str) {
     let at = format!("node_modules/.pnpm/{step}/node_modules/zebra");
     w.install(s.tool, &join(folder, &at), &s.good);
 }
 
-fn pnpms(s: &Sample, hash: &str) -> String {
+pub(super) fn pnpms(s: &Sample, hash: &str) -> String {
     pnpm_lock(&[(&s.good.package.to_string(), hash)])
 }
 

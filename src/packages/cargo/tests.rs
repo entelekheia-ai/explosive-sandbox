@@ -3,6 +3,7 @@
 
 use sha2::{Digest, Sha256};
 
+use super::written::Locked;
 use super::*;
 use crate::compose::tests::Rig;
 use crate::packages::archive;
@@ -991,15 +992,72 @@ fn a_lockfile_counts_only_when_no_outer_one_says_another_thing() {
     world.remove("sub/Cargo.toml");
     assert_eq!(world.one().lock, None);
 
-    // The nearest one, whatever it is.
-    for near in ["sub/cargo.lock", "sub/vendor/Cargo.lock"] {
+    // The nearest one, by the name it has.
+    for near in ["sub/cargo.lock", "sub/CARGO.Lock"] {
         let (world, sum) = make();
-        world.write(LOCK, &entry("a", "1.0.0", &sum));
+        world.write(
+            LOCK,
+            &entry("a", "1.0.0", &[0; 32]).replace("\"a\"", "\"b\""),
+        );
         world.remove("sub/Cargo.lock");
         world.write(near, &entry("a", "1.0.0", &sum));
-        let is_above = near.starts_with("sub/vendor");
-        assert_eq!(world.one().lock.is_some(), is_above, "{near}");
+        let one = world.one();
+        assert_eq!(one.lock.as_deref(), Some(near));
+        assert_eq!(one.standing.is(), Compared::Intact, "{near}");
+        // In the place of the outer one, whatever is in it.
+        world.write(near, "x");
+        world.write(LOCK, &entry("a", "1.0.0", &sum));
+        assert_eq!(says(&world.one()), NOTHING, "{near}");
     }
+}
+
+/// Class: a crate that is compared with nothing, since the lockfile has its name and version twice. Cargo itself writes one so, for a crate of the project
+/// beside one of a registry. Which of the two the folder is, the lockfile does not say.
+#[test]
+fn of_two_entries_for_a_crate_the_one_with_a_hash_is_what_it_is_compared_with() {
+    use PackageDoubt::*;
+    let (world, sum) = World::good();
+    let own = entry("a", "1.0.0", &sum);
+    let local = "[[package]]\nname = \"a\"\nversion = \"1.0.0\"\n\n".to_owned();
+    let git = local.replace("\n\n", "\nsource = \"git+https://x.example/a#1\"\n\n");
+    let other = entry_from("a", "1.0.0", "registry+https://x.example/index", &sum);
+    for (what, text, is_compared) in [
+        ("the project's before it", format!("{local}{own}"), true),
+        ("the project's behind it", format!("{own}{local}"), true),
+        ("two more", format!("{git}{own}{local}"), true),
+        ("of another registry", format!("{local}{other}"), true),
+        ("two with a hash", format!("{own}{other}"), false),
+        ("two with none", format!("{git}{local}"), false),
+        (
+            "two with one and one with none",
+            format!("{own}{local}{other}"),
+            false,
+        ),
+    ] {
+        world.write(LOCK, &text);
+        world.write("vendor/a/src/lib.rs", "1");
+        let one = world.one();
+        let want = match is_compared {
+            true => (Compared::Intact, false, false),
+            false => NOTHING,
+        };
+        assert_eq!(says(&one), want, "{what}");
+        // It is in the lockfile, and from another place too.
+        assert_eq!(why(&one), [OtherSource], "{what}");
+        world.write("vendor/a/src/lib.rs", "2");
+        let is_altered = world.one().standing.is() == Compared::Altered;
+        assert_eq!(is_altered, is_compared, "{what}");
+    }
+    // An outer lockfile that has it so does not say the same of it.
+    let world = World::new();
+    let sum = world.vendor("sub/vendor/a", INDEX_FOLDER, &package("a", "1.0.0"), "1");
+    let own = entry("a", "1.0.0", &sum);
+    world.write("sub/Cargo.lock", &own);
+    world.write("sub/Cargo.toml", &manifest("own", "0.1.0"));
+    world.write(LOCK, &own);
+    assert_eq!(says(&world.one()), INTACT);
+    world.write(LOCK, &format!("{own}{local}"));
+    assert_eq!(says(&world.one()), (Compared::Intact, false, false));
 }
 
 /// Which crate a folder is taken for, and what does not agree about it.

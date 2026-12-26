@@ -8,6 +8,7 @@ use crate::packages::npm::tests::{FINDER, Npm, integrity, pnpm_lock};
 use crate::packages::tests::crates::{OPEN, OPEN_HOSTED};
 use crate::signed::{Answer, Network};
 
+mod bounds;
 mod obeyed;
 
 /// What is done to a world with nothing in it but `src/x` and the archive of the good `zebra`.

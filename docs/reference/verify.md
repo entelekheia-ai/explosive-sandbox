@@ -232,6 +232,9 @@ other, and leaves the run `unconfirmed`.
 The list of a run has a bound of 512 KiB, some 2,000 installed packages. Past it whole folders stand for what is in
 them, which `verify` cannot open: such a run is `unconfirmed`, and the `summary` says so.
 
+A run is recorded with no list, and has no answer, when over 64 lockfiles of one package manager govern packages, or they have more than 32 MiB together: which one speaks for a package
+would not be known.
+
 ## What this does not prove
 
 - The project's own `.git` is not covered, although the run could read it.

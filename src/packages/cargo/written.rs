@@ -2,6 +2,7 @@
 //! `Cargo.lock` and a crate's `Cargo.toml`, as cargo writes them, and in no other form. TOML has many ways to write the same, and a line that is
 //! an entry in one of them is a part of a text in another. So a file with a line that cargo does not write is not read at all.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{CRATES_IO, bytes_of};
@@ -27,11 +28,44 @@ pub(super) struct Locked {
     pub sum: Option<[u8; 32]>,
 }
 
+/// What a lockfile has under one name and version. Cargo writes two entries where they are from two places, as for a crate of the project beside one of
+/// a registry.
+#[derive(Debug)]
+struct Entries {
+    /// The one entry, or of more the one that has a hash; `None` when that is none or two.
+    one: Option<Locked>,
+    is_sole: bool,
+    /// How many have a hash.
+    hashed: usize,
+}
+
+impl Entries {
+    fn new(one: Locked) -> Entries {
+        Entries {
+            is_sole: true,
+            hashed: usize::from(one.sum.is_some()),
+            one: Some(one),
+        }
+    }
+
+    fn add(&mut self, other: Locked) {
+        self.is_sole = false;
+        let has_hash = other.sum.is_some();
+        self.hashed += usize::from(has_hash);
+        if has_hash {
+            self.one = Some(other);
+        }
+        if self.hashed != 1 {
+            self.one = None;
+        }
+    }
+}
+
 /// The crates of a lockfile.
 #[derive(Debug, Default)]
 pub(super) struct Lock {
-    /// By name and version; `None` for one that is there twice.
-    crates: BTreeMap<(String, String), Option<Locked>>,
+    /// By name and version.
+    crates: BTreeMap<(String, String), Entries>,
     /// The names of those that are the project's own.
     locals: HashSet<String>,
     /// Those of `crates` whose archive has a hash, by that. A project can have as many that are looked for so as it has entries.
@@ -134,12 +168,14 @@ impl Lock {
             if source == Source::Local {
                 lock.locals.insert(name.to_owned());
             }
-            let one = Some(Locked { source, sum });
-            let entry = lock.crates.entry((name.to_owned(), version.to_owned()));
-            entry.and_modify(|one| *one = None).or_insert(one);
+            let one = Locked { source, sum };
+            match lock.crates.entry((name.to_owned(), version.to_owned())) {
+                Entry::Occupied(mut at) => at.get_mut().add(one),
+                Entry::Vacant(at) => _ = at.insert(Entries::new(one)),
+            }
         }
         for ((name, version), one) in &lock.crates {
-            let Some(sum) = one.as_ref().and_then(|one| one.sum) else {
+            let Some(sum) = one.one.as_ref().and_then(|one| one.sum) else {
                 continue;
             };
             lock.by_sum.entry(sum).or_default().push(Package {
@@ -150,10 +186,16 @@ impl Lock {
         Some(lock)
     }
 
-    /// The entry of `package`; `None` when there is none, and when there are two.
+    /// The entry of `package`, and of more the one that has a hash; `None` when there is none, and when it is not known which.
     pub(super) fn get(&self, package: &Package) -> Option<&Locked> {
         let key = (package.name.clone(), package.version.clone());
-        self.crates.get(&key)?.as_ref()
+        self.crates.get(&key)?.one.as_ref()
+    }
+
+    /// Whether it has `package` more than once: which of them a folder is, it does not say.
+    pub(super) fn has_other(&self, package: &Package) -> bool {
+        let key = (package.name.clone(), package.version.clone());
+        self.crates.get(&key).is_some_and(|all| !all.is_sole)
     }
 
     /// Whether it has `package`, once or more.
