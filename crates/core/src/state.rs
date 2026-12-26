@@ -92,6 +92,15 @@ pub struct Verification {
     /// How many files nothing vouches for, that leave a run verified and that the summary names.
     #[serde(default)]
     pub excepted: u64,
+    /// How many test files of the spec ran beside the project, below [`TESTS`](crate::spec::TESTS). They are part of no
+    /// result; left out when there are none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub test_files: u64,
+}
+
+/// Whether a count is left out of a document.
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 impl Verification {
@@ -170,6 +179,9 @@ pub struct VerificationBrief {
     /// As [`Verification::outside_lockfile`], within the same bounds.
     #[serde(default)]
     pub outside_lockfile: BTreeMap<String, u64>,
+    /// As [`Verification::test_files`]. Left out when there are none, and when there is no answer.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub test_files: u64,
 }
 
 impl From<&Verification> for VerificationBrief {
@@ -194,6 +206,7 @@ impl From<&Verification> for VerificationBrief {
             at: one.at.clone(),
             offline: one.offline,
             commit: one.commit.clone(),
+            test_files: if is_answer { one.test_files } else { 0 },
         }
     }
 }
@@ -471,9 +484,9 @@ pub struct FilesRead {
     pub bytes: u64,
     /// How long it took to hash them, in milliseconds.
     pub hash_ms: u64,
-    /// The SWHID of the project's folder, its own `.git` aside. The same files give the same one, whatever is known of
-    /// them; `over` changes too when the project gets a commit, or the cache of a package manager a package. Absent when they were not read
-    /// whole, and when the entry has `omitted`.
+    /// The SWHID of the project's folder, its own `.git` aside, the files of the spec included, its test files too. The same
+    /// files give the same one, whatever is known of them; `over` changes too when the project gets a commit, or the cache of
+    /// a package manager a package. Absent when they were not read whole, and when the entry has `omitted`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<String>,
     /// The hash of the project's own `.git`, a folder's or a file's SWHID; absent when there is none or it was not
@@ -492,6 +505,10 @@ pub struct FilesRead {
     /// Why the files were not read whole; `over` is then `unknown`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete: Option<Incomplete>,
+    /// How many of [`count`](FilesRead::count) are test files of the spec, below [`TESTS`](crate::spec::TESTS); left out
+    /// when there are none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub test_files: u64,
 }
 
 /// Why a project's repository gives no commit.
@@ -1123,6 +1140,7 @@ mod tests {
             vouched: Vouched::new(),
             outside_lockfile: BTreeMap::new(),
             excepted: 0,
+            test_files: 0,
         };
         // Newest first, with the place of the one that stands.
         for (all, stands) in [
@@ -1180,5 +1198,38 @@ mod tests {
             let got = Verification::standing(&all).map(|one| one.at.clone());
             assert_eq!(got, want, "{picked:?}");
         }
+    }
+
+    /// The count of test files is in the documents only when there are some, and the status has it only with an answer.
+    #[test]
+    fn the_count_of_test_files_is_left_out_when_there_are_none() {
+        let none = FilesRead::default();
+        assert!(!serde_json::to_string(&none).unwrap().contains("testFiles"));
+        let one = FilesRead {
+            test_files: 1,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&one).unwrap();
+        assert_eq!(json["testFiles"], 1);
+        assert_eq!(serde_json::from_value::<FilesRead>(json).unwrap(), one);
+
+        let answer = serde_json::json!({
+            "formatVersion": VERIFICATION_VERSION, "run": "r", "localName": "l", "at": "t", "by": "v",
+            "offline": false, "result": "verified",
+        });
+        let mut kept: Verification = serde_json::from_value(answer).unwrap();
+        assert_eq!(kept.test_files, 0);
+        for document in [
+            serde_json::to_string(&kept).unwrap(),
+            serde_json::to_string(&VerificationBrief::from(&kept)).unwrap(),
+        ] {
+            assert!(!document.contains("testFiles"), "{document}");
+        }
+        kept.test_files = 2;
+        let brief = serde_json::to_value(VerificationBrief::from(&kept)).unwrap();
+        assert_eq!(brief["testFiles"], 2);
+        assert_eq!(serde_json::to_value(&kept).unwrap()["testFiles"], 2);
+        kept.result = VerifyResult::None;
+        assert_eq!(VerificationBrief::from(&kept).test_files, 0);
     }
 }

@@ -20,7 +20,7 @@ packages is under the name of their package manager, which is `npm` for pnpm's t
 
 | `result` | Exit | |
 |---|---|---|
-| `verified` | 0 | every file the run had is the commit's or of a package that something vouches for, except those the first line names, and every tracked one was there |
+| `verified` | 0 | every file of the project is the commit's or of a package that something vouches for, except those the first line names, and every tracked one was there |
 | `differs` | 1 | a tracked file is missing or not the commit's, or an npm package was altered or is not the one npm signed |
 | none | 2 | there is no answer: the run or the commit is not there, no command ran, or no list of files was kept |
 | `unconfirmed` | 3 | nothing differs, and some of what the run had could not be compared: built output, a file never committed, a submodule, or a package with no proof |
@@ -49,6 +49,26 @@ answer does not say which file in it is new.
 Two forms of a repository are not read, and the answer says which: one that names its objects by SHA-256, and one that
 keeps its references in reftables. In the second, `--commit` with the full name of a commit works. There git does not go by its `HEAD` file: whoever
 changes that one, in the `.git` that is not covered, chooses the commit `HEAD` stands for. The answer names the commit it used.
+
+## Test files
+
+What the spec's `files` puts under `.explosive-sandbox/tests/` is there to test the project and is no part of it. It leaves a run `verified`, and the
+first line, the field `testFiles`, the kept answer and `status` say how many there were:
+
+```text
+verified, with 1 test file beside the project: every file of the project is the commit's.
+```
+
+`verified` says nothing of what a test file does: it can change how the project behaves by what it runs and writes. Only that place counts:
+
+| A file from `files` | |
+|---|---|
+| under `.explosive-sandbox/tests/` | a test file; the run is refused when the project has anything at that place, in any letter case |
+| under a `.git`, in any letter case | refused |
+| anywhere else | a file of the project: `differs` over a tracked one, `unconfirmed` where the commit has none |
+
+A run with so many files that [whole folders stand for them](#large-projects) is `unconfirmed` with test files as without. With `--commit`, a path that the
+commit asked for tracks and a test file was at differs.
 
 ## What vouches for a package
 

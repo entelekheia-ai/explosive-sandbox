@@ -69,19 +69,32 @@ impl Rig {
 
     /// The members of a stage of `project`, and what is said of its packages.
     pub(crate) fn composed(&self, project: &Path, masks: &[&str]) -> (Members, Option<Packages>) {
+        let (members, provenance) = self.staged(Some(project), &[], masks, None);
+        (members, provenance.packages)
+    }
+
+    /// The members of a stage of `project` with the files of a spec `inline`, and what is said of it.
+    pub(crate) fn staged(
+        &self,
+        project: Option<&Path>,
+        inline: &[(&str, &str)],
+        masks: &[&str],
+        cwd: Option<&str>,
+    ) -> (Members, crate::state::Provenance) {
         let masks: Vec<_> = masks.iter().map(|m| (*m).to_owned()).collect();
-        let none = BTreeMap::new();
+        let inline = inline
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect::<BTreeMap<_, _>>();
         let work = self.at("w");
-        let stage = Stage::create_masked(&work, "r", Some(project), &none, None, &masks).unwrap();
+        let stage = Stage::create_masked(&work, "r", project, &inline, cwd, &masks).unwrap();
         stage.hash(
             &managers(Some(&self.at("npm")), Some(&self.at("pnpm"))),
             &|| false,
         );
-        let members = stage
-            .members(("folder", "x"), Some(project), &|| false)
-            .unwrap();
+        let members = stage.members(("folder", "x"), project, &|| false).unwrap();
         assert_eq!(members.root, ref_id::digest(&members.list).unwrap());
-        (members.clone(), stage.provenance().unwrap().packages)
+        (members.clone(), stage.provenance().unwrap())
     }
 
     /// The hash the member of the package at `path` has.
@@ -870,4 +883,126 @@ fn a_member_has_the_lockfile_that_names_the_package() {
     ]);
     let other = folder("unconfirmed", "").replace("a@1.0.0", "a@2.0.0");
     assert_eq!(member(), other);
+}
+
+/// The `kind` of each member by its path, for those that have a path.
+fn kinds(members: &[String]) -> Vec<(String, String)> {
+    let each = members.iter().filter_map(|member| {
+        let (_, fragment) = member.split_once('#')?;
+        let (path, rest) = fragment.split_once(';').unwrap_or((fragment, ""));
+        let kind = rest.split(';').find_map(|r| r.strip_prefix("kind="));
+        Some((path.to_owned(), kind.unwrap_or("").to_owned()))
+    });
+    let mut each: Vec<_> = each.collect();
+    each.sort();
+    each
+}
+
+fn pairs(all: &[(&str, &str)]) -> Vec<(String, String)> {
+    all.iter()
+        .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+        .collect()
+}
+
+const TEST_FILE: (&str, &str) = (".explosive-sandbox/tests/a", "t");
+
+#[test]
+fn each_test_file_has_a_member_of_its_own_kind() {
+    let rig = Rig::new(&[("src/a", "1")]);
+    let manifest = r#"{"name":"x","version":"1.0.0"}"#;
+    let inline = [
+        TEST_FILE,
+        (".explosive-sandbox/tests/.DS_Store", "\0\0\0\x01Bud1"),
+        (
+            ".explosive-sandbox/tests/node_modules/x/package.json",
+            manifest,
+        ),
+        (".explosive-sandbox/notes", "n"),
+        ("Sources/x.swift", "s"),
+    ];
+    let project = rig.at("p");
+    let (members, provenance) = rig.staged(Some(&project), &inline, &[], None);
+    assert_eq!(
+        kinds(&members.list),
+        pairs(&[
+            (".explosive-sandbox/notes", ""),
+            (".explosive-sandbox/tests/.DS_Store", "test"),
+            (".explosive-sandbox/tests/a", "test"),
+            (
+                ".explosive-sandbox/tests/node_modules/x/package.json",
+                "test"
+            ),
+            ("Sources", "dir"),
+        ])
+    );
+    assert!(provenance.packages.is_none());
+    assert_eq!(provenance.files.test_files, 3);
+}
+
+/// What the project has beside the place, uncommitted, keeps the member it has with no test file.
+#[test]
+fn what_is_beside_the_place_keeps_its_member() {
+    let rig = Rig::new(&[("a", "1")]);
+    rig.write(&[(".explosive-sandbox/journal/x", "1")]);
+    let project = rig.at("p");
+    let (alone, _) = rig.staged(Some(&project), &[], &[], None);
+    assert_eq!(kinds(&alone.list), pairs(&[(".explosive-sandbox", "dir")]));
+    let (members, _) = rig.staged(Some(&project), &[TEST_FILE], &[], None);
+    assert_eq!(
+        kinds(&members.list),
+        pairs(&[
+            (".explosive-sandbox/journal", "dir"),
+            (".explosive-sandbox/tests/a", "test"),
+        ])
+    );
+}
+
+/// An empty folder that `cwd` makes at the place is a folder like any other.
+#[test]
+fn an_empty_folder_beside_the_test_files_has_its_member() {
+    let rig = Rig::new(&[("a", "1")]);
+    let project = rig.at("p");
+    let cwd = Some(".explosive-sandbox/tests/empty");
+    let (members, _) = rig.staged(Some(&project), &[TEST_FILE], &[], cwd);
+    assert_eq!(
+        kinds(&members.list),
+        pairs(&[
+            (".explosive-sandbox/tests/a", "test"),
+            (".explosive-sandbox/tests/empty", "dir"),
+        ])
+    );
+}
+
+/// A test file is never the commit's, though the commit tracks its path with that content and the project has it deleted:
+/// the hashes of the folders above are then the commit's.
+#[test]
+fn a_test_file_is_never_taken_for_a_tracked_one() {
+    let rig = Rig::new(&[("a", "1"), TEST_FILE]);
+    std::fs::remove_dir_all(rig.at("p/.explosive-sandbox")).unwrap();
+    let project = rig.at("p");
+    let (members, _) = rig.staged(Some(&project), &[TEST_FILE], &[], None);
+    assert_eq!(
+        kinds(&members.list),
+        pairs(&[(".explosive-sandbox/tests/a", "test")])
+    );
+}
+
+#[test]
+fn test_files_have_their_members_without_a_commit_and_in_a_folder_of_a_repository() {
+    let rig = Rig::new(&[("sub/a", "1")]);
+    let (members, _) = rig.staged(Some(&rig.at("p/sub")), &[TEST_FILE], &[], None);
+    assert_eq!(
+        kinds(&members.list)
+            .iter()
+            .filter(|(_, kind)| kind == "test")
+            .count(),
+        1,
+        "{:?}",
+        members.list
+    );
+    let (members, _) = rig.staged(None, &[TEST_FILE], &[], None);
+    assert_eq!(
+        kinds(&members.list),
+        pairs(&[(".explosive-sandbox/tests/a", "test")])
+    );
 }

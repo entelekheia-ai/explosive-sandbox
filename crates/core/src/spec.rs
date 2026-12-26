@@ -182,6 +182,20 @@ fn check_no_nul(what: &str, s: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// The folder of a project where the test files of a run are put: a key of [`RunSpec::files`] below it is a test file.
+pub const TESTS: &str = ".explosive-sandbox/tests";
+
+/// Whether `path`, from the project's root, is below [`TESTS`] as that is written. The folder itself is not.
+pub fn is_test(path: &str) -> bool {
+    path.strip_prefix(TESTS)
+        .is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'))
+}
+
+/// `name` as a disk that ignores case has it: a Mac's opens `package-lock.json` for one with a Kelvin sign or a long s in it too.
+pub fn folded(name: &str) -> String {
+    name.to_uppercase().to_lowercase()
+}
+
 /// A `files` key must be a non-empty relative path in normal form: only plain components, joined
 /// by single `/`, so two keys name the same file only when they are equal strings.
 fn check_files_key(key: &str) -> Result<(), Refusal> {
@@ -201,6 +215,30 @@ fn check_files_key(key: &str) -> Result<(), Refusal> {
             "files key `{key}` must be a non-empty path in normal form (no `.`, `//` or trailing `/`)"
         )));
     }
+    check_key_reaches(key)
+}
+
+/// Refuses a key in normal form that a disk that ignores case takes into a repository's `.git`, or to [`TESTS`] under
+/// another spelling than that one.
+fn check_key_reaches(key: &str) -> Result<(), Refusal> {
+    // What `verify` leaves out of its answer: nothing of a spec may be written there.
+    if key.split('/').any(|step| folded(step) == ".git") {
+        return Err(Refusal::unkeyed(format!(
+            "files key `{key}` writes into a `.git` folder, which no answer about the run covers"
+        )));
+    }
+    let mut steps = key.split('/');
+    for place in TESTS.split('/') {
+        let Some(step) = steps.next() else { break };
+        if folded(step) != folded(place) {
+            break;
+        }
+        if step != place {
+            return Err(Refusal::unkeyed(format!(
+                "files key `{key}` reaches for `{TESTS}/`, where test files go, under another spelling"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -212,6 +250,8 @@ impl RunSpec {
     /// nor `files` is given; also when a `files` key is empty or not in normal form (`.`, `./a`,
     /// `a/`, `a//b`), a `files` key is a path prefix of another, any argv element, `files` key or
     /// content, `cwd`, `project` or env name/value holds a NUL, or an env name is empty or has `=`.
+    /// A `files` key is refused too when a component is `.git` in any letter case, or when it starts with
+    /// [`TESTS`], or with its first folder, spelled as a disk that ignores case also takes it.
     pub fn check(&self) -> Result<(), Refusal> {
         if self.argv.is_empty() {
             return Err(Refusal::unkeyed("argv must have at least one element"));
@@ -322,6 +362,77 @@ mod tests {
             let mut s = base();
             s.cwd = Some(k.into());
             assert_eq!(s.check().unwrap_err().key, None, "{k}");
+        }
+    }
+
+    fn key_is_refused(key: &str) -> bool {
+        let mut s = base();
+        s.files.insert(key.into(), "x".into());
+        s.check().is_err()
+    }
+
+    /// What is under `.git` is in no answer of `verify`, so no file of a spec goes there.
+    #[test]
+    fn a_files_key_into_git_in_any_case_is_refused() {
+        for k in [
+            ".git",
+            ".git/x",
+            "a/.git/x",
+            "a/b/.GIT",
+            ".Git/hooks/pre-commit",
+            ".explosive-sandbox/.git/x",
+            ".explosive-sandbox/tests/.git",
+        ] {
+            assert!(key_is_refused(k), "{k}");
+        }
+        for k in [".gitignore", ".github/x", "a.git", "git/x", ".git-x/y"] {
+            assert!(!key_is_refused(k), "{k}");
+        }
+    }
+
+    /// A disk that ignores case takes each of these for the place of the test files, so none of them may reach it.
+    #[test]
+    fn a_files_key_that_reaches_the_tests_under_another_spelling_is_refused() {
+        for k in [
+            ".Explosive-Sandbox",
+            ".Explosive-Sandbox/tests/a",
+            ".EXPLOSIVE-SANDBOX/other",
+            ".explo\u{17f}ive-sandbox/tests/a",
+            ".explosive-sandbox/Tests",
+            ".explosive-sandbox/Tests/a",
+            ".explosive-sandbox/te\u{17f}ts/a",
+            ".explosive-sandbox/te\u{fb06}s/a",
+            ".explosive-sandbox/te\u{fb05}s/a",
+        ] {
+            assert!(key_is_refused(k), "{k}");
+        }
+        for k in [
+            ".explosive-sandbox/tests/a",
+            ".explosive-sandbox/tests/Deep/A.sh",
+            ".explosive-sandbox/tests",
+            ".explosive-sandbox",
+            ".explosive-sandbox/tests-2/a",
+            ".explosive-sandbox/journal/x",
+            ".explosive-sandbox-2/Tests/a",
+            "src/.Explosive-Sandbox/Tests/a",
+        ] {
+            assert!(!key_is_refused(k), "{k}");
+        }
+    }
+
+    /// A test file is below the place as it is written, and the place is not one.
+    #[test]
+    fn only_what_is_below_the_place_is_a_test() {
+        assert!(is_test(".explosive-sandbox/tests/a"));
+        assert!(is_test(".explosive-sandbox/tests/a/b"));
+        for k in [
+            ".explosive-sandbox/tests",
+            ".explosive-sandbox/tests/",
+            ".explosive-sandbox/tests-2/a",
+            ".explosive-sandbox/Tests/a",
+            "a/.explosive-sandbox/tests/a",
+        ] {
+            assert!(!is_test(k), "{k}");
         }
     }
 

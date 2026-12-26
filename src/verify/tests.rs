@@ -7,7 +7,7 @@ use super::*;
 use crate::compose::tests::{Rig, git};
 use crate::context::RunContext;
 use crate::packages::npm::tests::managers;
-use crate::state::{Entry, FilesRead, JournalEntry, Provenance};
+use crate::state::{Entry, FilesRead, JournalEntry, Provenance, VerificationBrief};
 use crate::verdict::{Verdict, VerdictKind};
 
 const FILES: &[(&str, &str)] = &[
@@ -21,18 +21,19 @@ const FILES: &[(&str, &str)] = &[
 /// Records a run over `p` as it is now, and gives its identifier.
 fn record(rig: &Rig, masks: &[&str], secure: bool) -> String {
     let (members, packages) = rig.composed(&rig.at("p"), masks);
-    record_with(rig, members.list, packages, secure)
+    record_with(rig, members.list, packages, FilesRead::default(), secure)
 }
 
 /// Records a run with `members`, whatever they say.
 fn record_members(rig: &Rig, members: Vec<String>, secure: bool) -> String {
-    record_with(rig, members, None, secure)
+    record_with(rig, members, None, FilesRead::default(), secure)
 }
 
 fn record_with(
     rig: &Rig,
     members: Vec<String>,
     packages: Option<Packages>,
+    files: FilesRead,
     secure: bool,
 ) -> String {
     let run = RunContext::mint(Entry::Cli, None, secure);
@@ -49,7 +50,7 @@ fn record_with(
     let entry = entry.with_provenance(Provenance {
         stage_ms: 0,
         members: Some(members),
-        files: FilesRead::default(),
+        files,
         packages,
         changed: None,
         container_signed_by_apple: None,
@@ -1902,7 +1903,7 @@ fn a_package_is_locked_by_the_commit_that_is_asked_for() {
     git(&rig.at("p"), &["commit", "-qm", "moved"]);
     let project = rig.at("p/sub dir");
     let (members, packages) = rig.composed(&project, &[]);
-    let run = record_with(&rig, members.list, packages, false);
+    let run = record_with(&rig, members.list, packages, FilesRead::default(), false);
     let report = asked_over(&rig, &run, &project, None, Err(Offline::Requested));
     assert_eq!(report["vouched"], locked, "{report}");
     assert_eq!(report["result"], "verified");
@@ -2663,4 +2664,272 @@ fn a_package_there_was_no_time_to_ask_about_is_locked_and_the_sentence_says_so()
         the signatures of 1 not asked in the time there is: every file is the commit's or of one of these packages. ";
     let summary = report["summary"].as_str().unwrap();
     assert!(summary.starts_with(first), "{summary}");
+}
+
+const TEST_FILE: (&str, &str) = (".explosive-sandbox/tests/a.sh", "t");
+
+/// Records a run over `project` with the files of a spec `inline`, as its stage says it.
+fn record_spec(rig: &Rig, project: Option<&Path>, inline: &[(&str, &str)], secure: bool) -> String {
+    let (members, said) = rig.staged(project, inline, &[], None);
+    record_with(rig, members.list, said.packages, said.files, secure)
+}
+
+fn record_tests(rig: &Rig, inline: &[(&str, &str)]) -> String {
+    record_spec(rig, Some(&rig.at("p")), inline, false)
+}
+
+/// The report about `run` and HEAD, and the answer that is kept of it.
+fn answered(rig: &Rig, run: &str) -> (Report, Verification) {
+    let with = With {
+        managers: &managers(Some(&rig.at("npm")), None),
+        network: Err(Offline::Requested),
+        stop: &|| false,
+    };
+    let (report, kept) = verify(&rig.at("data"), run, &rig.at("p"), Some("HEAD"), with);
+    (report.unwrap(), kept.unwrap())
+}
+
+#[test]
+fn an_unchanged_project_with_a_test_file_is_verified_and_says_so() {
+    let rig = Rig::new(FILES);
+    let run = record_tests(&rig, &[TEST_FILE]);
+    let (report, kept) = answered(&rig, &run);
+    assert_eq!(report.result, Outcome::Verified, "{report:?}");
+    assert_eq!(report.matched, 5);
+    assert_eq!(report.test_files.count, 1);
+    assert_eq!(report.test_files.paths, [TEST_FILE.0]);
+    assert_eq!(lists(&report), [const { Vec::<&str>::new() }; 4]);
+    let first =
+        "verified, with 1 test file beside the project: every file of the project is the commit's.";
+    assert!(report.summary.starts_with(first), "{}", report.summary);
+    assert_eq!(kept.test_files, 1);
+    assert_eq!(kept.summary, report.summary);
+    let brief = VerificationBrief::from(&kept);
+    assert_eq!(brief.test_files, 1);
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["testFiles"]["count"], 1);
+}
+
+/// With no test file in the spec, no document and no sentence says a word of them.
+#[test]
+fn an_answer_with_no_test_file_says_nothing_of_them() {
+    let rig = Rig::new(FILES);
+    let run = record_tests(&rig, &[]);
+    let (report, kept) = answered(&rig, &run);
+    let first = "verified: every file is the commit's.";
+    assert!(report.summary.starts_with(first), "{}", report.summary);
+    for document in [
+        serde_json::to_string(&report).unwrap(),
+        serde_json::to_string(&kept).unwrap(),
+    ] {
+        assert!(!document.contains("testFiles") && !document.contains("test file"));
+    }
+}
+
+#[test]
+fn a_file_of_the_spec_among_the_projects_own_is_not_covered() {
+    for path in ["Sources/x.swift", "build.rs", ".explosive-sandbox/notes"] {
+        let rig = Rig::new(FILES);
+        let run = record_tests(&rig, &[(path, "x")]);
+        let (report, kept) = answered(&rig, &run);
+        assert_eq!(report.result, Outcome::Unconfirmed, "{path}");
+        assert_eq!((report.test_files.count, kept.test_files), (0, 0), "{path}");
+    }
+}
+
+/// An untracked file of the project stays untracked beside a test file, and the word of the result has the count after it.
+#[test]
+fn an_untracked_file_is_not_covered_by_a_test_file_beside_it() {
+    let rig = Rig::new(FILES);
+    rig.write(&[(".explosive-sandbox/journal/x", "1")]);
+    let two = [TEST_FILE, (".explosive-sandbox/tests/b", "u")];
+    let run = record_tests(&rig, &two);
+    let (report, _) = answered(&rig, &run);
+    assert_eq!(report.result, Outcome::Unconfirmed, "{report:?}");
+    assert_eq!(report.untracked.paths, [".explosive-sandbox/journal"]);
+    assert_eq!(report.test_files.count, 2);
+    let first = "unconfirmed, with 2 test files beside the project: nothing differs, and ";
+    assert!(report.summary.starts_with(first), "{}", report.summary);
+    std::fs::write(rig.at("p/a"), "edited").unwrap();
+    let run = record_tests(&rig, &[TEST_FILE]);
+    let (report, _) = answered(&rig, &run);
+    let first = "differs, with 1 test file beside the project: ";
+    assert!(report.summary.starts_with(first), "{}", report.summary);
+}
+
+#[test]
+fn a_test_file_where_the_commit_tracks_something_differs() {
+    // Deleted from the project, and written again with the same content.
+    let rig = Rig::new(&[("a", "1"), TEST_FILE]);
+    std::fs::remove_dir_all(rig.at("p/.explosive-sandbox")).unwrap();
+    let run = record_tests(&rig, &[TEST_FILE]);
+    let (report, _) = answered(&rig, &run);
+    assert_eq!(report.result, Outcome::Differs, "{report:?}");
+    assert_eq!(report.differing.paths, [TEST_FILE.0]);
+    assert_eq!(report.test_files.count, 0);
+
+    // Tracked only by a later commit than the run's.
+    let rig = Rig::new(FILES);
+    let run = record_tests(&rig, &[TEST_FILE]);
+    rig.write(&[TEST_FILE]);
+    rig.commit();
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert_eq!(report.result, Outcome::Differs, "{report:?}");
+    assert_eq!(report.differing.paths, [TEST_FILE.0]);
+}
+
+#[test]
+fn packages_beside_the_place_are_compared_and_a_test_file_is_none() {
+    let manifest = r#"{"name":"x","version":"1.0.0"}"#;
+    for (path, result) in [
+        (
+            ".explosive-sandbox/tests/node_modules/x/package.json",
+            Outcome::Verified,
+        ),
+        (
+            ".explosive-sandbox/tests-2/node_modules/x/package.json",
+            Outcome::Unconfirmed,
+        ),
+    ] {
+        let rig = Rig::new(FILES);
+        let run = record_tests(&rig, &[TEST_FILE, (path, manifest)]);
+        let (report, _) = answered(&rig, &run);
+        assert_eq!(report.result, result, "{path}: {report:?}");
+        let has_packages = result == Outcome::Unconfirmed;
+        assert_eq!(report.packages.is_some(), has_packages, "{path}");
+    }
+}
+
+#[test]
+fn what_is_let_through_and_the_packages_come_after_the_test_files() {
+    let rig = Rig::new(FILES);
+    rig.write(&[(".DS_Store", "\0\0\0\x01Bud1")]);
+    let run = record_tests(&rig, &[TEST_FILE]);
+    let (report, _) = answered(&rig, &run);
+    let first = "verified, with 1 test file beside the project, except 1 file not checked, .DS_Store: \
+                 every other file of the project is the commit's.";
+    assert!(report.summary.starts_with(first), "{}", report.summary);
+
+    use crate::packages::npm::tests::Npm;
+    let rig = Rig::new(&[("a", "1")]);
+    let npm = Npm::new(&rig);
+    npm.install("node_modules/a", "a", "1.0.0", &[], true);
+    npm.write_lock();
+    git(&rig.at("p"), &["add", "package-lock.json"]);
+    git(&rig.at("p"), &["commit", "-q", "-m", "lock"]);
+    let run = record_tests(&rig, &[TEST_FILE]);
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert!(
+        report
+            .summary
+            .starts_with("verified, with 1 test file beside the project, packages: ")
+            && report
+                .summary
+                .contains("every file of the project is the commit's or of one of these packages"),
+        "{}",
+        report.summary
+    );
+}
+
+#[test]
+fn test_files_are_counted_in_a_folder_of_a_repository_and_with_no_project() {
+    let rig = Rig::new(&[("sub/a", "1")]);
+    let project = rig.at("p/sub");
+    let run = record_spec(&rig, Some(&project), &[TEST_FILE], false);
+    let report = check_at(&rig, &run, &project, "HEAD").unwrap();
+    assert_eq!(report.result, Outcome::Verified, "{report:?}");
+    assert_eq!(report.test_files.count, 1);
+
+    // Nothing of the commit ran, which differs whatever is beside it.
+    let rig = Rig::new(FILES);
+    let run = record_spec(&rig, None, &[TEST_FILE], false);
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert_eq!(report.result, Outcome::Differs, "{report:?}");
+    assert_eq!(report.test_files.count, 1);
+}
+
+/// A secure run keeps how many there were, and no list to compare.
+#[test]
+fn a_secure_run_keeps_the_count_and_is_not_compared() {
+    let rig = Rig::new(FILES);
+    let run = record_spec(&rig, Some(&rig.at("p")), &[TEST_FILE], true);
+    let entry = journal::find(&rig.at("data"), &run).unwrap().unwrap();
+    assert_eq!(entry.data["files"]["testFiles"], 1);
+    assert!(check(&rig, &run, "HEAD").is_err());
+}
+
+/// A member says a file is a test's only for a path below the place, and with no word more.
+#[test]
+fn a_test_member_anywhere_else_is_of_another_form() {
+    let rig = Rig::new(FILES);
+    let (members, _) = rig.staged(Some(&rig.at("p")), &[TEST_FILE], &[], None);
+    let test = members.list.iter().find(|m| m.contains("kind=test"));
+    let test = test.unwrap().clone();
+    assert!(test.contains(TEST_FILE.0), "{test}");
+    for (from, to) in [
+        (TEST_FILE.0, "Sources/x.swift"),
+        (TEST_FILE.0, ".explosive-sandbox/Tests/a.sh"),
+        (TEST_FILE.0, ".explosive-sandbox/tests"),
+        ("kind=test", "kind=test;manager=npm"),
+    ] {
+        let other = test.replace(from, to);
+        assert_ne!(other, test);
+        let mut list = members.list.clone();
+        *list.iter_mut().find(|m| **m == test).unwrap() = other;
+        list[1..].sort();
+        let run = record_members(&rig, list, false);
+        let refused = check(&rig, &run, "HEAD").expect_err(to).reason;
+        assert_eq!(refused, UNKNOWN_FORM, "{to}");
+    }
+}
+
+/// Test files whose names are long enough for folders to stand for them.
+fn many() -> Vec<(String, String)> {
+    let name = "n".repeat(200);
+    let each = 0..2000;
+    each.map(|n| (format!(".explosive-sandbox/tests/{name}{n}"), n.to_string()))
+        .collect()
+}
+
+#[test]
+fn a_list_too_long_is_unconfirmed_and_still_counts_the_test_files() {
+    let rig = Rig::new(FILES);
+    let many = many();
+    let inline: Vec<_> = many.iter().map(|(k, v)| (&k[..], &v[..])).collect();
+    let run = record_tests(&rig, &inline);
+    let (report, kept) = answered(&rig, &run);
+    assert_eq!(report.result, Outcome::Unconfirmed, "{}", report.summary);
+    assert_eq!((report.test_files.count, kept.test_files), (2000, 2000));
+}
+
+/// The folder that stands for them has the hash the commit has, when the project has deleted the same files.
+#[test]
+fn a_folder_that_stands_for_test_files_is_never_the_tracked_one() {
+    let many = many();
+    let inline: Vec<_> = many.iter().map(|(k, v)| (&k[..], &v[..])).collect();
+    let mut files = vec![("a", "1")];
+    files.extend(&inline);
+    let rig = Rig::new(&files);
+    std::fs::remove_dir_all(rig.at("p/.explosive-sandbox")).unwrap();
+    let run = record_tests(&rig, &inline);
+    let (report, _) = answered(&rig, &run);
+    assert_eq!(report.result, Outcome::Differs, "{}", report.summary);
+}
+
+/// With too many at the root too, one hash stands for all that ran, the test files with it: a commit that has that hash
+/// tracks them.
+#[test]
+fn one_hash_over_the_test_files_is_never_the_tracked_one() {
+    let rig = Rig::new(FILES);
+    let name = "n".repeat(200);
+    for n in 0..2500 {
+        std::fs::write(rig.at("p").join(format!("{name}{n}")), "x").unwrap();
+    }
+    let run = record_tests(&rig, &[TEST_FILE]);
+    let entry = journal::find(&rig.at("data"), &run).unwrap().unwrap();
+    assert_eq!(entry.sets.unwrap()["over"].len(), 1);
+    rig.write(&[TEST_FILE]);
+    rig.commit();
+    let report = check(&rig, &run, "HEAD").unwrap();
+    assert_eq!(report.result, Outcome::Differs, "{}", report.summary);
 }

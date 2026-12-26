@@ -1169,6 +1169,7 @@ mod tests {
                 .map(|(name, count)| (name.to_owned(), count))
                 .into(),
             excepted: 0,
+            test_files: 3,
         };
         journal::record_verification(&data, &one).unwrap();
         one.result = VerifyResult::Differs;
@@ -1187,6 +1188,7 @@ mod tests {
         );
         let brief = serde_json::to_value(entry.verification.as_ref().unwrap()).unwrap();
         assert_eq!(brief["outsideLockfile"], json!({"npm": 1}));
+        assert_eq!(brief["testFiles"], json!(3));
         let whole = crate::run_data::read(&data, &run.local_name)
             .unwrap()
             .unwrap();
@@ -1209,6 +1211,7 @@ mod tests {
         let none = shown().verification.unwrap();
         assert_eq!((none.result, none.vouched.len()), (VerifyResult::None, 0));
         assert_eq!(none.outside_lockfile.len(), 0);
+        assert_eq!(none.test_files, 0);
         // Answers that cannot be read hide no run.
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink("/nowhere", &path).unwrap();

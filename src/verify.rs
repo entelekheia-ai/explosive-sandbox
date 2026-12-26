@@ -8,13 +8,14 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::compose::decode;
+use crate::compose::{decode, near_tests};
 use crate::context::Timestamp;
 use crate::journal;
 use crate::packages::{Managers, Package, led_to};
 use crate::policy::Refusal;
 use crate::repo::{Mode, NoCommit, Repo, TreeEntry, hex};
 use crate::signed::{self, Asked, Proved, Unproven};
+use crate::spec::is_test;
 use crate::stage::tree::{Id, Kind, object, split};
 use crate::state::{
     FORMAT_VERSION, MAX_MANAGERS, MAX_WORDS, PackageAltered, PackageDoubt, PackageDoubted,
@@ -53,8 +54,8 @@ pub(crate) enum Outcome {
     /// Nothing differs, and there was nothing to compare a part with: a file that is neither the commit's nor a
     /// package's, an installed package that nothing vouches for, or a submodule.
     Unconfirmed,
-    /// Every file the run had is the commit's or of a package that has a step ([`STEPS`]), but for those in [`Report::excepted`], and every
-    /// one the commit tracks was there.
+    /// Every file the run had is the commit's or of a package that has a step ([`STEPS`]), but for those in [`Report::excepted`] and
+    /// the test files in [`Report::test_files`], and every one the commit tracks was there.
     Verified,
 }
 
@@ -106,6 +107,10 @@ pub(crate) struct Report {
     pub excepted: Paths,
     /// There when it ran, and not tracked by the commit. A folder stands for all in it.
     pub untracked: Paths,
+    /// The test files of the spec that ran beside the project: they are in no reason and not in [`Report::untracked`].
+    /// Left out when there are none.
+    #[serde(skip_serializing_if = "Paths::is_empty")]
+    pub test_files: Paths,
 }
 
 /// What is known of the packages of one manager by the signatures of its host.
@@ -232,6 +237,10 @@ pub(crate) struct Paths {
 }
 
 impl Paths {
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
     fn add(&mut self, path: &[u8]) {
         self.count += 1;
         if self.paths.len() < MAX_LISTED {
@@ -246,6 +255,8 @@ enum Had {
     At(Mode, Id),
     /// A package, by the hash of its own files.
     Package(Id),
+    /// A test file of the spec, which no commit has.
+    Test,
     Absent,
 }
 
@@ -446,6 +457,7 @@ fn kept(
         vouched: Vouched::new(),
         outside_lockfile: Counts::new(),
         excepted: 0,
+        test_files: 0,
     };
     let report = match answer {
         Ok(report) => report,
@@ -475,6 +487,7 @@ fn kept(
         vouched: report.vouched.clone(),
         outside_lockfile: report.outside_lockfile.clone(),
         excepted: report.excepted.count,
+        test_files: report.test_files.count,
         ..none
     }
 }
@@ -535,6 +548,12 @@ fn compare(
     };
     let linked = known().flat_map(|(_, p)| p.linked_list.iter().flatten());
     let linked = linked.map(|link| link.path.clone().into_bytes()).collect();
+    // What the record counts, which says it also where folders stand for files.
+    let tests = entry
+        .data
+        .pointer("/files/testFiles")
+        .and_then(|n| n.as_u64())
+        .unwrap_or_default();
     let mut unknown = BTreeMap::new();
     let mut to_prove = Vec::new();
     let mut compare = Compare {
@@ -546,9 +565,11 @@ fn compare(
         managers: with.managers,
         report: &mut report,
         left: MAX_ENTRIES,
+        has_tests: tests > 0,
     };
     let done = match content.root {
-        Some(root) if root != target => {
+        // The one hash of a run with test files covers them, so a commit with that hash tracks what they are.
+        Some(root) if root != target || tests > 0 => {
             compare.report.folders.add(b".");
             Ok(())
         }
@@ -708,6 +729,9 @@ fn compare(
         .pointer("/files/coarse")
         .and_then(|c| c.as_bool())
         == Some(true);
+    if coarse {
+        report.test_files.count = tests;
+    }
     let excepted = excepted(&report.excepted, &content, with.managers);
     let doubted = packages.values().map(|p| p.doubted);
     report.summary = summary(
@@ -871,6 +895,15 @@ fn summary(
         })
         .collect();
     let steps = steps(report);
+    // How many test files, after the word of the result, and what "every file" is then of.
+    let (beside, of) = match report.test_files.count {
+        0 => (String::new(), ""),
+        n => {
+            let files = if n == 1 { "file" } else { "files" };
+            let beside = format!(", with {n} test {files} beside the project");
+            (beside, " of the project")
+        }
+    };
     let result = match report.result {
         Outcome::Verified => {
             let (packages, whose) = match &steps[..] {
@@ -881,14 +914,14 @@ fn summary(
                 ),
             };
             match excepted {
-                "" => format!("verified{packages}: every file is {whose}"),
-                _ => {
-                    format!("verified{packages}, except {excepted}: every other file is {whose}")
-                }
+                "" => format!("verified{beside}{packages}: every file{of} is {whose}"),
+                _ => format!(
+                    "verified{beside}{packages}, except {excepted}: every other file{of} is {whose}"
+                ),
             }
         }
-        Outcome::Unconfirmed => "unconfirmed: nothing differs, and ".to_owned(),
-        Outcome::Differs => "differs: ".to_owned(),
+        Outcome::Unconfirmed => format!("unconfirmed{beside}: nothing differs, and "),
+        Outcome::Differs => format!("differs{beside}: "),
     };
     let mut says = format!("{result}{}.", because.join("; "));
     if report.result != Outcome::Verified && !steps.is_empty() {
@@ -1259,6 +1292,14 @@ fn read_member(
                 Had::At(Mode::File { exec: false }, id("swh:1:cnt:")?)
             }
             Some("dir") => Had::At(Mode::Dir, id("swh:1:dir:")?),
+            // Only below the place: anywhere else it would be a file of the project that is not compared.
+            Some("test")
+                if decode(&fragment.path)
+                    .is_some_and(|path| std::str::from_utf8(&path).is_ok_and(is_test)) =>
+            {
+                id("swh:1:cnt:")?;
+                Had::Test
+            }
             Some("links") => {
                 id("swh:1:dir:")?;
                 return content.add_links(managers, refinement("manager")?);
@@ -1334,6 +1375,8 @@ struct Compare<'a> {
     to_prove: &'a mut Vec<(Vec<u8>, Asked)>,
     /// The entries of trees that may still be read.
     left: usize,
+    /// Whether the run had test files.
+    has_tests: bool,
 }
 
 impl Compare<'_> {
@@ -1380,6 +1423,13 @@ impl Compare<'_> {
             let is = match had {
                 Had::At(mode, id) => Some((mode, id)),
                 Had::Absent => None,
+                Had::Test => {
+                    match want {
+                        None => self.report.test_files.add(&path),
+                        Some(_) => self.report.differing.add(&path),
+                    }
+                    continue;
+                }
                 Had::Package(id) => {
                     match want {
                         // It is the commit's when nothing is installed in it, on either side.
@@ -1437,7 +1487,12 @@ impl Compare<'_> {
                 (Some((Mode::Submodule, _)), _) => self.report.submodules.add(&path),
                 (Some((Mode::Dir, id)), None) => self.each(id, &inside, false)?,
                 (Some(_), None) => self.report.missing.add(&path),
-                (Some((Mode::Dir, a)), Some((Mode::Dir, b))) if a == b => self.all_match(a)?,
+                // A folder that stands for test files can have the hash of a tracked one, and they are not its files.
+                (Some((Mode::Dir, a)), Some((Mode::Dir, b)))
+                    if a == b && !(recorded && self.is_over_tests(&path)) =>
+                {
+                    self.all_match(a)?
+                }
                 (Some((Mode::Dir, _)), Some((Mode::Dir, _))) if recorded => {
                     self.report.folders.add(&path);
                 }
@@ -1542,6 +1597,11 @@ impl Compare<'_> {
             at = (below.mode, below.id);
         }
         Ok(Some(at))
+    }
+
+    /// Whether the folder at `path` is where test files of this run are, or above that.
+    fn is_over_tests(&self, path: &[u8]) -> bool {
+        self.has_tests && std::str::from_utf8(path).is_ok_and(near_tests)
     }
 
     /// Whether all that was recorded apart below `prefix` is folders, each as one.

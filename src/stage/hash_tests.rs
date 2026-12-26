@@ -470,3 +470,192 @@ fn the_lists_of_a_manager_leave_room_for_the_links_of_the_others() {
     let only = said(&[with("a", 0, 0), with("b", 0, 1)]);
     assert_eq!(only.as_object().unwrap().len(), 1);
 }
+
+const TEST_FILE: (&str, &str) = (".explosive-sandbox/tests/a.sh", "t");
+
+fn inline(files: &[(&str, &str)]) -> BTreeMap<String, String> {
+    let each = files.iter();
+    each.map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+/// A stage of `rig`'s project with a test file and `masks`.
+fn with_test(rig: &Rig, masks: &[&str]) -> Result<Stage, Refusal> {
+    let masks: Vec<_> = masks.iter().map(|m| (*m).to_owned()).collect();
+    let project = rig.project();
+    let files = inline(&[TEST_FILE]);
+    Stage::create_masked(
+        &rig.root.join("w"),
+        "t",
+        Some(&project),
+        &files,
+        None,
+        &masks,
+    )
+}
+
+fn assert_in_the_way(stage: Result<Stage, Refusal>, named: &str, what: &str) {
+    let reason = stage.map(drop).expect_err(what).reason;
+    assert!(
+        reason.contains("in the way") && reason.contains(named),
+        "{what}: {reason}"
+    );
+}
+
+/// Makes something at a path.
+type Make<'a> = &'a dyn Fn(&Path);
+
+/// Whatever a project has at the place of the test files refuses the run, since what is there could not be told from what
+/// the stage writes.
+#[test]
+fn a_project_with_anything_where_the_tests_go_is_refused() {
+    let place = ".explosive-sandbox/tests";
+    let link = |path: &Path| symlink("/nowhere", path).unwrap();
+    let pipe = |path: &Path| {
+        let made = std::process::Command::new("mkfifo").arg(path).status();
+        assert!(made.unwrap().success());
+    };
+    let folder = |path: &Path| std::fs::create_dir(path).unwrap();
+    let file = |path: &Path| std::fs::write(path, "x").unwrap();
+    let cases: [(&str, Make, &str); 9] = [
+        (place, &folder, place),
+        (place, &file, place),
+        (place, &link, place),
+        (place, &pipe, place),
+        (".explosive-sandbox/Tests", &folder, "Tests"),
+        (".explosive-sandbox/te\u{17f}ts", &folder, "te\u{17f}ts"),
+        (".explosive-sandbox/te\u{fb06}s", &folder, "te\u{fb06}s"),
+        (".Explosive-Sandbox", &folder, ".Explosive-Sandbox"),
+        (
+            ".explo\u{17f}ive-sandbox",
+            &folder,
+            ".explo\u{17f}ive-sandbox",
+        ),
+    ];
+    for (path, make, named) in cases {
+        let rig = Rig::new(&[("src", "1")]);
+        let at = rig.project().join(path);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        make(&at);
+        assert_in_the_way(with_test(&rig, &[]), named, path);
+    }
+    // The folder above the place, as anything that is no folder.
+    for make in [&file as &dyn Fn(&Path), &link, &pipe] {
+        let rig = Rig::new(&[("src", "1")]);
+        make(&rig.project().join(".explosive-sandbox"));
+        assert_in_the_way(with_test(&rig, &[]), ".explosive-sandbox", "no folder");
+    }
+}
+
+/// A mask takes the folder out of the stage, and the project still has it.
+#[test]
+fn a_masked_place_is_refused_all_the_same() {
+    for masks in [
+        &[".explosive-sandbox/tests"][..],
+        &[".explosive-sandbox"],
+        &["**/tests"],
+    ] {
+        let rig = Rig::new(&[(".explosive-sandbox/tests/theirs", "1")]);
+        assert_in_the_way(with_test(&rig, masks), "tests", masks[0]);
+    }
+}
+
+/// What a project has beside the place, and at the place with no test file in the spec, is its own.
+#[test]
+fn a_project_is_taken_when_the_place_is_free_or_not_asked_for() {
+    for theirs in [
+        ".explosive-sandbox/journal/x",
+        ".explosive-sandbox/tests-2/x",
+        "src/x",
+    ] {
+        let rig = Rig::new(&[(theirs, "1")]);
+        let stage = with_test(&rig, &[]).unwrap();
+        let (contents, _) = rig.hash(&stage);
+        let tests: Vec<_> = contents.tests.iter().collect();
+        assert_eq!(tests, [TEST_FILE.0], "{theirs}");
+    }
+    let rig = Rig::new(&[(".explosive-sandbox/tests/theirs", "1")]);
+    let stage = rig.stage(&[("x", "1")]);
+    let (contents, _) = rig.hash(&stage);
+    assert!(contents.tests.is_empty());
+    assert_eq!(stage.provenance().unwrap().files.test_files, 0);
+}
+
+/// A test file is counted as one, is let through for nothing and is no package of the project.
+#[test]
+fn test_files_are_apart_from_the_packages_and_the_tolerated_files() {
+    let rig = Rig::new(&[(".DS_Store", "\0\0\0\x01Bud1"), ("a", "1")]);
+    let manifest = r#"{"name":"x","version":"1.0.0"}"#;
+    let below = [
+        (".explosive-sandbox/tests/.DS_Store", "\0\0\0\x01Bud1"),
+        (
+            ".explosive-sandbox/tests/node_modules/x/package.json",
+            manifest,
+        ),
+        (
+            ".explosive-sandbox/tests-2/node_modules/y/package.json",
+            manifest,
+        ),
+    ];
+    let stage = rig.stage(&below);
+    let (contents, _) = rig.hash(&stage);
+    let mut tests: Vec<_> = contents.tests.iter().map(String::as_str).collect();
+    tests.sort_unstable();
+    // A file of the spec beside the place is a file like any other.
+    assert_eq!(tests, [below[0].0, below[1].0]);
+    let tolerated: Vec<_> = contents.tolerated.iter().map(String::as_str).collect();
+    assert_eq!(tolerated, [".DS_Store"]);
+    let packages: Vec<_> = contents
+        .packages
+        .iter()
+        .flat_map(|found| found.packages.keys().map(String::as_str))
+        .collect();
+    assert_eq!(packages, [".explosive-sandbox/tests-2/node_modules/y"]);
+    let files = stage.provenance().unwrap().files;
+    assert_eq!((files.count, files.test_files), (5, 2));
+}
+
+/// A run with no project has its test files too.
+#[test]
+fn a_run_with_no_project_has_its_test_files() {
+    let rig = Rig::new(&[]);
+    let files = inline(&[TEST_FILE]);
+    let stage = Stage::create(&rig.root.join("w"), "n", None, &files, None).unwrap();
+    let (contents, _) = rig.hash(&stage);
+    assert_eq!(contents.tests.len(), 1);
+}
+
+/// The disk image's copy leaves pipes and masked paths out, so the project is looked at too.
+#[cfg(feature = "integration")]
+#[test]
+fn a_disk_image_is_filled_with_test_files_only_when_the_project_has_nothing_there() {
+    let _serial = hard_disk_tests::serial();
+    let on_image = |rig: &Rig, run: &str, masks: &[&str]| {
+        let masks: Vec<_> = masks.iter().map(|m| (*m).to_owned()).collect();
+        let project = rig.project();
+        Stage::create_masked_on_image(
+            &rig.root.join("w"),
+            run,
+            Some(&project),
+            &inline(&[TEST_FILE]),
+            None,
+            &masks,
+            16,
+        )
+    };
+    let rig = Rig::new(&[("a", "1")]);
+    std::fs::create_dir(rig.project().join(".explosive-sandbox")).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(rig.project().join(".explosive-sandbox/tests"))
+        .status();
+    assert!(made.unwrap().success());
+    assert_in_the_way(on_image(&rig, "pipe", &[]), "tests", "a pipe");
+    std::fs::remove_file(rig.project().join(".explosive-sandbox/tests")).unwrap();
+    rig.write(".explosive-sandbox/tests/theirs", "1");
+    let masked = on_image(&rig, "masked", &[".explosive-sandbox/tests"]);
+    assert_in_the_way(masked, "tests", "masked");
+    std::fs::remove_dir_all(rig.project().join(".explosive-sandbox/tests")).unwrap();
+    let stage = on_image(&rig, "free", &[]).unwrap();
+    let (contents, _) = rig.hash(&stage);
+    assert_eq!(contents.tests.len(), 1);
+}

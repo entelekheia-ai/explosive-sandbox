@@ -458,10 +458,7 @@ fn lockfiles<'a>(entries: &Seen<'a>, adapter: &dyn Adapter) -> Lockfiles<'a> {
     found
 }
 
-/// `name` as a disk that ignores case has it: a Mac's opens `package-lock.json` for one with a Kelvin sign or a long s in it too.
-pub(crate) fn folded(name: &str) -> String {
-    name.to_uppercase().to_lowercase()
-}
+pub(crate) use explosive_sandbox_core::spec::folded;
 
 /// What an adapter sees of a stage and of the user's caches: names, and the text of files within a bound.
 pub(crate) struct Look<'a> {

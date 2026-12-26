@@ -10,6 +10,7 @@ use ref_id::{BuildParts, FragmentParts, Pair, QualifierValue};
 use crate::packages::compare::{Compared, Installed};
 use crate::packages::{Found, Package, above};
 use crate::repo::{Mode, NoCommit, Repo, hex};
+use crate::spec::{TESTS, is_test};
 use crate::stage::tree::{Entries, Id, Kind, folder_of, in_git, split};
 use crate::stage::{Contents, json_len, swhid};
 use crate::state::Incomplete;
@@ -46,6 +47,8 @@ enum What {
     Package(Id),
     /// A file that is let through wherever it is.
     Tolerated(Id),
+    /// A test file of the spec, which is no file of the project.
+    Test(Id),
     /// What the package manager with this name put beside its packages in a folder of them and below it, as a folder that has nothing else.
     Links(Id, &'static str),
     Absent,
@@ -71,6 +74,8 @@ struct Tree<'a> {
     /// The packages, by their manager.
     found: &'a [Found],
     tolerated: &'a HashSet<String>,
+    /// The test files.
+    tests: &'a HashSet<String>,
     /// Those of [`Found::placed`] that are not tracked, met on the way.
     folded: RefCell<Vec<String>>,
     /// The names in each folder.
@@ -89,6 +94,7 @@ impl<'a> Tree<'a> {
             ids: &contents.ids,
             found: &contents.packages,
             tolerated: &contents.tolerated,
+            tests: &contents.tests,
             folded: RefCell::default(),
             names,
         }
@@ -103,6 +109,10 @@ impl<'a> Tree<'a> {
     /// `None` for a path that is not in the stage, and for one with no hash: a stage read whole has them all.
     fn what(&self, path: &str) -> Option<What> {
         let id = *self.ids.get(path)?;
+        // Before packages and tolerated files: a test file is neither.
+        if self.tests.contains(path) {
+            return Some(What::Test(id));
+        }
         if let Some((found, _)) = self.package_at(path) {
             return self.own(found, path).map(What::Package);
         }
@@ -209,7 +219,10 @@ impl<'a> Tree<'a> {
                 self.add(bare.to_owned(), tracked, out);
             }
         }
-        if matches!(what, What::Dir(_)) && self.found.iter().any(|f| f.holds.contains(&path)) {
+        // A folder that holds packages or test files is not one difference, but what else is in it is.
+        let is_open = self.found.iter().any(|f| f.holds.contains(&path))
+            || !self.tests.is_empty() && near_tests(&path);
+        if matches!(what, What::Dir(_)) && is_open {
             let before = (out.len(), self.folded.borrow().len());
             for name in self.names.get(path.as_str()).into_iter().flatten() {
                 self.add(format!("{path}/{name}"), tracked, out);
@@ -273,6 +286,9 @@ impl<'a> Tree<'a> {
                 (Mode::Link, What::Link(id)) | (Mode::Dir, What::Dir(id)) => id == entry.id,
                 _ => false,
             };
+            // The hash of a folder with a test file can be the commit's, and the test file is not.
+            let same =
+                same && !(entry.mode == Mode::Dir && !self.tests.is_empty() && near_tests(&here));
             let folder = matches!(what, What::Dir(_)) && !same;
             if folder && entry.mode == Mode::Dir {
                 self.compare(repo, entry.id, &here, left, out)?;
@@ -326,6 +342,7 @@ impl<'a> Tree<'a> {
             ),
             What::Link(id) => (swhid(Kind::Link, id), Some("link")),
             What::Tolerated(id) => (swhid(Kind::File { exec: false }, id), Some("tolerated")),
+            What::Test(id) => (swhid(Kind::File { exec: false }, id), Some("test")),
             What::Dir(id) => (swhid(Kind::Dir, id), Some("dir")),
             What::Links(id, manager) => {
                 by = Some(*manager);
@@ -378,6 +395,12 @@ impl<'a> Tree<'a> {
         ];
         build(subject, state, Some(&path), &refinements)
     }
+}
+
+/// Whether the folder at `path` is above [`TESTS`], is it, or is below it.
+pub(crate) fn near_tests(path: &str) -> bool {
+    let above = TESTS.strip_prefix(path);
+    above.is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) || is_test(path)
 }
 
 fn join(folder: &str, name: &str) -> String {

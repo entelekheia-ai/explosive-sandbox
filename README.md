@@ -133,6 +133,17 @@ Out of the box only code passed inline, in the spec's `files`, runs. To run a pr
 `projectPaths` in `policy.json`, in the [data directory](https://github.com/entelekheia-ai/explosive-sandbox/blob/main/docs/reference/data-directory.md), and name it as `project` in the spec.
 The run works on a copy; the original is never written.
 
+To test the project with a script of your own, put the script in the spec's `files` under `.explosive-sandbox/tests/`. `verify` tells the
+files there from the project's, and says how many there were:
+
+```json
+{
+  "project": "/path/to/project",
+  "files": { ".explosive-sandbox/tests/hostile.sh": "…" },
+  "argv": ["sh", ".explosive-sandbox/tests/hostile.sh"]
+}
+```
+
 `macos-native`, the backend for code that needs macOS binaries, also wants the folder in `nativePaths` and
 `"macos-native"` in `backends.allowed`.
 
@@ -163,7 +174,7 @@ explosive-sandbox verify --run <localName> --repo <project>
 
 | Answer | Exit code of `verify` | Meaning |
 |---|---|---|
-| `verified` | 0 | Every file is the commit's or belongs to a package that npm signed or the commit's lockfile names. The first line counts each, and names the exceptions. |
+| `verified` | 0 | Every file of the project is the commit's or belongs to a package that npm signed or the commit's lockfile names. The first line counts each, and the test files beside the project, and names the exceptions. |
 | `differs` | 1 | A tracked file or a package was changed. |
 | none | 2 | The run cannot be compared, and the output says why. |
 | `unconfirmed` | 3 | Nothing differs, and something could not be checked, such as build output. |

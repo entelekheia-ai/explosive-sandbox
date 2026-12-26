@@ -29,6 +29,7 @@ use crate::packages::compare::Compared;
 use crate::packages::{self, Managers};
 use crate::policy::Refusal;
 use crate::repo::{self, NoCommit, Repo, hex};
+use crate::spec::{TESTS, folded, is_test};
 use crate::state::{
     ChangeKind, FileChange, FilesChanged, FilesRead, Packages, PackagesFound, Provenance,
 };
@@ -72,6 +73,8 @@ pub struct Stage {
     built: Duration,
     /// The paths a mask removed.
     masked: Vec<String>,
+    /// Whether test files were written below [`TESTS`], where neither the project nor the stage had anything before.
+    tests: bool,
     read: OnceLock<Contents>,
     members: OnceLock<Result<Members, Gap>>,
     changes: OnceLock<FilesChanged>,
@@ -93,6 +96,8 @@ pub(crate) struct Contents {
     pub packages: Vec<packages::Found>,
     /// The files that are let through wherever they are ([`packages::is_tolerated`]).
     pub tolerated: HashSet<String>,
+    /// The test files, by path: what the stage wrote below [`TESTS`](explosive_sandbox_core::spec::TESTS).
+    pub tests: HashSet<String>,
     /// By path, of every file, symlink and folder that has one. The root's, under the empty path, does not
     /// cover the project's own `.git`.
     pub ids: HashMap<String, Id>,
@@ -274,7 +279,9 @@ impl Stage {
     /// Refuses, never falling back to a copy, when the project cannot be cloned — a project on another
     /// volume than `work_root` is refused naming the volume. Refuses an inline file or `cwd` that
     /// passes through a symlink or lands on a non-regular file (a FIFO never blocks the call), a mask
-    /// that is not a valid glob, a masked path that could not be removed, and a clone nested deeper
+    /// that is not a valid glob, a masked path that could not be removed, a test file (a key of
+    /// `files` below [`TESTS`]) when the project or the stage has anything at that place under any
+    /// spelling the disk can take for it, and a clone nested deeper
     /// than the walk goes (an unwalked directory could hide a masked file). A refused stage removes
     /// its directory.
     pub fn create_masked(
@@ -325,6 +332,7 @@ impl Stage {
             begun,
             built: Duration::ZERO,
             masked: Vec::new(),
+            tests: false,
             read: OnceLock::new(),
             members: OnceLock::new(),
             changes: OnceLock::new(),
@@ -427,6 +435,7 @@ impl Stage {
             .project_fd()
             .map_err(|e| symlink_refusal("project", &e))?;
         apply_masks(&project_fd, "", masks, 0, &mut self.masked)?;
+        self.claim_tests(&project_fd, project, files)?;
         for (rel, content) in files {
             write_nofollow(&project_fd, rel, content.as_bytes()).map_err(full)?;
         }
@@ -458,6 +467,7 @@ impl Stage {
             .project_fd()
             .map_err(|e| symlink_refusal("project", &e))?;
         apply_masks(&project_fd, "", masks, 0, &mut self.masked)?;
+        self.claim_tests(&project_fd, project, files)?;
         for (rel, content) in files {
             write_nofollow(&project_fd, rel, content.as_bytes())?;
         }
@@ -465,6 +475,28 @@ impl Stage {
             make_dirs_nofollow(&project_fd, cwd)?;
         }
         (self.before, self.unlisted) = tree::list(&project_fd);
+        Ok(())
+    }
+
+    /// When `files` has a test file, takes the place of the test files for them, before any file is written: refuses
+    /// when the stage at `stage`, or `project` itself, has anything there.
+    fn claim_tests(
+        &mut self,
+        stage: &OwnedFd,
+        project: Option<&Path>,
+        files: &BTreeMap<String, String>,
+    ) -> Result<(), Refusal> {
+        if !files.keys().any(|key| is_test(key)) {
+            return Ok(());
+        }
+        check_place_free(stage)?;
+        // The project too: a mask, and the copy to a disk image, leave things out of the stage.
+        if let Some(project) = project {
+            let src = canonical_project(project)?;
+            let src_fd = open_dir(&src).map_err(|e| io_refusal("open the project", &src, &e))?;
+            check_place_free(&src_fd)?;
+        }
+        self.tests = true;
         Ok(())
     }
 
@@ -499,10 +531,17 @@ impl Stage {
         let started = Instant::now();
         let mut gaps = self.unlisted;
         let mut packages = Vec::new();
+        let tests: HashSet<String> = self
+            .before
+            .iter()
+            .filter(|(path, e)| self.tests && matches!(e.kind, Kind::File { .. }) && is_test(path))
+            .map(|(path, _)| path.clone())
+            .collect();
         let late = || started.elapsed() >= budget || cancelled();
         let tolerated: HashSet<String> = self
             .before
             .iter()
+            .filter(|(path, _)| !tests.contains(*path))
             .filter(|(path, e)| {
                 // Past the budget the hashing below gives up at once, and says so.
                 let first = || (!late()).then(|| self.first_bytes(path)).flatten();
@@ -528,8 +567,14 @@ impl Stage {
             ids.extend(tree::trees(&project, &ids));
         }
         if gaps.project.is_none() {
+            // The test files are not the project's: no package is looked for among them.
+            let beside = self.tests.then(|| {
+                let mut entries = self.before.clone();
+                entries.retain(|path, _| path != TESTS && !is_test(path));
+                entries
+            });
             let stage = packages::Stage {
-                entries: &self.before,
+                entries: beside.as_ref().unwrap_or(&self.before),
                 ids: &ids,
                 masked: &self.masked,
                 tolerated: &tolerated,
@@ -551,6 +596,7 @@ impl Stage {
         Contents {
             packages,
             tolerated,
+            tests,
             gap: gaps.project,
             files,
             bytes,
@@ -603,6 +649,7 @@ impl Stage {
                 tree: contents.ids.get("").map(|id| swhid(Kind::Dir, id)),
                 git: git.map(|(entry, id)| swhid(entry.kind, id)),
                 root: None,
+                test_files: contents.tests.len() as u64,
                 no_commit: members.and_then(|m| m.no_commit),
                 coarse: members.is_some_and(|m| m.coarse),
                 incomplete: contents.gap.or(missed),
@@ -886,6 +933,62 @@ fn canonical_project(project: &Path) -> Result<PathBuf, Refusal> {
         )));
     }
     Ok(src)
+}
+
+/// Refuses when the project folder `root` has anything at [`TESTS`], or at its parent what is no folder: a folder, a
+/// file, a link or a pipe, under any spelling its disk can take for the place. No link is followed, and what cannot be
+/// looked at is refused too.
+fn check_place_free(root: &OwnedFd) -> Result<(), Refusal> {
+    let (parent, leaf) = TESTS.split_once('/').expect("the place is two folders");
+    let in_the_way = |path: &str, why: &str| {
+        Refusal::unkeyed(format!(
+            "`{path}` is in the way of the test files: {why}, and they go to `{TESTS}/`, which must be free"
+        ))
+    };
+    // What `name` is in `dir`, at the path `path`: `None` for nothing. Both the listing and the file system are asked,
+    // since each knows spellings that the other does not.
+    let look = |dir: &OwnedFd, prefix: &str, name: &str| -> Result<Option<libc::stat>, Refusal> {
+        let path = format!("{prefix}{name}");
+        let unread =
+            |e: &std::io::Error| in_the_way(&path, &format!("it cannot be looked at ({e})"));
+        let mut listed = false;
+        for other in list_names(dir).map_err(|e| unread(&e))? {
+            let other = other.to_string_lossy();
+            if other == name {
+                listed = true;
+            } else if folded(&other) == folded(name) {
+                let why = "the project has that name, which the disk can take for another";
+                return Err(in_the_way(&format!("{prefix}{other}"), why));
+            }
+        }
+        let c_name = CString::new(name).expect("a part of a literal");
+        match stat_at(dir, &c_name) {
+            Some(st) if listed => Ok(Some(st)),
+            Some(_) => Err(in_the_way(&path, "the disk has it under another spelling")),
+            None => {
+                let e = std::io::Error::last_os_error();
+                match e.raw_os_error() {
+                    Some(libc::ENOENT) => Ok(None),
+                    _ => Err(unread(&e)),
+                }
+            }
+        }
+    };
+    let Some(st) = look(root, "", parent)? else {
+        return Ok(());
+    };
+    if file_type(&st) != libc::S_IFDIR {
+        return Err(in_the_way(
+            parent,
+            "the project has it, and it is no folder",
+        ));
+    }
+    let c_parent = CString::new(parent).expect("a part of a literal");
+    let dir = step_dir(root, &c_parent, false).map_err(|e| symlink_refusal(parent, &e))?;
+    match look(&dir, &format!("{parent}/"), leaf)? {
+        Some(_) => Err(in_the_way(TESTS, "the project has it")),
+        None => Ok(()),
+    }
 }
 
 /// Copies the tree under `src` into the empty directory `dst` through descriptors that follow no
