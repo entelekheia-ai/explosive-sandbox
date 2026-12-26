@@ -5,7 +5,8 @@ Where the policy, the queue, the journal and the release live, and how to choose
 All state lives in one directory: `--data <dir>`, else `EXPLOSIVE_SANDBOX_DATA`, else
 `~/Library/Application Support/explosive-sandbox`. The CLI and the plugin use that same directory, so they
 share one policy, queue and journal. If you set `EXPLOSIVE_SANDBOX_DATA`, set it where both see it: an app
-opened from the Dock does not read your shell's profile.
+opened from the Dock does not read your shell's profile. The `explosive-sandbox` command runs the release it finds in that
+directory, so `EXPLOSIVE_SANDBOX_DATA` and `HOME` decide which binary that is, and are trusted.
 
 `setup --adopt-policy-from <dir>` copies `<dir>/policy.json` when the data directory has none, and never
 changes one that is there: it names the old one when the two differ, and copying from it is then up to

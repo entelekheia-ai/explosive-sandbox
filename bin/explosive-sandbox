@@ -16,6 +16,8 @@
 # Each line of bin/release.sha256 is "<version> <sha256> <team id>": the release workflow writes the
 # Developer ID team it signed with (the repository's TEAM_ID variable), so a fork signed with its own
 # Apple ID pins its own team, and the shim accepts only a binary signed by that team.
+#
+# Every tool is started from where macOS has it, never through PATH; the binary gets PATH as it was.
 set -eu
 
 VERSION=0.2.0
@@ -31,13 +33,13 @@ die() {
 # The shim's own directory, through any symlink (install.sh links to it from a bin directory on PATH).
 self=$0
 while [ -L "$self" ]; do
-  link=$(readlink "$self")
+  link=$(/usr/bin/readlink "$self")
   case $link in
     /*) self=$link ;;
-    *) self=$(dirname "$self")/$link ;;
+    *) self=$(/usr/bin/dirname "$self")/$link ;;
   esac
 done
-HERE=$(cd "$(dirname "$self")" && pwd -P)
+HERE=$(cd "$(/usr/bin/dirname "$self")" && pwd -P)
 
 DATA_ARG=
 if [ "${1:-}" = --data ]; then
@@ -60,51 +62,51 @@ RELEASE="$DATA/release/$VERSION"
 BIN="$RELEASE/bin/explosive-sandbox"
 
 install_release() {
-  pin=$(awk -v v="$VERSION" '$1 == v { print $2 }' "$HERE/release.sha256" 2>/dev/null || true)
-  printf '%s\n' "$pin" | grep -Eqx '[0-9a-f]{64}' || pin=
-  team=$(awk -v v="$VERSION" '$1 == v { print $3 }' "$HERE/release.sha256" 2>/dev/null || true)
-  printf '%s\n' "$team" | grep -Eqx '[A-Z0-9]{10}' || team=
+  pin=$(/usr/bin/awk -v v="$VERSION" '$1 == v { print $2 }' "$HERE/release.sha256" 2>/dev/null || true)
+  printf '%s\n' "$pin" | /usr/bin/grep -Eqx '[0-9a-f]{64}' || pin=
+  team=$(/usr/bin/awk -v v="$VERSION" '$1 == v { print $3 }' "$HERE/release.sha256" 2>/dev/null || true)
+  printf '%s\n' "$team" | /usr/bin/grep -Eqx '[A-Z0-9]{10}' || team=
   [ -n "$pin" ] || die "no sha256 pinned for version $VERSION in $HERE/release.sha256; refusing to download an unpinned release"
   [ -n "$team" ] || die "no Developer ID team pinned for version $VERSION in $HERE/release.sha256"
 
   umask 077
-  mkdir -p "$DATA/release"
-  stage=$(mktemp -d "$DATA/release/.stage.XXXXXX")
-  tree=$(mktemp -d "$DATA/release/.$VERSION.XXXXXX")
-  trap 'rm -rf "$stage" "$tree"' EXIT INT TERM
+  /bin/mkdir -p "$DATA/release"
+  stage=$(/usr/bin/mktemp -d "$DATA/release/.stage.XXXXXX")
+  tree=$(/usr/bin/mktemp -d "$DATA/release/.$VERSION.XXXXXX")
+  trap '/bin/rm -rf "$stage" "$tree"' EXIT INT TERM
 
   echo "explosive-sandbox: downloading $VERSION from $URL" >&2
-  curl --fail --silent --show-error --location --proto '=https,file' --output "$stage/$ASSET" "$URL" ||
+  /usr/bin/curl -q --fail --silent --show-error --location --proto '=https,file' --output "$stage/$ASSET" "$URL" ||
     die "download failed: $URL"
-  got=$(shasum -a 256 "$stage/$ASSET" | awk '{ print $1 }')
+  got=$(/usr/bin/env -i /usr/bin/shasum -a 256 "$stage/$ASSET" | /usr/bin/awk '{ print $1 }')
   [ "$got" = "$pin" ] || die "sha256 mismatch for $ASSET: got $got, pinned $pin"
 
-  tar -xzf "$stage/$ASSET" -C "$tree" || die "cannot unpack $ASSET"
+  /usr/bin/tar -xzf "$stage/$ASSET" -C "$tree" || die "cannot unpack $ASSET"
   [ -f "$tree/bin/explosive-sandbox" ] || die "$ASSET holds no bin/explosive-sandbox"
-  codesign --verify --strict \
+  /usr/bin/codesign --verify --strict \
     -R="anchor apple generic and certificate leaf[subject.OU] = \"$team\"" \
     "$tree/bin/explosive-sandbox" 2>/dev/null ||
     die "the downloaded binary has no valid Developer ID signature from team $team"
   # `--type execute` rejects any command-line tool ("does not seem to be an app"); the open context with
   # the primary signature is the assessment that accepts a notarized Developer ID tool.
-  spctl --assess --type open --context context:primary-signature "$tree/bin/explosive-sandbox" 2>/dev/null ||
+  /usr/sbin/spctl --assess --type open --context context:primary-signature "$tree/bin/explosive-sandbox" 2>/dev/null ||
     die "the downloaded binary is not a notarized Developer ID binary (spctl refused it; it needs a network the first time)"
 
   # A link left by an install whose tree is gone is replaced; a real directory in its place is not
   # this shim's to delete.
   if [ -L "$RELEASE" ] && [ ! -x "$BIN" ]; then
-    rm -f "$RELEASE"
+    /bin/rm -f "$RELEASE"
   elif [ -e "$RELEASE" ] && [ ! -L "$RELEASE" ] && [ ! -x "$BIN" ]; then
     die "$RELEASE is a directory without a usable binary; remove it and run again"
   fi
   # The release is published as a symlink to the verified tree. Creating a symlink is atomic and fails
   # when the name exists (-h: never through an existing link), so when two processes install at once
   # the first wins and the other discards its own tree.
-  if ln -sh "$(basename "$tree")" "$RELEASE" 2>/dev/null; then
+  if /bin/ln -sh "$(/usr/bin/basename "$tree")" "$RELEASE" 2>/dev/null; then
     tree=
   fi
   [ -x "$BIN" ] || die "cannot install the release into $RELEASE"
-  rm -rf "$stage" ${tree:+"$tree"}
+  /bin/rm -rf "$stage" ${tree:+"$tree"}
   trap - EXIT INT TERM
 }
 

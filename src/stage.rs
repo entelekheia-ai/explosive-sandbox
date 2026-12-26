@@ -39,6 +39,16 @@ pub(crate) mod tree;
 
 use tree::{Entry, Gap, Gaps, Id, Kind};
 
+/// The directory in a run directory that says that its stage was kept ([`Stage::keep`]). The guest of a container sees
+/// nothing of the run directory but `project/`, so it cannot make one.
+const KEPT: &CStr = c"kept";
+
+/// Whether the run `name` under `work_root` left its stage on purpose ([`Stage::keep`]) and is done with it, although
+/// its host may still run.
+pub(crate) fn was_kept(work_root: &Path, name: &str) -> bool {
+    open_dir(&work_root.join(name)).is_ok_and(|run| stat_at(&run, KEPT).is_some())
+}
+
 /// `clonefileat` flag: a final symlink is cloned as a link, never followed (`<sys/clonefile.h>`).
 const CLONE_NOFOLLOW: u32 = 0x0001;
 /// Directories nested deeper than this are not walked: each level holds one descriptor.
@@ -67,6 +77,8 @@ pub struct Stage {
     changes: OnceLock<FilesChanged>,
     /// Set when a process of the run may still be writing.
     unsettled: OnceLock<()>,
+    /// Set when the VM that holds the stage may still run.
+    kept: OnceLock<()>,
     /// The directories from the run directory down to `project/`: one on the clone path, two (the
     /// mount point, then `project`) on the image path.
     project_path: Vec<CString>,
@@ -317,6 +329,7 @@ impl Stage {
             members: OnceLock::new(),
             changes: OnceLock::new(),
             unsettled: OnceLock::new(),
+            kept: OnceLock::new(),
             project_path: project_path
                 .iter()
                 .map(|c| CString::new(*c).expect("a literal without NUL"))
@@ -597,6 +610,7 @@ impl Stage {
             members: members.map(|m| m.list.clone()),
             packages: packages_found(&contents.packages),
             changed: self.changes.get().cloned(),
+            container_signed_by_apple: None,
         })
     }
 
@@ -662,6 +676,13 @@ impl Stage {
     /// Says that a process of the run was left alive, so that no comparison after it is whole.
     pub(crate) fn unsettle(&self) {
         let _ = self.unsettled.set(());
+    }
+
+    /// Has the drop of this stage leave everything in place, its image attached, because a VM may still work in it, for a
+    /// later run to remove ([`was_kept`]). No comparison after it is whole either.
+    pub(crate) fn keep(&self) {
+        self.unsettle();
+        let _ = self.kept.set(());
     }
 
     /// The files created or modified in the clone since the snapshot, sorted by path. Every path's
@@ -826,6 +847,12 @@ impl Stage {
 
 impl Drop for Stage {
     fn drop(&mut self) {
+        if self.kept.get().is_some() {
+            // Its own drop would detach it.
+            std::mem::forget(self.image.take());
+            let _ = mkdir_at(&self.root_fd, KEPT);
+            return;
+        }
         // The image goes first: emptying the run directory would otherwise descend into the mounted
         // volume, and the rmdir of its mount point would fail with EBUSY.
         drop(self.image.take());

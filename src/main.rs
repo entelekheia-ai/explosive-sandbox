@@ -2,6 +2,8 @@
 //! explosive-sandbox: run a command in a disposable, memory-capped sandbox and get a typed verdict.
 
 mod backend;
+#[cfg(test)]
+mod command_on_disk_tests;
 mod compose;
 mod mcp;
 mod packages;
@@ -21,8 +23,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 // At the root, so every module here names a core module as `crate::<module>`.
 use explosive_sandbox_core::{
-    capture, context, data, dirs, document, drive, journal, policy, project_name, queue, spec,
-    state, status, verdict,
+    capture, context, data, dirs, document, drive, journal, policy, program, project_name, queue,
+    spec, state, status, verdict,
 };
 
 use crate::context::RunContext;
@@ -210,7 +212,12 @@ fn print_line(line: &str) -> bool {
 const MCP_SHUTDOWN: std::time::Duration = std::time::Duration::from_millis(500);
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    execute(Cli::parse())
+}
+
+/// Does what the command line `cli` asks. Called once, before the process has another thread that reads the
+/// environment.
+fn execute(cli: Cli) -> ExitCode {
     if let Some(dir) = cli.data {
         // SAFETY: the first statement after parsing, before any thread is spawned, so nothing reads the
         // environment concurrently. Every reader of the data directory goes through `data::data_dir`,

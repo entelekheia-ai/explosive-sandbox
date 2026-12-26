@@ -54,7 +54,7 @@ public struct ImageList: Equatable, Sendable {
 }
 
 extension ContainerProgram {
-  static func images() -> ImageList? { images(of: find(path: ProcessInfo.processInfo.environment["PATH"])) }
+  static func images() -> ImageList? { images(of: installed()) }
 
   static func images(of program: String?, within seconds: TimeInterval = 20) -> ImageList? {
     guard let program, let output = output(of: program, ["image", "list", "--quiet"], within: seconds) else { return nil }

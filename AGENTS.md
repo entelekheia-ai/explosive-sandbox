@@ -15,7 +15,8 @@ shaped for Linux and Windows later.
 | What is particular to a package manager: where its packages are, what it makes of an archive, who can be asked about them | one adapter for each, in `src/packages/` (`npm.rs` for npm and pnpm), listed in `ALL` in `src/packages.rs`. An adapter says what to compare and opens nothing: `src/packages/compare.rs` and `src/signed.rs` alone make an answer. The battery in `src/packages/tests/battery.rs` runs on every one |
 | The status document: the queue and the last runs as one view, and what of an entry it leaves out | `crates/core/src/status.rs` |
 | One run by its name, with its command and what it printed, which the status leaves out | `crates/core/src/run_data.rs` |
-| What is portable and what is macOS's | `crates/core` builds with no Darwin-only API and names no backend; stages, launchers, `container`, `setup`, the CLI and the MCP server are in `src/` |
+| What is portable and what is macOS's | `crates/core` builds with no Darwin-only API and names no backend; stages, launchers, the runs of `container`, `setup`, the CLI and the MCP server are in `src/` |
+| Where `container` is started from, that its signature is valid, and whether it is Apple's | `crates/core/src/program.rs`; `hooks/register.ts` has the same two places, since it runs without the binary |
 | What the macOS app calls of the core, and the shape it gets it in | `crates/ffi/src/`, the one crate that knows UniFFI; the Swift source and the XCFramework under `crates/ffi/swift/generated/` are built from it, never edited or committed |
 | What the macOS app knows and decides: reading the state, untrusted text, its link, the notice, Orchard | the library `SandboxKit` of the Swift package `apps/macos/SandboxKit`; its library `SandboxUI` draws, and the app target in `apps/macos/App` only wires |
 | Decisions | [`project/adr/`](project/adr/) |

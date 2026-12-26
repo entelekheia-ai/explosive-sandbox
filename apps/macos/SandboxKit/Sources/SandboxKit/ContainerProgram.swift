@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import ExplosiveSandboxCore
 import Foundation
 
 /// Apple's `container` program, run with no shell and no input.
@@ -6,28 +7,18 @@ public enum ContainerProgram {
   /// How long `container list` has.
   private static let deadline: TimeInterval = 5
 
-  /// The names of the running containers, or nothing when `container` is not installed, fails, or does not
-  /// answer within five seconds. Blocks until then.
+  /// The names of the running containers, or nothing when `container` is not installed or not validly signed, fails, or does not
+  /// answer within five seconds. Blocks until then, after what `installed` takes.
   public static func running() -> Set<String>? {
-    guard let program = find(path: ProcessInfo.processInfo.environment["PATH"]),
+    guard let program = installed(),
       let output = output(of: program, ["list", "--quiet"], within: deadline)
     else { return nil }
     return Set(String(decoding: output, as: UTF8.self).split(separator: "\n").map(String.init))
   }
 
-  /// The absolute path of `container`: from the directories of `path`, as the binary finds it, and then from
-  /// `fixed`, because an app opened from the Finder has no shell's `PATH`. A directory that is not absolute is
-  /// passed over.
-  static func find(
-    path: String?, fixed: [String] = ["/usr/local/bin/container", "/opt/homebrew/bin/container"]
-  ) -> String? {
-    let directories = (path ?? "").split(separator: ":").filter { $0.hasPrefix("/") }
-    return (directories.map { "\($0)/container" } + fixed).first { candidate in
-      var isDirectory: ObjCBool = false
-      return FileManager.default.fileExists(atPath: candidate, isDirectory: &isDirectory)
-        && !isDirectory.boolValue && FileManager.default.isExecutableFile(atPath: candidate)
-    }
-  }
+  /// The absolute path of `container`, as the core finds and checks it; nothing when it is refused. Blocks
+  /// while its signature is checked, for ten seconds at most.
+  static func installed() -> String? { try? containerProgram() }
 
   /// What `program` prints on standard output when it exits with 0. Nothing otherwise, or when `ask` gives nothing.
   static func output(
@@ -48,6 +39,10 @@ public enum ContainerProgram {
     let ended = DispatchSemaphore(value: 0)
     process.executableURL = URL(fileURLWithPath: program)
     process.arguments = arguments
+    // As the binary starts it: without what would change which system it talks to, or what it loads.
+    process.environment = ProcessInfo.processInfo.environment.filter { name, _ in
+      !name.hasPrefix("CONTAINER_") && !name.hasPrefix("DYLD_")
+    }
     process.standardInput = FileHandle.nullDevice
     process.standardOutput = pipe
     process.standardError = withErrors ? pipe : FileHandle.nullDevice

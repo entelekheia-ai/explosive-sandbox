@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! One data directory: `setup --adopt-policy-from` copies a policy once from a directory the plugin
 //! used to own, and the server the plugin starts shares the CLI's directory. Every run here has a
-//! scratch `HOME` and a `PATH` with nothing in it, so nothing reaches the user's data or `container`.
+//! scratch `HOME`, so nothing reaches the user's data. `setup` asks the `container` that is installed, if one
+//! is, and changes nothing in it.
 
 use std::ffi::CString;
 use std::io::{BufRead, BufReader, Write};
@@ -51,7 +52,7 @@ impl World {
     }
 
     /// `setup --adopt-policy-from from`: what it printed. The exit code says nothing here, as the
-    /// container steps fail without a `container`.
+    /// container steps depend on the machine.
     fn adopt(&self, from: &Path) -> String {
         let mut child = self
             .cmd()

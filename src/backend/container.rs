@@ -12,18 +12,21 @@
 
 use std::collections::BTreeMap;
 use std::os::fd::FromRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use super::openfiles::{ProcError, VmProcess};
+use super::openfiles::{ProcError, VmProcess, is_held_by_a_vm, kill_vm};
 use super::{Backend, RunReport};
 use crate::capture::{capped_reader, collect};
 use crate::context::{RunContext, container_name};
+use crate::journal::tell;
 use crate::policy::{ContainerService, Refusal, ResolvedRun};
+use crate::program::{self, Container};
 use crate::spec::{BackendId, DiskMode, NetworkProfile};
-use crate::stage::Stage;
+use crate::stage::{Stage, image};
 use crate::state::Provenance;
 use crate::verdict::{
     Enforced, FilesystemEnforcement, NetworkEnforcement, Observations, RunOutcome, Strength,
@@ -412,10 +415,61 @@ struct Done {
     stderr: String,
 }
 
-/// Runs `args` to completion, killing it at `deadline`. `Err` says what stopped it from running.
+/// What a test process starts in place of `container`, for all of its threads, once it is set.
+#[cfg(test)]
+pub(crate) static STAND_IN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// The `container` this process starts. `Err` is the reason of the refusal of [`program::container`].
+pub fn installed_container() -> Result<Container, String> {
+    #[cfg(test)]
+    if let Some(stand_in) = STAND_IN.get() {
+        // A test makes this file to have the check refuse from then on.
+        if stand_in.with_file_name("refused").exists() {
+            return Err("the signature of the stand-in is not valid".into());
+        }
+        return Ok(Container {
+            path: stand_in.clone(),
+            signed_by_apple: false,
+        });
+    }
+    program::container().map_err(|r| r.reason)
+}
+
+/// `container`, to be given its arguments; every start of it on the host is one of these. It inherits this process's
+/// environment without what would change which system it talks to or what it loads ([`is_kept_from_container`]). `Err`
+/// as in [`installed_container`].
+pub fn container_command() -> Result<Command, String> {
+    let mut command = Command::new(installed_container()?.path);
+    for (name, _) in std::env::vars_os().filter(|(n, _)| is_kept_from_container(n)) {
+        command.env_remove(name);
+    }
+    Ok(command)
+}
+
+/// Whether the variable `name` is one of `container`'s own settings or of the system's loader.
+fn is_kept_from_container(name: &std::ffi::OsStr) -> bool {
+    let name = name.as_encoded_bytes();
+    name.starts_with(b"CONTAINER_") || name.starts_with(b"DYLD_")
+}
+
+/// The command of `invocation`, whose first word is `container`.
+fn command_of(invocation: &[String]) -> Result<Command, String> {
+    // A test can put a shell in the place of one step of a run.
+    #[cfg(test)]
+    if invocation[0] != "container" {
+        let mut command = Command::new(&invocation[0]);
+        command.args(&invocation[1..]);
+        return Ok(command);
+    }
+    let mut command = container_command()?;
+    command.args(&invocation[1..]);
+    Ok(command)
+}
+
+/// Runs `args`, an invocation of `container`, to completion, killing it at `deadline`. `Err` says what stopped it
+/// from running.
 fn ctl(args: &[String], deadline: Duration) -> Result<Done, String> {
-    let mut child = Command::new(&args[0])
-        .args(&args[1..])
+    let mut child = command_of(args)?
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -452,38 +506,156 @@ fn ctl(args: &[String], deadline: Duration) -> Result<Done, String> {
     })
 }
 
-/// Stops the container of the run `run_id`, `es-<run_id>`, whatever state it is in; one that does not
-/// exist is no error. For a run whose host died: nothing else enforces its timeout any more.
-pub fn stop_run_container(run_id: &str) {
-    let _ = ctl(
-        &stop_invocation(&container_name(run_id)),
-        Duration::from_secs(20),
-    );
+/// How long a container that does not stop is asked to before the host ends its VM.
+fn stop_deadline() -> Duration {
+    #[cfg(test)]
+    if STAND_IN.get().is_some() {
+        return Duration::from_secs(3);
+    }
+    Duration::from_secs(20)
+}
+
+/// How long the containers that dead hosts left are asked to stop, all of them together, before their VMs are ended.
+pub const ORPHANS_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The least one `container stop` is given: it leaves the container 2 s of its own.
+const STOP_LEAST: Duration = Duration::from_secs(3);
+
+/// How a container that `container` could not stop ended.
+struct Outlived {
+    /// A sentence for a person.
+    why: String,
+    /// The VM may still run.
+    up: bool,
+}
+
+/// Ends with `kill` the VM of a container that did not stop for the reason `refused`; `is_up` says whether it is there.
+fn end_by_host(
+    refused: &str,
+    is_up: &dyn Fn() -> bool,
+    kill: &dyn Fn() -> Result<(), String>,
+) -> Outlived {
+    let killed = kill();
+    let up = killed.is_err() && is_up();
+    let end = match &killed {
+        Ok(()) => "and was ended by the host",
+        Err(_) if !up => "and is gone all the same",
+        Err(_) => "nor ended by the host, and may still run",
+    };
+    let mut why = format!("the container could not be stopped by `container` {end}: {refused}");
+    if up && let Err(e) = killed {
+        why = format!("{why}; {e}");
+    }
+    Outlived { why, up }
+}
+
+/// Ends a container: calls `stop`, with the time it may take, until it succeeds or `is_up` says the VM is gone, and
+/// after `first` ends the VM with `kill`. `None` when that was not needed.
+fn end_container(
+    first: Duration,
+    stop: &dyn Fn(Duration) -> Result<(), String>,
+    is_up: &dyn Fn() -> bool,
+    kill: &dyn Fn() -> Result<(), String>,
+) -> Option<Outlived> {
+    let end = Instant::now() + first;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        let refused = match stop(left.max(STOP_LEAST)) {
+            Ok(()) => return None,
+            Err(e) => e,
+        };
+        let again = Instant::now() + Duration::from_millis(500);
+        loop {
+            if !is_up() {
+                return None;
+            }
+            if Instant::now() >= end {
+                return Some(end_by_host(&refused, is_up, kill));
+            }
+            if Instant::now() >= again {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// Asks `container` once to stop the container `name`, for `deadline` at most. `Err` says why it did not.
+fn ask_to_stop(name: &str, deadline: Duration) -> Result<(), String> {
+    must_succeed(
+        "stopping the container",
+        ctl(&stop_invocation(name), deadline),
+    )
+    .map(drop)
+    .map_err(|r| r.reason)
+}
+
+/// Ends the container of the run `run_id`, `es-<run_id>`, whatever state it is in, and says whether it is gone; one that
+/// does not exist is. `dir` is the run's directory. For a run whose host died: nothing else enforces its timeout any
+/// more. It is asked to stop once, until `by`, and not at all after that; then its VM is ended, which standard error
+/// says.
+pub fn stop_run_container(run_id: &str, dir: &Path, by: Instant) -> bool {
+    let name = container_name(run_id);
+    let left = by.saturating_duration_since(Instant::now());
+    let asked = if left.is_zero() {
+        Err("no time was left to ask it".to_owned())
+    } else {
+        ask_to_stop(&name, left)
+    };
+    let Err(refused) = asked else { return true };
+    let is_up = || is_held_by_a_vm(dir);
+    if !is_up() {
+        return true;
+    }
+    let shares = [
+        dir.join("project"),
+        dir.join(image::MOUNT_DIR).join("project"),
+    ];
+    let end = end_by_host(&refused, &is_up, &|| kill_vm(&shares));
+    tell(format!("{name}: {}", end.why));
+    !end.up
 }
 
 /// Stops the run's container when it goes out of scope, on every path out of the run, a panic
 /// included. Stopping a container that is already gone is harmless.
-struct Stopper {
+struct Stopper<'a> {
     name: String,
+    /// The stage whose clone the container's VM holds.
+    stage: &'a Stage,
     stopped: bool,
 }
 
-impl Stopper {
-    fn new(name: &str) -> Stopper {
+impl Stopper<'_> {
+    fn new<'a>(name: &str, stage: &'a Stage) -> Stopper<'a> {
         Stopper {
             name: name.to_owned(),
+            stage,
             stopped: false,
         }
     }
 
-    fn stop(&mut self) {
-        if !std::mem::replace(&mut self.stopped, true) {
-            let _ = ctl(&stop_invocation(&self.name), Duration::from_secs(20));
+    /// Stops it, the first time; the run keeps its slot meanwhile, since the VM keeps its memory. Gives why `container`
+    /// could not, when it could not, and says it on standard error. The stage of a VM that may still run is kept.
+    fn stop(&mut self) -> Option<String> {
+        if std::mem::replace(&mut self.stopped, true) {
+            return None;
         }
+        let dir = self.stage.dir();
+        let end = end_container(
+            stop_deadline(),
+            &|left| ask_to_stop(&self.name, left),
+            &|| is_held_by_a_vm(dir),
+            &|| kill_vm(&[dir.to_owned()]),
+        )?;
+        tell(format!("{}: {}", self.name, end.why));
+        if end.up {
+            self.stage.keep();
+        }
+        Some(end.why)
     }
 }
 
-impl Drop for Stopper {
+impl Drop for Stopper<'_> {
     fn drop(&mut self) {
         self.stop();
     }
@@ -514,10 +686,13 @@ pub struct ContainerBackend {
     service: ContainerService,
     /// The label that names the run's project, as [`invocations`] takes it.
     project: Option<String>,
+    /// Whether Apple signed the `container` that started a run; not set before one was.
+    signed_by_apple: std::sync::OnceLock<bool>,
 }
 
-/// How often the host measures the clone while the workload runs. The overshoot of a soft bound is
-/// what a workload writes in one interval, plus one walk, plus the kill's latency.
+/// How long after one look at the clone the host asks whether another is due (see [`Pace`]). The
+/// overshoot of a soft bound is what a workload writes in one interval, plus one walk, plus the kill's
+/// latency.
 const DISK_POLL: Duration = Duration::from_millis(100);
 
 /// What one walk of a directory may cost before it is abandoned: a workload that makes millions of
@@ -691,6 +866,108 @@ impl Walk {
     }
 }
 
+/// The longest the clone goes without a walk while nothing calls for one, unless one walk takes so long
+/// that [`REST_WALKS`] of them are more.
+const DISK_REST: Duration = Duration::from_secs(10);
+
+/// How many times the last walk's duration that same wait is at the least: walks of a run in which
+/// nothing happens take a twentieth of one processor at the most.
+const REST_WALKS: u32 = 20;
+
+/// What the kernel says in one poll, without a walk.
+#[derive(Debug, Clone, Copy)]
+struct Reading {
+    /// What the VM's process wrote so far ([`VmProcess::written`]).
+    written: u64,
+    /// The free bytes of the volume that holds the clone.
+    free: u64,
+}
+
+/// When the clone is walked again.
+///
+/// A walk is due when the VM's process wrote since the last one began. How much it wrote is not used:
+/// space can be taken with next to nothing written, by reserving it or by writing single bytes far
+/// apart, so a small step of the count does not mean that little was taken. A reservation can leave the
+/// count still, and mostly does on a volume whose free space is contiguous. So a walk is also due when the
+/// volume's free space moved, since the last walk, by more than what the run had left under its ceiling:
+/// for reservations there, that is the main guard. In any case one is due after [`DISK_REST`], or after
+/// [`REST_WALKS`] times the last walk when that is longer: 40 s for the longest walk there is.
+/// Free space moves for other programs too: that costs a walk, and never saves one. What they give back
+/// can hide what the run takes, so a move counts the same in both directions.
+///
+/// A poll that the kernel does not answer makes a walk due, and so does the next one it answers.
+struct Pace {
+    limit: u64,
+    /// The reading of the last poll; `None` before the first and when the kernel did not answer.
+    last: Option<Reading>,
+    /// How far free space moved since the last walk began, every step added up.
+    moved: u64,
+    /// What the last walk measured.
+    measured: u64,
+    /// When the wait since the last walk is over.
+    rested: Option<Instant>,
+}
+
+impl Pace {
+    /// The pace of a run with a ceiling of `limit` bytes, whose first walk is due.
+    fn new(limit: u64) -> Pace {
+        Pace {
+            limit,
+            last: None,
+            moved: 0,
+            measured: 0,
+            rested: None,
+        }
+    }
+
+    /// Whether a walk is due at `now`, given what was just read. A caller told `true` walks at once and
+    /// then calls [`walked`](Self::walked): what is taken during that walk is found by the next poll.
+    /// A count that went backwards moved like any other. An error makes a walk due, a VM that is gone
+    /// included, since the walk is what tells it.
+    fn due(&mut self, now: Instant, reading: Result<Reading, ProcError>) -> bool {
+        let Ok(r) = reading else {
+            // Compared with the reading before, moves of free space that cancel out would not be seen.
+            self.last = None;
+            return true;
+        };
+        let wrote = self.last.is_none_or(|l| l.written != r.written);
+        let step = self.last.map_or(0, |l| l.free.abs_diff(r.free));
+        self.moved = self.moved.saturating_add(step);
+        self.last = Some(r);
+        let due = wrote
+            || self.measured.saturating_add(self.moved) > self.limit
+            || self.rested.is_some_and(|at| now >= at);
+        if due {
+            self.moved = 0;
+        }
+        due
+    }
+
+    /// Notes a walk that ended at `now`, took `took` and measured `bytes`.
+    fn walked(&mut self, now: Instant, took: Duration, bytes: u64) {
+        self.measured = bytes;
+        self.rested = Some(now + DISK_REST.max(took.saturating_mul(REST_WALKS)));
+    }
+}
+
+/// One poll's [`Reading`] for the clone at `dir`, served by `vm`.
+fn read_kernel(dir: &Path, vm: &VmProcess) -> Result<Reading, ProcError> {
+    let written = vm.written()?;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())
+        .map_err(|e| ProcError::Failed(format!("the clone's path: {e}")))?;
+    // SAFETY: an all-zero struct is a valid out-parameter.
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is NUL-terminated and `fs` is a live `statfs`.
+    if unsafe { libc::statfs(path.as_ptr(), &mut fs) } != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(ProcError::Failed(format!("statfs of the clone: {e}")));
+    }
+    Ok(Reading {
+        written,
+        free: fs.f_bfree.saturating_mul(u64::from(fs.f_bsize)),
+    })
+}
+
 /// What the watcher thread shares with the run loop.
 struct DiskShared {
     /// Largest allocated size seen, in bytes.
@@ -722,8 +999,9 @@ impl Drop for DiskWatch {
 }
 
 impl DiskWatch {
-    /// Starts polling `dir` every [`DISK_POLL`] against `limit_bytes`, with `baseline` already seen.
-    /// Each poll adds what `vm` holds open under `dir` (see [`look`]).
+    /// Starts watching `dir` against `limit_bytes`, with `baseline` already seen. Every [`DISK_POLL`]
+    /// it asks [`Pace`] whether to measure `dir` again; what `vm` holds open under it counts too (see
+    /// [`look`]).
     fn start(dir: &Path, limit_bytes: u64, baseline: Usage, vm: VmProcess) -> DiskWatch {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         let shared = std::sync::Arc::new(DiskShared {
@@ -734,8 +1012,13 @@ impl DiskWatch {
         });
         let (s, dir, watched) = (shared.clone(), dir.to_owned(), vm.clone());
         let handle = std::thread::spawn(move || {
+            let mut pace = Pace::new(limit_bytes);
             while !s.stop.load(Ordering::Relaxed) {
-                look(&s, &dir, &watched, limit_bytes);
+                let began = Instant::now();
+                if pace.due(began, read_kernel(&dir, &watched)) {
+                    let measured = look(&s, &dir, &watched, limit_bytes);
+                    pace.walked(Instant::now(), began.elapsed(), measured.bytes);
+                }
                 if s.over.load(Ordering::Relaxed) || s.vm_gone.load(Ordering::Relaxed) {
                     return;
                 }
@@ -797,8 +1080,9 @@ impl DiskWatch {
 /// One poll: the walk of `dir` plus the allocation of the files `vm` holds open under it that the
 /// walk did not see (a file unlinked while open has no name to walk). A VM that cannot be listed makes
 /// the sample incomplete, so the run fails closed as `disk_limit`. One that is gone holds no file and
-/// writes no more, so the walk is the whole measure, and `vm_gone` ends the run, never as `ok`.
-fn look(s: &DiskShared, dir: &Path, vm: &VmProcess, limit_bytes: u64) {
+/// writes no more, so the walk is the whole measure, and `vm_gone` ends the run, never as `ok`. Returns
+/// what it recorded.
+fn look(s: &DiskShared, dir: &Path, vm: &VmProcess, limit_bytes: u64) -> Usage {
     let (walk, seen) = measure_files(dir, WALK_BUDGET);
     let usage = match vm.open_bytes(&seen) {
         Ok(open) => Usage {
@@ -815,6 +1099,7 @@ fn look(s: &DiskShared, dir: &Path, vm: &VmProcess, limit_bytes: u64) {
         },
     };
     record(s, usage, limit_bytes);
+    usage
 }
 
 /// Folds one walk into the shared state: the peak rises, and the run is over the ceiling when the
@@ -855,6 +1140,7 @@ impl ContainerBackend {
             image: image.into(),
             service: ContainerService::Refuse,
             project: None,
+            signed_by_apple: std::sync::OnceLock::new(),
         }
     }
 
@@ -1079,7 +1365,7 @@ fn watch(
             None if released.elapsed() >= timeout || (disk.exceeded() && !disk.vm_gone()) => {
                 timed_out = released.elapsed() >= timeout;
                 // A failed kill is not fatal here: the exec stays unfinished, the grace below
-                // abandons it, and the stop ends the guest.
+                // abandons it, and the stop, which is asked for again, ends the guest.
                 let _ = ctl(&kill_invocation(name), Duration::from_secs(10));
                 ending = Some(Instant::now());
             }
@@ -1118,7 +1404,7 @@ fn interruption(lost: Option<String>, vm_gone: bool, counters: Option<&str>) -> 
 
 /// A container that is up, with the workload waiting at the gate: everything needed to let it go and to
 /// see it to its end.
-struct Gated<'a> {
+struct Gated<'a, 's> {
     run: &'a ResolvedRun,
     stage: &'a Stage,
     inv: &'a [Vec<String>],
@@ -1130,10 +1416,10 @@ struct Gated<'a> {
     vm: VmProcess,
     /// The clone's size before the workload.
     baseline: Usage,
-    stopper: Stopper,
+    stopper: &'a mut Stopper<'s>,
 }
 
-impl Gated<'_> {
+impl Gated<'_, '_> {
     /// Opens the gate, follows the workload to its end, reads what it left and stops the container.
     ///
     /// Refuses only when the release says it never opened the gate, having found no process of the
@@ -1186,7 +1472,7 @@ impl Gated<'_> {
         .and_then(|d| parse_counters(&d.stdout));
         disk.settle(dir, disk_limit);
         let vm_gone = disk.vm_gone();
-        self.stopper.stop();
+        let outlived = self.stopper.stop();
         let (disk_peak, disk_limit_hit) = disk.finish(dir, disk_limit);
         let (stdout, out_cut) = collect(&out);
         let (stderr, err_cut) = collect(&err);
@@ -1208,6 +1494,7 @@ impl Gated<'_> {
                 disk_limit_hit,
                 pid_limit_hit: read.is_some_and(|c| c.pids_max > 0),
                 interruption: interruption(watched.lost, vm_gone, unread),
+                outlived,
                 exit_code: watched.status.and_then(|s| s.code()),
                 signal: watched.status.and_then(|s| s.signal()),
             },
@@ -1229,7 +1516,10 @@ impl Backend for ContainerBackend {
     type Stage = Stage;
 
     fn provenance(&self, stage: &Stage) -> Option<Provenance> {
-        stage.provenance()
+        Some(Provenance {
+            container_signed_by_apple: self.signed_by_apple.get().copied(),
+            ..stage.provenance()?
+        })
     }
 
     fn id(&self) -> BackendId {
@@ -1300,40 +1590,62 @@ impl ContainerBackend {
         if !baseline.complete || baseline.bytes > disk_limit {
             return Err(disk_baseline_refusal(baseline, run.limits.disk_mib));
         }
-        let started = Instant::now();
-        let stopper = Stopper::new(name);
-
-        start_run_container(ctl(&inv[START], CONTROL_DEADLINE))?;
-        // Before anything runs: the process that holds the share is what counts the files the guest
-        // unlinks while open. Not finding exactly one leaves the ceiling unenforceable: refuse.
-        let vm = VmProcess::find(stage.dir()).map_err(|e| {
-            Refusal::unkeyed(format!(
-                "cannot identify the VM process that serves the run directory, so diskMiB cannot be \
-                 enforced: {e}"
-            ))
-        })?;
-        must_succeed("preparing the cgroups", ctl(&inv[SETUP], CONTROL_DEADLINE))?;
-
-        let child = Command::new(&inv[WORKLOAD][0])
-            .args(&inv[WORKLOAD][1..])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| Refusal::unkeyed(format!("could not start the workload: {e}")))?;
-        let gated = Gated {
-            run,
-            stage,
-            inv,
-            name,
-            started,
-            child,
-            vm,
-            baseline,
-            stopper,
-        };
-        gated.release(on_start)
+        let container = installed_container().map_err(setup_refusal)?;
+        self.signed_by_apple
+            .get_or_init(|| container.signed_by_apple);
+        let mut stopper = Stopper::new(name, stage);
+        let ran = start_and_release(run, stage, name, inv, on_start, baseline, &mut stopper);
+        match (ran, stopper.stop()) {
+            (Err(mut refusal), Some(why)) => {
+                refusal.reason = format!("{}; {why}", refusal.reason);
+                Err(refusal)
+            }
+            (ran, _) => ran,
+        }
     }
+}
+
+/// Starts the container `name` for `run` and sees the run to its end.
+fn start_and_release(
+    run: &ResolvedRun,
+    stage: &Stage,
+    name: &str,
+    inv: &[Vec<String>],
+    on_start: &dyn Fn(),
+    baseline: Usage,
+    stopper: &mut Stopper,
+) -> Result<RunReport, Refusal> {
+    let started = Instant::now();
+    start_run_container(ctl(&inv[START], CONTROL_DEADLINE))?;
+    // Before anything runs: the process that holds the share is what counts the files the guest
+    // unlinks while open. Not finding exactly one leaves the ceiling unenforceable: refuse.
+    let vm = VmProcess::find(stage.dir()).map_err(|e| {
+        Refusal::unkeyed(format!(
+            "cannot identify the VM process that serves the run directory, so diskMiB cannot be \
+                 enforced: {e}"
+        ))
+    })?;
+    must_succeed("preparing the cgroups", ctl(&inv[SETUP], CONTROL_DEADLINE))?;
+
+    let child = command_of(&inv[WORKLOAD])
+        .map_err(setup_refusal)?
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| Refusal::unkeyed(format!("could not start the workload: {e}")))?;
+    let gated = Gated {
+        run,
+        stage,
+        inv,
+        name,
+        started,
+        child,
+        vm,
+        baseline,
+        stopper,
+    };
+    gated.release(on_start)
 }
 
 #[cfg(test)]
@@ -1345,6 +1657,69 @@ mod tests {
             stdout: String::new(),
             stderr: stderr.to_string(),
         })
+    }
+
+    #[test]
+    fn container_does_not_inherit_its_own_settings_or_the_loaders() {
+        for (name, kept_from) in [
+            ("CONTAINER_HOST", true),
+            ("DYLD_INSERT_LIBRARIES", true),
+            ("HOME", false),
+            ("HTTPS_PROXY", false),
+            ("EXPLOSIVE_SANDBOX_CONTAINER_SERVICE", false),
+        ] {
+            assert_eq!(is_kept_from_container(name.as_ref()), kept_from, "{name}");
+        }
+    }
+
+    /// Class: a container by whether it stops, for how many milliseconds it lives, and whether the host can end it.
+    #[test]
+    fn a_container_that_cannot_be_stopped_is_ended_by_the_host_after_the_deadline() {
+        let ms = Duration::from_millis;
+        let end = |stops: bool, up: u64, dies: bool| {
+            let start = Instant::now();
+            let killed = std::cell::Cell::new(false);
+            let stop = |_| match stops {
+                true => Ok(()),
+                false => Err("why".to_owned()),
+            };
+            let is_up = || start.elapsed() < ms(up) && !(killed.get() && dies);
+            let kill = || {
+                assert!(start.elapsed() >= ms(300), "the VM was ended at once");
+                killed.set(true);
+                match dies {
+                    true => Ok(()),
+                    false => Err("not this one".to_owned()),
+                }
+            };
+            let end = end_container(ms(300), &stop, &is_up, &kill);
+            assert!(start.elapsed() < ms(3_000));
+            (end.map(|e| (e.why, e.up)), killed.get())
+        };
+        assert_eq!(end(true, 60_000, true), (None, false));
+        // Gone, or going in time: nothing to say.
+        assert_eq!(end(false, 0, true), (None, false));
+        assert_eq!(end(false, 150, true), (None, false));
+        let (ended, _) = end(false, 60_000, true);
+        let (why, up) = ended.unwrap();
+        assert!(
+            why.contains("ended by the host: why") && !up && !why.contains("may still run"),
+            "{why}"
+        );
+        let (ended, _) = end(false, 60_000, false);
+        let (why, up) = ended.unwrap();
+        assert!(
+            why.contains("may still run: why; not this one") && up,
+            "{why}"
+        );
+    }
+
+    /// The host ends no VM, and the container went on its own after the deadline: it is not said to run.
+    #[test]
+    fn a_vm_that_went_away_by_itself_is_not_said_to_run() {
+        let end = end_by_host("why", &|| false, &|| Err("no VM".into()));
+        assert!(!end.up);
+        assert!(end.why.contains("gone all the same: why"), "{}", end.why);
     }
 
     #[test]
@@ -1994,6 +2369,127 @@ mod tests {
         );
     }
 
+    const MIB: u64 = 1 << 20;
+
+    /// What a [`Pace`] with a ceiling of 100 MiB says at each poll. A poll is what the kernel answers,
+    /// the count and the free MiB, 100 ms after the last one; each walk takes `took` and measures 60 MiB.
+    fn polls(took: Duration, polls: &[Result<(u64, u64), ProcError>]) -> Vec<bool> {
+        let mut pace = Pace::new(100 * MIB);
+        let mut now = Instant::now();
+        let mut said = Vec::new();
+        for p in polls {
+            let reading = p.clone().map(|(written, free)| Reading {
+                written,
+                free: free * MIB,
+            });
+            let due = pace.due(now, reading);
+            if due {
+                now += took;
+                pace.walked(now, took, 60 * MIB);
+            }
+            said.push(due);
+            now += DISK_POLL;
+        }
+        said
+    }
+
+    const QUICK: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn a_count_that_stands_still_makes_no_walk_due() {
+        assert_eq!(polls(QUICK, &vec![Ok((7, 500)); 3]), [true, false, false]);
+        // A process that has written nothing yet is a count like another.
+        assert_eq!(polls(QUICK, &vec![Ok((0, 500)); 2]), [true, false]);
+    }
+
+    /// One byte is enough: the count does not say how much space was taken. However long a walk takes,
+    /// the next is not put off.
+    #[test]
+    fn a_count_that_moved_at_all_makes_a_walk_due_at_the_next_poll() {
+        let counts = [7, 8, 8, 9, 10, 10].map(|n| Ok((n, 500)));
+        for took in [QUICK, Duration::from_secs(2)] {
+            assert_eq!(
+                polls(took, &counts),
+                [true, true, false, true, true, false],
+                "{took:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_count_that_goes_backwards_or_is_the_largest_there_is_is_only_another_count() {
+        let counts = [u64::MAX, u64::MAX, 3, 3, u64::MAX].map(|n| Ok((n, 500)));
+        assert_eq!(polls(QUICK, &counts), [true, false, true, false, true]);
+    }
+
+    /// 60 of 100 MiB are used: the 40 left may go before the count says anything.
+    #[test]
+    fn free_space_that_fell_by_more_than_what_is_left_makes_a_walk_due() {
+        let free = [500, 480, 460, 459, 459].map(|mib| Ok((7, mib)));
+        assert_eq!(polls(QUICK, &free), [true, false, false, true, false]);
+        // At once, when it goes at once.
+        let free = [500, 100, 100].map(|mib| Ok((7, mib)));
+        assert_eq!(polls(QUICK, &free), [true, true, false]);
+    }
+
+    /// Another program gives back what the run takes: the level hardly changes, and its moves add up.
+    #[test]
+    fn free_space_that_came_and_went_counts_every_move() {
+        let free = [500, 515, 500, 515, 500].map(|mib| Ok((7, mib)));
+        assert_eq!(polls(QUICK, &free), [true, false, false, true, false]);
+    }
+
+    /// The moves add up to more than a `u64` holds, and a run over its ceiling has nothing left.
+    #[test]
+    fn moves_of_free_space_do_not_overflow() {
+        let mut pace = Pace::new(100);
+        let now = Instant::now();
+        let read = |free| Ok(Reading { written: 7, free });
+        assert!(pace.due(now, read(0)));
+        pace.walked(now, QUICK, u64::MAX);
+        assert!(pace.due(now, read(u64::MAX)));
+        assert!(pace.due(now, read(0)));
+    }
+
+    #[test]
+    fn a_run_in_which_nothing_moves_and_a_walk_is_quick_is_walked_every_ten_seconds() {
+        let said = polls(QUICK, &vec![Ok((7, 500)); 250]);
+        let walks: Vec<_> = (0..250).filter(|i| said[*i]).collect();
+        assert_eq!(walks, [0, 100, 200]);
+    }
+
+    /// Twenty times a walk of two seconds is more than ten seconds.
+    #[test]
+    fn the_wait_of_a_still_run_grows_with_the_walk() {
+        let said = polls(Duration::from_secs(2), &vec![Ok((7, 500)); 450]);
+        let walks: Vec<_> = (0..450).filter(|i| said[*i]).collect();
+        assert_eq!(walks, [0, 400]);
+    }
+
+    /// The answer that comes back does not say what was missed: it walks once more, and the next need not.
+    #[test]
+    fn a_poll_without_an_answer_walks_and_so_does_the_next_answer() {
+        let (ok, none) = (Ok((7, 500)), Err(ProcError::Failed("no answer".into())));
+        assert_eq!(
+            polls(
+                QUICK,
+                &[ok.clone(), ok.clone(), none.clone(), ok.clone(), ok.clone()]
+            ),
+            [true, false, true, true, false]
+        );
+        assert_eq!(
+            polls(QUICK, &[none.clone(), ok.clone(), ok]),
+            [true, true, false]
+        );
+        assert_eq!(polls(QUICK, &vec![none; 5]), [true; 5]);
+    }
+
+    #[test]
+    fn a_vm_that_is_gone_makes_the_walk_due_that_tells_it() {
+        let polled = [Ok((7, 500)), Ok((7, 500)), Err(ProcError::Gone)];
+        assert_eq!(polls(QUICK, &polled), [true, false, true]);
+    }
+
     #[test]
     fn an_incomplete_or_oversized_walk_marks_the_run_over() {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2586,6 +3082,57 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
         no_containers_left();
     }
 
+    /// Runs `script` under a ceiling of 128 MiB and asserts that the host ended it for its disk, at most
+    /// `over` MiB past the ceiling. The size is the run's own allocation, measured again after the kill,
+    /// so what other programs write meanwhile does not count.
+    fn is_stopped_near_128_mib(label: &str, script: &str, over: u64) {
+        if !available() {
+            return;
+        }
+        let (_t, work, p) = rig();
+        let run = with_disk(spec(&["sh", "-c", script], Some(p), 256, 60_000), 128);
+        let v = go(&work, &run, label, &[]);
+        assert_eq!(v.verdict, VerdictKind::DiskLimit, "{v:?}");
+        assert_eq!(v.enforced.unwrap().disk, Strength::Soft);
+        let peak = v.disk_peak_mib.unwrap();
+        eprintln!("{label}: peak {peak} MiB");
+        assert!((128..=128 + over).contains(&peak), "peak {peak}: {v:?}");
+        assert!(v.duration_ms < 20_000, "ended by the host: {v:?}");
+        no_containers_left();
+    }
+
+    #[test]
+    fn container_a_file_that_grows_while_open_is_stopped_near_the_disk_limit() {
+        is_stopped_near_128_mib(
+            "grows",
+            "exec 3>big; i=0; while [ $i -lt 100 ]; do dd if=/dev/zero bs=1M count=10 >&3; \
+             sleep 0.1; i=$((i+1)); done; sleep 20",
+            256,
+        );
+    }
+
+    /// Space reserved without writing: the kernel's count of what was written hardly moves.
+    #[test]
+    fn container_space_reserved_without_writing_is_stopped_near_the_disk_limit() {
+        is_stopped_near_128_mib(
+            "reserved",
+            "i=0; while [ $i -lt 50 ]; do fallocate -o $((i*20))M -l 20M big; sleep 0.3; \
+             i=$((i+1)); done; sleep 20",
+            256,
+        );
+    }
+
+    /// The file system fills the gap between two bytes written a mebibyte apart.
+    #[test]
+    fn container_single_bytes_far_apart_are_stopped_near_the_disk_limit() {
+        is_stopped_near_128_mib(
+            "apart",
+            "i=0; while [ $i -lt 900 ]; do dd if=/dev/zero of=big bs=1 count=1 \
+             seek=$((i*1048576)) conv=notrunc 2>/dev/null; sleep 0.01; i=$((i+1)); done; sleep 20",
+            256,
+        );
+    }
+
     /// A named file that is also held open is one file: counting it through the walk and through the
     /// VM's descriptor would put 200 MiB against a 150 MiB ceiling.
     #[test]
@@ -2957,7 +3504,10 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
             |inv, _| {
                 // The release returns, and a moment later the client this run started is killed; its
                 // arguments name this run's container, so it can be no other.
-                let client = format!("^container exec --user .* {} sh -c read", inv[SETUP][2]);
+                let client = format!(
+                    "^/[^ ]*/container exec --user .* {} sh -c read",
+                    inv[SETUP][2]
+                );
                 let release = inv[RELEASE].clone();
                 inv[RELEASE] = [
                 "sh",
@@ -3075,6 +3625,64 @@ done; sleep 4; echo tried $?",
         no_containers_left();
     }
 
+    /// A real container behind a `container` whose `stop` always fails. It runs in a process of its own, where
+    /// the stand-in is `container` for everything.
+    #[test]
+    fn container_whose_stop_fails_is_ended_by_the_host() {
+        const RIG: &str = "ES_STOP_FAILS_RIG";
+        let run = spec(&["sh", "-c", "echo hi; sleep 50"], None, 256, 2_000);
+        if let Some(rig) = std::env::var_os(RIG).map(PathBuf::from) {
+            STAND_IN.set(rig.join("container")).unwrap();
+            let v = go(&rig.join("work"), &run, "unstoppable", &[]);
+            std::fs::write(rig.join("verdict"), serde_json::to_vec(&v).unwrap()).unwrap();
+            let name = MINE.with(|m| m.borrow()[0].clone());
+            std::fs::write(rig.join("name"), name).unwrap();
+            return;
+        }
+        if !available() {
+            return;
+        }
+        let (_t, work, _) = rig();
+        let rig = work.parent().unwrap();
+        let script = format!(
+            "#!/bin/sh\n[ \"$1\" != stop ] || {{ echo 'no stop today' >&2; exit 1; }}\nexec '{}' \"$@\"\n",
+            installed_container().unwrap().path.display()
+        );
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(rig.join("container"), script).unwrap();
+        std::fs::set_permissions(
+            rig.join("container"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg(format!(
+                "{module}::container_whose_stop_fails_is_ended_by_the_host"
+            ))
+            .env(RIG, rig)
+            .output()
+            .unwrap();
+        let told = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{told}");
+        let name = std::fs::read_to_string(rig.join("name")).unwrap();
+        MINE.with(|m| m.borrow_mut().push(name));
+        let v: Verdict =
+            serde_json::from_slice(&std::fs::read(rig.join("verdict")).unwrap()).unwrap();
+        assert_eq!(v.verdict, VerdictKind::Timeout, "{v:?}");
+        assert_eq!(v.stdout, "hi\n");
+        assert_eq!(v.enforced.unwrap().memory, Strength::Hard);
+        let why = v.interruption.unwrap();
+        for said in [&why, &*told] {
+            assert!(said.contains("ended by the host"), "{said}");
+            assert!(said.contains("no stop today"), "{said}");
+        }
+        assert!(v.duration_ms < 30_000, "{} ms", v.duration_ms);
+        assert_eq!(crate::stage::names_in(&work).unwrap(), [""; 0]);
+        no_containers_left();
+    }
+
     #[test]
     fn container_stopper_removes_the_container_when_dropped_by_a_panic() {
         if !available() {
@@ -3103,7 +3711,9 @@ done; sleep 4; echo tried $?",
         );
         let n = name.clone();
         let panicked = std::panic::catch_unwind(move || {
-            let _guard = Stopper::new(&n);
+            let t = tempfile::tempdir().unwrap();
+            let stage = Stage::create(t.path(), "guard", None, &BTreeMap::new(), None).unwrap();
+            let _guard = Stopper::new(&n, &stage);
             panic!("the run panics");
         });
         assert!(panicked.is_err());

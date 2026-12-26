@@ -446,6 +446,11 @@ pub struct JournalData {
     /// What the run did to the files; absent when no command ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<FilesChanged>,
+    /// Whether Apple signed the `container` program that ran it; `false` for one with a valid signature that is not
+    /// Apple's, as Homebrew's is. Absent when no `container` was started for it, and in entries written before this
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_signed_by_apple: Option<bool>,
     /// The verdict the caller received. When the entry has `omitted`, its `stdout`, `stderr` and
     /// `changedFiles` are empty, and a refusal's reason and an `interruption` are a fixed sentence.
     pub verdict: Verdict,
@@ -700,7 +705,7 @@ pub enum ChangeKind {
     Deleted,
 }
 
-/// What is known of the content a run started from and left, for its journal entry.
+/// What is known of the content a run started from and left, and of what ran it, for its journal entry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Provenance {
     pub stage_ms: u64,
@@ -709,6 +714,8 @@ pub struct Provenance {
     pub files: FilesRead,
     pub packages: Option<Packages>,
     pub changed: Option<FilesChanged>,
+    /// Whether Apple signed the `container` program the run started; `None` when it started none.
+    pub container_signed_by_apple: Option<bool>,
 }
 
 /// The sizes of the text an entry does not hold.
@@ -749,6 +756,7 @@ impl JournalEntry {
                 files: None,
                 packages: None,
                 changed: None,
+                container_signed_by_apple: None,
                 verdict,
                 omitted: None,
             },
@@ -816,6 +824,7 @@ impl JournalEntry {
             mut files,
             mut packages,
             mut changed,
+            container_signed_by_apple,
         } = provenance;
         let root = members.as_deref().and_then(|m| ref_id::digest(m).ok());
         if self.data.omitted.is_some() {
@@ -841,6 +850,7 @@ impl JournalEntry {
             self.id.push_str(";over=unknown");
         }
         self.data.stage_ms = Some(stage_ms);
+        self.data.container_signed_by_apple = container_signed_by_apple;
         self.data.files = Some(files);
         self.data.packages = packages;
         self.data.changed = changed;
@@ -965,6 +975,7 @@ mod tests {
                 }]),
                 ..Default::default()
             }),
+            container_signed_by_apple: Some(false),
         }
     }
 
@@ -1013,6 +1024,13 @@ mod tests {
             assert!(!line.contains("MARK"), "{line}");
             assert_eq!(secure.data.files.unwrap().root, Some(root));
             assert_eq!(secure.data.changed.unwrap().created, 1);
+            // Kept with `--secure` too: it is nothing the caller or the workload wrote.
+            for line in [line, entry.to_line().unwrap()] {
+                assert!(line.contains(r#""containerSignedByApple":false"#), "{line}");
+            }
+            let none = JournalEntry::ended(&run, None, refused.clone());
+            let none = none.to_line().unwrap();
+            assert!(!none.contains("containerSignedByApple"), "{none}");
         }
     }
 

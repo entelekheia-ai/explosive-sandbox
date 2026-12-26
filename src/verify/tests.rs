@@ -52,6 +52,7 @@ fn record_with(
         files: FilesRead::default(),
         packages,
         changed: None,
+        container_signed_by_apple: None,
     });
     let dir = rig.at("data/journal");
     let mut builder = std::fs::DirBuilder::new();
