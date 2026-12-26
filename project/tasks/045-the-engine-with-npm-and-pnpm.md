@@ -1,0 +1,187 @@
+---
+vibe-ops-template: task@3
+---
+
+<!--
+ Copyright (c) 2026 Danilo Borges (https://github.com/daniloborges)
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+ https://www.apache.org/licenses/LICENSE-2.0
+-->
+
+# Task: the engine, with npm and pnpm
+
+| Field | Value |
+|---|---|
+| Status | In Progress |
+| Created | 2026-12-26 |
+| Author | Danilo Borges |
+| Issue | none; the plan holds the summary |
+| Plan | [Plan-010](../plans/010-an-engine-for-installed-packages.md), Track 1 |
+
+---
+
+## Context
+
+`src/packages.rs` finds npm's packages, reads their archives and compares; `src/signed.rs` proves the archives; `src/compose.rs` and
+`src/verify.rs` name npm in their own rules and sentences. This track parts what is common from what is npm's, and gives the record and
+the answers their form by package manager. It changes no answer.
+
+Done means the acceptance of the plan's Track 1: the tests of npm and pnpm pass with their expectations changed in the names of fields
+alone; three real projects give the same answers and counts before and after, online and offline, in no more time; a package that npm's
+signature contradicts is `differs`, by a test; the status shows the counts and no name; a second adapter, made up in the tests and shaped
+as cargo, is one module and one line; and the battery of hostile cases passes on both.
+
+Gate, one command each: `cargo test --workspace`; `cargo clippy --workspace --all-targets`; `cargo fmt --check`;
+`cargo test --features integration --bin explosive-sandbox` and each `--test <name>` but `container_service`; `./scripts/check.sh`.
+Every cargo command runs with `CARGO_INCREMENTAL=0` and the one `target/` of the checkout.
+
+## The contract
+
+### Modules
+
+| Module | Holds |
+|---|---|
+| `src/packages.rs` | the engine: the types and the trait below, the list of the adapters, finding whose a folder is, comparing, `Standing` |
+| `src/packages/archive.rs` | reading an archive within bounds |
+| `src/packages/commit.rs` | a commit's object: hashed again, and its tree |
+| `src/packages/cache.rs` | reading a file of a cache of the user's within bounds, with no link followed |
+| `src/packages/npm.rs` | npm's and pnpm's adapter: the lockfile, the settings, what is beside the packages, the doubts, npm's cache, `esbuild` |
+| `src/packages/npm/pnpm.rs` | what `src/pnpm.rs` has |
+| `src/packages/npm/signatures.rs` | npm's keys, addresses, and how its answers and its cache are read |
+| `src/signed.rs` | proving by a signature: asking within bounds, checking with a key, comparing with the signed archive. No name of npm's |
+
+`src/main.rs` changes in its `mod` lines alone; `verify::of_user`, `verify::Offline`, `verify::Asker` and `verify::kept_offline` keep their
+signatures.
+
+### The trait
+
+Names and small shapes may move as the code asks; the rules under it may not.
+
+```rust
+pub(crate) trait Adapter: Sync {
+    /// Its name as a type of Package URL: the members, the record and the answers go by it.
+    fn name(&self) -> &'static str;
+    /// The file of a package that a member names it by.
+    fn manifest(&self) -> &'static str;
+    /// The folders of the user's caches it asks for files of, by its own order.
+    fn caches(&self) -> Vec<Option<PathBuf>>;
+    /// Whether this can be the name and the version of a package: what is not is never put in an address or a sentence.
+    fn is_package(&self, package: &Package) -> bool;
+    /// The outermost folders that hold packages.
+    fn tops(&self, look: &Look) -> Vec<String>;
+    /// What is known of the packages in them. `look` has nothing that is in the folder of another adapter's.
+    fn project<'a>(&'a self, look: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete>;
+    /// What the tool makes of an archive as it installs it, in each way it can. The first is compared file by file.
+    fn layouts(&self, archive: &Archive) -> Vec<Layout>;
+    /// Whether the file at `path` is a list the tool keeps for itself, let through and named.
+    fn is_own_list(&self, _path: &str, _kind: Kind) -> bool { false }
+    /// Whether `folder` is one where whatever is there can be run by its name: nothing is let through in it.
+    fn is_commands(&self, _folder: &str) -> bool { false }
+    /// The one file of a package that is taken from another as it is installed.
+    fn swap(&self) -> Option<&'static Swap> { None }
+    /// Who signs its packages.
+    fn host(&self) -> Option<&dyn Host> { None }
+}
+
+pub(crate) trait Project: Sync {
+    /// The folders of the packages.
+    fn packages(&self) -> Vec<String>;
+    /// Whether the folder at `path` holds packages and is none.
+    fn holds(&self, path: &str) -> bool;
+    /// The name of the folder in a package that holds others.
+    fn nested(&self) -> Option<&'static str>;
+    fn beside(&self, packages: &…, late: …) -> Result<Beside, Incomplete>;
+    fn settings(&self) -> Vec<&'static str>;
+    /// What the project and the caches say of the package at `folder`. A claim, whatever it says.
+    fn claim(&self, folder: &str) -> Claim;
+}
+
+pub(crate) struct Claim {
+    pub declared: Option<Package>,          // by its manifest
+    pub lockfile: Option<Package>,          // by the lockfile
+    pub public: Option<Package>,            // known to be from the host that signs, and so may be told to it
+    pub doubts: Vec<PackageDoubt>,
+    pub reference: Option<Reference>,
+}
+pub(crate) enum Reference {
+    Archive { package: Package, at: Place, hash: Hash, integrity: String },
+    Commit { package: Package, object: Place, name: Id },
+}
+pub(crate) enum Hash { Sha512([u8; 64]), Sha256([u8; 32]) }
+/// A file the engine opens: in the stage, or below the nth of `Adapter::caches`.
+pub(crate) enum Place { Stage(String), Cache(usize, String) }
+
+pub(crate) trait Host: Sync {
+    fn name(&self) -> &'static str;                             // `registry.npmjs.org`: every address is of it
+    fn keys(&self) -> &[(&str, &str)];
+    fn word_address(&self, package: &Package) -> String;
+    fn archive_address(&self, package: &Package) -> String;
+    fn word(&self, package: &Package, json: …) -> Option<Word>;     // of an answer
+    fn cached_word(&self, caches: &Files, package: &Package) -> Option<Word>;
+    fn cached_archive(&self, caches: &Files, hash: &Hash) -> Option<Place>;
+    fn cached_as(&self, caches: &Files, package: &Package) -> Option<Hash>;
+}
+pub(crate) struct Word { hash: Hash, message: String, signatures: Vec<(String, String)> }
+```
+
+- **An adapter gives no answer.** `Standing` and `Proof` are made in the engine alone, their constructors private to it by the module.
+  An adapter opens no file, follows no path and starts no process: `Look` and `Files` give it text within a bound.
+- **All it returns is checked again.** A folder is one of the stage, below one of its own `tops`, and in none of another adapter's; a `Place` has
+  no `..`, no empty step and does not start with a slash; an address is `https://` and the host's name and has only plain characters; a
+  package's name is `is_package` before it is in an address or a sentence.
+- **A package belongs to the adapter of the outermost top that holds it.** Tops are gathered from all, one that is in another's is dropped,
+  and one that two name is the first adapter's. So what a vendored crate has in a `node_modules` is the crate's, and the other way round.
+- **An archive** gives for each file its path, git's hash, whether it is executable and for whom, its first bytes, and what the adapter asked
+  for: its SHA-256, its hash with the first line's `\r` taken off, or its text when it is one of a few named and small. A `Layout` can drop and
+  rename files and add one made of bytes, which the engine hashes.
+- **The list of the adapters is a parameter**, `Managers`, with the caches of each: the stage and `verify` take it, and only the user's entry
+  points build the real one. Nothing for tests is in the real list.
+- The one place that names all adapters is one array in `src/packages.rs`.
+- `compose.rs` and `verify.rs` have, at the end, no `npm`, `pnpm`, `node_modules`, `package.json` or `.bin` outside of comments and tests.
+
+### The record
+
+- `data.packages` is a map from the manager's name to what `PackagesFound` has today, with `npmrc` renamed to `settings`, a list of short words
+  the adapter gives. `Verification.signed` becomes `vouched`: by manager, then by step, a count (`{"npm": {"signed": 3}}`).
+- `VerifyReason` and a reason of the report get `manager`, absent for one that is of no manager. `packages-altered`, `packages-not-signed`,
+  `packages-unproven` and `workspaces-unknown` have it, one reason for each manager. The sentences say the manager's name as they say npm's today.
+- The report's `signatures` is by manager too.
+- **What can better an answer is in the members.** Each member of a package that is not a `pkg:` has `manager=<name>`. One without it is
+  refused, as any form that is not known. A name this version does not know is counted as without proof, under that name, and never asked
+  about. The counts in `data` can worsen an answer and never better it.
+- A manager's name in a record is a letter and then letters, digits, `.`, `-` or `+`, all lower case, 32 at most.
+- `status` shows, below a name of that form, numbers and `settings` that are words of that form; anything else below it goes, and is told as
+  `clipped`. `secure` takes the lists out of every manager's part.
+
+## Work items
+
+| # | Priority | Item | Effort |
+|---|---|---|---|
+| 1 | P0 | The engine, the trait and npm's adapter, with the same answers | L |
+| 2 | P0 | The record, the answers, the status and `secure` by manager | M |
+| 3 | P0 | The adapters made up for the tests, the battery, and the package that npm contradicts | M |
+| 4 | P0 | The measurement after, the security review, the documents | M |
+
+## Implementation order
+
+- [x] P0 — the answers of three real projects before, with the caches held still: 12 comparisons, clean and with a package changed that the cache
+      confirms, online and offline
+- [ ] P0 — item 1. Delegable: may touch `src/packages*`, `src/pnpm*`, `src/signed*`, `src/compose.rs`, `src/verify.rs`, `src/stage.rs`, `src/run.rs`,
+      `src/testkit.rs`, the tests beside them and the `mod` lines of `src/main.rs`; may not change what a test expects
+- [ ] P0 — item 2. Delegable: the same and `crates/core/src/state.rs`, `status.rs`, `run_data.rs`, `tests/`
+- [ ] P0 — item 3. Delegable to an agent that wrote neither: tests alone, and what they find comes back
+- [ ] P0 — item 4. This session
+
+## Surprises & Discoveries
+
+- Observation: the first measurement had no package that is `altered`: the file changed was of a package whose archive the cache lacks.
+  Evidence: every offline comparison of a changed project was `unconfirmed`. The one now changed is one the cache confirms.
+
+## Closure
+
+- [ ] Run `/vibe-ops:close-task` — do not just delete this file. Stays unchecked until closure actually
+      runs; a dossier that looks otherwise finished but has this box open is not done.

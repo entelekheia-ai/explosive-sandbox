@@ -17,7 +17,7 @@ vibe-ops-template: plan@3
 
 | Field | Value |
 |---|---|
-| Status | Backlog |
+| Status | In Progress |
 | Created | 2026-12-25 |
 | Author | Danilo Borges |
 | Depends on | [Plan-006](./shipped/006-run-provenance.md) |
@@ -190,7 +190,7 @@ the code in its new place.
       counts before and after, online and offline, in no more time; a test holds a package that npm's signature contradicts to
       `differs`, which none does today; the status shows the counts and no name; a second adapter, made up in the tests and shaped as
       cargo, is added in one module and one line; and the battery of hostile cases passes on both. A security review on the strongest
-      model reads it before it merges.
+      model reads it before it merges. Dossier: [045](../tasks/045-the-engine-with-npm-and-pnpm.md).
 - [ ] **Track 2 — The scale.** `locked`, for npm. At the end, a project whose lockfile is the commit's is `verified` with the network off,
       and its first line says that no signature was asked; the package of Track 1 that npm contradicts is still `differs`, and with the
       network off is never called signed; a lockfile that is not the commit's, one inside a package, one in another folder and an entry
