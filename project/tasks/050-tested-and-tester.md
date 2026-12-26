@@ -16,7 +16,7 @@ vibe-ops-template: task@3
 
 | Field | Value |
 |---|---|
-| Status | Planned |
+| Status | In Progress |
 | Created | 2026-12-26 |
 | Author | Danilo Borges |
 | Issue | none; the plan holds the summary |
@@ -26,9 +26,8 @@ vibe-ops-template: task@3
 
 ## Context
 
-A script in the spec's `files` is recorded as one more file the commit does not have, so every run with one is `unconfirmed`. Written against
-`42df948`; Plan-010's Tracks 1 and 2 change `src/compose.rs`, `src/verify.rs` and `src/packages.rs` first, and each place named here is read again
-after their merge.
+A script in the spec's `files` is recorded as one more file the commit does not have, so every run with one is `unconfirmed`. Read again
+against `67d4666`, which has Plan-010's Tracks 1 and 2.
 
 Done means, from the plan: a run of an unchanged project with one test file is `verified` and says so in its first line, in the kept answer
 and in the status; a file under `Sources/` or at a new `build.rs` leaves it `unconfirmed`; one under `.git` or `.GIT` is refused, as is a run with
@@ -39,8 +38,8 @@ Gate, one build directory and `CARGO_INCREMENTAL=0`: `cargo test --workspace`; `
 named, without `container_service`; the Swift tests of the binding and of `SandboxKit`; `./scripts/check.sh`. Free disk is looked at before
 each large build, and the work stops under 5 GB.
 
-Owns: `crates/core/src/spec.rs`, `state.rs`, `status.rs`; `src/stage.rs`, `src/compose.rs`, `src/verify.rs`, and in the packages' engine only
-the line that leaves the place out; their tests; `crates/ffi` and `SandboxKit` where a new field breaks them; the documents above.
+Owns: `crates/core/src/spec.rs`, `state.rs`, `status.rs`; `src/stage.rs`, `src/compose.rs`, `src/verify.rs`; their tests, and none of
+`src/packages/`; `crates/ffi` and `SandboxKit` where a new field breaks them; the documents above.
 
 ## Work items
 
@@ -87,9 +86,32 @@ it tracks something, that path differs.
 ADR-0005 says what "verified" means now, that a test file can change how the project behaves, and that a tool which reads hidden folders can
 pick one up by itself. ADR-0002 is accepted, so its text stays; its header says which sentence is superseded.
 
+## Design
+
+Decided in the main loop; an implementer that finds one of these wrong against the code stops and says so.
+
+1. **Names.** In the core: `TESTS = ".explosive-sandbox/tests"`, `is_test(path)` for a path below it, exact, and `folded(name)`, moved there from
+   `src/packages.rs` and used by both: upper case, then lower case, which makes `ſ` an `s` and `ﬆ` an `st`. `check_files_key` refuses a key with a component whose
+   `folded` is `.git`, and one whose first component, or first two, are the place's when folded and not as written.
+2. **The stage.** `fill` and `fill_on_image`, when a key of `files` is a test's, look the place up in the project and in the stage before writing. In each: a name in
+   the root whose `folded` is `.explosive-sandbox` and which is not that name as written is refused; in that folder, a name whose `folded` is `tests` is
+   refused, and so is anything `fstatat` finds at `tests` without following a link. The refusal says which path is in the way. `Stage` keeps that it wrote
+   test files.
+3. **What is a test file:** each file `before` has below the place, when the stage wrote test files; in `Contents` as a set of paths, `tests`. `hash_now` leaves them
+   out of `tolerated`, and gives `packages::inspect` the entries without `.explosive-sandbox/tests` and what is below it. So the engine does not change.
+4. **The members.** `What::Test(Id)`, asked for first in `Tree::what`, and `kind=test` in `Tree::member`. `Tree::add` goes into a folder that is above or in the place
+   when there are test files, by the way it has for the folders that hold packages, so that an empty one still has its member. `Tree::compare` never takes a
+   test file, or a folder above one, for the same as the tracked one, and goes into the folder.
+5. **`verify`.** `read_member` takes `kind=test` with no other refinement, for a path that `is_test`, as `Had::Test`. In `Compare::folder`, where the commit asked for has
+   nothing it is added to `Report::test_files`, which is in no reason and not in `untracked`; where it has something, to `differing`.
+6. **The count.** `testFiles` is a number, left out when it is 0, in `FilesRead`, `Verification` and `VerificationBrief`, and is `Paths` in `Report`. When
+   folders stand for files, the report's number is that of `files.testFiles`. `VerificationBrief` has it only with an answer.
+7. **The first line,** after the word and before the packages, for each of the three results: `verified, with 1 test file beside the project, packages: …: every file of
+   the project is …`; `unconfirmed, with 2 test files beside the project: nothing differs, and …`. With no test file every line is as today, to the letter.
+
 ## Implementation order
 
-- [ ] The merge of Plan-010's Track 2, and this file read again against it
+- [x] The merge of Plan-010's Track 2, and this file read again against it
 - [ ] Red tests for each line of the acceptance, and for each case below
 - [ ] Items 1 to 4, by one implementer: may touch what this track owns, commits nothing, returns the gate's output
 - [ ] Item 5, in the main loop
@@ -114,3 +136,7 @@ folder with a name near the place's, and beside it, which the engine still compa
   project with other tests have two trees.
 - Ruling: `cwd` is as today; a folder it makes at the place, with no test file, is a new folder of the project — cost if wrong: such a run is `unconfirmed`.
 - Deferred minor: a `cwd` under `.git` makes empty folders there that no answer mentions.
+- Observation: the packages' engine takes the entries of the stage as they are given to it, so the place is left out before it and no line of it changes.
+  Evidence: `packages::Stage::entries` and `seen` in `src/packages.rs`.
+- Observation: a commit can track a test file's path with the same content while the project has it deleted; the folder's hash is then the commit's, and the
+  comparison would stop there and name no test file. `Tree::compare` goes in.

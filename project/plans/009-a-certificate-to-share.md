@@ -16,7 +16,7 @@ vibe-ops-template: plan@3
 
 | Field | Value |
 |---|---|
-| Status | Backlog |
+| Status | In Progress |
 | Created | 2026-12-25 |
 | Author | Danilo Borges |
 | Depends on | [Plan-006](./shipped/006-run-provenance.md), [Plan-010](./010-an-engine-for-installed-packages.md) Tracks 1 and 2 |
