@@ -38,7 +38,7 @@ impl Adapter for Commits {
     fn wants(&self) -> Wants {
         Wants::default()
     }
-    fn layouts(&self, _: &Archive) -> Vec<Layout> {
+    fn layouts<'a>(&'a self, _: &'a Archive) -> Layouts<'a> {
         unreachable!("it has no archive")
     }
 }

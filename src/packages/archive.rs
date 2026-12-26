@@ -130,8 +130,8 @@ impl Archive {
     }
 
     /// The folders above its files, and those that are entries of their own.
-    pub(super) fn into_folders(self) -> HashSet<String> {
-        self.folders
+    pub(super) fn folders(&self) -> &HashSet<String> {
+        &self.folders
     }
 }
 

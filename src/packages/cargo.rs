@@ -17,8 +17,8 @@ use super::archive::{Archive, File, MAX_ARCHIVE, Wants};
 use super::cache::Files;
 use super::compare::MAX_CLAIM;
 use super::{
-    Adapter, Beside, Claim, Hash, Host, Layout, Lock as Named, Look, NotAsked, Package, Place,
-    Project, Reference, above, folded,
+    Adapter, Beside, Claim, Hash, Host, Layout, Layouts, Lock as Named, Look, NotAsked, Package,
+    Place, Project, Reference, above, folded,
 };
 use crate::stage::tree::{Kind, split};
 use crate::state::{Incomplete, PackageDoubt};
@@ -86,9 +86,9 @@ impl Adapter for Cargo {
     }
 
     /// As each version of cargo leaves it, the latest first.
-    fn layouts(&self, archive: &Archive) -> Vec<Layout> {
+    fn layouts<'a>(&'a self, archive: &'a Archive) -> Layouts<'a> {
         let Hash::Sha256(whole) = archive.hash() else {
-            return Vec::new();
+            return Box::new(std::iter::empty());
         };
         let mut met = HashSet::new();
         let mut layouts = Vec::new();
@@ -97,7 +97,7 @@ impl Adapter for Cargo {
                 layouts.extend(with_sums(&kept, whole));
             }
         }
-        layouts
+        Box::new(layouts.into_iter())
     }
 
     fn lockfile(&self, name: &str) -> Option<&'static str> {

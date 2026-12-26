@@ -3003,6 +3003,12 @@ impl Unsigned {
                 true if answer == Some(TOO_LARGE) => {
                     urls.iter().map(|_| signed::Answer::TooLarge).collect()
                 }
+                true if answer == Some(REFUSED) => {
+                    urls.iter().map(|_| signed::Answer::None).collect()
+                }
+                true if answer == Some(NO_ROOM) => {
+                    urls.iter().map(|_| signed::Answer::NoRoom).collect()
+                }
                 true => crate::signed::tests::says(answer.unwrap())(urls),
                 false => npm(urls),
             }
@@ -3024,8 +3030,10 @@ impl Unsigned {
 }
 
 const LOCK: &str = ";lock=Made.lock";
-/// Stands for an answer that is not read.
+/// These stand for an answer that is not read, for one that says nothing, and for one that there was no room for.
 const TOO_LARGE: &str = "too large";
+const REFUSED: &str = "refused";
+const NO_ROOM: &str = "no room";
 const OF_THESE: &str = "every file is the commit's or of one of these packages. ";
 
 fn sentence(report: &serde_json::Value) -> &str {
@@ -3121,11 +3129,22 @@ fn what_a_host_with_no_keys_says_leaves_the_lockfile_or_not() {
     let run = world.run(&[world.member("a", &good, LOCK)]);
     let own = line("1.0.0", &sha256(&good));
     for (answer, why, says) in [
-        ("", "no-version", "1 the registry has no such version of"),
+        ("", "no-version", "1 of which the registry names no archive"),
         (
             &format!("{own}{own}"),
             "no-version",
-            "1 the registry has no such version of",
+            "1 of which the registry names no archive",
+        ),
+        // Of these two nothing is known but that they have no word: one refused, and of the other nobody can say that it was asked.
+        (
+            REFUSED,
+            "no-version",
+            "1 of which the registry names no archive",
+        ),
+        (
+            NO_ROOM,
+            "no-room",
+            "1 with no answer of the registry read, since those about others took all the room there is",
         ),
         (
             TOO_LARGE,

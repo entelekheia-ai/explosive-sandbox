@@ -35,7 +35,7 @@ const FETCHING: Duration = Duration::from_secs(240);
 const MAX_RECORD: u64 = 16 << 20;
 /// The most bytes of all the answers of one [`ask_hosts`], which are held until the last has come: some 3,000 of the size that the index of a crate
 /// mostly has. What is over it is not read, no more is asked for, and what was not read is
-/// [`Answer::TooLarge`].
+/// [`Answer::NoRoom`].
 /// While they are told apart they are there twice, and what is asked once more has a bound of its own, with the first answers still there. So a hostile
 /// host can take up 768 MiB, and no more.
 const MAX_HELD: u64 = 256 << 20;
@@ -100,7 +100,7 @@ pub(crate) enum Unproven {
     Unreachable,
     /// It has no such version, or no signature for it, or refuses to say.
     NoSignature,
-    /// Its host signs nothing, and has no such version, or refuses to say.
+    /// Its host signs nothing, and answered with no word on this version: it has none such, or two, or said nothing, or refused.
     NoVersion,
     /// Signed with a key this version does not have.
     UnknownKey,
@@ -112,6 +112,9 @@ pub(crate) enum Unproven {
     /// Its host answered, and with more than is read ([`Answer::TooLarge`]). A project can choose how much is said of its packages, so this is not as no
     /// answer.
     TooLarge,
+    /// The answers about others took all the room there is ([`Answer::NoRoom`]). A project can choose how much is said of its packages, so this is not as
+    /// no answer either.
+    NoRoom,
     /// There was no time left to ask, or there were too many packages.
     OutOfTime,
     /// There was no time left to read what is at hand: the cache, which can have a signature, the answer of the host, or the archive it names.
@@ -136,6 +139,7 @@ impl Unproven {
             | Unproven::BadSignature
             | Unproven::NoArchive
             | Unproven::TooLarge
+            | Unproven::NoRoom
             | Unproven::NotRead
             | Unproven::NoGiver => false,
         }
@@ -154,12 +158,15 @@ impl Unproven {
             }
             Unproven::Unreachable => "of which the registry could not be reached",
             Unproven::NoSignature => "the registry has no signature for",
-            Unproven::NoVersion => "the registry has no such version of",
+            Unproven::NoVersion => "of which the registry names no archive",
             Unproven::UnknownKey => "signed with a key this version does not know",
             Unproven::BadSignature => "with a signature that does not hold",
             Unproven::NoArchive if is_unsigned => "whose published archive could not be had",
             Unproven::NoArchive => "whose signed archive could not be had",
             Unproven::TooLarge => "of which the registry's answer is too large to be read",
+            Unproven::NoRoom => {
+                "with no answer of the registry read, since those about others took all the room there is"
+            }
             Unproven::OutOfTime => "not asked about in the time there is",
             Unproven::NotRead => "not looked at in the time there is",
             Unproven::NoGiver => {
@@ -178,8 +185,10 @@ pub(crate) enum Answer {
     Text(String),
     /// What came of one that broke off.
     Cut(String),
-    /// One that was not read: it is over the bound, or there was no room left for it beside the others.
+    /// One that was not read: it is over the bound.
     TooLarge,
+    /// None was read, since there was no room left beside the others. Whether it was asked for is not known.
+    NoRoom,
     /// It has none, or refuses to say.
     None,
     Unreachable,
@@ -375,6 +384,7 @@ pub(crate) fn prove(
                 let hash = match &answer {
                     Answer::Unreachable => Err(Unproven::Unreachable),
                     Answer::TooLarge => Err(Unproven::TooLarge),
+                    Answer::NoRoom => Err(Unproven::NoRoom),
                     Answer::None => hash_now(host, &one.package, None),
                     Answer::Text(_) | Answer::Cut(_) if Instant::now() >= reading || stop() => {
                         Err(Unproven::NotRead)
@@ -419,13 +429,8 @@ pub(crate) fn prove(
         // The one the cache was given under the address of this version, when it is another.
         let given = host.cached_as(&manager.files(), &one.package);
         let other = given.filter(|given| *given != wanted);
-        let other = other.and_then(|other| {
-            Some(
-                cached(manager, host, &one.package, &other)?
-                    .contents()
-                    .to_vec(),
-            )
-        });
+        let other =
+            other.and_then(|other| Some(cached(manager, host, &one.package, &other)?.contents()));
         let fetched = || {
             let fetch = fetch.filter(|_| one.may_ask && !late())?;
             let archive = fetch(&host.archive_at(&one.package).url()?)?;
@@ -441,7 +446,7 @@ pub(crate) fn prove(
         let from = swap.filter(|swap| !is_own && one.package.name.starts_with(swap.from));
         let given = from.and_then(|swap| found.as_ref()?.to_give(swap));
         Ok(Known {
-            contents: found.as_ref().map(|p| p.contents().to_vec()),
+            contents: found.as_ref().map(Published::contents),
             other,
             whole: found.filter(|_| is_own),
             given,
@@ -725,7 +730,7 @@ impl Room {
     /// What is said of an address of which nothing was read.
     fn no_answer(&self) -> Answer {
         match self.is_over() {
-            true => Answer::TooLarge,
+            true => Answer::NoRoom,
             false => Answer::Unreachable,
         }
     }

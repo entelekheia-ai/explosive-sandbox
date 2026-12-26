@@ -18,8 +18,8 @@ use super::archive::{Archive, File, Wants};
 use super::cache::is_plain;
 use super::compare::MAX_CLAIM;
 use super::{
-    Adapter, Beside, Claim, Host, Layout, Lock as Named, Look, NotAsked, Package, Place, Project,
-    Reference, Swap, above, folded, led_to,
+    Adapter, Beside, Claim, Host, Layout, Layouts, Lock as Named, Look, NotAsked, Package, Place,
+    Project, Reference, Swap, above, folded, led_to,
 };
 use crate::spec::passes_tests;
 use crate::stage::tree::{Kind, split};
@@ -110,32 +110,42 @@ impl Adapter for Npm {
     }
 
     /// As npm leaves it, then as pnpm does, with its commands executable and before they are.
-    fn layouts(&self, archive: &Archive) -> Vec<Layout> {
-        let mut files = archive.files().clone();
-        // pnpm keeps every name, and makes a command executable only where it is one of something.
-        let mut as_pnpm = files.clone();
-        as_pnpm.extend(archive.apart().iter().cloned());
-        for file in as_pnpm.values_mut() {
-            file.set_exec(file.is_exec_for_any());
-        }
-        let before = as_pnpm.clone();
+    fn layouts<'a>(&'a self, archive: &'a Archive) -> Layouts<'a> {
         // npm installs a `.gitignore` under the other name, unless there is one of that name.
-        for (path, file) in archive.apart() {
-            let other = format!("{}.npmignore", &path[..path.len() - ".gitignore".len()]);
-            files.entry(other).or_insert_with(|| file.clone());
-        }
+        let as_npm = || {
+            let mut files = archive.files().clone();
+            for (path, file) in archive.apart() {
+                let other = format!("{}.npmignore", &path[..path.len() - ".gitignore".len()]);
+                files.entry(other).or_insert_with(|| file.clone());
+            }
+            files
+        };
+        // pnpm keeps every name, and makes a command executable only where it is one of something.
+        let as_pnpm = || {
+            let mut files = archive.files().clone();
+            files.extend(archive.apart().iter().cloned());
+            for file in files.values_mut() {
+                file.set_exec(file.is_exec_for_any());
+            }
+            files
+        };
         let manifest = archive.text(MANIFEST);
         let manifest = manifest.and_then(|text| serde_json::from_slice::<Manifest>(text).ok());
-        if let Some(manifest) = manifest {
-            for files in [&mut files, &mut as_pnpm] {
-                for command in commands(&manifest, files) {
-                    if let Some(file) = files.get_mut(&command) {
-                        file.make_command();
-                    }
+        let with_commands = move |mut files: BTreeMap<String, File>| {
+            let commands = manifest.as_ref().map(|manifest| commands(manifest, &files));
+            for command in commands.into_iter().flatten() {
+                if let Some(file) = files.get_mut(&command) {
+                    file.make_command();
                 }
             }
-        }
-        [files, as_pnpm, before].map(Layout).into()
+            files
+        };
+        let nth = move |n| match n {
+            0 => with_commands(as_npm()),
+            1 => with_commands(as_pnpm()),
+            _ => as_pnpm(),
+        };
+        Box::new((0..3).map(nth).map(Layout))
     }
 
     /// What npm or pnpm keeps for itself of what it installed. What it holds is not looked at.

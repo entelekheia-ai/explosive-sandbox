@@ -495,7 +495,7 @@ fn a_crate_is_compared_with_its_archive_and_not_with_cargos_list() {
 /// The paths of each layout.
 fn layouts(files: &[(&str, &str)]) -> Vec<Vec<String>> {
     let archive = opened(files);
-    let layouts = CARGO.layouts(&archive).into_iter();
+    let layouts = CARGO.layouts(&archive);
     layouts
         .map(|layout| layout.0.into_keys().collect())
         .collect()

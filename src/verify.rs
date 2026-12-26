@@ -891,6 +891,7 @@ fn unsigned_since(why: Unproven, some: Option<u64>, is_unsigned: bool) -> Option
         | Unproven::BadSignature
         | Unproven::NoArchive
         | Unproven::TooLarge
+        | Unproven::NoRoom
         | Unproven::NotRead
         | Unproven::NoGiver => return None,
     })

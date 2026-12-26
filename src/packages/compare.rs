@@ -161,7 +161,12 @@ pub(super) fn installed(
             let Some(published) = found else {
                 return Ok(unknown());
             };
-            (package, integrity, by_any(look, folder, files, &published))
+            let differences = by_any(look, folder, files, &published);
+            // Not every layout was looked at then.
+            if look.is_late() {
+                return Err(Incomplete::OutOfTime);
+            }
+            (package, integrity, differences)
         }
         Some(Reference::Commit {
             package,
@@ -206,17 +211,17 @@ pub(super) fn installed(
     })
 }
 
-/// How `files` differ from the layout of `published` that is nearest to them, the first of those as near.
+/// How `files` differ from the layout of `published` that is nearest to them, the first of those as near. Out of time it is not known which one is.
 fn by_any(look: &Look, folder: &str, files: &[(&str, &str)], published: &Published) -> Differences {
     let mut nearest: Option<Differences> = None;
-    for layout in &published.layouts {
+    for layout in published.layouts() {
         let left = nearest.as_ref().map_or(u64::MAX, |one| one.count);
-        if left == 0 {
-            break;
-        }
-        let one = by_file(look, folder, files, &layout.0, &published.folders);
+        let one = by_file(look, folder, files, &layout.0, published.archive.folders());
         if one.count < left {
             nearest = Some(one);
+        }
+        if nearest.as_ref().is_some_and(|one| one.count == 0) || look.is_late() {
+            break;
         }
     }
     // There is always one: [`Published`] is made of no archive without.
@@ -367,12 +372,10 @@ pub(super) fn original(id: &Id) -> String {
     swhid(Kind::File { exec: false }, id)
 }
 
-/// What the tool makes of an archive.
+/// What the tool makes of an archive. No layout is kept: each is made as it is looked at, and there is at least one.
 pub(crate) struct Published {
-    layouts: Vec<Layout>,
-    /// The folders above the archive's files, and those that are entries of their own: the tools make them all.
-    folders: HashSet<String>,
-    contents: Vec<Id>,
+    adapter: &'static dyn Adapter,
+    archive: Archive,
 }
 
 /// A file one package takes from another.
@@ -380,9 +383,9 @@ pub(crate) struct Given(archive::File);
 
 impl Published {
     /// What `adapter` says its tool makes of `archive`, when that has the hash `wanted`. `None` when it has another, when it cannot be read
-    /// within the bounds, and when a layout has a path that is not plain.
+    /// within the bounds, when a path of it is not plain, and when there is no layout of plain paths.
     pub(crate) fn read(
-        adapter: &dyn Adapter,
+        adapter: &'static dyn Adapter,
         archive: impl Read,
         wanted: &Hash,
         late: &dyn Fn() -> bool,
@@ -391,29 +394,29 @@ impl Published {
         Published::of(adapter, archive)
     }
 
-    pub(super) fn of(adapter: &dyn Adapter, archive: Archive) -> Option<Published> {
-        let layouts = adapter.layouts(&archive);
-        let is_good = |layout: &Layout| layout.0.keys().all(|path| is_plain(path));
-        if layouts.is_empty() || !layouts.iter().all(is_good) {
-            return None;
-        }
-        let contents = layouts.iter().flat_map(|layout| contents_of(&layout.0));
-        Some(Published {
-            contents: contents.flatten().collect(),
-            folders: archive.into_folders(),
-            layouts,
-        })
+    pub(super) fn of(adapter: &'static dyn Adapter, archive: Archive) -> Option<Published> {
+        let apart = archive.apart().iter().map(|(path, _)| path);
+        let is_good = archive.files().keys().chain(apart).all(|p| is_plain(p));
+        let one = Published { adapter, archive };
+        (is_good && one.layouts().next().is_some()).then_some(one)
+    }
+
+    /// Those with no path but plain ones.
+    fn layouts(&self) -> impl Iterator<Item = Layout> {
+        let all = self.adapter.layouts(&self.archive);
+        all.filter(|layout| layout.0.keys().all(|path| is_plain(path)))
     }
 
     /// The hashes the package's folder can have as the composition gives them, when nothing was done to it since: two tools, or two versions
     /// of one, do not make the same of an archive.
-    pub(crate) fn contents(&self) -> &[Id] {
-        &self.contents
+    pub(crate) fn contents(&self) -> Vec<Id> {
+        let each = self.layouts().flat_map(|layout| contents_of(&layout.0));
+        each.flatten().collect()
     }
 
     /// The file of `swap`, as another package has it to give.
     pub(crate) fn to_give(&self, swap: &Swap) -> Option<Given> {
-        let mut file = self.layouts.first()?.0.get(swap.path)?.clone();
+        let mut file = self.layouts().next()?.0.remove(swap.path)?;
         // The install script makes it so.
         file.set_exec(true);
         Some(Given(file))
@@ -421,18 +424,17 @@ impl Published {
 
     /// [`Published::contents`] with the file of `swap` that was given.
     pub(crate) fn swapped(&self, swap: &Swap, given: &Given) -> Vec<Id> {
-        let of = |layout: &Layout| {
-            let mut files = layout.0.clone();
-            files.get_mut(swap.path)?.clone_from(&given.0);
-            Some(contents_of(&files))
+        let of = |mut layout: Layout| {
+            layout.0.get_mut(swap.path)?.clone_from(&given.0);
+            Some(contents_of(&layout.0))
         };
-        let all = self.layouts.iter().filter_map(of);
+        let all = self.layouts().filter_map(of);
         all.flatten().flatten().collect()
     }
 
     #[cfg(test)]
-    pub(super) fn layout(&self) -> (&BTreeMap<String, archive::File>, &HashSet<String>) {
-        (&self.layouts[0].0, &self.folders)
+    pub(super) fn layout(&self) -> (BTreeMap<String, archive::File>, &HashSet<String>) {
+        (self.layouts().next().unwrap().0, self.archive.folders())
     }
 }
 

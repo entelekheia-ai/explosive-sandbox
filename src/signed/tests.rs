@@ -383,6 +383,7 @@ fn a_host_that_refuses_has_answered() {
             Answer::Text(_) => "text",
             Answer::Cut(_) => "cut",
             Answer::TooLarge => "too large",
+            Answer::NoRoom => "no room",
             Answer::None => "none",
             Answer::Unreachable => "unreachable",
         }
@@ -675,7 +676,7 @@ fn each_answer_is_of_the_one_asked_in_its_place() {
                 word.map_or("none", |_| "react")
             }
             Answer::None => "none",
-            Answer::Unreachable | Answer::TooLarge => "unreachable",
+            Answer::Unreachable | Answer::TooLarge | Answer::NoRoom => "unreachable",
         })
         .collect();
     assert_eq!(
@@ -1181,6 +1182,7 @@ fn a_lockfile_vouches_only_where_nobody_was_asked_or_nobody_answered() {
         (BadSignature, false),
         (NoArchive, false),
         (TooLarge, false),
+        (NoRoom, false),
         (NotRead, false),
         (NoGiver, false),
     ] {
@@ -1856,6 +1858,7 @@ fn an_answer_is_whole_only_when_curl_says_so_and_it_is_within_the_bound() {
             Answer::Text(text) => ("text", text.trim_end().len()),
             Answer::Cut(_) => ("cut", 0),
             Answer::TooLarge => ("too large", 0),
+            Answer::NoRoom => ("no room", 0),
             Answer::None => ("none", 0),
             Answer::Unreachable => ("unreachable", 0),
         }
@@ -1933,7 +1936,7 @@ fn what_curl_writes_after_an_answer_is_read_as_its_end() {
     let over = Room::new(9);
     over.is_over.store(true, Ordering::Relaxed);
     let all = ask_some(&urls, end, &|| panic!("a run was started"), &over);
-    assert!(matches!(all[..], [Answer::TooLarge, Answer::TooLarge]));
+    assert!(matches!(all[..], [Answer::NoRoom, Answer::NoRoom]));
     // No time is no answer.
     let all = ask_some(&urls, Instant::now(), &|| false, &Room::new(9));
     assert!(matches!(
@@ -2033,6 +2036,11 @@ fn an_answer_too_large_to_be_read_is_not_as_no_answer() {
     assert_eq!(
         world.one(world.id(&good), Some((&ask, NO_FETCH))),
         too_large
+    );
+    let ask = |urls: &[Url]| -> Vec<Answer> { urls.iter().map(|_| Answer::NoRoom).collect() };
+    assert_eq!(
+        world.one(world.id(&good), Some((&ask, NO_FETCH))),
+        Proof::Unproven(Unproven::NoRoom)
     );
     let (_, content) = packed("good");
     let ask = |all: &[&Package]| -> Vec<Answer> { all.iter().map(|_| Answer::TooLarge).collect() };

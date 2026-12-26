@@ -33,6 +33,8 @@ pub(crate) struct Made {
     ask: Says<Result<Package, NotAsked>>,
     /// The path of a file that is in no archive, which it says the tool adds.
     adds: Option<&'static str>,
+    /// What it says the tool can make besides, of what it makes first.
+    second: Option<&'static (dyn Fn(Layout) -> Layout + Sync)>,
     reference: Says<Option<Reference>>,
     from_host: bool,
     lock: Says<Option<Lock>>,
@@ -54,6 +56,7 @@ impl Made {
             beside: Box::new(Beside::default),
             ask: Box::new(|| Err(NotAsked::NoEvidence)),
             adds: None,
+            second: None,
             reference: Box::new(|| None),
             from_host: true,
             lock: Box::new(|| None),
@@ -96,7 +99,7 @@ impl Adapter for Made {
         }
     }
     /// Without the files named `left`, wherever they are, and with a list of the hashes.
-    fn layouts(&self, archive: &Archive) -> Vec<Layout> {
+    fn layouts<'a>(&'a self, archive: &'a Archive) -> Layouts<'a> {
         let mut files = archive.files().clone();
         files.retain(|path, _| split(path).1 != "left");
         let mut sums = format!("{:?}\n", archive.hash());
@@ -108,7 +111,9 @@ impl Adapter for Made {
         if let Some(path) = self.adds {
             files.insert(path.to_owned(), archive::File::made(b"x").unwrap());
         }
-        vec![Layout(files)]
+        let first = Layout(files);
+        let second = self.second.map(|of| (of, first.clone())).into_iter();
+        Box::new(std::iter::once(first).chain(second.map(|(of, first)| of(first))))
     }
     /// Also what is no regular file, so that it is not for its name that it does not count.
     fn lockfile(&self, name: &str) -> Option<&'static str> {
@@ -584,6 +589,35 @@ fn an_archive_is_compared_as_the_adapter_says_the_tool_leaves_it() {
     rig.write(&[("top/a/lib/left", "l"), ("top/a/sums", "evil")]);
     let differ = vec!["lib/left".to_owned(), "sums".to_owned()];
     assert_eq!(judge("kept/a", hash), (Compared::Altered, differ));
+}
+
+/// Class: every layout of an archive held at once, each as large as the archive. One is made when it is looked at, and none after the one that fits.
+#[test]
+fn a_layout_is_made_when_it_is_looked_at() {
+    static MADE: AtomicUsize = AtomicUsize::new(0);
+    let second: &(dyn Fn(Layout) -> Layout + Sync) = &|mut first| {
+        MADE.fetch_add(1, Ordering::Relaxed);
+        let more = archive::File::made(b"x").unwrap();
+        first.0.insert("more".to_owned(), more);
+        first
+    };
+    let (rig, reference) = kept();
+    let judge = || {
+        let made = Made {
+            second: Some(second),
+            reference: Box::new(move || Some(reference(package()))),
+            ..Made::new("made", &["top"], &["top/a"])
+        };
+        let one = found(&rig, vec![made]).remove(0).packages.remove("top/a");
+        let one = one.unwrap();
+        let count = one.altered.map_or(0, |altered| altered.count);
+        (one.standing.is(), count, MADE.swap(0, Ordering::Relaxed))
+    };
+    assert_eq!(judge(), (Compared::Intact, 0, 0), "as the first");
+    rig.write(&[("top/a/more", "x")]);
+    assert_eq!(judge(), (Compared::Intact, 0, 1), "as the second");
+    rig.write(&[("top/a/more", "y")]);
+    assert_eq!(judge(), (Compared::Altered, 1, 1), "the first is as near");
 }
 
 /// A project with the package `top/a` as `Made` leaves it, and the reference of its archive, which is in the stage.

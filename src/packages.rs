@@ -99,8 +99,9 @@ pub(crate) trait Adapter: Sync {
     fn wants(&self) -> Wants;
     /// What the tool makes of an archive as it installs it, in each way it can. A package is as its archive when it is one of these to the last
     /// file, and else its differences are those from the nearest, the first of them where two are as near. Asked only of an archive that has
-    /// the hash it was to have.
-    fn layouts(&self, archive: &Archive) -> Vec<Layout>;
+    /// the hash it was to have, and more than once. Each is made when it is asked for: one can have as many files as an archive, and there can be
+    /// many.
+    fn layouts<'a>(&'a self, archive: &'a Archive) -> Layouts<'a>;
     /// Whether the file at `path` is a list the tool keeps for itself, let through and named.
     fn is_own_list(&self, _path: &str, _kind: Kind) -> bool {
         false
@@ -248,6 +249,9 @@ pub(crate) enum Place {
 /// The files the tool makes of an archive, by path.
 #[derive(Debug, Clone)]
 pub(crate) struct Layout(pub BTreeMap<String, archive::File>);
+
+/// Layouts, one at a time.
+pub(crate) type Layouts<'a> = Box<dyn Iterator<Item = Layout> + 'a>;
 
 /// The one package known to put a file of another in the place of its own as it is installed. The two have the same version, and the file
 /// at the same path.
@@ -792,9 +796,30 @@ impl<'a> Whole<'a> {
     }
 }
 
+/// How much can come of a package, by what its manager alone has of it. The least first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Known {
+    Nothing,
+    /// There is nothing here to compare it with, and its host may be asked about it.
+    ToBeAsked,
+    Compared,
+}
+
+impl Known {
+    fn of(one: &Installed) -> Known {
+        match one.may_be_asked {
+            _ if one.is_compared() => Known::Compared,
+            true => Known::ToBeAsked,
+            false => Known::Nothing,
+        }
+    }
+}
+
 /// Whose each package is where more than one manager has a folder of some, whose outermost ones are `folders`: that of the outermost package it is
 /// in, and of one folder that two take for a package, that of the first in the list. But a package that there is nothing to compare with is a claim of
-/// the project, and one file can make it. It is none where another manager's in it, or at it, was altered: a contradiction would go untold.
+/// the project, and one file can make it. One that nobody can be asked about is none where another manager's is in it that was compared, or that its host may be
+/// asked about: what speaks against that one would go untold. One whose own host may be asked about it is none only where another's in it was altered: to give way to
+/// a good one would leave what its host says of it untold. At one folder one of the two stands: the one that was compared, else the one that can be asked about.
 fn settled(
     stage: &Stage,
     managers: &Managers,
@@ -853,8 +878,7 @@ fn settled(
             }
         }
     }
-    // Whether each of these was compared.
-    let mut compared: HashMap<(&str, usize), bool> = HashMap::new();
+    let mut known: HashMap<(&str, usize), Known> = HashMap::new();
     let mut altered: Vec<BTreeMap<String, Installed>> = vec![BTreeMap::new(); alone.len()];
     for (n, project) in projects.iter().enumerate() {
         let Some(project) = project.as_deref().filter(|_| !contested[n].is_empty()) else {
@@ -864,19 +888,24 @@ fn settled(
         files.retain(|(folder, _)| contested[n].contains(*folder));
         let all = compare_all(&looks[n], project, &alone[n].tops, &files, &stop, cancelled)?;
         for (folder, _) in &files {
-            compared.insert((folder, n), all[*folder].is_compared());
+            known.insert((folder, n), Known::of(&all[*folder]));
         }
         altered[n] = all;
         altered[n].retain(|_, one| one.standing.is() == compare::Compared::Altered);
     }
     let mut claims: HashSet<(&str, usize)> = HashSet::new();
-    for (n, altered) in altered.iter().enumerate() {
-        for folder in altered.keys() {
-            let around = around(folder, n).into_iter();
-            // Those it is in.
-            let around = around.filter(|(up, of)| is_in_package(folder, up, nested[*of]));
-            claims.extend(around.filter(|one| compared.get(one) == Some(&false)));
-        }
+    for ((folder, n), own) in &known {
+        // Those it is in, or that are at its folder.
+        let around = around(folder, *n).into_iter();
+        let around = around.filter(|(up, of)| is_in_package(folder, up, nested[*of]));
+        claims.extend(around.filter(|one| match known.get(one) {
+            None | Some(Known::Compared) => false,
+            // Or two would give way to each other.
+            Some(other) if one.0 == *folder => other < own,
+            // It is held against its own host, so only what makes the run differ whatever that says takes its place.
+            Some(Known::ToBeAsked) => altered[*n].contains_key(*folder),
+            Some(Known::Nothing) => *own > Known::Nothing,
+        }));
     }
     let mut owners = Owners::new();
     // A folder comes before those in it.

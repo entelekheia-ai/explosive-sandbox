@@ -53,6 +53,12 @@ pub(super) static MARKED: Crates = Crates {
     may_ask: false,
     is_marked: true,
 };
+/// The same, with a public host that may be asked about every crate the lockfile has.
+pub(super) static OPEN_MARKED: Crates = Crates {
+    is_hosted: true,
+    may_ask: true,
+    is_marked: true,
+};
 
 /// The folders of crates by what is in them.
 fn marked(look: &Look) -> BTreeSet<String> {
@@ -83,8 +89,14 @@ impl Host for Public {
     fn message(&self, package: &Package, _: &Hash) -> String {
         package.to_string()
     }
-    fn word(&self, _: &Package, _: &str) -> Option<Word> {
-        None
+    /// The name, the version and the hash, with a blank between them.
+    fn word(&self, package: &Package, answer: &str) -> Option<Word> {
+        let sum = answer.strip_prefix(&format!("{} {} ", package.name, package.version)[..])?;
+        Some(Word {
+            reference: Ok(Hash::Sha256(bytes_of(sum)?)),
+            signed: None,
+            withdrawn: false,
+        })
     }
     fn cached_word(&self, _: &Files, _: &Package) -> Option<Word> {
         None
@@ -130,20 +142,20 @@ impl Adapter for Crates {
         }
     }
     /// Without git's own two files, wherever they are, and with the list of hashes that cargo adds.
-    fn layouts(&self, archive: &Archive) -> Vec<Layout> {
+    fn layouts<'a>(&'a self, archive: &'a Archive) -> Layouts<'a> {
         let mut files = archive.files().clone();
         files.retain(|path, _| !is_left_out(path));
         let sum = |file: &archive::File| hex_of(file.sha256().unwrap());
         let each = files.iter().map(|(path, file)| (path.clone(), sum(file)));
         let Hash::Sha256(whole) = archive.hash() else {
-            return Vec::new();
+            return Box::new(std::iter::empty());
         };
         let sums = sums(each.collect(), &hex_of(whole));
         files.insert(
             SUMS.to_owned(),
             archive::File::made(sums.as_bytes()).unwrap(),
         );
-        vec![Layout(files)]
+        Box::new(std::iter::once(Layout(files)))
     }
     fn lockfile(&self, name: &str) -> Option<&'static str> {
         (folded(name) == folded(LOCK)).then_some(LOCK)
@@ -299,14 +311,13 @@ fn bytes_of(hex: &str) -> Option<[u8; 32]> {
 
 impl Tool for Crates {
     fn adapter(&self) -> &'static dyn Adapter {
-        if self.is_marked {
-            return &MARKED;
-        }
-        match (self.is_hosted, self.may_ask) {
-            (false, false) => &CRATES,
-            (true, false) => &HOSTED,
-            (false, true) => &OPEN,
-            (true, true) => &OPEN_HOSTED,
+        match (self.is_marked, self.is_hosted, self.may_ask) {
+            (true, _, false) => &MARKED,
+            (true, _, true) => &OPEN_MARKED,
+            (false, false, false) => &CRATES,
+            (false, true, false) => &HOSTED,
+            (false, false, true) => &OPEN,
+            (false, true, true) => &OPEN_HOSTED,
         }
     }
     fn top(&self) -> &'static str {
