@@ -198,6 +198,26 @@ impl<'a> Npm<'a> {
     }
 }
 
+/// A lockfile as pnpm 10.33.0 writes it, of its own folder, with each of `packages` and the hash of its archive.
+pub(crate) fn pnpm_lock(packages: &[(&str, &str)]) -> String {
+    let quoted = |name: &str| match name.starts_with('@') {
+        true => format!("'{name}'"),
+        false => name.to_owned(),
+    };
+    let of = |line: &dyn Fn(&str, &str) -> String| -> String {
+        let each = packages
+            .iter()
+            .map(|(name, hash)| line(&quoted(name), hash));
+        each.collect()
+    };
+    format!(
+        "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .: {{}}\n\n\
+         packages:\n{}\nsnapshots:\n{}",
+        of(&|name, hash| format!("\n  {name}:\n    resolution: {{integrity: {hash}}}\n")),
+        of(&|name, _| format!("\n  {name}: {{}}\n")),
+    )
+}
+
 /// What is said of npm's packages.
 fn of_npm(packages: Option<Packages>) -> PackagesFound {
     packages.unwrap().remove("npm").unwrap()
@@ -832,7 +852,12 @@ fn the_settings_that_lead_npm_elsewhere_are_named_without_their_values() {
     assert_eq!(of(&"x".repeat(MAX_MANIFEST as usize + 1)), ["unread"]);
     assert_eq!(of("https-prox${NOPE?}y=SECRET"), ["unread"]);
     assert_eq!(of("\"https-pro\\u0078y\"=SECRET"), ["unread"]);
-    assert_eq!(of("userconfig=/SECRET"), ["other-file"]);
+    for key in ["userconfig", "globalconfig", "prefix"] {
+        assert_eq!(of(&format!("{key};x=/SECRET")), ["other-file"], "{key}");
+    }
+    let all = "strict-ssl;x=false\nproxy#x=SECRET\nregistry[]=https://SECRET\ncafile[]=/SECRET";
+    assert_eq!(of(all), ["registry", "proxy", "strict-ssl", "ca"]);
+    assert_eq!(of("'[\"strict-ssl\"]'=false"), ["strict-ssl"]);
 }
 
 /// Class: a file of the project that is there and is not read, by how far down it is. A path of the stage can be longer than one that the
@@ -856,6 +881,44 @@ fn a_setting_counts_however_long_its_path_is() {
     let own = |m: &&String| m.contains("node_modules/a");
     let own = members.list.iter().find(own).unwrap();
     assert!(own.contains(";kind=unconfirmed;"), "{own}");
+}
+
+/// Class: a field that says yes or no, and holds all that a project writes there. What is in it is passed over, so it can be as deep as it likes.
+#[test]
+fn a_flag_of_an_entry_says_yes_or_no_and_holds_nothing() {
+    let deep = format!("[{}1{}]", "[".repeat(1000), "]".repeat(1000));
+    let maps = format!("{}1{}", "{\"a\":".repeat(1000), "}".repeat(1000));
+    for field in ["inBundle", "bundleDependencies", "hasShrinkwrap"] {
+        for (value, want) in [
+            ("null", false),
+            ("false", false),
+            ("[]", false),
+            ("true", true),
+            ("0", true),
+            ("-1", true),
+            ("1.5", true),
+            ("\"\"", true),
+            ("\"\\u0061\"", true),
+            ("{}", true),
+            ("[null]", true),
+            (&deep, true),
+            (&maps, true),
+        ] {
+            let text = format!(
+                r#"{{"packages":{{"node_modules/a":{{"{field}":{value},"version":"1.0.0"}}}}}}"#
+            );
+            let lock = Lock::read(&text, &|_| true, &|_| true);
+            let lock = lock.unwrap_or_else(|| panic!("{field}: {value:.20}"));
+            let entry = &lock.packages["node_modules/a"];
+            let flags = [
+                entry.in_bundle,
+                entry.bundle_dependencies,
+                entry.has_shrinkwrap,
+            ];
+            assert_eq!(flags.contains(&Flag(true)), want, "{field}: {value:.20}");
+            assert_eq!(entry.version.as_deref(), Some("1.0.0"));
+        }
+    }
 }
 
 /// Class: a small archive, lockfile or link that costs the host much more than its size.
@@ -1135,8 +1198,78 @@ fn a_project_that_sends_npm_elsewhere_has_no_package_taken_for_the_public_regist
         members.list.iter().any(|m| m.contains(";kind=claimed;"))
     };
     assert!(claimed());
-    rig.write(&[(".npmrc", "registry=https://x\n")]);
+    // Each was tried with npm 11.20.0: it goes to the other one, or may.
+    for text in [
+        "registry=https://x",
+        "registry;x=https://x",
+        "registry#x=https://x",
+        "registry ; x=https://x",
+        "\u{2028}registry\u{3000}=https://x",
+        "registry[]=https://x",
+        "registry[];x=https://x",
+        "\"registry\"=https://x",
+        "'registry'=https://x",
+        "'\"registry\"'=https://x",
+        "\"registry[]\"=https://x",
+        "'[\"registry\"]'=https://x",
+        "'[ [\"registry\"] ]'=https://x",
+        "\"regi\\u0073try\"=https://x",
+        "${X}=https://x",
+        "regis${X?}try=https://x",
+        "registry=${X}",
+        "registry",
+        "registry;x",
+        "registry=",
+        // A sign in the value makes another address of it.
+        "registry=https://registry.npm[]js.org/",
+        "registry=https://registry.npm js.org/",
+        "userconfig;x=./x",
+        "globalconfig#x=./x",
+        "prefix=./x",
+        "prefix;x=./x",
+        // npm does not go by these. They are near enough to be in doubt.
+        "[x]\nregistry=https://x",
+        "[registry]\nx=https://x",
+        "regis\\try=https://x",
+    ] {
+        rig.write(&[(".npmrc", text)]);
+        assert!(!claimed(), "{text:?}");
+    }
+    // Nor when they cannot be read.
+    rig.write(&[(".npmrc", &"x".repeat(MAX_MANIFEST as usize + 1))]);
     assert!(!claimed());
+    for text in [
+        "",
+        "# registry=https://x",
+        "  ; registry=${X}",
+        "x;registry=https://x",
+        "=registry=https://x",
+        "registry=https://registry.npmjs.org/",
+        "\"registry\" = 'https://registry.npmjs.org'",
+        "registry;x=https://registry.npmjs.org/",
+        // npm asks the public one for what the lockfile has at its address, whatever is set for the scope.
+        "@s:registry=https://x",
+        "//x/:_authToken=${X}",
+    ] {
+        rig.write(&[(".npmrc", text)]);
+        assert!(claimed(), "{text:?}");
+    }
+}
+
+/// The same when a mask took the settings away.
+#[test]
+fn a_project_whose_settings_were_masked_has_no_package_taken_for_the_public_registrys() {
+    let rig = Rig::bare();
+    let npm = Npm::new(&rig);
+    npm.install("node_modules/a", "a", "1.0.0", &index(), false);
+    npm.write_lock();
+    rig.write(&[(".npmrc", "save-exact=true")]);
+    let claimed = |masks: &[&str]| {
+        let (members, _) = rig.composed(&rig.at("p"), masks);
+        members.list.iter().any(|m| m.contains(";kind=claimed;"))
+    };
+    assert!(claimed(&[]));
+    assert!(!claimed(&[".npmrc"]));
 }
 
 /// Class: a package nobody touched told as altered, by what made it of the archive. pnpm keeps the name of a `.gitignore`, and npm does not.
@@ -1155,9 +1288,7 @@ fn a_package_pnpm_installed_is_as_the_archive_that_npms_cache_has_of_it() {
     npm.cache("https://elsewhere.example/a", &bytes);
     let at = "node_modules/.pnpm/a@1.0.0/node_modules/a";
     let of = integrity(&bytes);
-    let lock = format!(
-        "lockfileVersion: '9.0'\n\npackages:\n\n  a@1.0.0:\n    resolution: {{integrity: {of}}}\n"
-    );
+    let lock = pnpm_lock(&[("a@1.0.0", &of)]);
     rig.write(&[
         ("pnpm-lock.yaml", &lock),
         (&format!("{at}/package.json"), manifest),
@@ -1213,17 +1344,18 @@ fn pnpms_lockfile_names_a_package_only_in_the_folder_pnpm_keeps_it_in() {
     let npm = Npm::new(&rig);
     let manifest = |name: &str| format!(r#"{{"name":"{name}","version":"2.0.0"}}"#);
     let file = tar::EntryType::Regular;
-    let mut lock = "lockfileVersion: '9.0'\n\npackages:\n".to_owned();
+    let mut all = Vec::new();
     for name in ["a", "@s/a"] {
         let manifest = manifest(name);
         let bytes = archive(&[("package/package.json", file, 0o644, manifest.as_bytes())]);
         npm.cache(&format!("https://elsewhere.example/{name}"), &bytes);
         let of = integrity(&bytes);
         for version in ["1.0.0", "2.0.0"] {
-            lock += &format!("\n  '{name}@{version}':\n    resolution: {{integrity: {of}}}\n");
+            all.push((format!("{name}@{version}"), of.clone()));
         }
     }
-    rig.write(&[("pnpm-lock.yaml", &lock)]);
+    let all: Vec<_> = all.iter().map(|(name, of)| (&name[..], &of[..])).collect();
+    rig.write(&[("pnpm-lock.yaml", &pnpm_lock(&all))]);
     let is_named = |folder: &str, name: &str| {
         rig.write(&[(&format!("{folder}/package.json"), &manifest(name))]);
         let (members, _) = rig.composed(&rig.at("p"), &[]);

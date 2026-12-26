@@ -827,7 +827,8 @@ fn the_path_of_a_lockfile_comes_back_as_it_is() {
     }
 }
 
-/// Each member says the lockfile that names the package, whatever else is known of it, and an altered one says none.
+/// Each member says the lockfile that names the package, whatever else is known of it, and an altered one says none. One that nobody may be asked about says
+/// besides when that lockfile has it at its host's address.
 #[test]
 fn a_member_has_the_lockfile_that_names_the_package() {
     let rig = Rig::new(&[("x", "1")]);
@@ -853,11 +854,12 @@ fn a_member_has_the_lockfile_that_names_the_package() {
     assert_eq!(member(), folder("intact", lock));
     // The project sends npm elsewhere, so nothing says that the public registry was asked for it.
     rig.write(&[(".npmrc", "registry=https://x\n")]);
-    assert_eq!(member(), folder("unasked", lock));
+    let at_host = &format!("{lock};address=host");
+    assert_eq!(member(), folder("unasked", at_host));
     rig.write(&[("node_modules/a/index.js", "y")]);
     assert_eq!(member(), folder("altered", ""));
     std::fs::remove_dir_all(rig.at("npm")).unwrap();
-    assert_eq!(member(), folder("unconfirmed", lock));
+    assert_eq!(member(), folder("unconfirmed", at_host));
     std::fs::remove_file(rig.at("p/.npmrc")).unwrap();
     assert_eq!(member(), folder("claimed", lock));
     // The lockfile names another version.

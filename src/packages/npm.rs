@@ -11,7 +11,7 @@ pub(crate) mod signatures;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
-use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use super::archive::{Archive, File, Wants};
@@ -188,9 +188,7 @@ struct Tree<'a> {
     registries: BTreeMap<String, Registries>,
     /// The settings in the project's `.npmrc` files by which npm can have been given another archive than the registry's.
     settings: Vec<Setting>,
-    /// The folders with a setting by which a tool can pass over its lockfile, by the kind of that one.
-    passed: Passed,
-    /// Whether the project sends npm to another registry: the lockfile can then have the public address for a package of that one.
+    /// Whether the project sends npm to another registry, or can: the lockfile can then have the public address for a package of that one.
     npm_elsewhere: bool,
 }
 
@@ -223,8 +221,10 @@ impl<'a> Tree<'a> {
                 npm.insert(above.to_owned(), lock);
             }
         }
-        let (settings, passed) = npm_settings(look);
-        let is_elsewhere = |s: &Setting| matches!(s, Setting::Registry | Setting::OtherFile);
+        let settings = npm_settings(look);
+        // What is not read could name one.
+        let is_elsewhere =
+            |s: &Setting| matches!(s, Setting::Registry | Setting::OtherFile | Setting::Unread);
         Ok(Tree {
             look,
             npm,
@@ -232,14 +232,7 @@ impl<'a> Tree<'a> {
             registries: registries(look),
             npm_elsewhere: settings.iter().any(is_elsewhere),
             settings,
-            passed,
         })
-    }
-
-    /// Whether a setting of the project, in a folder above the outermost `node_modules` of `folder`, can have the tool pass over its lockfile.
-    fn is_passed_over(&self, kind: &str, folder: &str) -> bool {
-        let of = self.passed.get(kind).zip(outermost(folder));
-        of.is_some_and(|(set, top)| above(top).chain([""]).any(|up| set.contains(up)))
     }
 
     /// Whether pnpm's lockfile has `package`, which is at `folder`, from the public registry.
@@ -282,13 +275,14 @@ impl<'a> Tree<'a> {
             package: package.clone(),
             hash: sha512_of(hash)?,
         };
-        // One above that has this folder as a workspace is the one pnpm goes by, whatever it has.
+        // One above that has this folder as a workspace governs it, whatever it has.
         let agrees = |up: &str, lock: &pnpm::Lock| {
-            let is_ours = lock.importers.contains(&folded(key_in(up, at)));
+            let is_ours = lock.importers.contains_key(&folded(key_in(up, at)));
             vouches(lock, is_ours)
         };
-        let is_sure = vouches(lock, true)
-            && !self.is_passed_over(pnpm::LOCK, folder)
+        let holder = split(outermost(key_in(at, folder))?).0;
+        let is_sure = lock.is_of(holder)
+            && vouches(lock, true)
             && self.is_alone(&self.pnpm, pnpm::LOCK, at, agrees);
         Some((named, is_sure))
     }
@@ -310,7 +304,7 @@ impl<'a> Tree<'a> {
         };
         let own = named(locked, join(at, LOCK))?;
         // One that has the folder says the same of it. One that does not is of another project, but when it has the folder of this lockfile as a
-        // workspace: npm then goes by it in there too, and takes the package away.
+        // workspace: it then governs that folder too, and has no such package.
         let agrees = |up: &str, lock: &Lock| {
             let other = lock.packages.get(key_in(up, folder));
             let is_same = |other| {
@@ -325,30 +319,26 @@ impl<'a> Tree<'a> {
         let is_sure = lock.is_sure
             // What is in pnpm's store is not npm's work.
             && in_store(folder).is_none()
-            && !self.is_passed_over(LOCK, folder)
             && !self.is_by_another(folder, at, lock, locked)
             && self.is_alone(&self.npm, LOCK, at, agrees);
         Some((own, is_sure))
     }
 
-    /// Whether npm takes the package at `folder` from what another package came with, whatever `lock`, the lockfile in `at`, says in `locked`:
-    /// from the archive of one that it is in, or by the lockfile in that one.
+    /// Whether `locked`, the entry for `folder` of `lock`, the lockfile in `at`, is not of an archive of the package's own: by its address it is of
+    /// none, or the package comes in the archive of one that it is in, or by the lockfile in that one.
     fn is_by_another(&self, folder: &str, at: &str, lock: &Lock, locked: &Locked) -> bool {
-        let is_set = |value: &Option<serde_json::Value>| {
-            let value = value.as_ref();
-            value.is_some_and(|v| !v.is_null() && *v != false && v.as_array() != Some(&Vec::new()))
-        };
         let gives = |outer: &str| {
             let entry = lock.packages.get(key_in(at, outer));
             let mut inside = self.look.lockfiles_in(outer, LOCK);
-            entry.is_some_and(|e| is_set(&e.bundle_dependencies) || is_set(&e.has_shrinkwrap))
+            entry.is_some_and(|e| e.bundle_dependencies.0 || e.has_shrinkwrap.0)
                 || inside.any(|path| folded(split(path).1) == SHRINKWRAP)
         };
         let outer = above(folder).filter(|up| owner(up) == Some(up));
-        is_set(&locked.in_bundle) || { outer }.any(gives)
+        let is_archives = locked.resolved.as_deref().is_none_or(is_archives);
+        !is_archives || locked.in_bundle.0 || { outer }.any(gives)
     }
 
-    /// Whether no lockfile of `kind` above the folder `at` says that the one in `at` is not the one its tool goes by: each of them is read, and
+    /// Whether no lockfile of `kind` above the folder `at` says that the one in `at` does not govern its folder: each of them is read, and
     /// `agrees`. What cannot be read could say anything.
     fn is_alone<L>(
         &self,
@@ -445,6 +435,7 @@ impl Project for Tree<'_> {
             let at = Place::Cache(NPM_CACHE, content(&named.hash)?);
             Some((named, at))
         });
+        let is_at_host = from_registry.is_some();
         // npm's own index says that this archive came from the public registry under this name.
         let from_host = from_registry.is_some_and(|source| {
             let hash = sha512_of(&source.integrity);
@@ -473,6 +464,7 @@ impl Project for Tree<'_> {
             lockfile: source.map(|source| source.package),
             ask,
             ask_as_reference,
+            at_host: is_at_host,
             doubts,
             reference,
             from_host,
@@ -610,9 +602,12 @@ struct Locked {
     link: bool,
     /// Whether it comes in the archive of the package it is in, what comes in its own, and whether it has a lockfile of its own. Of any kind, so
     /// that a lockfile is read whatever is there.
-    in_bundle: Option<serde_json::Value>,
-    bundle_dependencies: Option<serde_json::Value>,
-    has_shrinkwrap: Option<serde_json::Value>,
+    #[serde(default)]
+    in_bundle: Flag,
+    #[serde(default)]
+    bundle_dependencies: Flag,
+    #[serde(default)]
+    has_shrinkwrap: Flag,
 }
 
 impl Locked {
@@ -623,6 +618,53 @@ impl Locked {
             name: name.to_owned(),
             version: self.version.clone()?,
         })
+    }
+}
+
+/// Whether a field is set, whatever it is set to: `false`, `null` and an empty list are not. Of what is there nothing is kept, since a project can write
+/// there as much as a lockfile can have.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Flag(bool);
+
+impl<'de> Deserialize<'de> for Flag {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Flag, D::Error> {
+        struct Any;
+        impl<'de> Visitor<'de> for Any {
+            type Value = Flag;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any value")
+            }
+            fn visit_bool<E>(self, is: bool) -> Result<Flag, E> {
+                Ok(Flag(is))
+            }
+            fn visit_unit<E>(self) -> Result<Flag, E> {
+                Ok(Flag(false))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Flag, E> {
+                Ok(Flag(true))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Flag, E> {
+                Ok(Flag(true))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Flag, E> {
+                Ok(Flag(true))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Flag, E> {
+                Ok(Flag(true))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut all: A) -> Result<Flag, A::Error> {
+                let mut is = false;
+                while all.next_element::<IgnoredAny>()?.is_some() {
+                    is = true;
+                }
+                Ok(Flag(is))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut all: A) -> Result<Flag, A::Error> {
+                while all.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Flag(true))
+            }
+        }
+        from.deserialize_any(Any)
     }
 }
 
@@ -940,9 +982,9 @@ enum Setting {
     StrictSsl,
     /// Certificates are checked against others than the system's.
     Ca,
-    /// Another file with settings.
+    /// Another file with settings, or another folder with one.
     OtherFile,
-    /// Something in them could not be read: a file over 1 MiB, one of too many, or a key npm makes of something else.
+    /// Something in them could not be read: a file over 1 MiB, one of too many, one that a mask took away, or a key npm makes of something else.
     Unread,
 }
 
@@ -958,95 +1000,58 @@ impl Setting {
             Setting::Unread => "unread",
         }
     }
+
+    /// The one that `line` of a `.npmrc` can be. npm cuts a comment out of a key too, takes `[]` from its end, and reads one between quotes as
+    /// JSON, where a list of one word is that word. So all of these signs are left out, wherever they are: a line that npm goes by is never passed
+    /// over, and one that it does not go by can count.
+    fn of(line: &str) -> Option<Setting> {
+        // One with no value is `true`.
+        let (key, value) = line.split_once('=').unwrap_or((line, "true"));
+        let is_blank = |c: char| c.is_whitespace() || c == '\u{feff}';
+        let is_sign = |c: char| is_blank(c) || "\"'[]".contains(c);
+        let key = key.split([';', '#']).next().unwrap_or_default();
+        let key = key.replace(is_sign, "").to_ascii_lowercase();
+        let key = key.replace('_', "-");
+        // Of a value nothing is left out but around it: with a sign in it, it is another.
+        let value = value.trim_matches(is_blank).trim_matches(['"', '\'']);
+        let value = value.to_ascii_lowercase();
+        match &key[..] {
+            "registry" => (value.trim_end_matches('/') != REGISTRY).then_some(Setting::Registry),
+            "proxy" | "http-proxy" | "https-proxy" => Some(Setting::Proxy),
+            "strict-ssl" => (value != "true").then_some(Setting::StrictSsl),
+            "ca" | "cafile" => Some(Setting::Ca),
+            // Below the last is a file with the settings of all projects.
+            "userconfig" | "globalconfig" | "prefix" => Some(Setting::OtherFile),
+            // A key that npm makes of a variable or of an escape could be any of them.
+            key => key.contains(['$', '\\']).then_some(Setting::Unread),
+        }
+    }
 }
 
-/// [`Tree::passed`].
-type Passed = HashMap<&'static str, HashSet<String>>;
-
-/// The settings of [`Tree::settings`], by name alone: a value can hold a password. And those of [`Tree::passed`], as npm 11 and pnpm 10 go by them. What
-/// cannot be read could have any.
-fn npm_settings(look: &Look) -> (Vec<Setting>, Passed) {
-    let mut passed = Passed::new();
-    let mut pass = |kinds: &[&'static str], path: &str| {
-        for kind in kinds {
-            let folders = passed.entry(*kind).or_default();
-            folders.insert(split(path).0.to_owned());
-        }
-    };
-    let (both, of_pnpm) = ([LOCK, pnpm::LOCK], [pnpm::LOCK]);
-    let is_workspace = |path: &str| folded(split(path).1) == pnpm::WORKSPACE;
-    let masked = look.masked().iter().map(String::as_str);
-    for path in masked.filter(|path| is_workspace(path)) {
-        pass(&of_pnpm, path);
-    }
-    for (n, path) in named(look, |name| is_workspace(name))
-        .into_iter()
-        .enumerate()
-    {
-        let text = (n < MAX_LOCKS)
-            .then(|| look.text(path, MAX_MANIFEST))
-            .flatten();
-        if text.is_none_or(|text| pnpm::passes_over(&text)) {
-            pass(&of_pnpm, path);
-        }
-    }
+/// The settings of [`Tree::settings`], by name alone: a value can hold a password.
+fn npm_settings(look: &Look) -> Vec<Setting> {
     let is_npmrc = |path: &str| split(path).1.eq_ignore_ascii_case(".npmrc");
     let mut files = look
         .entries()
         .filter(|(path, kind)| is_npmrc(path) && *kind != Kind::Dir && !in_modules(path));
     let mut found = HashSet::new();
-    for path in look.masked().iter().filter(|path| is_npmrc(path)) {
+    if look.masked().iter().any(|path| is_npmrc(path)) {
         found.insert(Setting::Unread);
-        pass(&both, path);
     }
     for (path, _) in files.by_ref().take(MAX_LOCKS) {
         let Some(text) = look.text(path, MAX_MANIFEST) else {
             found.insert(Setting::Unread);
-            pass(&both, path);
             continue;
         };
-        // npm ends a line at a lone CR too, and trims a mark of byte order.
-        for line in text.split(['\n', '\r']) {
-            let (key, value) = line.split_once('=').unwrap_or((line, "true"));
-            let blank = |c: char| c.is_whitespace() || c == '\u{feff}';
-            let plain = |text: &str| {
-                text.trim_matches(blank)
-                    .trim_matches(['"', '\''])
-                    .to_ascii_lowercase()
-            };
-            let value = plain(value);
-            let key = plain(key).replace('_', "-");
-            match &key[..] {
-                "lockfile-dir" => pass(&of_pnpm, path),
-                _ if value == "true" => {}
-                "package-lock" => pass(&both, path),
-                "shrinkwrap" => pass(&[LOCK], path),
-                "lockfile" | "shared-workspace-lockfile" => pass(&of_pnpm, path),
-                _ => {}
-            }
-            let setting = match &key[..] {
-                "registry" if value.trim_end_matches('/') != REGISTRY => Setting::Registry,
-                "proxy" | "http-proxy" | "https-proxy" => Setting::Proxy,
-                "strict-ssl" if value != "true" => Setting::StrictSsl,
-                "ca" | "ca[]" | "cafile" => Setting::Ca,
-                "userconfig" | "globalconfig" => Setting::OtherFile,
-                // A key that npm makes of a variable or of an escape could be any of them.
-                key if key.contains(['$', '\\']) => {
-                    pass(&both, path);
-                    Setting::Unread
-                }
-                _ => continue,
-            };
-            found.insert(setting);
-        }
+        // npm ends a line at a lone CR too.
+        found.extend(text.split(['\n', '\r']).filter_map(Setting::of));
     }
-    for (path, _) in files {
+    if files.next().is_some() {
         found.insert(Setting::Unread);
-        pass(&both, path);
     }
     let mut found: Vec<_> = found.into_iter().collect();
     found.sort_unstable();
-    (found, passed)
+    found
 }
 
 /// Where the lockfile says a folder came from.
@@ -1076,6 +1081,56 @@ impl Source {
             integrity: locked.integrity.clone().unwrap_or_default(),
             from_registry,
         })
+    }
+}
+
+/// Whether `address`, as a lockfile has it for a package, is one that npm fetches an archive from, and holds to the hash beside it. It passes over that
+/// hash for what is git's, and a folder has none. What could be read in two ways is not taken for one:
+///
+/// - `file:` and a path that ends as an archive does;
+/// - `http://` or `https://`, a plain host in lowercase, with a port or without, and the path of a file, which needs no such end. At the five hosts that npm
+///   knows as git's, only the paths that it does not take for a repository.
+fn is_archives(address: &str) -> bool {
+    if let Some(path) = address.strip_prefix("file:") {
+        let path = path.to_ascii_lowercase();
+        return [".tgz", ".tar.gz", ".tar"]
+            .iter()
+            .any(|end| path.ends_with(end));
+    }
+    let rest = address.strip_prefix("https://");
+    let rest = rest.or_else(|| address.strip_prefix("http://"));
+    let Some((at, path)) = rest.and_then(|rest| rest.split_once('/')) else {
+        return false;
+    };
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let (host, port) = at.split_once(':').unwrap_or((at, "443"));
+    let is_plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b);
+    let is_port = port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok();
+    // One that goes up can lead to another path than it seems to.
+    let is_dots = |step: &str| {
+        matches!(
+            &step.to_ascii_lowercase().replace("%2e", ".")[..],
+            "." | ".."
+        )
+    };
+    if !address.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
+        || !is_port
+        || host.is_empty()
+        || !host.bytes().all(is_plain)
+        || path.is_empty()
+        || path.ends_with('/')
+        || path.split('/').any(is_dots)
+    {
+        return false;
+    }
+    let third = path.split('/').nth(2).unwrap_or_default();
+    match host.strip_prefix("www.").unwrap_or(host) {
+        "github.com" => !matches!(third, "" | "tree"),
+        "bitbucket.org" => third == "get",
+        "gitlab.com" => path.contains("/-/") || path.contains("/archive.tar.gz"),
+        "gist.github.com" => third == "raw",
+        "git.sr.ht" => third == "archive",
+        _ => true,
     }
 }
 

@@ -344,7 +344,8 @@ impl<'a> Tree<'a> {
 
     /// The member of the package at `path`. Only one that is as its archive, that a cache says its host gave, and that its host may be asked
     /// about, is named as its host's; any other is a folder of the project, with what is known of it, its manager and the name its manifest
-    /// declares. Each has the lockfile that names it: of one that is as its archive that is the one the archive was taken by.
+    /// declares. One that its host may not be asked about says when its lockfile has it at that host's address: by that only a contradiction can come of it. Each has
+    /// the lockfile that names it: of one that is as its archive that is the one the archive was taken by.
     fn package(&self, subject: (&str, &str), path: &str, state: &str) -> Option<String> {
         let (found, installed) = self.package_at(path)?;
         let standing = installed.standing.is();
@@ -373,6 +374,7 @@ impl<'a> Tree<'a> {
             ("manager", Some(found.manager)),
             ("claims", claims.as_deref()),
             ("lock", lock),
+            ("address", installed.at_host.then_some("host")),
         ];
         build(subject, state, Some(&path), &refinements)
     }

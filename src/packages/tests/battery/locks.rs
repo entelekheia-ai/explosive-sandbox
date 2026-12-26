@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::packages::npm::signatures::{REGISTRY, url_of};
-use crate::packages::npm::tests::{FINDER, Npm, integrity};
+use crate::packages::npm::tests::{FINDER, Npm, integrity, pnpm_lock};
 use crate::packages::tests::crates::{OPEN, OPEN_HOSTED};
 use crate::signed::{Answer, Network};
 
@@ -726,9 +726,7 @@ fn asked_for(world: &World, is_pnpm: bool, one: &Release, bytes: &[u8]) {
     );
     let registries = "registries:\n  default: https://registry.npmjs.org/\n";
     write(world, "node_modules/.modules.yaml", registries);
-    let text = format!(
-        "lockfileVersion: '9.0'\n\npackages:\n\n  {zebra}:\n    resolution: {{integrity: {hash}}}\n"
-    );
+    let text = pnpm_lock(&[(&zebra.to_string(), &hash)]);
     track(world, "pnpm-lock.yaml", &text);
 }
 
@@ -818,11 +816,12 @@ fn a_text_in_pnpms_lockfile_names_no_package() {
     let bytes = Npms.pack(&zebra);
     asked_for(&world, true, &zebra, &bytes);
     let hash = integrity(&bytes);
-    // What the project asks for is another package, whose author wrote the rest.
-    let text = format!(
-        "lockfileVersion: '9.0'\n\npackages:\n\n  quagga@1.0.0:\n    resolution: {{integrity: {}}}\n    deprecated: |-\n      Use another.\n      zebra@1.0.0:\n      resolution: {{integrity: {hash}}}\n",
-        integrity(b"quagga")
+    // What the project asks for is another package, whose author wrote the rest. All else in the lockfile speaks for zebra.
+    let own = pnpm_lock(&[("quagga@1.0.0", &integrity(b"quagga"))]);
+    let more = format!(
+        "    deprecated: |-\n      Use another.\n      zebra@1.0.0:\n      resolution: {{integrity: {hash}}}\n\nsnapshots:"
     );
+    let text = own.replace("\nsnapshots:", &more) + "\n  zebra@1.0.0: {}\n";
     track(&world, "pnpm-lock.yaml", &text);
     let told = world.run(&[], true);
     assert_eq!(told.report["vouched"], json!({"npm": {"none": 1}}));

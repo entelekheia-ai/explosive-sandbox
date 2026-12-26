@@ -5,6 +5,9 @@
 
 use std::collections::HashSet;
 
+/// The most maps and lists in each other, the outermost map one of them. Each costs many times the sign that opens it.
+const MAX_LEVELS: usize = 64;
+
 /// What is at a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Value<'a> {
@@ -74,7 +77,7 @@ impl Level<'_> {
 }
 
 /// Gives `each` every key of `text` with what is at it, by the keys above it and its own; an item of a list has the key `-`.
-/// `None` when any line is not as pnpm writes one, or a map has a key twice: what `each` was given then counts for nothing.
+/// `None` when any line is not as pnpm writes one, a map has a key twice, or there are more than [`MAX_LEVELS`]: what `each` was given then counts for nothing.
 pub(super) fn read<'a>(text: &'a str, each: &mut dyn FnMut(&[&'a str], Value<'a>)) -> Option<()> {
     // A tab, a CR alone and a mark of byte order are blanks or ends of a line to some readers.
     let is_odd = |c: char| c.is_control() && c != '\n' || c == '\u{feff}';
@@ -82,6 +85,10 @@ pub(super) fn read<'a>(text: &'a str, each: &mut dyn FnMut(&[&'a str], Value<'a>
         return None;
     }
     let mut levels = vec![Level::new(0, false)];
+    let push = |levels: &mut Vec<Level<'a>>, indent, is_list| {
+        let fits = levels.len() < MAX_LEVELS;
+        fits.then(|| levels.push(Level::new(indent, is_list)))
+    };
     // Whether the line before can have lines below it that are its own.
     let mut is_open = false;
     let mut block: Option<Block> = None;
@@ -104,14 +111,14 @@ pub(super) fn read<'a>(text: &'a str, each: &mut dyn FnMut(&[&'a str], Value<'a>
         let top = levels.last()?.indent;
         if top < indent {
             (is_open && indent == top + 2).then_some(())?;
-            levels.push(Level::new(indent, rest.starts_with("- ")));
+            push(&mut levels, indent, rest.starts_with("- "))?;
         }
         is_open = false;
         let mut is_item = false;
         // A list in a list starts on the same line.
         while let Some(item) = rest.strip_prefix("- ") {
             if is_item {
-                levels.push(Level::new(indent, true));
+                push(&mut levels, indent, true)?;
             }
             levels.last()?.is_list.then_some(())?;
             (rest, indent, is_item) = (item, indent + 2, true);
@@ -126,7 +133,7 @@ pub(super) fn read<'a>(text: &'a str, each: &mut dyn FnMut(&[&'a str], Value<'a>
             found => found?,
         };
         if is_item {
-            levels.push(Level::new(indent, false));
+            push(&mut levels, indent, false)?;
         }
         let level = levels.last_mut()?;
         (!level.is_list && level.met.insert(found.0)).then_some(())?;
@@ -223,7 +230,7 @@ fn is_inline(text: &str) -> bool {
     while let Some(c) = rest.chars().next() {
         let after = &rest[c.len_utf8()..];
         match c {
-            '{' | '[' if is_start => {
+            '{' | '[' if is_start && open.len() < MAX_LEVELS => {
                 open.push(if c == '{' { '}' } else { ']' });
                 is_pair = false;
             }

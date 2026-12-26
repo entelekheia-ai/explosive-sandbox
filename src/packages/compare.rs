@@ -55,6 +55,8 @@ pub(crate) struct Installed {
     pub may_be_asked: bool,
     /// Whether a cache has it that its host gave this archive under the name of `package`.
     pub from_host: bool,
+    /// Whether the lockfile has `package` at its host's own address, though that host may not be asked about it ([`Claim::at_host`](super::Claim)).
+    pub at_host: bool,
     /// The path of the lockfile that names `package`, none for one that is altered. When the package is as its archive, that one has the hash
     /// this lockfile has for it; when it was not compared, the lockfile only names it.
     pub lock: Option<String>,
@@ -99,6 +101,7 @@ pub(super) fn installed(
     let is_short = |p: &Package| p.name.len() <= MAX_CLAIM && p.version.len() <= MAX_CLAIM;
     let is_package = |p: &Package| is_short(p) && adapter.is_package(p);
     let declared = claim.declared.filter(is_short);
+    let at_host = claim.lockfile.clone().filter(|_| claim.at_host);
     let by_lockfile = claim.lockfile.map(|package| package.to_string());
     let doubted = (!claim.doubts.is_empty()).then(|| PackageDoubted {
         path: folder.to_owned(),
@@ -123,10 +126,16 @@ pub(super) fn installed(
         };
         let lock = lock.as_ref().filter(names);
         let lock = lock.filter(|lock| package.as_ref() == Some(&lock.package));
+        let may_be_asked = ask.is_some() && *ask == package;
+        // Of one that takes a file of another package it cannot be told whether it did, so what was not compared is not held against it.
+        let is_swap = |p: &Package| adapter.swap().is_some_and(|swap| p.name == swap.name);
+        let is_plain = standing == Compared::Intact
+            || standing == Compared::Unconfirmed && !package.as_ref().is_some_and(is_swap);
         Installed {
             standing: Standing(standing),
-            may_be_asked: ask.is_some() && *ask == package,
+            may_be_asked,
             from_host: claim.from_host,
+            at_host: is_plain && !may_be_asked && at_host.is_some() && at_host == package,
             lock: lock.map(|lock| lock.path.clone()),
             package,
             altered,

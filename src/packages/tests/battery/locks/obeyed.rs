@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Class: a step given by a lockfile that the tool does not go by, or that is read here otherwise than the tool reads it. What npm and pnpm do with
-//! each was seen with npm 11.20.0 and pnpm 10.33.0.
+//! Class: a step given by a lockfile that does not govern the folder, that has no archive for the package, or that is read here otherwise than its tool
+//! reads it. `locked` says that a lockfile of the commit that governs the folder has the hash of this archive for this package. That is told from lockfiles alone,
+//! and says nothing of what the tool would install today. What npm and pnpm make of each lockfile was seen with npm 11.20.0 and pnpm 10.33.0.
 
 use super::*;
 
@@ -64,7 +65,7 @@ fn check(cases: &[Case]) {
 }
 
 #[test]
-fn a_lockfile_beside_or_nearer_that_npm_goes_by_leaves_the_other_no_word() {
+fn a_lockfile_beside_or_nearer_leaves_the_other_no_word() {
     // In the folder `sub`, with the lockfile above it.
     let above = |w: &World, s: &Sample| {
         let at = format!("sub/{}", s.at());
@@ -271,7 +272,7 @@ fn a_lockfile_with_a_folder_written_in_another_way_vouches_for_nothing() {
 
 /// npm takes these from the archive of the package they are in, or by the lockfile in that one.
 #[test]
-fn an_entry_that_npm_does_not_install_by_vouches_for_nothing() {
+fn an_entry_of_what_comes_with_another_package_vouches_for_nothing() {
     let in_quagga = |outer: Value, own: Value, more: Option<&'static str>| {
         move |w: &World, s: &Sample| {
             let quagga = "packages/quagga/node_modules/quagga";
@@ -375,7 +376,7 @@ fn a_lockfile_in_a_workspace_of_the_one_above_vouches_for_nothing() {
             kept(w, s, "sub", "zebra@1.0.0");
             track(w, "sub/pnpm-lock.yaml", &pnpms(s, &s.hash));
             let text = format!(
-                "lockfileVersion: '9.0'\n\nimporters:\n\n{importers}\npackages:\n\n  {package}:\n    resolution: {{integrity: {}}}\n",
+                "lockfileVersion: '9.0'\n\nimporters:\n\n{importers}\npackages:\n\n  {package}:\n    resolution: {{integrity: {}}}\n\nsnapshots:\n\n  {package}: {{}}\n",
                 s.hash
             );
             track(w, "pnpm-lock.yaml", &text);
@@ -405,135 +406,140 @@ fn a_lockfile_in_a_workspace_of_the_one_above_vouches_for_nothing() {
     }
 }
 
-/// Class: a step given by a lockfile that the project tells its tool to pass over. Each setting was seen to do so, but for those in other letters.
+/// `locked` is decided from lockfiles alone: what the project tells its tool to do with them takes no step away, and gives none.
 #[test]
-fn a_lockfile_that_the_project_has_its_tool_pass_over_vouches_for_nothing() {
-    let npm = |path: &'static str, text: &'static str| {
-        move |w: &World, s: &Sample| {
-            track(w, "sub/x", "1");
-            let at = format!("sub/{}", s.at());
-            npms(w, s, "", &at, json!({at.clone(): entry(s, json!({}))}));
-            track(w, path, text);
+fn no_setting_changes_what_a_lockfile_names() {
+    for (path, text) in [
+        (".npmrc", "package-lock=false\nshrinkwrap=false\n"),
+        (".npmrc", "lockfile=false\nlockfile-dir=x\n"),
+        (
+            "pnpm-workspace.yaml",
+            "useLockfile: false\nlockfileDir: x\n",
+        ),
+        ("package.json", r#"{"dependencies":{"zebra":"2.0.0"}}"#),
+        (".pnpmfile.cjs", "module.exports = {}\n"),
+    ] {
+        for is_pnpms in [false, true] {
+            let make = |w: &World, s: &Sample| {
+                if is_pnpms {
+                    kept(w, s, "", "zebra@1.0.0");
+                    track(w, "pnpm-lock.yaml", &pnpms(s, &s.hash));
+                } else {
+                    npms(w, s, "", &s.at(), json!({s.at(): entry(s, json!({}))}));
+                }
+                track(w, path, text);
+            };
+            assert_eq!(is_named(&make), (true, json!(1)), "{path}, {is_pnpms}");
         }
-    };
-    let rc = |text| npm(".npmrc", text);
-    let long = Box::leak(format!("x={}", "x".repeat(1 << 20)).into_boxed_str());
-    check(&[
-        ("nothing", true, &rc("save-exact=true\n")),
-        (
-            "as it is",
-            true,
-            &rc("package-lock=true\nshrinkwrap = true\n"),
-        ),
-        (
-            "pnpm's",
-            true,
-            &rc("lockfile=false\nlockfile-dir=x\nshared-workspace-lockfile=false\n"),
-        ),
-        (
-            "a comment",
-            true,
-            &rc("; package-lock=false\n# shrinkwrap=false\n"),
-        ),
-        ("package-lock", false, &rc("package-lock=false\n")),
-        ("shrinkwrap", false, &rc("shrinkwrap = \"false\"\n")),
-        ("null", false, &rc("package-lock=null\n")),
-        (
-            "one that npm takes from elsewhere",
-            false,
-            &rc("package-lock=${X}\n"),
-        ),
-        (
-            "a name that npm takes from elsewhere",
-            false,
-            &rc("${X}=false\n"),
-        ),
-        ("after a lone CR", false, &rc("x=1\rpackage-lock=false")),
-        ("nearer", false, &npm("sub/.npmrc", "package-lock=false\n")),
-        (
-            "not on the way",
-            true,
-            &npm("src/.npmrc", "package-lock=false\n"),
-        ),
-        ("one that is too long", false, &rc(long)),
-        ("a link", false, &|w, s| {
-            rc("")(w, s);
-            w.write(".npmrc", &Body::Link("src/x".to_owned()));
-            w.track(".npmrc");
-        }),
-        (
-            "the settings of pnpm's workspace",
-            true,
-            &npm("pnpm-workspace.yaml", "useLockfile: false\n"),
-        ),
-    ]);
-    let pnpm = |path: &'static str, text: &'static str| {
-        let make = move |w: &World, s: &Sample| {
-            track(w, "sub/x", "1");
-            kept(w, s, "sub", "zebra@1.0.0");
-            track(w, "pnpm-lock.yaml", &pnpms(s, &s.hash));
-            track(w, path, text);
-        };
-        let (is, intact) = is_named(&make);
-        assert_eq!(intact, 1, "{path} {text}");
-        is
-    };
-    for (text, want) in [
-        ("lockfile=true\nshared-workspace-lockfile=true\n", true),
-        // pnpm 10.33.0 does not go by this one.
-        ("shrinkwrap=false\n", true),
-        ("lockfile=false\n", false),
-        ("package-lock=false\n", false),
-        ("lockfile-dir=other\n", false),
-        ("shared-workspace-lockfile=false\n", false),
-        ("lock\\file=false\n", false),
-    ] {
-        assert_eq!(pnpm(".npmrc", text), want, "{text}");
     }
-    for (text, want) in [
-        ("packages:\n  - sub # all of it\nuseLockfile: true\n", true),
-        ("lockfile: true\n", true),
-        // pnpm 10.33 goes on by the lockfile with this one. Another version may not.
-        ("lockfile: false\n", false),
-        ("useLockfile: false\n", false),
-        ("lockfileDir: other\n", false),
-        ("sharedWorkspaceLockfile: false\n", false),
-        ("{x: 1, useLockfile: false}\n", false),
-        ("? useLockfile\n: false\n", false),
-        ("\"use\\x4cockfile\": false\n", false),
-    ] {
-        assert_eq!(pnpm("pnpm-workspace.yaml", text), want, "{text}");
-    }
-    // One that is not read.
-    assert!(!pnpm("pnpm-workspace.yaml", long));
-    assert!(!pnpm("Pnpm-WorKspace.yaml", "useLockfile: false\n"));
-    assert!(!pnpm("sub/pnpm-workspace.yaml", "useLockfile: false\n"));
-    assert!(pnpm("src/pnpm-workspace.yaml", "useLockfile: false\n"));
 }
 
-/// The settings that a mask took away are not known.
+/// Class: a package called locked by an entry that is of no archive: npm passes over the hash of what it takes from git, and a folder has none. Each address was
+/// given to npm-package-arg 14, as npm 11.20.0 has it.
 #[test]
-fn a_lockfile_whose_settings_were_masked_vouches_for_nothing() {
-    for (path, is_pnpms) in [
-        (".npmrc", false),
-        (".npmrc", true),
-        ("pnpm-workspace.yaml", true),
-    ] {
-        let world = World::new(&[&Npms]);
-        let sample = sample(&world, &Npms);
-        if is_pnpms {
-            kept(&world, &sample, "", "zebra@1.0.0");
-            track(&world, "pnpm-lock.yaml", &pnpms(&sample, &sample.hash));
-        } else {
-            sample.install(&world, "");
-            track(&world, LOCK, &sample.own());
-        }
-        write(&world, path, "x=1\n");
-        let of = |masks: &[&str]| {
-            let sets = world.run(masks, true).line["sets"].to_string();
-            sets.contains(";lock=")
+fn an_entry_with_an_address_that_is_no_archives_names_nothing() {
+    let named = |to: Value| {
+        let make = |w: &World, s: &Sample| {
+            let own = entry(s, json!({"resolved": to}));
+            npms(w, s, "", &s.at(), json!({s.at(): own}));
         };
-        assert_eq!((of(&[]), of(&[path])), (true, false), "{path}, {is_pnpms}");
+        let (is_named, intact) = is_named(&make);
+        // It is still compared.
+        assert_eq!(intact, 1, "{to}");
+        is_named
+    };
+    assert!(named(Value::Null), "none");
+    for to in [
+        "https://registry.npmjs.org/zebra/-/zebra-1.0.0.tgz",
+        "http://localhost:4873/zebra/-/zebra-1.0.0.tgz",
+        "https://npm.example/download/@s/zebra/1.0.0/0a1b2c",
+        "https://npm.example/zebra.tgz?x=1#y",
+        "https://codeload.github.com/x/zebra/tar.gz/v1",
+        "https://github.com/x/zebra/archive/v1.tar.gz",
+        "https://github.com/x/zebra/releases/download/v1/zebra.tgz",
+        "https://bitbucket.org/x/zebra/get/v1.tar.gz",
+        "https://gitlab.com/x/zebra/-/archive/v1/zebra.tar.gz",
+        "https://gitlab.com/api/v4/projects/1/packages/npm/zebra/-/zebra-1.0.0.tgz",
+        "https://gist.github.com/x/zebra/raw/zebra.tgz",
+        "https://git.sr.ht/~x/zebra/archive/v1.tar.gz",
+        "file:zebra.tgz",
+        "file:../a b/zebra-1.0.0.tar.gz",
+        "file:///x/zebra.TAR",
+    ] {
+        assert!(named(json!(to)), "{to}");
+    }
+    for to in [
+        "",
+        "zebra.tgz",
+        "./zebra.tgz",
+        "1.0.0",
+        "npm:zebra@1.0.0",
+        "git+https://git.example/zebra.git#0a1b2c",
+        "git+ssh://git@github.com/x/zebra.git#0a1b2c",
+        "git+file:///x/zebra.tgz",
+        "git://git.example/zebra.tgz",
+        "git@github.com:x/zebra.git",
+        "ssh://git@git.example/zebra.tgz",
+        "github:x/zebra",
+        "x/zebra",
+        "gist:0a1b2c",
+        "https://github.com/x/zebra",
+        "https://github.com/x/zebra.git#0a1b2c",
+        "https://github.com/x/zebra.tgz",
+        "https://github.com/x/zebra/tree/zebra.tgz",
+        "https://github.com/x/zebra/",
+        "https://github.com/x/zebra#/archive/v1.tar.gz",
+        "https://github.com/x/zebra?/archive/v1.tar.gz",
+        "https://www.github.com/x/zebra",
+        "https://GitHub.com/x/zebra.tgz",
+        "https://gith%75b.com/x/zebra.tgz",
+        "https://\u{ff47}ithub.com/x/zebra.tgz",
+        "https://u:p@github.com/x/zebra.tgz",
+        "https://github.com:443/x/zebra.tgz",
+        "https://github.com:99999/x/tree/zebra.tgz",
+        "https://github.com:/x/tree/zebra.tgz",
+        "https://github.com/x/zebra/archive/../../zebra.tgz",
+        "https://github.com/x/zebra/archive/%2E./../zebra.tgz",
+        "https://github.com\\x/zebra/archive/x.tgz",
+        "https://github.com/x/zebra/arc\thive",
+        "https:/github.com/x/zebra/a.tgz",
+        "https://bitbucket.org/x/zebra/downloads/zebra.tgz",
+        "https://gitlab.com/x/zebra.tgz",
+        "https://gist.github.com/x/zebra.tgz",
+        "https://git.sr.ht/~x/zebra.tgz",
+        "https://npm.example",
+        "https://npm.example/",
+        "https://npm.example/zebra/",
+        "https:///zebra.tgz",
+        " https://npm.example/zebra.tgz",
+        "HTTPS://npm.example/zebra.tgz",
+        "ftp://npm.example/zebra.tgz",
+        "file:../zebra",
+        "file:zebra.tgz/",
+        "file:zebra.zip",
+        "file:",
+    ] {
+        assert!(!named(json!(to)), "{to}");
+    }
+}
+
+/// An outer lockfile with such an entry says another thing of the folder.
+#[test]
+fn an_outer_entry_with_an_address_of_gits_takes_the_word_of_the_inner_one() {
+    for (to, want) in [
+        ("https://npm.example/zebra.tgz", true),
+        ("git+https://git.example/zebra.git#0a1b2c", false),
+    ] {
+        let make = |w: &World, s: &Sample| {
+            npms(w, s, "sub", &s.at(), json!({s.at(): entry(s, json!({}))}));
+            let outer = entry(s, json!({"resolved": to}));
+            track(
+                w,
+                LOCK,
+                &lockfile(json!({format!("sub/{}", s.at()): outer})),
+            );
+        };
+        assert_eq!(is_named(&make), (want, json!(1)), "{to}");
     }
 }
 
@@ -544,10 +550,7 @@ fn kept(w: &World, s: &Sample, folder: &str, step: &str) {
 }
 
 fn pnpms(s: &Sample, hash: &str) -> String {
-    let zebra = &s.good.package;
-    format!(
-        "lockfileVersion: '9.0'\n\npackages:\n\n  {zebra}:\n    resolution: {{integrity: {hash}}}\n"
-    )
+    pnpm_lock(&[(&s.good.package.to_string(), hash)])
 }
 
 /// Whether a lockfile names zebra, and how many paths a package with nothing at hand to compare with has.
@@ -564,7 +567,7 @@ fn is_named(make: &dyn Fn(&World, &Sample)) -> (bool, Value) {
 }
 
 #[test]
-fn pnpms_lockfile_vouches_only_when_pnpm_goes_by_it() {
+fn pnpms_lockfile_vouches_only_when_it_governs_the_folder() {
     fn own(s: &Sample) -> String {
         pnpms(s, &s.hash)
     }
@@ -616,6 +619,79 @@ fn pnpms_lockfile_vouches_only_when_pnpm_goes_by_it() {
     }
 }
 
+/// Class: a package that pnpm's lockfile names where it is of another folder, or has the package without installing it.
+#[test]
+fn pnpms_lockfile_names_only_what_it_has_a_folder_and_a_snapshot_for() {
+    let with = |folder: &'static str, from: &'static str, to: &'static str| {
+        move |w: &World, s: &Sample| {
+            // Or all of the folder is one member.
+            track(w, &join(folder, "x"), "1");
+            kept(w, s, folder, "zebra@1.0.0");
+            let own = pnpms(s, &s.hash);
+            assert!(own.contains(from), "{own}");
+            track(w, "pnpm-lock.yaml", &own.replace(from, to));
+        }
+    };
+    let own = "  .: {}\n";
+    let snapshots = "snapshots:\n\n  zebra@1.0.0: {}\n";
+    for (what, want, make) in [
+        ("as pnpm writes it", true, with("", own, own)),
+        (
+            "in a folder that it does not have",
+            false,
+            with("sub", own, own),
+        ),
+        (
+            "in one that it has",
+            true,
+            with("sub", own, "  .: {}\n\n  sub: {}\n"),
+        ),
+        (
+            "in one below it",
+            false,
+            with("sub/in", own, "  .: {}\n\n  sub: {}\n"),
+        ),
+        (
+            // As pnpm writes it for a workspace whose root has no manifest: the packages are beside the lockfile.
+            "in its own, when it has another alone",
+            true,
+            with("", own, "  sub: {}\n"),
+        ),
+        (
+            "in one that it does not have, when it has another alone",
+            false,
+            with("sub/in", own, "  sub: {}\n"),
+        ),
+        (
+            "with no folder",
+            false,
+            with("", "importers:\n\n  .: {}\n\n", ""),
+        ),
+        ("with no snapshot", false, with("", snapshots, "")),
+        (
+            "with that of another",
+            false,
+            with("", snapshots, "snapshots:\n\n  zebra@2.0.0: {}\n"),
+        ),
+    ] {
+        assert_eq!(is_named(&make), (want, json!(1)), "{what}");
+    }
+    // Version 6 has neither for a project with no workspaces.
+    for (folder, want) in [("", true), ("sub", false)] {
+        let make = |w: &World, s: &Sample| {
+            // Or all of the folder is one member.
+            track(w, &join(folder, "x"), "1");
+            kept(w, s, folder, "zebra@1.0.0");
+            let text = format!(
+                "lockfileVersion: '6.0'\n\ndependencies:\n  zebra:\n    specifier: 1.0.0\n    version: 1.0.0\n\npackages:\n\n  /zebra@1.0.0:\n    resolution: {{integrity: {}}}\n    dev: false\n",
+                s.hash
+            );
+            track(w, "pnpm-lock.yaml", &text);
+        };
+        assert_eq!(is_named(&make), (want, json!(1)), "6.0 in {folder:?}");
+    }
+}
+
 /// A text that pnpm would write as one, the fields of another entry, and the same in what is no entry of either.
 #[test]
 fn what_is_no_entry_in_pnpms_lockfile_names_no_package() {
@@ -640,7 +716,8 @@ fn what_is_no_entry_in_pnpms_lockfile_names_no_package() {
     ] {
         let make = |w: &World, s: &Sample| {
             kept(w, s, "", "zebra@1.0.0");
-            let text = pnpms(s, &good) + &more.replace("HASH", &s.hash);
+            let more = format!("{}\nsnapshots:", more.replace("HASH", &s.hash));
+            let text = pnpms(s, &good).replace("\nsnapshots:", &more);
             track(w, "pnpm-lock.yaml", &text);
         };
         let world = World::new(&[&Npms]);
@@ -706,4 +783,87 @@ fn a_package_is_asked_about_by_npms_index_only_when_it_was_compared() {
     }
     std::fs::remove_file(&at).unwrap();
     assert_eq!(kind(), (Some("kind=unconfirmed"), None));
+}
+
+/// Class: a contradiction that the same answer has, not told. The project sends npm elsewhere, so only what npm's index has may be asked about; the lockfile has
+/// two folders with one public address, and in one another archive.
+#[test]
+fn what_npm_signed_for_one_folder_is_held_against_the_other_with_its_address() {
+    let inner = "node_modules/quagga/node_modules/zebra";
+    let of = |to: Value, is_evil: bool, is_cached: bool| {
+        let world = World::new(&[&Npms]);
+        let s = sample(&world, &Npms);
+        let evil = release(&Npms, s.good.package.clone(), "evil");
+        let bytes = Npms.pack(&evil);
+        let one = if is_evil { &evil } else { &s.good };
+        // Quagga is the folder of a package, as the lockfile has it, and nothing more.
+        let quagga = release(&Npms, named("quagga", "1.0.0"), "1");
+        let quagga_bytes = Npms.pack(&quagga);
+        world.publish(&Npms, &quagga.package, &quagga_bytes);
+        world.install(&Npms, "node_modules/quagga", &quagga);
+        s.install(&world, "");
+        world.install(&Npms, inner, one);
+        let hash = if is_evil {
+            integrity(&bytes)
+        } else {
+            s.hash.clone()
+        };
+        if is_cached && is_evil {
+            let at = world.rig.at("npm").join(Npms.place(&evil.package, &bytes));
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, &bytes).unwrap();
+        }
+        track(
+            &world,
+            LOCK,
+            &lockfile(json!({
+                s.at(): entry(&s, json!({})),
+                "node_modules/quagga": {"version": "1.0.0", "resolved": url_of(&quagga.package), "integrity": integrity(&quagga_bytes)},
+                inner: entry(&s, json!({"resolved": to, "integrity": hash})),
+            })),
+        );
+        track(&world, ".npmrc", "registry=https://npm.example/\n");
+        let id = world.start(&[], "");
+        let offline = world.ask(&id, "", None, None);
+        let online = world.ask_signer(&world.rig.at("npm"), &id, "", None);
+        let sets = online.line["sets"].to_string();
+        assert_eq!(
+            sets.contains(";address=host"),
+            to == json!(url_of(&s.good.package)) && is_evil,
+            "{sets}"
+        );
+        [offline.report, online.report]
+            .map(|report| (report["result"].clone(), report["vouched"]["npm"].clone()))
+    };
+    let public = json!(url_of(&named("zebra", "1.0.0")));
+    let elsewhere = json!("https://npm.example/zebra.tgz");
+    let verified = |vouched: Value| (json!("verified"), vouched);
+    // The archive is at hand, by its hash alone.
+    let [offline, online] = of(public.clone(), true, true);
+    assert_eq!(offline, verified(json!({"locked": 3})));
+    assert_eq!(
+        online,
+        (json!("differs"), json!({"signed": 2, "contradicted": 1}))
+    );
+    // It is not, so nothing vouches for it, and npm's word is against it all the same.
+    let [offline, online] = of(public.clone(), true, false);
+    assert_eq!(
+        offline,
+        (json!("unconfirmed"), json!({"locked": 2, "none": 1}))
+    );
+    assert_eq!(
+        online,
+        (json!("differs"), json!({"signed": 2, "contradicted": 1}))
+    );
+    // Of another address it is another package.
+    let [_, online] = of(elsewhere.clone(), true, true);
+    assert_eq!(online, verified(json!({"signed": 2, "locked": 1})));
+    let [_, online] = of(elsewhere, true, false);
+    assert_eq!(
+        online,
+        (json!("unconfirmed"), json!({"signed": 2, "none": 1}))
+    );
+    // The very archive that npm's index has may be asked about.
+    let [_, online] = of(public, false, true);
+    assert_eq!(online, verified(json!({"signed": 3})));
 }

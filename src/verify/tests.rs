@@ -2263,6 +2263,71 @@ fn a_word_in_the_cache_that_does_not_hold_leaves_no_package_locked() {
     }
 }
 
+/// Class: a claim of the project that makes an answer better. That a package has its host's address only lets the host's word speak against it.
+#[test]
+fn the_address_of_a_member_betters_nothing() {
+    use serde_json::json;
+    let (rig, clean, _) = with_a_signed_one();
+    let of = |kind: &str| {
+        let all = members_at("node_modules/x", ";manager=npm");
+        let is = |m: &String| m.contains(&format!("kind={kind};"));
+        all.into_iter().find(is).unwrap() + ";lock=package-lock.json"
+    };
+    let ask = |member: String| {
+        let run = record_members(&rig, vec![clean[0].clone(), member], false);
+        offline(&rig, &run, None)
+    };
+    for (kind, step) in [("unasked", "locked"), ("unconfirmed", "none")] {
+        let [plain, marked] = ["", ";address=host"].map(|end| {
+            let mut report = ask(of(kind) + end);
+            report["run"] = json!(null);
+            report
+        });
+        assert_eq!(plain["vouched"], json!({"npm": {step: 1}}), "{plain}");
+        assert_eq!(plain, marked);
+    }
+    // Any other form is not read.
+    let is_read = |member: String| {
+        let run = record_members(&rig, vec![clean[0].clone(), member], false);
+        check(&rig, &run, "HEAD").is_ok()
+    };
+    assert!(is_read(of("unasked") + ";address=host"));
+    for bad in [
+        of("unasked") + ";address=x",
+        of("unasked") + ";address=",
+        of("intact") + ";address=host",
+        of("claimed") + ";address=host",
+        (of("unconfirmed") + ";address=host").replace(";claims=x@1.0.0", ""),
+        (of("altered") + ";address=host").replace(";lock=package-lock.json", ""),
+    ] {
+        assert!(!is_read(bad.clone()), "{bad}");
+    }
+}
+
+/// Class: a package told as another that was only installed. `esbuild` takes a file of another package, and where nobody may be asked about that one it cannot
+/// be told whether it did.
+#[test]
+fn an_esbuild_that_was_not_compared_is_not_held_against_a_word() {
+    use crate::packages::npm::tests::Npm;
+    let rig = Rig::new(&[("x", "1"), (".npmrc", "registry=https://x\n")]);
+    let npm = Npm::new(&rig);
+    for name in ["esbuild", "esbuilds"] {
+        let file = [("bin/esbuild".to_owned(), "x".to_owned())];
+        npm.install(&format!("node_modules/{name}"), name, "1.0.0", &file, false);
+    }
+    npm.write_lock();
+    let (members, _) = rig.composed(&rig.at("p"), &[]);
+    for (name, is_marked) in [("esbuild", false), ("esbuilds", true)] {
+        let own = members
+            .list
+            .iter()
+            .find(|m| m.contains(&format!("claims={name}@")));
+        let own = own.unwrap();
+        assert!(own.contains(";kind=unconfirmed;"), "{own}");
+        assert_eq!(own.contains(";address=host"), is_marked, "{own}");
+    }
+}
+
 /// Class: a member that says a lockfile names a package, taken for the proof that it is as that one has it, or read in two ways.
 #[test]
 fn the_lockfile_of_a_member_counts_only_on_one_that_is_as_its_archive() {

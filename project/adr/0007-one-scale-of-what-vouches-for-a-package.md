@@ -75,7 +75,7 @@ We will give each package one step of one scale, the highest that was proved, an
 - With the network off a contradiction by npm cannot be seen, and the first line says that no signature was asked.
 - npm may begin to sign with a key this program does not have. Its packages are then `unconfirmed` when npm is asked, until a release has the key.
 - A package from another registry is `locked` with the network on too, since nobody may be asked about it: a project can so keep npm from being asked. The
-  first line says that no host was, and a signature that npm's cache has already still counts against the package.
+  first line says that no host was, and what npm signed counts against the package where it is known without asking: from npm's cache, or from another folder with the same package.
 - `esbuild` with another package's file in it has no step with the network off.
 - A new package manager brings what it has for each step, and no new word.
 

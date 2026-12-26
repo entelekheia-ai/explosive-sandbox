@@ -1,6 +1,6 @@
 # Verifying a run
 
-`verify` compares the files a run started from with a git commit, and its npm packages with npm's signatures.
+`verify` compares the files a run started from with a git commit, and its installed packages with what vouches for them.
 `run --verify` does the same as a run ends. The [README](../../README.md#what-ran-and-what-happened) says what the
 answer is for; this page has the rules.
 
@@ -15,12 +15,12 @@ checkout with both the commit asked for and the one the project was at. `--commi
 object name; without it, the commit is the one the run started from. The answer is JSON. Its `summary` opens with the
 reasons, how many of each and where, `reasons` has the same in fields, and the lists have the paths. What is said of
 packages is under the name of their package manager, which is `npm` for pnpm's too: `packages` and `signatures`, the
-`manager` of a reason, and `vouched`, which counts those that are `signed`, those that are `contradicted`, altered or not
-the signed ones, and those with `none`, nothing to vouch for them. Its `result`, and the exit code, is one of:
+`manager` of a reason, and `vouched`, which counts them by [what vouches for them](#what-vouches-for-a-package). Its
+`result`, and the exit code, is one of:
 
 | `result` | Exit | |
 |---|---|---|
-| `verified` | 0 | every file the run had is the commit's or of a package npm signed, except those the first line names, and every tracked one was there |
+| `verified` | 0 | every file the run had is the commit's or of a package that something vouches for, except those the first line names, and every tracked one was there |
 | `differs` | 1 | a tracked file is missing or not the commit's, or an npm package was altered or is not the one npm signed |
 | none | 2 | there is no answer: the run or the commit is not there, no command ran, or no list of files was kept |
 | `unconfirmed` | 3 | nothing differs, and some of what the run had could not be compared: built output, a file never committed, a submodule, or a package with no proof |
@@ -33,8 +33,9 @@ the exit code stay those of the run, and the time it takes is not the run's. Ove
 ## Answers that are kept
 
 Answers are kept, by either way of asking, in `journal/verifications.jsonl`: the result, the sentence, the reasons and
-counts, `vouched`, the commit, when, by which version, and whether it was `--offline`. `status` shows one for each run: the last
-that found it `verified` or `differs` from its own commit, else the last that could not tell. An answer about another
+counts, `vouched`, the commit, when, by which version, and whether it was `--offline`. `status` shows one for each run,
+of those about its own commit: the last that `differs`, else the last that was `verified` with the network, else the last
+`verified`, else the last that could not tell. So one that found a contradiction is not hidden by a later one that asked nobody. An answer about another
 commit is kept, and stands for nothing. None shown means that nobody asked, or that the answer was rotated out. Asking
 again adds an answer, and the run's own line is never written again. When the run leaves the journal its answers are
 shown no more. A run with no commit and a `secure` one have no answer, and why is kept.
@@ -49,24 +50,72 @@ Two forms of a repository are not read, and the answer says which: one that name
 keeps its references in reftables. In the second, `--commit` with the full name of a commit works. There git does not go by its `HEAD` file: whoever
 changes that one, in the `.git` that is not covered, chooses the commit `HEAD` stands for. The answer names the commit it used.
 
-## npm packages
+## What vouches for a package
 
-Packages installed by npm or pnpm are checked. npm's registry signs the name, the version and the hash of every
-archive it publishes. `verify` checks that signature with npm's keys, which are in this program, takes the signed
-archive from npm's cache on this machine or else from the registry, and compares its files with those the run had. A
-package is one of three things:
+Each installed package has the highest step of this scale that was proved, and the first line counts them, as in
+`verified, packages: 117 npm signed, 25 npm locked, their signatures not asked: …`:
 
-- *signed*: every file is that of the archive npm signed, and there is no other;
-- *different*: `packages-altered` when the run found files that are not those of the archive in npm's cache, with what
-  differs; `packages-not-signed` when they are not those of the signed one. `signatures.npm.otherInCache` counts
+| Step | It means | npm, pnpm |
+|---|---|---|
+| `signed` | its registry published this under that name, by a signature | yes |
+| `published` | its registry says, asked now, that this is what it has under that name | the signature comes with the same answer |
+| `git-commit` | this is what a repository has at the commit that the lockfile names | they install none |
+| `locked` | a lockfile of the project's commit has this archive's hash for this package | yes |
+
+Any step leaves a run `verified`, unless something contradicts the package. `vouched` has two words more: `contradicted`, for one
+that was altered or that its registry signed another of, which makes the run `differs` whatever else vouches; and
+`none`, which leaves it `unconfirmed`.
+
+**No step says that a package is safe.** `signed` says that it is the registry's, and `locked` only that the project's commit
+names it: nobody outside the project vouches for that one, and a project can name a bad one.
+
+**`locked`** is proved as the run starts: every file of the package is that of the archive with the lockfile's hash, which has to be in
+npm's cache on this machine. `verify` then looks whether that lockfile is, to the last byte, the one the commit has. A run with no
+commit has none locked. The lockfile stands in only for a registry that nobody asked or that did not answer: when npm was
+asked and has no signature for a package, refuses, or gives a signature that does not hold or is by a key this version does
+not know, it does not make up for that. Nor does it when npm's cache has such a signature.
+
+The lockfile is the nearest one above the package's outermost `node_modules`. It names nothing when
+
+- it is not tracked, was changed, is a link, or is inside a package;
+- there is an `npm-shrinkwrap.json` beside it, or a lockfile further up in the project that says another thing of the package, cannot be read, or
+  has the lockfile's folder as a workspace;
+- its entry for the package has no SHA-512, or an address in git or a folder;
+- it is pnpm's and does not have the folder among its `importers`, or the package among its `snapshots`;
+- it has a line or a key that npm or pnpm would not write.
+
+Packages that came inside another's archive and those that pnpm patches are not named by it either.
+
+`locked` is decided from the lockfiles alone. It does not say that `npm install` would give the same today: settings, hooks,
+`package.json` and the version of the package manager can make it pass over a lockfile. So an old lockfile left in the commit still names its packages for its
+own folder. Delete one that is no longer used.
+
+`outsideLockfile` counts the signed packages that the commit's lockfile does not name. They are npm's, and not what the commit
+asked for. It changes no result.
+
+### npm and pnpm
+
+npm's registry signs the name, the version and the hash of every archive it publishes. `verify` checks that signature
+with npm's keys, which are in this program, takes the signed archive from npm's cache on this machine or else from the
+registry, and compares its files with those the run had.
+
+- *Different* is `packages-altered` when the run found files that are not those of the archive the lockfile names, with what
+  differs, and `packages-not-signed` when they are not those of the signed one. `signatures.npm.otherInCache` counts
   those that came so from npm's cache. A package that changes itself as it is installed and one changed by `pnpm patch` are
   different too. `esbuild` is the exception: it puts the program of its package for the machine in the place of a file
-  of its own, and is signed when that file is the one in the signed package, which the `summary` names;
-- *without proof*: the `summary` says why, as no signature, no answer, or a package not known to come from the public
-  registry. Packages of yarn and bun always are.
+  of its own, and is signed when that file is the one in the signed package, which the `summary` names. With that file in it, it
+  has no step while the network is off.
+- *Without a step*, `packages-unproven`, the `summary` says why, as no signature or no answer and no archive at hand. An empty folder that
+  a package was not published with is a path that is nobody's, where its archive was not at hand as the run started.
+- A package **from another registry**, or of a project whose `.npmrc` sets one, names another file of settings, was masked or cannot be read, can be `locked`. Nobody is asked about it, with the network or
+  without, since its name can be private. The first line says so: `25 npm locked, their registry not asked, since the project's .npmrc sets another`, or `no
+  host may be asked about them`. npm's signatures that are in its cache on this machine already are held against it, and so is what npm said of the same package at the same public address
+  in another folder. If there is none, and npm signed another package under that name and version, this does not find it.
+- pnpm keeps files and no archives. Its packages are `signed` with the network, and without it `locked` only when npm's cache has
+  the archive.
+- Packages of yarn and bun have a step only where a `package-lock.json` or a `pnpm-lock.yaml` names them.
 
-A signature says that npm published the package, not that the package is safe. Names and versions are what the
-packages declare. A workspace is as good as its folder in the commit.
+Names and versions are what the packages declare. A workspace is as good as its folder in the commit.
 
 ## What is asked of the network
 
@@ -74,16 +123,17 @@ Runs ask nothing. `verify` asks `registry.npmjs.org`, and no other, for the sign
 cache does not have. An archive is read and thrown away: nothing is installed, kept or run. This tells npm the names
 and versions of those packages. It asks only about packages known to come from there:
 
-- by npm, when its lockfile has that address for the package;
+- by npm, when its lockfile has that address for the package, and no `.npmrc` of the project sets another registry, names another file of
+  settings, was masked or cannot be read;
 - by pnpm, when `node_modules/.modules.yaml` names the public registry for it, which versions to 11.22 write at each
   install, or when pnpm's cache on this machine has the public registry's own word on the same archive.
 
 Any other could be private, and is told to no one. Two cases escape: a private package installed by pnpm to 11.22 before its
 registry was taken out of the settings, and a registry of yours, set outside the project, that gives npm public addresses
-for private packages. Use `--offline` for these. After pnpm's cache is emptied, what later versions installed is without
-proof until the next install that asks the registry.
+for private packages. Use `--offline` for these. After pnpm's cache is emptied, what later versions installed is not asked
+about until the next install that asks the registry.
 
-No proxy is used. `--offline` asks nothing, and leaves without proof what npm's cache does not prove.
+No proxy is used. `--offline` asks nothing: a package is then `signed` by what npm's cache has, else `locked`, else without a step.
 
 The policy has the last word on it, `verifyNetwork`: `allow`, the default; `never`, which keeps every comparison
 offline; and `ask`, for which one asked for over MCP is offline, and a command of yours is not. The answer says that
@@ -94,7 +144,7 @@ still use one before you write it.
 
 What npm and pnpm put beside the packages, links to them and to their commands and the scripts pnpm writes for these,
 is checked one by one when it runs, and one that is not theirs is a file like any other. Two kinds of file leave a run
-`verified` with nothing to vouch for them, and the first line names them, as in `verified, except 2 files not checked, .package-lock.json in "node_modules", react@19.0.0 + .DS_Store: …`:
+`verified` with nothing to vouch for them, and the first line names them, as in `verified, packages: 117 npm signed, except 2 files not checked, .package-lock.json in "node_modules", react@19.0.0 + .DS_Store: …`:
 
 - a `.DS_Store` that starts as Finder writes it;
 - what npm and pnpm keep of what they installed, whatever it holds: `.package-lock.json`, `.modules.yaml`,

@@ -76,6 +76,7 @@ fn prove(
         package: package.clone(),
         id: *id,
         may_ask: true,
+        at_host: false,
     };
     let packages: Vec<_> = packages.iter().map(one).collect();
     prove_all(&packages, cache, registry, stop)
@@ -421,6 +422,7 @@ fn a_cached_word_that_does_not_hold_stays_until_the_host_answers() {
             package: a.clone(),
             id: content,
             may_ask,
+            at_host: false,
         };
         prove_all(&[one], Some(&cache), registry, &|| false)[0]
     };
@@ -496,6 +498,7 @@ fn a_package_nobody_may_be_asked_about_is_proved_by_the_caches_alone() {
             package: a.clone(),
             id: *id,
             may_ask: *may_ask,
+            at_host: false,
         };
         let all: Vec<_> = all.iter().map(one).collect();
         let registry = Registry {
@@ -533,6 +536,118 @@ fn a_package_nobody_may_be_asked_about_is_proved_by_the_caches_alone() {
         for (id, want) in [(content, Proof::Signed), (evil, Proof::Other)] {
             assert_eq!(of(&[(id, false)], is_offline), (vec![want], 0));
         }
+    }
+}
+
+/// Class: a known contradiction lost, because the package that it is about may not be asked about in this folder. And the other way round: a step
+/// lent by what was said of another folder.
+#[test]
+fn what_is_said_of_one_folder_speaks_against_another_at_the_same_address_and_never_for_it() {
+    let ((good, content), (evil_bytes, evil)) = (packed("good"), packed("evil"));
+    let (a, b) = (package("a", "1.0.0"), package("b", "1.0.0"));
+    let one = |package: &Package, id: Id, may_ask: bool, at_host: bool| Asked {
+        manager: "npm",
+        package: package.clone(),
+        id,
+        may_ask,
+        at_host,
+    };
+    let asked = one(&a, content, true, false);
+    let names = Mutex::new(Vec::new());
+    let signs = |all: &[&Package]| -> Vec<Answer> {
+        names
+            .lock()
+            .unwrap()
+            .extend(all.iter().map(ToString::to_string));
+        all.iter().map(|p| record(p, &integrity(&good))).collect()
+    };
+    let no = |all: &[&Package]| -> Vec<Answer> { all.iter().map(|_| Answer::None).collect() };
+    let gives = |_: &Package| -> Option<Box<dyn Read>> {
+        Some(Box::new(std::io::Cursor::new(good.clone())))
+    };
+    let none = |_: &Package| -> Option<Box<dyn Read>> { None };
+    let other = |_: &Package| -> Option<Box<dyn Read>> {
+        Some(Box::new(std::io::Cursor::new(evil_bytes.clone())))
+    };
+    let of = |last: Asked, ask: Ask, fetch: Fetch| {
+        let all = [asked.clone(), last];
+        let proofs = prove_all(&all, None, Some(Registry { ask, fetch }), &|| false);
+        proofs[1]
+    };
+    let unasked = Proof::Unproven(Unproven::Unasked);
+    assert_eq!(of(one(&a, evil, false, true), &signs, &gives), Proof::Other);
+    // It is that one, and nobody said so of this folder.
+    assert_eq!(of(one(&a, content, false, true), &signs, &gives), unasked);
+    // From another address it is another package.
+    assert_eq!(of(one(&a, evil, false, false), &signs, &gives), unasked);
+    // Of another name or version nothing was said.
+    assert_eq!(of(one(&b, evil, false, true), &signs, &gives), unasked);
+    let later = package("a", "1.0.1");
+    assert_eq!(of(one(&later, evil, false, true), &signs, &gives), unasked);
+    // Nothing was signed.
+    assert_eq!(of(one(&a, evil, false, true), &no, &gives), unasked);
+    // A signed hash is known, and nothing was compared with it: as with a word in the cache.
+    let no_archive = Proof::Unproven(Unproven::NoArchive);
+    for fetch in [&none as Fetch, &other] {
+        assert_eq!(of(one(&a, evil, false, true), &signs, fetch), no_archive);
+    }
+    // No other name was told.
+    let names = names.into_inner().unwrap();
+    assert!(names.iter().all(|name| name == "a@1.0.0"), "{names:?}");
+    // By itself it is not asked about, whatever its address is.
+    let alone = [one(&a, evil, false, true)];
+    let nobody = |_: &[&Package]| -> Vec<Answer> { panic!("asked") };
+    let registry = Registry {
+        ask: &nobody,
+        fetch: &none,
+    };
+    assert_eq!(
+        prove_all(&alone, None, Some(registry), &|| false),
+        [unasked]
+    );
+}
+
+/// The same, when the signed word is in the cache and its archive is not: it is fetched for the folder that may be asked about alone.
+#[test]
+fn an_archive_fetched_for_one_folder_speaks_against_another_at_the_same_address() {
+    let rig = Rig::bare();
+    let npm = crate::packages::npm::tests::Npm::new(&rig);
+    let ((good, content), (_, evil)) = (packed("good"), packed("evil"));
+    let a = package("a", "1.0.0");
+    let dist = record_of(&a, &integrity(&good)).dist;
+    let all = serde_json::json!({"versions": {"1.0.0": {"dist": {
+        "integrity": dist.integrity,
+        "signatures": [{"keyid": dist.signatures[0].keyid, "sig": dist.signatures[0].sig}],
+    }}}});
+    npm.cache(&format!("{REGISTRY}/a"), all.to_string().as_bytes());
+    let fetched = Mutex::new(0);
+    let fetch = |_: &Package| -> Option<Box<dyn Read>> {
+        *fetched.lock().unwrap() += 1;
+        Some(Box::new(std::io::Cursor::new(good.clone())))
+    };
+    let nobody = |_: &[&Package]| -> Vec<Answer> { panic!("asked") };
+    let no_archive = Proof::Unproven(Unproven::NoArchive);
+    for (id, at_host, want) in [
+        (evil, true, Proof::Other),
+        // It is that one, and nobody was asked for it for this folder.
+        (content, true, no_archive),
+        (evil, false, no_archive),
+    ] {
+        let one = |id, may_ask, at_host| Asked {
+            manager: "npm",
+            package: a.clone(),
+            id,
+            may_ask,
+            at_host,
+        };
+        let both = [one(content, true, false), one(id, false, at_host)];
+        let registry = Registry {
+            ask: &nobody,
+            fetch: &fetch,
+        };
+        let proofs = prove_all(&both, Some(&rig.at("npm")), Some(registry), &|| false);
+        assert_eq!(proofs, [Proof::Signed, want], "{at_host}");
+        assert_eq!(std::mem::take(&mut *fetched.lock().unwrap()), 1);
     }
 }
 
@@ -865,6 +980,7 @@ fn each_host_is_asked_about_its_own_packages_alone() {
         package: package("a", "1.0.0"),
         id: [0; 20],
         may_ask: true,
+        at_host: false,
     };
     let packages = ["other", "npm", "hostile", "mute", "unknown", "npm"].map(one);
     let asked = Mutex::new(Vec::new());
@@ -958,6 +1074,7 @@ fn a_signature_over_another_text_or_hash_proves_nothing() {
             package: package("a", "1.0.0"),
             id: read.contents()[0],
             may_ask: true,
+            at_host: false,
         };
         let network = Network {
             ask: &|urls| urls.iter().map(|_| Answer::Text(String::new())).collect(),
@@ -1025,6 +1142,7 @@ fn a_file_is_taken_only_from_a_package_of_the_same_manager() {
             package: package(name, "1.0.0"),
             id,
             may_ask: true,
+            at_host: false,
         };
         let packages = [
             one("one", "a", installed),

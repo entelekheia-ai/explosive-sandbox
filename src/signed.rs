@@ -166,13 +166,21 @@ pub(crate) struct Asked {
     /// Whether its host may be asked about it, for its word and for the archive. When not, what the caches have of that host still speaks for it
     /// and against it, and no name is told.
     pub may_ask: bool,
+    /// Whether the project's lockfile has it at the address its host has it at. Then what the host said of it, asked with leave for another folder, speaks
+    /// against this one too, and never for it.
+    pub at_host: bool,
 }
 
 impl Asked {
     /// One package can be in two places, and may be asked about for one of them alone.
     fn key(&self) -> (&str, &str, &str, bool) {
+        self.key_as(self.may_ask)
+    }
+
+    /// The key of the same package in a folder where it may be asked about, or in one where it may not.
+    fn key_as(&self, may_ask: bool) -> (&str, &str, &str, bool) {
         let Package { name, version } = &self.package;
-        (self.manager, name, version, self.may_ask)
+        (self.manager, name, version, may_ask)
     }
 }
 
@@ -204,7 +212,8 @@ fn signed_hash(host: &dyn Host, package: &Package, word: &Word) -> Result<Hash, 
 
 /// What is known of each of `packages`. Without a `network` no host is asked. One is
 /// asked only about the packages of its own manager, for the signatures that hold by one of its keys and the archives that the cache does not
-/// have, and nothing it gives is kept or run. Nothing at all is asked about one that says so ([`Asked::may_ask`]).
+/// have, and nothing it gives is kept or run. Nothing at all is asked about one that says so ([`Asked::may_ask`]); what is known of the same package from
+/// another folder is held against it when its address is its host's too ([`Asked::at_host`]).
 pub(crate) fn prove(
     packages: &[Asked],
     managers: &Managers,
@@ -343,13 +352,22 @@ pub(crate) fn prove(
         })
     });
     let archives: BTreeMap<_, _> = names.iter().map(|one| one.key()).zip(archives).collect();
-    let of = |n: usize| &archives[&packages[n].key()];
-    let prove = |n: usize| {
+    let own = |n: usize| &archives[&packages[n].key()];
+    // What was found out with leave, for another folder, of a package whose signed archive is not known here.
+    let lent = |n: usize| {
+        let one = &packages[n];
+        let is_known = own(n).as_ref().is_ok_and(|one| one.contents.is_some());
+        let is_open = one.at_host && !one.may_ask && !is_known;
+        let of_other = || archives.get(&one.key_as(true));
+        is_open.then(of_other).flatten().filter(|of| of.is_ok())
+    };
+    let of = |n: usize| lent(n).unwrap_or_else(|| own(n));
+    let judge = |n: usize, known: &Result<Known, Unproven>| {
         let is_it = |ids: &Option<Vec<Id>>| {
             ids.as_ref()
                 .is_some_and(|ids| ids.contains(&packages[n].id))
         };
-        match of(n) {
+        match known {
             Err(why) => Proved::Unproven(*why),
             Ok(one) if is_it(&one.contents) => Proved::Signed,
             Ok(one) if is_it(&one.other) => Proved::OtherInCache,
@@ -358,7 +376,7 @@ pub(crate) fn prove(
             Ok(_) => Proved::Unproven(Unproven::NoArchive),
         }
     };
-    let mut proofs: Vec<_> = (0..packages.len()).map(prove).collect();
+    let mut proofs: Vec<_> = (0..packages.len()).map(|n| judge(n, of(n))).collect();
     // Of each version of a package that takes a file, the hashes it has with the file of each that can give one, by the first place of that
     // one.
     let mut swapped: BTreeMap<_, Vec<(usize, Vec<Id>)>> = BTreeMap::new();
@@ -408,6 +426,13 @@ pub(crate) fn prove(
                 .find_map(unproven)
                 .map_or(Proved::Other, Proved::Unproven),
         };
+    }
+    // It speaks against this one, and lends it no step: nobody was asked about this folder.
+    for (n, proof) in proofs.iter_mut().enumerate() {
+        let is_good = matches!(proof, Proved::Signed | Proved::SignedWith(_));
+        if is_good && lent(n).is_some() {
+            *proof = judge(n, own(n));
+        }
     }
     // Where no host answered, what the cache has against a package is the last that is known of its host's word.
     let cached: BTreeMap<_, _> = {

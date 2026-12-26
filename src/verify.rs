@@ -286,6 +286,9 @@ struct Content {
     /// The packages that no host may be asked about, though each was as its archive, by their folder. What the caches have of their host's word
     /// speaks for them all the same.
     unasked: BTreeMap<Vec<u8>, Asked>,
+    /// The packages that were not compared and that no host may be asked about, whose lockfile has them at their host's address, by their folder. They
+    /// are among the unconfirmed ones, and what is known of their host's word speaks only against them.
+    unconfirmed: BTreeMap<Vec<u8>, Asked>,
     /// The lockfile that names a package, by the package's folder.
     locks: BTreeMap<Vec<u8>, Named>,
     /// The files that were let through for what they are.
@@ -556,7 +559,7 @@ fn compare(
     // A folder can stand for packages in the list, and the counts are not under the identifier.
     let altered = packages.iter().map(|(name, p)| (name.clone(), p.altered));
     let mut altered: Counts = altered.collect();
-    let said = content.said.clone();
+    let mut said = content.said.clone();
     for (name, said) in &said {
         let count = altered.entry(name.clone()).or_default();
         *count = said.altered.max(*count);
@@ -588,6 +591,15 @@ fn compare(
     let proved = at.iter().zip(&asked).zip(proofs);
     for ((path, one), proof) in proved {
         let (manager, proof) = (one.manager, proof.is());
+        if content.unconfirmed.contains_key(path) {
+            if !matches!(proof, Proved::Other | Proved::OtherInCache) {
+                continue;
+            }
+            // It is counted with what differs, and no longer with what is not known.
+            if let Some(said) = said.get_mut(manager) {
+                said.unconfirmed = said.unconfirmed.saturating_sub(1);
+            }
+        }
         let signatures = report.signatures.entry(manager.to_owned());
         let signatures = signatures.or_default();
         if matches!(proof, Proved::Signed | Proved::SignedWith(_)) {
@@ -1135,13 +1147,14 @@ impl Content {
     }
 
     /// Adds the package at `path`, whose files have the hash `id`, which `manager` is said to have and to be as `standing` says. Only one of a
-    /// manager that is known is ever proved, and nobody is asked about one that is `unasked`. `None` when `manager` is no name of one, and for a
-    /// package that is as its archive, or that is to be asked about, and has no name.
+    /// manager that is known is ever proved, and nobody is asked about one that is `unasked`. `at_host` is whether its lockfile is said to have it at its
+    /// host's address. `None` when `manager` is no name of one, and for a package that is as its archive, that is to be asked about, or that is
+    /// `at_host`, and has no name.
     fn add_package(
         &mut self,
         managers: &Managers,
         manager: &str,
-        standing: &str,
+        (standing, at_host): (&str, bool),
         path: &[u8],
         package: Option<Package>,
         id: Id,
@@ -1153,17 +1166,23 @@ impl Content {
         match (standing, managers.get(manager)) {
             ("altered", _) => said.altered += 1,
             (_, None) => said.unknown += 1,
-            ("unconfirmed", _) => said.unconfirmed += 1,
             (_, Some(manager)) => {
+                let is_unconfirmed = standing == "unconfirmed";
+                said.unconfirmed += u64::from(is_unconfirmed);
+                if is_unconfirmed && !at_host {
+                    return Some(());
+                }
                 let one = Asked {
                     manager: manager.adapter().name(),
                     package: package?,
                     id,
-                    may_ask: standing != "unasked",
+                    may_ask: !is_unconfirmed && standing != "unasked",
+                    at_host,
                 };
-                let all = match one.may_ask {
-                    true => &mut self.named,
-                    false => &mut self.unasked,
+                let all = match standing {
+                    "unconfirmed" => &mut self.unconfirmed,
+                    "unasked" => &mut self.unasked,
+                    _ => &mut self.named,
                 };
                 all.insert(path.to_vec(), one);
             }
@@ -1210,7 +1229,8 @@ fn read_member(
         let named = named.replacen("%40", "@", 1);
         let package = Some(package_of(&named)?);
         content.add_lock("intact", &path, qualifier("lock"))?;
-        content.add_package(managers, manager, "intact", &path, package, content_id)?;
+        let standing = ("intact", false);
+        content.add_package(managers, manager, standing, &path, package, content_id)?;
         (path, Had::Package(content_id))
     } else if let Some(fragment) = &parsed.fragment {
         let refinement = |key: &str| {
@@ -1221,9 +1241,8 @@ fn read_member(
         let known: &[&str] = match kind {
             None => &[],
             Some("links") => &["kind", "manager"],
-            Some("intact" | "unasked" | "claimed" | "unconfirmed") => {
-                &["kind", "manager", "claims", "lock"]
-            }
+            Some("intact" | "claimed") => &["kind", "manager", "claims", "lock"],
+            Some("unasked" | "unconfirmed") => &["kind", "manager", "claims", "lock", "address"],
             Some("altered") => &["kind", "manager", "claims"],
             Some(_) => &["kind"],
         };
@@ -1247,7 +1266,13 @@ fn read_member(
             Some(standing @ ("intact" | "unasked" | "claimed" | "altered" | "unconfirmed")) => {
                 let content_id = id("swh:1:dir:")?;
                 let manager = refinement("manager")?;
-                let package = if matches!(standing, "intact" | "unasked" | "claimed") {
+                let at_host = match refinement("address") {
+                    None => false,
+                    Some("host") => true,
+                    Some(_) => return None,
+                };
+                let is_named = matches!(standing, "intact" | "unasked" | "claimed") || at_host;
+                let package = if is_named {
                     let named = String::from_utf8(decode(refinement("claims")?)?).ok()?;
                     Some(package_of(&named)?)
                 } else {
@@ -1255,6 +1280,7 @@ fn read_member(
                 };
                 let at = decode(&fragment.path)?;
                 content.add_lock(standing, &at, refinement("lock"))?;
+                let standing = (standing, at_host);
                 content.add_package(managers, manager, standing, &at, package, content_id)?;
                 Had::Package(content_id)
             }
@@ -1372,7 +1398,9 @@ impl Compare<'_> {
                             self.report.untracked.add(&path);
                             let content = self.content;
                             let one = content.named.get(&path);
-                            if let Some(one) = one.or_else(|| content.unasked.get(&path)) {
+                            let one = one.or_else(|| content.unasked.get(&path));
+                            let one = one.or_else(|| content.unconfirmed.get(&path));
+                            if let Some(one) = one {
                                 self.to_prove.push((path.clone(), one.clone()));
                             }
                         }

@@ -5,7 +5,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 
 use super::*;
 use crate::compose::tests::Rig;
-use crate::packages::npm::tests::{Npm, integrity};
+use crate::packages::npm::tests::{Npm, integrity, pnpm_lock};
 
 #[test]
 fn a_lockfile_gives_the_packages_that_have_no_address_of_their_own() {
@@ -50,7 +50,9 @@ fn a_lockfile_gives_the_names_that_are_not_a_packages_own() {
 
 /// A lockfile of version 9 whose packages are `packages`, as they are written.
 fn nine(packages: &str) -> String {
-    format!("lockfileVersion: '9.0'\n\npackages:\n\n{packages}\nsnapshots:\n\n  x@1.0.0: {{}}\n")
+    format!(
+        "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {{}}\n\npackages:\n\n{packages}\nsnapshots:\n\n  a@1.0.0: {{}}\n"
+    )
 }
 
 /// What the lockfile `text` says of `package`: `None` when it vouches for nothing at all, and `Some(None)` when it has it and names no archive.
@@ -174,17 +176,90 @@ fn an_entry_that_says_more_or_is_there_twice_names_no_archive() {
     assert_eq!(archive_of(text, "a@1.0.0"), Some(None));
 }
 
+/// Class: a package named by half an entry: version 9 has the hash of a package in `packages`, and that it is installed in `snapshots`.
+#[test]
+fn an_entry_of_version_9_with_no_snapshot_names_no_archive() {
+    let with = |snapshots: &str| {
+        let text = nine("  a@1.0.0:\n    resolution: {integrity: sha512-good==}\n");
+        let (head, _) = text.split_once("snapshots:").unwrap();
+        archive_of(&format!("{head}{snapshots}"), "a@1.0.0")
+    };
+    let good = Some(Some("sha512-good==".to_owned()));
+    for one in [
+        "snapshots:\n\n  a@1.0.0: {}\n",
+        "snapshots:\n\n  a@1.0.0(b@1.0.0):\n    dependencies:\n      b: 1.0.0\n",
+        "snapshots:\n\n  'a@1.0.0':\n    optional: true\n",
+    ] {
+        assert_eq!(with(one), good, "{one}");
+    }
+    for none in [
+        "",
+        "snapshots: {}\n",
+        "snapshots:\n",
+        "snapshots:\n\n  a@1.0.1: {}\n",
+        "snapshots:\n\n  /a@1.0.0: {}\n",
+        "snapshots:\n\n  b@1.0.0:\n    a@1.0.0: {}\n",
+        "settings:\n\n  a@1.0.0: {}\n",
+    ] {
+        assert_eq!(with(none), Some(None), "{none}");
+    }
+}
+
+/// Class: a package named by the lockfile of other folders than the one it is in.
+#[test]
+fn a_lockfile_is_of_the_folders_it_has_and_of_no_other() {
+    let of = |version: &str, importers: &str| {
+        let text = format!(
+            "lockfileVersion: '{version}'\n\n{importers}packages:\n\n  x@1.0.0:\n    dev: true\n"
+        );
+        let lock = locked(&text).unwrap();
+        ["", "sub", "SUB", "sub/in", "other"].map(|folder| lock.is_of(folder))
+    };
+    let [root, sub] = [
+        [true, false, false, false, false],
+        [true, true, false, false, false],
+    ];
+    let none = [false; 5];
+    for version in ["9.0", "6.0"] {
+        assert_eq!(of(version, "importers:\n\n  .: {}\n\n"), root);
+        let own = "importers:\n\n  sub:\n    dependencies:\n      x:\n        specifier: 1.0.0\n        version: 1.0.0\n\n";
+        assert_eq!(of(version, own), sub);
+        assert_eq!(of(version, "importers: {}\n\n"), none);
+        // Which of the two it is of cannot be told on a disk that ignores case.
+        assert_eq!(
+            of(version, "importers:\n\n  sub: {}\n\n  SUB: {}\n\n")[1..3]
+                .iter()
+                .filter(|is| **is)
+                .count(),
+            1
+        );
+    }
+    assert_eq!(of("9.0", ""), none);
+    // Version 6 has none for a project with no workspaces.
+    assert_eq!(of("6.0", ""), root);
+    assert_eq!(
+        of(
+            "6.1",
+            "dependencies:\n  x:\n    specifier: 1.0.0\n    version: 1.0.0\n\n"
+        ),
+        root
+    );
+}
+
 /// Class: a lockfile that costs the host much more than its size.
 #[test]
 fn a_lockfile_with_more_packages_than_are_told_apart_vouches_for_nothing() {
     for (count, is_read) in [(MAX_ENTRIES, true), (MAX_ENTRIES + 1, false)] {
         let all: String = (0..count).map(|n| format!("  a@{n}:\n")).collect();
-        let text = format!("lockfileVersion: '9.0'\npatchedDependencies:\n{all}packages:\n{all}");
-        assert_eq!(
-            locked(&text).unwrap().archives.is_some(),
-            is_read,
-            "{count}"
-        );
+        let small = "packages:\n  a@1:\n";
+        for text in [
+            format!("patchedDependencies:\n{all}packages:\n{all}"),
+            format!("{small}snapshots:\n{all}"),
+            format!("importers:\n{all}{small}"),
+        ] {
+            let lock = locked(&format!("lockfileVersion: '9.0'\n{text}")).unwrap();
+            assert_eq!(lock.archives.is_some(), is_read, "{count}, {}", &text[..20]);
+        }
     }
 }
 
@@ -396,10 +471,7 @@ fn the_packages_are_known_where_pnpm_keeps_them_and_the_links_to_them_have_one_m
         &b,
     );
     let of = integrity(b"any");
-    let lock = format!(
-        "lockfileVersion: '9.0'\n\npackages:\n\n  a@1.0.0:\n    resolution: {{integrity: {of}}}\n\n  '@s/b@1.0.0':\n    \
-         resolution: {{integrity: {of}}}\n"
-    );
+    let lock = pnpm_lock(&[("a@1.0.0", &of), ("@s/b@1.0.0", &of)]);
     let registries = "registries:\n  default: https://registry.npmjs.org/\n";
     rig.write(&[
         ("pnpm-lock.yaml", &lock),
@@ -523,9 +595,7 @@ fn a_name_is_public_when_the_public_registrys_word_on_the_archive_is_at_hand() {
         &a,
     );
     let of = integrity(b"a");
-    let lock = format!(
-        "lockfileVersion: '9.0'\n\npackages:\n\n  '@s/a@1.0.0':\n    resolution: {{integrity: {of}}}\n"
-    );
+    let lock = pnpm_lock(&[("@s/a@1.0.0", &of)]);
     rig.write(&[
         ("pnpm-lock.yaml", &lock),
         ("node_modules/.modules.yaml", "{\n  \"hoistPattern\": []\n}"),

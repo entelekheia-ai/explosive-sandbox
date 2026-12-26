@@ -225,6 +225,7 @@ impl Project for Vendored<'_> {
                 None => Err(NotAsked::NoEvidence),
             },
             ask_as_reference: None,
+            at_host: false,
             doubts,
             reference,
             from_host: false,

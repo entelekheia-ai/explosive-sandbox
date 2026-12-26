@@ -157,3 +157,29 @@ fn the_lines_of_a_block_of_text_are_no_keys() {
     // One with no line.
     assert_eq!(keys("b: |-\ne: 1").unwrap(), want);
 }
+
+/// Class: a line that costs the host many times its size.
+#[test]
+fn a_text_with_more_than_64_levels_is_not_read() {
+    let of = |text: String| read(&text, &mut |_, _| ()).is_some();
+    // The outermost map is one, and the list and what is in it are the others.
+    for (deep, want) in [(63, true), (64, false), (1 << 20, false)] {
+        assert_eq!(
+            of(format!("a:\n  {}x\n", "- ".repeat(deep))),
+            want,
+            "{deep}"
+        );
+    }
+    let maps = |deep: usize| -> String {
+        let line = |n| format!("{}a:\n", "  ".repeat(n));
+        (0..deep).map(line).collect()
+    };
+    for (deep, want) in [(64, true), (65, false)] {
+        assert_eq!(of(maps(deep)), want, "{deep}");
+        assert_eq!(
+            of(format!("a: {}{}\n", "[".repeat(deep), "]".repeat(deep))),
+            want,
+            "{deep}"
+        );
+    }
+}

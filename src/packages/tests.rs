@@ -141,6 +141,7 @@ impl Project for &Made {
             lockfile: None,
             ask: (self.ask)(),
             ask_as_reference: None,
+            at_host: false,
             doubts: Vec::new(),
             reference: (self.reference)(),
             from_host: self.from_host,

@@ -15,8 +15,6 @@ use shape::Value;
 
 /// The lockfile. As npm's, the nearest one above a package's outermost `node_modules` speaks for it.
 pub(crate) const LOCK: &str = "pnpm-lock.yaml";
-/// The settings of a project, beside its `.npmrc`.
-pub(crate) const WORKSPACE: &str = "pnpm-workspace.yaml";
 /// What pnpm keeps of an installation, in the `node_modules` it is in.
 pub(crate) const MODULES_FILE: &str = ".modules.yaml";
 
@@ -29,28 +27,23 @@ pub(crate) struct Lock {
     pub packages: HashMap<String, String>,
     /// The names a package is installed under that are not its own, each with the package.
     pub aliases: HashSet<(String, String)>,
-    /// Every package it has, with the hash of the one archive it asks for; `None` for one with no such hash, with two, or that is installed
-    /// with a patch. All of it is `None` when the lockfile is not, to its last line, as pnpm writes it: it then vouches for no package.
+    /// Every package it has, with the hash of the one archive it asks for; `None` for one with no such hash, with two, that is installed
+    /// with a patch, or that version 9 has no entry for in `snapshots`, where it has what is installed. All of it is `None` when the lockfile is not, to its last line, as pnpm writes it: it then vouches for no package.
     pub archives: Option<HashMap<String, Option<String>>>,
-    /// The folders it is the lockfile of, from its own and [`folded`].
-    pub importers: HashSet<String>,
+    /// The folders it is the lockfile of, from its own, which is `.`: each [`folded`], and as it is written.
+    pub importers: HashMap<String, String>,
 }
 
-/// Whether the project's own settings in `text`, a [`WORKSPACE`], can have pnpm pass over the lockfile that is there. It is not read as YAML: a name that
-/// is anywhere in it counts, and so does an escape, in which there could be one.
-pub(crate) fn passes_over(text: &str) -> bool {
-    let is_set = |line: &str| {
-        let is_on = |name: &str| {
-            let on = line.trim_end().strip_suffix(": true");
-            on == Some(name.trim_end_matches(':'))
-        };
-        // The last does nothing in pnpm 10.33, and says the same all the same.
-        let flags = ["useLockfile", "sharedWorkspaceLockfile", "lockfile:"];
-        line.contains("lockfileDir") || { flags }
-            .iter()
-            .any(|name| line.contains(name) && !is_on(name))
-    };
-    text.contains('\\') || text.lines().any(is_set)
+impl Lock {
+    /// Whether it is the lockfile of `folder`, the one that holds the packages, as it is from the lockfile's own, empty for that one: a folder that it
+    /// has. Its own is one when it has any: pnpm keeps the packages of all of them beside the lockfile, and writes no `.` where that folder has no manifest.
+    pub(crate) fn is_of(&self, folder: &str) -> bool {
+        if folder.is_empty() {
+            return !self.importers.is_empty();
+        }
+        let of = self.importers.get(&folded(folder));
+        of.is_some_and(|is| is == folder)
+    }
 }
 
 /// Reads the lockfile `text`; `None` for one of another version than those known.
@@ -79,7 +72,8 @@ fn by_shape(text: &str) -> Option<Lock> {
     let mut entries: HashMap<&str, (Option<String>, bool)> = HashMap::new();
     let mut patched: HashSet<&str> = HashSet::new();
     let (mut aliases, mut version, mut is_whole) = (HashSet::new(), None, true);
-    let mut importers = HashSet::new();
+    let (mut importers, mut has_importers) = (HashMap::new(), false);
+    let mut installed: HashSet<&str> = HashSet::new();
     let is_group = |key: &str| {
         matches!(
             key,
@@ -96,10 +90,15 @@ fn by_shape(text: &str) -> Option<Lock> {
     shape::read(text, &mut |path, value| match (path, value) {
         (["lockfileVersion"], Value::Word(word)) => version = Some(word),
         // A section on one line has nothing in it.
-        (["packages" | "importers" | "snapshots" | "patchedDependencies"], value) => {
+        ([section @ ("packages" | "importers" | "snapshots" | "patchedDependencies")], value) => {
             is_whole &= matches!(value, Value::Open | Value::Inline("{}"));
+            has_importers |= *section == "importers";
         }
-        (["importers", key], _) => _ = importers.insert(folded(key)),
+        // Each of these costs more than its line.
+        (["importers", _], _) if importers.len() >= MAX_ENTRIES => is_whole = false,
+        (["snapshots", _], _) if installed.len() >= MAX_ENTRIES => is_whole = false,
+        (["importers", key], _) => _ = importers.insert(folded(key), (*key).to_owned()),
+        (["snapshots", key], _) if !key.starts_with('/') => _ = installed.insert(package(key)),
         (["patchedDependencies", key], _) => {
             patched.insert(name_of(key));
         }
@@ -128,6 +127,10 @@ fn by_shape(text: &str) -> Option<Lock> {
     })?;
     let is_six = version? != "9.0";
     is_whole.then_some(())?;
+    if is_six && !has_importers {
+        // It then has the packages of its own folder alone, beside `packages`.
+        importers.insert(".".to_owned(), ".".to_owned());
+    }
     // What is said once, or the same each time.
     let add =
         |all: &mut HashMap<_, _>, of: &str, hash: Option<String>| match all.entry(of.to_owned()) {
@@ -140,12 +143,13 @@ fn by_shape(text: &str) -> Option<Lock> {
         // Version 9 has a package once, whatever its peers are. Version 6 has it for each set of them.
         let is_key = key.starts_with('/') == is_six && (is_six || !key.contains('('));
         let of = package(key);
+        let is_installed = is_six || installed.contains(of);
         let is_patched = patched.contains(name_of(of));
         add(&mut packages, of, hash.clone());
         add(
             &mut archives,
             of,
-            hash.filter(|_| is_key && !is_told && !is_patched),
+            hash.filter(|_| is_key && is_installed && !is_told && !is_patched),
         );
     }
     let known = packages.into_iter();

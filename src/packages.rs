@@ -107,8 +107,8 @@ pub(crate) trait Adapter: Sync {
     fn is_commands(&self, _folder: &str) -> bool {
         false
     }
-    /// The kind of lockfile that a file with this name is, in any case and whether it is read here or not; `None` for one that is none. The tool goes by
-    /// one alone of each kind that it finds, so another one beside that, or nearer to a package, takes its word away. Compare the name as
+    /// The kind of lockfile that a file with this name is, in any case and whether it is read here or not; `None` for one that is none. One alone of
+    /// each kind governs a folder, so another one beside that, or nearer to a package, takes its word away. Compare the name as
     /// [`folded`] gives it.
     fn lockfile(&self, _name: &str) -> Option<&'static str> {
         None
@@ -171,6 +171,9 @@ pub(crate) struct Claim {
     /// The same, by evidence that is of the archive in `reference`: it takes the place of `ask` for a package that was compared with that one, and
     /// says nothing of any other.
     pub ask_as_reference: Option<Package>,
+    /// Whether the lockfile has `lockfile` at the address its host has that package at. It is told of a package that its host may not be asked about,
+    /// and only against it: what the host is known to have signed by that name is then what was to be here.
+    pub at_host: bool,
     /// What does not agree about who it is.
     pub doubts: Vec<PackageDoubt>,
     /// What to compare it with, when that is at hand.
@@ -178,7 +181,9 @@ pub(crate) struct Claim {
     /// Whether a cache has it that the host gave `reference` under the package's name. Only then has one that is as its reference the
     /// host's name in the record, when the host may be asked about it too.
     pub from_host: bool,
-    /// The lockfile that names the package: only one that is, without doubt, the one the tool goes by, read as the tool reads it.
+    /// The lockfile that names the package: the one that governs its folder, when it has the hash of an archive for this package, read as the tool reads
+    /// it, and no other lockfile says otherwise. It is told from lockfiles alone. What the tool would install by them today, with the settings, the hooks and the
+    /// manifests of the project, is not looked at.
     pub lock: Option<Lock>,
 }
 

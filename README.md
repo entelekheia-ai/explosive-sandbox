@@ -154,7 +154,8 @@ Every run leaves an unsigned line in the [journal](https://github.com/entelekhei
 Each answer stands alone: the run above can still end with the verdict `ok`. explosive-sandbox observes results; judging
 whether code is safe stays with you.
 
-`verify` compares what ran with the project's commit and with npm's signatures. Ask for it with the run, as above, or later:
+`verify` compares what ran with the project's commit, and its installed packages with what vouches for them: npm's signatures, or the hashes in the
+commit's lockfile. Ask for it with the run, as above, or later:
 
 ```sh
 explosive-sandbox verify --run <localName> --repo <project>
@@ -162,7 +163,7 @@ explosive-sandbox verify --run <localName> --repo <project>
 
 | Answer | Exit code of `verify` | Meaning |
 |---|---|---|
-| `verified` | 0 | Every file is the commit's or belongs to a package npm signed, except the files the first line names. |
+| `verified` | 0 | Every file is the commit's or belongs to a package that npm signed or the commit's lockfile names. The first line counts each, and names the exceptions. |
 | `differs` | 1 | A tracked file or a package was changed. |
 | none | 2 | The run cannot be compared, and the output says why. |
 | `unconfirmed` | 3 | Nothing differs, and something could not be checked, such as build output. |
@@ -172,8 +173,8 @@ The answer is kept, and `status` shows it.
 **Network.** Runs stay offline. `verify` sends `registry.npmjs.org` the names and versions of the packages whose signature or archive is missing
 from npm's cache. `--offline` keeps it on this machine, and `"verifyNetwork": "never"` in the policy does so for every caller.
 
-**Limits.** The project's own `.git` is outside the comparison. npm's signature proves that the package came from its registry, not that
-it is safe.
+**Limits.** The project's own `.git` is outside the comparison. npm's signature proves that the package came from its registry, and the
+lockfile that it is the one the project asked for. Neither says that it is safe.
 
 [Verifying a run](https://github.com/entelekheia-ai/explosive-sandbox/blob/main/docs/reference/verify.md) has the rules: what is compared, what is asked of the network and what is let through.
 
