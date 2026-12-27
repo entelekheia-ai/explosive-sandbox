@@ -28,7 +28,7 @@ echo "$1 $2" >> "$d/calls"
 [ -z "$CONTAINER_ES_FAKE" ] || echo inherited >> "$d/calls"
 case "$*" in
 "system status") echo "status running" ;;
-"image ls") printf 'NAME TAG DIGEST\nalpine latest abc\n' ;;
+"image ls -q") echo alpine:latest ;;
 "run -d "*)
   for a; do case $a in type=bind,source=*) c=${a#type=bind,source=}; c=${c%,target=*} ;; esac; done
   echo "$c" > "$d/clone"

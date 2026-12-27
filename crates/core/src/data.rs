@@ -3,8 +3,8 @@
 //! journal live.
 //!
 //! Layout under the directory, all created mode 0700: `policy.json`, `launchers/`, `work/native/` (the
-//! launchers' read-write exception), `work/container/`, `queue/` and `journal/`; `certificates/` is made when there is
-//! the first. The queue, the journal and the certificates are never under `work/`, which a native workload can write.
+//! launchers' read-write exception), `work/container/`, `queue/` and `journal/`; `work/trash/` and `certificates/` are made when there is
+//! the first of what they hold. The queue, the journal and the certificates are never under `work/`, which a native workload can write.
 
 use std::ffi::CString;
 use std::ffi::{OsStr, OsString};
@@ -98,6 +98,12 @@ pub fn container_root(data: &Path) -> PathBuf {
 /// `/var`), because the sandbox matches the exception against real paths.
 pub fn native_root(data_dir: &Path) -> PathBuf {
     data_dir.join("work").join("native")
+}
+
+/// Where the stages of ended runs wait to be deleted, `<data>/work/trash/`: on the volume of the stages, since they are renamed into it, and
+/// outside what a native run may write. Nothing reads from it, and no path in it is ever given to a run.
+pub fn trash_dir(data: &Path) -> PathBuf {
+    data.join("work").join("trash")
 }
 
 /// Creates `data` and the directories of the layout, mode 0700 (an existing directory keeps its

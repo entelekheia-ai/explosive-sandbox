@@ -330,8 +330,9 @@ process of the run. There is no file to plant and nothing to poll. The app uses 
   stages in it, a run deletes its own before it releases its slot, as today, and answers after. It deletes with
   the stage's own helpers, which follow no link. The slot is free sooner too: today it is held through the
   deletion.
-- **One probe.** `container system status` and the image list are asked before the queue, and again only when
-  the run had to wait. `image ls -q` takes 0.02 s where `image ls` takes 0.12.
+- **One probe.** `container system status` is asked before the queue, and again only when the image is found
+  missing. The image is looked for right before `container run` too, waited or not: `container run` fetches one
+  that is not there, which no user asked for. `image ls -q` takes 0.02 s where `image ls` takes 0.12.
 - **The disk is walked when something may have changed.** This was built ahead of this plan (`Pace`,
   `src/backend/container.rs`). Every 100 ms the run asks the kernel what the virtual machine's process wrote
   (`ri_logical_writes` of `proc_pid_rusage`) and what is free on the volume. A walk is due when the first moved
@@ -580,11 +581,12 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
 - [ ] **Track 3 — What a run costs.** The trash and its limit, the single probe, the journal read from its end,
       and the doubt that is missing on a link to another version. The disk watch is fixed before this plan
       starts, by the rule under "The cost of a run". At the end, on a project of some 17,000 files, a run
-      answers in half the time of before, measured on the same machine; an idle run uses at most 5% of a core,
-      with that fix in; a deletion that was killed is finished by the next run; four runs in a loop for ten
-      minutes never leave more than four stages in the trash; a link to another version than the lockfile's
-      leaves a doubt in the record; and a link planted in a stage is not followed by the deletion. A security
-      review on the strongest model reads it before it merges.
+      answers in some half of the time of before (it came to 52% for a container, of which 1 s is the start of
+      its machine and the command, and to 42% for a native run), measured on the same machine; an idle run uses
+      at most 5% of a core, with that fix in; a deletion that was killed is finished by the next run; four runs
+      in a loop for ten minutes never leave more than four stages in the trash; a link to another version than
+      the lockfile's leaves a doubt in the record; and a link planted in a stage is not followed by the
+      deletion. A security review on the strongest model reads it before it merges.
 - [ ] **Track 4 — Admission and usage.** The rule, the optional `maxConcurrent`, the published sample, the
       status document. It starts with a working day's numbers of memory. At the end, with room, four container
       runs work at once and a fifth waits; native runs waiting for each other hold no slot, and a container run

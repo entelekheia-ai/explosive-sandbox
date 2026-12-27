@@ -22,7 +22,7 @@ const PROGRAM: &str = r#"#!/bin/sh
 : > "${0%/*}/started"
 case "$1 $2" in
 "system status") echo "status running" ;;
-"image ls") printf 'NAME TAG DIGEST\nno-such-image latest abc\n' ;;
+"image ls") echo no-such-image:latest ;;
 esac
 "#;
 

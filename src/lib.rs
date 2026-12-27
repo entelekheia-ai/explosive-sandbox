@@ -173,6 +173,10 @@ enum Command {
         #[arg(long)]
         secure: bool,
     },
+    /// Delete the stages that ended runs left in the trash, giving way to every other process; it ends at once while another one does.
+    /// A run starts it once it has answered.
+    #[command(hide = true)]
+    EmptyTrash,
     /// Hold a queue slot for a while; used only by the two-process queue tests.
     #[command(hide = true)]
     QueueHold {
@@ -484,6 +488,17 @@ pub fn command() -> u8 {
                 Err(e) => {
                     eprintln!("mcp: {e}");
                     1
+                }
+            }
+        }
+        Command::EmptyTrash => {
+            let emptied = data::data_dir()
+                .and_then(|data| stage::trash::empty_giving_way(&data::canonical(&data)));
+            match emptied {
+                Ok(()) => 0,
+                Err(refusal) => {
+                    eprintln!("empty-trash: {}", refusal.reason);
+                    2
                 }
             }
         }

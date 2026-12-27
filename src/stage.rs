@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The run directory: an APFS clone of the project plus the inline files, a snapshot taken before the
-//! run, the changed files read after it, and removal when the stage is dropped.
+//! run, the changed files read after it, and its way into the trash ([`trash`]), or its removal, when the stage is dropped.
 //!
 //! The workload controls the run directory's contents while it runs, and this process works outside
 //! the sandbox. So every host operation here goes through a directory descriptor opened with
@@ -36,6 +36,7 @@ use crate::state::{
 use crate::verdict::ChangedFile;
 
 pub(crate) mod image;
+pub(crate) mod trash;
 pub(crate) mod tree;
 
 use tree::{Entry, Gap, Gaps, Id, Kind};
@@ -82,6 +83,8 @@ pub struct Stage {
     unsettled: OnceLock<()>,
     /// Set when the VM that holds the stage may still run.
     kept: OnceLock<()>,
+    /// Where it goes when it is dropped, in place of being deleted then.
+    trash: OnceLock<PathBuf>,
     /// The directories from the run directory down to `project/`: one on the clone path, two (the
     /// mount point, then `project`) on the image path.
     project_path: Vec<CString>,
@@ -338,6 +341,7 @@ impl Stage {
             changes: OnceLock::new(),
             unsettled: OnceLock::new(),
             kept: OnceLock::new(),
+            trash: OnceLock::new(),
             project_path: project_path
                 .iter()
                 .map(|c| CString::new(*c).expect("a literal without NUL"))
@@ -735,6 +739,19 @@ impl Stage {
         let _ = self.kept.set(());
     }
 
+    /// Has the drop of this stage move it into `trash`, a directory of the same volume, for [`trash::start_emptying`] to have deleted later. The drop still
+    /// deletes it itself when it cannot be moved or a process of the run may be alive.
+    pub(crate) fn leave_to(&self, trash: PathBuf) {
+        let _ = self.trash.set(trash);
+    }
+
+    /// Whether another volume is mounted in the run directory.
+    fn has_mount(&self) -> bool {
+        let mount = CString::new(image::MOUNT_DIR).expect("a literal without NUL");
+        let mount = step_dir(&self.root_fd, &mount, false);
+        mount.is_ok_and(|mount| fstat_dev(&mount) != fstat_dev(&self.root_fd))
+    }
+
     /// The files created or modified in the clone since the snapshot, sorted by path. Every path's
     /// bytes and every file's content count against `cap`; the list stops at the first path that does
     /// not fit. Returns the list and whether anything was cut (a path, content, a tree that could not be walked
@@ -905,7 +922,21 @@ impl Drop for Stage {
         }
         // The image goes first: emptying the run directory would otherwise descend into the mounted
         // volume, and the rmdir of its mount point would fail with EBUSY.
-        drop(self.image.take());
+        let is_detached = match self.image.take() {
+            Some(image) => {
+                drop(image);
+                !self.has_mount()
+            }
+            None => true,
+        };
+        // A volume that did not let go is looked for by the place it was mounted at.
+        if is_detached
+            && self.unsettled.get().is_none()
+            && let Some(trash) = self.trash.get()
+            && trash::take(trash, &self.work_fd, &self.run_id, &self.root_fd)
+        {
+            return;
+        }
         // Removal goes through the descriptors opened at creation, so a run directory the workload
         // renamed away and replaced by a link is emptied where it really is and the link is left.
         let _ = empty_fd(&self.root_fd);

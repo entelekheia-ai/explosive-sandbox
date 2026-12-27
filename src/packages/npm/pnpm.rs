@@ -4,14 +4,14 @@
 mod shape;
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use sha2::{Digest, Sha256};
 
 use crate::spec::passes_tests;
 
-use super::signatures::REGISTRY;
+use super::signatures::{REGISTRY, is_version};
 use super::{MAX_ENTRIES, Package, folded};
 use shape::Value;
 
@@ -34,6 +34,18 @@ pub(crate) struct Lock {
     pub archives: Option<HashMap<String, Option<String>>>,
     /// The folders it is the lockfile of, from its own, which is `.`: each [`folded`], and as it is written.
     pub importers: HashMap<String, String>,
+    /// What each folder and each package has under a name: every package, as `name@version`, that some entry of it has there, as one with
+    /// other peers can have another. An empty one stands for what is no version, as a folder, of which nothing can be told.
+    pub needs: HashMap<(Holder, String), BTreeSet<String>>,
+}
+
+/// Who has a package installed for it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Holder {
+    /// A folder of the lockfile, as it writes it.
+    Folder(String),
+    /// A package, as its folder in pnpm's store starts ([`holder_in`]).
+    Package(String),
 }
 
 impl Lock {
@@ -89,7 +101,38 @@ fn by_shape(text: &str) -> Option<Lock> {
             aliases.insert((name.to_owned(), to.to_owned()));
         }
     };
+    let (mut needs, mut needed) = (HashMap::<_, BTreeSet<String>>::new(), 0);
+    let mut need = |holder: Holder, name: &str, to: &str| {
+        needed += 1;
+        if needed > MAX_ENTRIES {
+            return false;
+        }
+        let to = package(to);
+        let full = match to.rfind('@').is_some_and(|at| at > 0) {
+            true => to.to_owned(),
+            false => format!("{name}@{to}"),
+        };
+        let is_plain = { full.rsplit_once('@') }.is_some_and(|(_, version)| is_version(version));
+        let full = if is_plain { full } else { String::new() };
+        let all = needs.entry((holder, name.to_owned())).or_default();
+        all.insert(full);
+        true
+    };
+    // Notes what a line says is needed, and whether there is room for it.
+    let mut fits = |path: &[&str], value: Value| match (path, value) {
+        (["importers", folder, group, name, "version"], Value::Word(to)) if is_group(group) => {
+            need(Holder::Folder((*folder).to_owned()), name, to)
+        }
+        ([group, name, "version"], Value::Word(to)) if is_group(group) => {
+            need(Holder::Folder(".".to_owned()), name, to)
+        }
+        (["snapshots" | "packages", key, group, name], Value::Word(to)) if is_group(group) => {
+            need(Holder::Package(package(key).replace('/', "+")), name, to)
+        }
+        _ => true,
+    };
     shape::read(text, &mut |path, value| match (path, value) {
+        _ if !fits(path, value) => is_whole = false,
         (["lockfileVersion"], Value::Word(word)) => version = Some(word),
         // A section on one line has nothing in it.
         ([section @ ("packages" | "importers" | "snapshots" | "patchedDependencies")], value) => {
@@ -160,6 +203,7 @@ fn by_shape(text: &str) -> Option<Lock> {
         aliases,
         archives: Some(archives),
         importers,
+        needs,
     })
 }
 
@@ -216,6 +260,17 @@ pub(crate) fn is_kept_in(step: &str, package: &Package) -> bool {
     rest.is_some_and(|rest| {
         rest.is_empty() || rest.starts_with('_') && !rest.contains("_patch_hash=")
     })
+}
+
+/// The package that `step`, a folder of pnpm's store, is of, with each slash as a plus. One whose name was cut is of none that a lockfile has.
+pub(crate) fn holder_in(step: &str) -> &str {
+    let mut signs = step.match_indices('@').filter(|(at, _)| *at > 0);
+    let Some((sign, _)) = signs.next() else {
+        return step;
+    };
+    // No version has an underscore, and a name can.
+    let end = step[sign..].find('_').map_or(step.len(), |at| sign + at);
+    &step[..end]
 }
 
 /// The registries pnpm installed from, as its versions to 11.22 keep them.

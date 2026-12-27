@@ -82,6 +82,7 @@ pub fn run_text(
                     Some(started + wait),
                     cancelled,
                 )?;
+                stage.leave_to(data::trash_dir(&data));
                 let waited = started.elapsed().saturating_sub(stage.built());
                 hash_stage(&stage, &run, context, cancelled);
                 Ok((stage, millis(waited)))
@@ -100,8 +101,12 @@ pub fn run_text(
             drive(&backend, &policy, &run, context, &data, wait, stop, |id| {
                 let orphans = stopping_orphans(data::container_root(&data));
                 let stage = container_stage(&data, id, &run, &policy, &orphans)?;
-                backend.note_image();
-                hash_stage(&stage, &run, context, cancelled);
+                stage.leave_to(data::trash_dir(&data));
+                std::thread::scope(|scope| {
+                    // It takes 0.05 s, and the files are read meanwhile.
+                    scope.spawn(|| backend.note_image());
+                    hash_stage(&stage, &run, context, cancelled);
+                });
                 Ok((Box::new(stage), 0))
             })
         }
