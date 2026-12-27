@@ -18,7 +18,7 @@ case "$1 $2" in
 "image ls") printf 'NAME TAG DIGEST\nalpine latest abc\n' ;;
 "run -d")
   : > "$ES_FAKE_RIG/up"
-  until [ -e "$ES_FAKE_RIG/gate" ]; do sleep 0.02; done
+  until [ -e "$ES_FAKE_RIG/gate" ] || [ ! -d "$ES_FAKE_RIG" ]; do sleep 0.02; done
   exit 0 ;;
 "stop --time")
   [ ! -e "$ES_FAKE_RIG/nostop" ] ;;
@@ -227,6 +227,8 @@ fn stop_takes_a_waiting_run_out_of_the_queue_and_leaves_the_one_at_work() {
     assert!(first.0.try_wait().unwrap().is_none(), "the other goes on");
     let (answer, code) = stop(&rig, name);
     assert_eq!((answer["ok"].clone(), code), (json!(false), Some(2)));
+    std::fs::write(rig.root.join("gate"), "").unwrap();
+    first.0.wait().unwrap();
 }
 
 /// A process that is suspended cannot answer. It is not killed, and the command says that it did not stop.

@@ -24,7 +24,7 @@ case "$1 $2" in
 "image ls") printf 'NAME TAG DIGEST\nalpine latest abc\n' ;;
 "run -d")
   : > "$ES_FAKE_RIG/up"
-  until [ -e "$ES_FAKE_RIG/gate" ]; do sleep 0.02; done
+  until [ -e "$ES_FAKE_RIG/gate" ] || [ ! -d "$ES_FAKE_RIG" ]; do sleep 0.02; done
   echo 'the fake never starts' >&2
   exit 1 ;;
 esac
