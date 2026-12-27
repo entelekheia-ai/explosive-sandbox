@@ -23,7 +23,7 @@ struct ExplosiveSandboxApp: App {
 
   var body: some Scene {
     MenuBarExtra {
-      MenuRoot(app: delegate, model: delegate.queue, policy: delegate.policy, container: delegate.container)
+      MenuRoot(app: delegate, model: delegate.queue, policy: delegate.policy, container: delegate.container, connection: delegate.connection)
     } label: {
       BarLabel(model: delegate.queue)
     }
@@ -65,27 +65,30 @@ private struct MenuRoot: View {
   @ObservedObject var model: QueueModel
   @ObservedObject var policy: PolicyModel
   @ObservedObject var container: ContainerSystem
+  @ObservedObject var connection: ConnectModel
   @Environment(\.dismiss) private var dismiss
   @StateObject private var clock = SecondClock()
   @State private var isSeen = false
   @State private var maxHeight: CGFloat = 600
   @StateObject private var orchard: OrchardOffer
 
-  init(app: AppDelegate, model: QueueModel, policy: PolicyModel, container: ContainerSystem) {
+  init(app: AppDelegate, model: QueueModel, policy: PolicyModel, container: ContainerSystem, connection: ConnectModel) {
     self.app = app
     self.model = model
     self.policy = policy
     self.container = container
+    self.connection = connection
     _orchard = StateObject(wrappedValue: OrchardOffer(app.orchard))
   }
 
   var body: some View {
     MenuView(
-      state: model.state, system: StartOffer(container, isUsed: policy.usesContainers), now: clock.now,
+      state: model.state, system: StartOffer(container, isUsed: policy.usesContainers), connect: connection.offer, now: clock.now,
       offered: orchard.names, note: orchard.note, maxHeight: maxHeight, isAnimated: isSeen,
       actions: .init(
         openRun: { name in leave { app.showRun(name) } }, openInOrchard: orchard.open,
         openHistory: { leave(app.showHistory) }, openSettings: { leave(app.showSettings) },
+        openConnect: { leave(app.showConnect) },
         startSystem: { installsKernel in Task { await container.start(installsKernel: installsKernel) } },
         quit: { NSApp.terminate(nil) })
     )

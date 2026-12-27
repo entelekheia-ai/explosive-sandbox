@@ -21,28 +21,37 @@ public struct SettingsTabs<General: View, Policy: View>: View {
   }
 }
 
-/// The app's settings: the icon in the Dock, the notice of a long run, and the acknowledgements.
+/// The app's settings: Claude Code, the icon in the Dock, the notice of a long run, and the acknowledgements.
 public struct SettingsView: View {
   @Binding private var dockIcon: DockIcon
   @Binding private var isOn: Bool
   @Binding private var thresholdMs: UInt64
   private let isRefused: Bool
   private let openSystemSettings: () -> Void
+  private let openConnect: () -> Void
 
   /// `isRefused` says that macOS does not let the app show notices.
   public init(
     dockIcon: Binding<DockIcon>, isOn: Binding<Bool>, thresholdMs: Binding<UInt64>, isRefused: Bool,
-    openSystemSettings: @escaping () -> Void
+    openSystemSettings: @escaping () -> Void, openConnect: @escaping () -> Void
   ) {
     _dockIcon = dockIcon
     _isOn = isOn
     _thresholdMs = thresholdMs
     self.isRefused = isRefused
     self.openSystemSettings = openSystemSettings
+    self.openConnect = openConnect
   }
 
   public var body: some View {
     Form {
+      Section {
+        HStack {
+          Text(verbatim: "Claude Code and other harnesses")
+          Spacer(minLength: 8)
+          Button(action: openConnect) { Text(verbatim: "Connect…") }
+        }
+      }
       Section {
         Picker(selection: $dockIcon) {
           ForEach(DockIcon.allCases, id: \.self) { Text(verbatim: words($0)).tag($0) }

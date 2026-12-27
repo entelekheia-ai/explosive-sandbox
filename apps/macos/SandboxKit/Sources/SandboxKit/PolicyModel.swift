@@ -61,10 +61,39 @@ public struct PolicyQuestion: Equatable, Sendable {
   /// The policy of the data directory at the absolute path `dataDir`.
   public convenience init(dataDir: String) {
     let path = "\(dataDir)/policy.json"
-    self.init(
-      Core(
-        read: { try readPolicy(path: path) }, check: { try checkPolicy(text: $0) },
-        write: { try writePolicy(path: path, text: $0) }), path: path)
+    self.init(Self.core(path), path: path)
+  }
+
+  nonisolated static func core(_ path: String) -> Core {
+    Core(
+      read: { try readPolicy(path: path) }, check: { try checkPolicy(text: $0) },
+      write: { try writePolicy(path: path, text: $0) })
+  }
+
+  /// Whether the file lets a run start the container system; no when there is no file. Fails when that cannot be read.
+  nonisolated static func startsContainers(_ core: Core) throws -> Bool {
+    try startingDraft(core) != nil
+  }
+
+  /// Takes from the file that a run may start the container system, and changes nothing else in it. It is for a caller
+  /// with no draft: what an open editor holds is neither read nor saved, and its next save finds the file changed.
+  nonisolated static func refuseStartingContainers(_ core: Core) throws {
+    guard var draft = try startingDraft(core) else { return }
+    draft.set(.containerService, to: "refuse")
+    try core.write(draft.text)
+  }
+
+  /// The file as a draft when it lets a run start the container system.
+  nonisolated private static func startingDraft(_ core: Core) throws -> PolicyDraft? {
+    do {
+      switch try open(core) {
+      case .open(let draft): return draft.word(of: .containerService) == "start" ? draft : nil
+      case .invalid(let reason): throw Unreadable(reason: reason)
+      case .reading, .refused: return nil
+      }
+    } catch CoreError.Refused(key: "setup", _) {
+      return nil
+    }
   }
 
   /// The policy of this process's data directory. When there is none, reading is refused for that reason.

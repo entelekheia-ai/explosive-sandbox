@@ -1,0 +1,62 @@
+# Connecting to Claude Code
+
+The app carries a Claude Code plugin and the command `explosive-sandbox`. "Connect to Claude Code", in the menu and in the settings, lists what it would do
+on this Mac and does it after a click. It needs Claude Code 2.1.354 or later.
+
+## The steps
+
+A step that needs nothing says so. Each is read back, and the first that fails stops the rest and says why. What came before it stays, and trying again
+goes on from there.
+
+| Step | What it does |
+|---|---|
+| The plugin's folder | registers `Contents/Resources/marketplace` of the app as the marketplace `entelekheia-explosive-sandbox` |
+| The container system | writes `"containerService": "refuse"` in the policy, only when it says `start` and the old plugin does not |
+| The plugin | installs `explosive-sandbox@entelekheia-explosive-sandbox` for the user, with `secure` as the old plugin or the one there has it |
+| The old plugin | removes `explosive-sandbox@entelekheia`, once the options of the new one were read back and are right |
+| This Mac | runs `explosive-sandbox setup`, which starts and downloads nothing |
+| The command | links `~/.local/bin/explosive-sandbox` to the command in the app |
+
+Claude Code is asked and told only through its own command, `claude plugin … --json`. The app edits no file of it. `claude` is looked for in `~/.local/bin`,
+`/opt/homebrew/bin`, `/usr/local/bin` and `~/.claude/local`, in that order and never in the `PATH`, or it is the file you choose, which is kept. With none, the
+window shows two commands to run in a terminal. They install the plugin with its default options, so they do not serve who has an earlier version.
+
+The link is made when nothing is there, or when what is there is a link to this command in an app. Anything else is left as it is.
+
+An app opened from the Dock does not see a `CLAUDE_CONFIG_DIR` set in a shell's profile: it connects the usual configuration, `~/.claude`.
+
+Sessions that are already open change only when they are opened again.
+
+## When it is refused
+
+- **The app will not stay where it is**: on a disk image, on a disk that cannot be written, or in the temporary place from which macOS opens an app that was
+  downloaded and not moved. Move it to the Applications folder and open it there.
+- **Its signature is not valid**, by the rules of `codesign --verify --deep --strict`, or the app on the disk is not the one that is open.
+- **An option of the old plugin cannot be read.** Claude Code prints the default for a stored value it does not take, and leaves out an option that the
+  installed version does not declare. Neither is taken for the value: nothing is removed, since removing the plugin deletes its options. Set the option again
+  with `/plugin` in Claude Code.
+- **The policy cannot be read** and there is an old plugin, whose `container_service` may be the stricter.
+
+## A moved app
+
+Claude Code loads the plugin from inside the app, so it stops when the app is moved. When the app starts at another place than the one it was connected
+from, it asks Claude Code what is registered, and the menu offers to repair it. The same steps then point the marketplace and the link to the new
+place, and the options stay. An app that did not move asks nothing when it starts.
+
+## Coming from 0.2.0
+
+The policy, the journal and the queue are used as they are, and no key that 0.2.0 cannot read is written. The other plugins of the marketplace `entelekheia`
+stay. What Connect does not do for you:
+
+- **Rules that name the old tools.** `mcp__plugin_explosive-sandbox_explosive-sandbox__sandbox_run` is now `mcp__explosive-sandbox__sandbox_run`, and so for
+  the others. A rule with the old name does not reach the new tool, so a `deny` stops nothing. Those of your own `settings.json`, under
+  `permissions` and in the matchers of hooks, are listed with the new names. The settings of projects are not searched.
+- **The old plugin installed for one project** is named and stays. Remove it in the project's folder, with
+  `claude plugin uninstall explosive-sandbox@entelekheia --scope project`. When it is installed only there, its options cannot be read from
+  outside. Connect stops until it is removed, and does not take them over: if `secure` was `true`, turn it on in the new plugin with `/plugin`.
+- **Sessions of 0.2.0 that are open** keep that version until they are closed. The window says how many there are.
+- **`release/` in the data directory** holds what 0.2.0 downloaded. Once no session of it is open you can delete it.
+
+## Other harnesses
+
+A harness that speaks MCP over standard input and output starts `explosive-sandbox mcp`. The window shows it with its whole path and a button to copy it.

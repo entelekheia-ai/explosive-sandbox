@@ -25,7 +25,7 @@ shaped for Linux and Windows later.
 | The Claude Code plugin that the app carries: its tools and what it asks the person | `apps/macos/marketplace/explosive-sandbox/hooks/`; the tools' names, descriptions and schemas come from `src/mcp.rs`, printed by `explosive-sandbox tools` |
 | Where `container` is started from, that its signature is valid, and whether it is Apple's | `crates/core/src/program.rs`; `hooks/register.ts`, of the plugin released before the app, has the same two places, since it runs without the binary |
 | What the macOS app calls of the core, and the shape it gets it in | `crates/ffi/src/`, the one crate that knows UniFFI; the Swift source and the XCFramework under `crates/ffi/swift/generated/` are built from it, never edited or committed |
-| What the macOS app knows and decides: reading the state, untrusted text, its link, the notice, Orchard | the library `SandboxKit` of the Swift package `apps/macos/SandboxKit`; its library `SandboxUI` draws, and the app target in `apps/macos/App` only wires |
+| What the macOS app knows and decides: reading the state, untrusted text, its link, the notice, Orchard, and the connection to Claude Code (`Connector.swift` has the steps, `ClaudeCode.swift` what `claude` answers) | the library `SandboxKit` of the Swift package `apps/macos/SandboxKit`; its library `SandboxUI` draws, and the app target in `apps/macos/App` only wires |
 | Decisions | [`project/adr/`](project/adr/) |
 | Work in flight | [`project/plans/`](project/plans/) and [`project/tasks/`](project/tasks/) |
 
@@ -92,6 +92,8 @@ shaped for Linux and Windows later.
   `SANDBOX_SHOTS=<dir>` makes it write each view there as an image. Then `xcodebuild -project apps/macos/ExplosiveSandbox.xcodeproj -scheme
   ExplosiveSandbox -destination 'generic/platform=macOS' -derivedDataPath apps/macos/build build`: always with
   that `-derivedDataPath`. An uncommitted `apps/macos/Local.xcconfig` sets one's own identifier and team.
+- `SANDBOX_TEST_CLAUDE=<folder>` before `swift test --package-path apps/macos/SandboxKit --filter ConnectAcceptance` connects the Release app over the real
+  `claude`, with a configuration of its own in that folder; needs that build and the tag `v0.2.0`.
 - `EXPLOSIVE_SANDBOX_TEST_BIN=<app>/Contents/MacOS/explosive-sandbox` before `cargo test --test <name>` runs that suite
   over the command in the app.
 - `EXPLOSIVE_SANDBOX_TEST_MACHINE=<file>`, with four numbers, is a made-up machine for the rule of admission, in debug builds only: the tests over the binary give one with room, so what else the Mac does decides nothing.

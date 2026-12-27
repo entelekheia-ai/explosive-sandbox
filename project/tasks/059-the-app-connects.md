@@ -85,11 +85,52 @@ user's own configuration is never touched.
 
 ## Implementation order
 
-- [ ] P0 — items 1 to 5
+- [x] P0 — items 1 to 5
 - [ ] P0 — items 6 to 8
 - [ ] P1 — item 9
 - [ ] P0 — item 10
 
 ## Surprises & Discoveries
 
-- *(none yet)*
+Items 1 to 5:
+
+- Ruling: an option is read only when it is in exactly one of `configured` and `unconfigured` and its value is one it can have. One that the manifest does not declare is in neither. For a
+  stored value that it does not take, as `secure: true` in place of `"true"`, `claude plugin configure --json` of 2.1.358 exits with 0, prints the default under
+  `inputs` and names the option in both lists. Cost if wrong: Connect stops where it could go on, and the user sets the option again.
+- Ruling: `secure` ends up on when the old plugin or the one already there has it on. A second try, or an option set by hand between two tries, never turns it
+  off. Cost if wrong: someone who turned it off in the new plugin and still has the old one turns it off once more.
+- Ruling: an old `container_service` that is not set counts as `refuse`, its default, so a policy with `start` becomes `refuse`: until now both had to say
+  `start`. Cost if wrong: the user allows it again in the settings.
+- Ruling: Connect refuses a bundle that `codesign --verify --deep --strict` does not accept, or that does not meet the requirement of the
+  process that is open. "The tools in Claude Code" of the plan asks for it, this dossier did not. A build has no team, so the open app is what the
+  bundle is compared with, and not a fixed team. Cost if wrong: a bundle replaced and opened again by someone with another certificate is not told apart.
+- Ruling: the order is marketplace, policy, plugin, old plugin, setup, link. The policy comes before the plugin, so that no session has the new plugin
+  under a policy looser than what held; setup is where the plan has it. Cost if wrong: a failing setup is seen with the plugin already there, and its runs are refused naming `setup` until it is done.
+- Ruling: what `setup` says of the container system and its images is no failure of Connect. It is shown, with the Start button when the system is
+  stopped, and "Check again"; a start asks again by itself. Lines are told apart by their first word. Cost if wrong: a new kind of line of `setup` counts as a failure, which is the safe side.
+- Ruling: setup is done again when the launchers in the app are not those of the last setup, by a hash kept in the preferences. So who is connected changes
+  nothing, and an update signs its own. Cost if wrong: one more click after an update.
+- Ruling: at the click everything is looked at again, and when it is not what was listed, nothing is done and the new steps are shown. Cost if wrong: a second click.
+- Ruling: an old plugin of a project is named and stays, since it can be removed only in that folder. When it is the only one, Connect stops: its options cannot be
+  read from outside, and it says that `secure` is not taken over. Cost if wrong: that user runs two commands and may set one option.
+- Ruling: with no `claude` at hand the two commands are for a terminal, not for a session as the plan has it. They were tried with a path that has a space, and in a
+  session they could not be. Cost if wrong: two lines of text.
+- Ruling: the line for the `PATH` is always shown, as "if a terminal does not find it". An app does not see the terminal's `PATH`, and asking the user's shell
+  runs their profile. Cost if wrong: a line some do not need.
+- Ruling: `claude` is started with a `PATH` made of its own folder and the usual ones, since an app from the Dock has none of the user's and one kind of
+  installation needs `node`. Cost if wrong: that installation says it finds no `node`.
+- Ruling: the menu offers to connect until the window was opened once; after that it is in the settings. Cost if wrong: who closed the window has to find it there.
+- Ruling: when the registered folder is another copy of the app that is still there, the menu says so and does not call it moved. Cost if wrong: words.
+- Ruling: a program is started with `posix_spawn` in a group of its own, and not with `Process`. It is collected only after the group was ended, so the number is
+  nobody else's. Cost if wrong: a child that leaves the group is not ended, as with any such limit.
+- Observation: `SecStaticCodeCheckValidity` with the flags for nested code and strict validation accepts a bundle with Finder information or a resource fork,
+  which `codesign --verify --deep --strict` refuses. So `codesign` itself is asked.
+- Observation: `claude plugin configure <plugin>` prints only which options are set; the values are in its `--json`.
+- Observation: `claude plugin install` exits with 0 and `outcome: ok` when it does not take the options, with `configApplied: false`.
+- Observation: after a move, `plugin configure` says that the plugin is not installed, while `plugin list` has it with `errors`. Its options come back with the
+  marketplace. `marketplace remove` would delete them, so Connect never calls it.
+- Observation: `uninstall --scope user` leaves the options in `settings.json` while the plugin is still installed for a project.
+- Observation: today's policy editor writes no key or value that 0.2.0 cannot read (its keys, in `PolicyDraft.swift`, are all in `Policy` of
+  `src/policy.rs` at the tag `v0.2.0`, and it writes `start` or `refuse`), so the warning of item 8 has nothing to warn of before the permissions are there.
+- Observation: the acceptance of items 1 to 5 is `ConnectAcceptanceTests`, with `SANDBOX_TEST_CLAUDE=<folder>` over the Release app of `apps/macos/build` and the
+  real `claude`. Not tried: a click in the window of the app that runs, and the signature after an interactive session.

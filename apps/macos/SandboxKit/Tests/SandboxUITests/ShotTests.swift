@@ -8,11 +8,11 @@ import XCTest
 
 func menu(
   _ state: QueueState, offered: Set<String> = [], note: String? = nil, maxHeight: CGFloat = 900,
-  system: StartOffer? = nil, actions: MenuView.Actions? = nil
+  system: StartOffer? = nil, connect: ConnectOffer? = nil, actions: MenuView.Actions? = nil
 ) -> MenuView {
   MenuView(
-    state: state, system: system, now: Samples.now, offered: offered, note: note, maxHeight: maxHeight, isAnimated: false,
-    actions: actions ?? .init(openRun: { _ in }, openInOrchard: { _ in }, openHistory: {}, openSettings: {}, startSystem: { _ in }, quit: {}))
+    state: state, system: system, connect: connect, now: Samples.now, offered: offered, note: note, maxHeight: maxHeight, isAnimated: false,
+    actions: actions ?? .init(openRun: { _ in }, openInOrchard: { _ in }, openHistory: {}, openSettings: {}, openConnect: {}, startSystem: { _ in }, quit: {}))
 }
 
 func history(
@@ -125,6 +125,105 @@ func history(
     }
   }
 
+  private static let connectActions = ConnectView.Actions(
+    connect: {}, lookAgain: {}, setUpAgain: {}, chooseProgram: {}, startSystem: { _ in }, copy: { _ in })
+
+  private func connecting(
+    _ findings: ConnectFindings, _ change: (inout [ConnectRow]) -> Void = { _ in }, isWorking: Bool = false,
+    hasChanged: Bool = false, oldSessions: Int = 0, missing: [String] = [], system: StartOffer? = nil,
+    actions: ConnectView.Actions? = nil
+  ) -> ConnectView {
+    var rows = ConnectStep.allCases.map {
+      ConnectRow(step: $0, words: findings.words($0), state: findings.needs($0) ? .ahead : .needless)
+    }
+    change(&rows)
+    return ConnectView(
+      status: .init(
+        state: .steps(rows), findings: findings, isWorking: isWorking, hasChanged: hasChanged, oldSessions: oldSessions,
+        missing: missing, system: system,
+        server: "'/Applications/Explosive Sandbox.app/Contents/MacOS/explosive-sandbox' mcp"),
+      actions: actions ?? Self.connectActions)
+  }
+
+  private func found(
+    old: ConnectFindings.Old? = nil, registered: ConnectFindings.Registered = .nowhere,
+    plugin: ConnectFindings.Plugin = .absent, projects: [String] = [], starts: Bool = false, isSetUp: Bool = false,
+    link: CommandLink.State = .absent, rules: [OldRule]? = []
+  ) -> ConnectFindings {
+    ConnectFindings(
+      version: "2.1.358", program: "/x/claude", registered: registered, plugin: plugin, old: old, oldProjects: projects,
+      policyStarts: starts, isSetUp: isSetUp, link: link, oldRules: rules)
+  }
+
+  func testConnecting() throws {
+    let on = ClaudeCode.Option(value: "true", isSet: true)
+    let old = ConnectFindings.Old(secure: on, containerService: .init(value: "refuse", isSet: false))
+    let name = "mcp__plugin_explosive-sandbox_explosive-sandbox"
+    let rules = [
+      OldRule(.deny, "\(name)__sandbox_run"), OldRule(.allow, "\(name)__sandbox_status"),
+      OldRule(.hook("PreToolUse"), "mcp__plugin_explosive-sandbox_.*\u{202E}"),
+    ].compactMap { $0 }
+    let nothing = found()
+    let before = found(old: old, projects: ["/Users/someone/Development/storefront"], starts: true, rules: rules)
+    let connected = found(registered: .here, plugin: .whole(secure: on), isSetUp: true, link: .ours)
+    let moved = found(
+      registered: .elsewhere("/Users/someone/Downloads/Explosive Sandbox.app/Contents/Resources/marketplace"),
+      plugin: .broken, isSetUp: true,
+      link: .toAnother("/Users/someone/Downloads/Explosive Sandbox.app/Contents/MacOS/explosive-sandbox"))
+    try shoot("connect-nothing", connecting(nothing))
+    try shoot("connect-old", connecting(before, oldSessions: 2))
+    try shoot("connect-moved", connecting(moved))
+    try shoot("connect-connected", connecting(connected))
+    try shoot("connect-changed", connecting(found(link: .foreign, rules: nil), hasChanged: true))
+    try shoot(
+      "connect-working",
+      connecting(before, { rows in
+        for at in 0..<2 { rows[at].state = .done }
+        rows[2].state = .working
+      }, isWorking: true))
+    try shoot(
+      "connect-failed",
+      connecting(before, { rows in
+        for at in 0..<2 { rows[at].state = .done }
+        rows[2].state = .failed("The option secure was to be true, and came back as false.")
+      }))
+    let missing = ["container: image alpine is not present locally: pull it with `container image pull alpine` (or run setup --pull)"]
+    let isDone = { (rows: inout [ConnectRow]) in for at in rows.indices where rows[at].state == .ahead { rows[at].state = .done } }
+    try shoot("connect-done", connecting(nothing, isDone, missing: missing))
+    let stopped = StartOffer(state: .stopped, hasKernel: true, isStarting: false, failure: nil, isUsed: true)
+    try shoot("connect-done-stopped", connecting(nothing, isDone, missing: missing, system: stopped))
+    let byHand = [
+      "claude plugin marketplace add '/Applications/Explosive Sandbox.app/Contents/Resources/marketplace'",
+      "claude plugin install explosive-sandbox@entelekheia-explosive-sandbox --scope user",
+    ]
+    for (name, state) in [
+      ("looking", ConnectState.looking), ("no-claude", .stopped(.noClaude)),
+      ("place", .stopped(.app("The app is on a disk image or a disk that cannot be written, and Claude Code needs it to stay. Move it to the Applications folder and open it there."))),
+      ("unread", .stopped(.failed("The option secure of explosive-sandbox@entelekheia cannot be read. In Claude Code, `/plugin` shows it and sets it again."))),
+    ] {
+      try shoot(
+        "connect-\(name)",
+        ConnectView(status: .init(state: state, findings: nil, server: "", byHand: byHand), actions: Self.connectActions))
+    }
+    let idle = QueueState.current(Samples.status(holders: [], waiters: []))
+    for (name, offer) in [("connect", ConnectOffer.connect), ("moved", .moved), ("another", .another("/Applications/Explosive Sandbox.app/Contents/Resources/marketplace"))] {
+      try shoot("menu-offer-\(name)", menu(idle, connect: offer))
+    }
+  }
+
+  func testTheButtonConnectsOnlyWhenThereIsSomethingToDo() {
+    let on = ClaudeCode.Option(value: "true", isSet: true)
+    for (findings, count) in [
+      (found(), 1), (found(registered: .here, plugin: .whole(secure: on), isSetUp: true, link: .ours), 0),
+    ] {
+      var clicks = 0
+      let actions = ConnectView.Actions(
+        connect: { clicks += 1 }, lookAgain: {}, setUpAgain: {}, chooseProgram: {}, startSystem: { _ in }, copy: { _ in })
+      Drawing(connecting(findings, actions: actions)).click(CGPoint(x: 490, y: 616))
+      XCTAssertEqual(clicks, count)
+    }
+  }
+
   func testOneClickStartsAndDownloadsNothingUnasked() throws {
     for hasKernel in [true, false] {
       var started: [Bool] = []
@@ -219,7 +318,7 @@ func history(
     func settings(_ isOn: Bool, isRefused: Bool) -> SettingsView {
       SettingsView(
         dockIcon: .constant(.withWindow), isOn: .constant(isOn), thresholdMs: .constant(60_000), isRefused: isRefused,
-        openSystemSettings: {})
+        openSystemSettings: {}, openConnect: {})
     }
     try shoot("settings", settings(false, isRefused: false))
     try shoot("settings-refused", settings(true, isRefused: true))

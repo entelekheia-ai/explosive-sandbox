@@ -5,7 +5,7 @@ import SandboxKit
 import SandboxUI
 import SwiftUI
 
-/// Owns the models and the two windows, and takes the links and the clicks on notices.
+/// Owns the models and the windows, and takes the links and the clicks on notices.
 ///
 /// The windows are AppKit's: a scene could only be opened by a view that is there, and one would open for a link
 /// that is refused.
@@ -17,11 +17,13 @@ import SwiftUI
   let policy = PolicyModel()
   let container = ContainerSystem()
   let images = LocalImages()
+  let connection = ConnectModel()
   private let poster = SystemNotices()
   private(set) lazy var notices = NoticeModel(poster: poster)
 
   private var history: NSWindow?
   private var settings: NSWindow?
+  private var connect: NSWindow?
   private var watching: AnyCancellable?
   private var choosing: AnyCancellable?
 
@@ -32,6 +34,7 @@ import SwiftUI
     _ = notices
     watching = queue.$state.sink { [weak self] state in self?.changed(state) }
     queue.start()
+    Task { await connection.start() }
     choosing = dock.$choice.sink { [weak self] choice in self?.placeInDock(choice) }
   }
 
@@ -79,8 +82,21 @@ import SwiftUI
   }
 
   func showSettings() {
-    let window = settings ?? window("Sandbox settings", SettingsRoot(notices: notices, dock: dock, policy: policy, images: images), size: nil, name: "settings")
+    let window = settings ?? window("Sandbox settings", SettingsRoot(notices: notices, app: self, dock: dock, policy: policy, images: images), size: nil, name: "settings")
     settings = window
+    front(window)
+  }
+
+  func showConnect() {
+    let window =
+      connect
+      ?? window(
+        "Connect to Claude Code", ConnectRoot(model: connection, policy: policy, container: container), size: nil,
+        name: "connect")
+    connect = window
+    connection.wasOpened()
+    // What was done stays on the screen until the window is asked for again.
+    Task { await connection.look() }
     front(window)
   }
 
@@ -128,7 +144,7 @@ import SwiftUI
 
   /// Whether a window is open, minimized or not, besides `closing`, which is still there while it closes.
   private func hasWindow(but closing: NSWindow?) -> Bool {
-    [history, settings].contains { window in
+    [history, settings, connect].contains { window in
       guard let window, window !== closing else { return false }
       return window.isVisible || window.isMiniaturized
     }
@@ -141,7 +157,7 @@ import SwiftUI
     let key = NSApp.keyWindow
     NSApp.setActivationPolicy(policy)
     // macOS takes an app that leaves the Dock from the front, and its windows with it.
-    guard policy == .accessory, let key, key !== closing, key === history || key === settings else { return }
+    guard policy == .accessory, let key, key !== closing, [history, settings, connect].contains(key) else { return }
     DispatchQueue.main.async {
       NSApp.activate(ignoringOtherApps: true)
       key.makeKeyAndOrderFront(nil)
@@ -195,6 +211,7 @@ private struct HistoryRoot: View {
 /// The settings over the app's preferences.
 private struct SettingsRoot: View {
   @ObservedObject var notices: NoticeModel
+  let app: AppDelegate
   @ObservedObject var dock: DockModel
   let policy: PolicyModel
   let images: LocalImages
@@ -215,7 +232,7 @@ private struct SettingsRoot: View {
       isRefused: notices.isRefused,
       openSystemSettings: {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!)
-      }
+      }, openConnect: app.showConnect
     )
     .background(WindowSight { isSeen, _ in if isSeen { refresh() } })
     // Back from System Settings, which need not have covered this window.
@@ -266,6 +283,54 @@ private struct PolicyRoot: View {
     panel.canChooseDirectories = true
     panel.prompt = "Add"
     return panel.runModal() == .OK ? panel.url?.path : nil
+  }
+}
+
+/// Connecting to Claude Code, over this Mac.
+private struct ConnectRoot: View {
+  @ObservedObject var model: ConnectModel
+  @ObservedObject var policy: PolicyModel
+  @ObservedObject var container: ContainerSystem
+  @State private var isSeen = false
+
+  var body: some View {
+    ConnectView(
+      status: .init(
+        state: model.state, findings: model.findings, isWorking: model.isWorking, hasChanged: model.hasChanged,
+        oldSessions: model.oldSessions, missing: model.missing,
+        system: StartOffer(container, isUsed: policy.usesContainers), server: model.server, byHand: model.byHand),
+      actions: .init(
+        connect: {
+          Task {
+            await model.connect()
+            await policy.refresh()
+          }
+        }, lookAgain: { Task { await model.look() } }, setUpAgain: { Task { await model.setUpAgain() } },
+        chooseProgram: chooseProgram,
+        startSystem: { installsKernel in
+          Task {
+            await container.start(installsKernel: installsKernel)
+            // What the setup said was missing is of before.
+            await model.setUpAgain()
+          }
+        },
+        copy: { text in
+          NSPasteboard.general.clearContents()
+          NSPasteboard.general.setString(text, forType: .string)
+        })
+    )
+    .background(WindowSight { isSeen, _ in self.isSeen = isSeen })
+    .task(id: isSeen) { if isSeen { await watch(container, policy) } }
+  }
+
+  private func chooseProgram() {
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = false
+    panel.showsHiddenFiles = true
+    panel.prompt = "Choose"
+    panel.message = "Choose the program claude of Claude Code."
+    guard panel.runModal() == .OK, let path = panel.url?.path else { return }
+    Task { await model.choose(path) }
   }
 }
 

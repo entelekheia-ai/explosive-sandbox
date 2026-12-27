@@ -13,19 +13,21 @@ public struct MenuView: View {
     let openInOrchard: (Entry) -> Void
     let openHistory: () -> Void
     let openSettings: () -> Void
+    let openConnect: () -> Void
     let startSystem: (_ installsKernel: Bool) -> Void
     let quit: () -> Void
 
     /// `openRun` is given a name of a run's form.
     public init(
       openRun: @escaping (String) -> Void, openInOrchard: @escaping (Entry) -> Void,
-      openHistory: @escaping () -> Void, openSettings: @escaping () -> Void,
+      openHistory: @escaping () -> Void, openSettings: @escaping () -> Void, openConnect: @escaping () -> Void,
       startSystem: @escaping (_ installsKernel: Bool) -> Void, quit: @escaping () -> Void
     ) {
       self.openRun = openRun
       self.openInOrchard = openInOrchard
       self.openHistory = openHistory
       self.openSettings = openSettings
+      self.openConnect = openConnect
       self.startSystem = startSystem
       self.quit = quit
     }
@@ -37,6 +39,7 @@ public struct MenuView: View {
 
   private let state: QueueState
   private let system: StartOffer?
+  private let connect: ConnectOffer?
   private let now: Date
   private let offered: Set<String>
   private let note: String?
@@ -44,14 +47,15 @@ public struct MenuView: View {
   private let isAnimated: Bool
   private let actions: Actions
 
-  /// `system` offers the start of the container system. `offered` names the runs that can be opened in Orchard, and `note` says why one just was not. The menu is as
+  /// `system` offers the start of the container system, and `connect` to connect to Claude Code. `offered` names the runs that can be opened in Orchard, and `note` says why one just was not. The menu is as
   /// high as what it holds, and at most `maxHeight`, past which it scrolls.
   public init(
-    state: QueueState, system: StartOffer?, now: Date, offered: Set<String>, note: String?, maxHeight: CGFloat, isAnimated: Bool,
+    state: QueueState, system: StartOffer?, connect: ConnectOffer?, now: Date, offered: Set<String>, note: String?, maxHeight: CGFloat, isAnimated: Bool,
     actions: Actions
   ) {
     self.state = state
     self.system = system
+    self.connect = connect
     self.now = now
     self.offered = offered
     self.note = note
@@ -79,6 +83,7 @@ public struct MenuView: View {
         // A new one each time the menu opens, so that no choice is left from the last time.
         StartSystemView(offer: system, start: actions.startSystem).modifier(Card()).id(isAnimated)
       }
+      if let connect { ConnectOfferView(offer: connect, open: actions.openConnect).modifier(Card()) }
       queue
     }
   }
