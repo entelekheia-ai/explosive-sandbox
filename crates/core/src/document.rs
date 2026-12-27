@@ -6,6 +6,7 @@ use std::path::Path;
 use schemars::{JsonSchema, schema_for};
 use serde::de::DeserializeOwned;
 
+use crate::certificate::Declaration;
 use crate::data;
 use crate::policy::{self, MAX_POLICY_BYTES, Policy, Refusal, bad_policy, no_policy, resolve};
 use crate::spec::RunSpec;
@@ -22,6 +23,7 @@ pub enum Document {
     QueueEntry,
     JournalEntry,
     Status,
+    Declaration,
 }
 
 /// The JSON Schema of a document, as a JSON value.
@@ -40,6 +42,7 @@ pub fn schema_of(document: Document) -> serde_json::Value {
             schema
         }
         Document::Status => render::<Status>(),
+        Document::Declaration => render::<Declaration>(),
     }
 }
 

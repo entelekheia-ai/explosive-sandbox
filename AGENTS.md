@@ -11,13 +11,17 @@ shaped for Linux and Windows later.
 | Why it exists, the approaches considered, the measured platform facts | [`docs/explanation/sandbox-verdict-design.md`](docs/explanation/sandbox-verdict-design.md), and the decisions since in [Plan-001](./project/plans/shipped/001-sandbox-verdict-milestone-1.md) |
 | The run spec and the verdict | the Rust types in `crates/core/src/spec.rs` and `verdict.rs` — the published JSON Schema is generated from them, never hand-edited |
 | The journal of ended runs: what is written, where, rotation and reading back | `crates/core/src/journal.rs`; the line's format is `JournalEntry` in `crates/core/src/state.rs`, and that of the answers of `verify` kept beside it is `Verification` |
-| What a run started from: the hashes of its files, the commit and what differs from it | `src/stage/tree.rs`, `src/repo.rs`, `src/packages.rs`, `src/pnpm.rs` and `src/compose.rs`, compared with a commit in `src/verify.rs` and with npm's signatures in `src/signed.rs`, the one place that uses the network; the fields are `FilesRead` and `FilesChanged` in `crates/core/src/state.rs`, and why is [ADR-0002](project/adr/0002-the-commit-and-what-differs-from-it.md) |
+| What a run started from: the hashes of its files, the commit and what differs from it | `src/stage/tree.rs`, `src/repo.rs`, `src/packages.rs` and `src/compose.rs`, compared with a commit in `src/verify.rs` and with the signatures of who published a package in `src/signed.rs`, the one place that uses the network; the fields are `FilesRead` and `FilesChanged` in `crates/core/src/state.rs`, and why is [ADR-0002](project/adr/0002-the-commit-and-what-differs-from-it.md), with [ADR-0007](project/adr/0007-one-scale-of-what-vouches-for-a-package.md) on what vouches for a package and [ADR-0005](project/adr/0005-what-is-tested-and-what-tests-it.md) on test files |
+| What is particular to a package manager: where its packages are, what it makes of an archive, who can be asked about them | one adapter for each, in `src/packages/` (`npm.rs` for npm and pnpm, `cargo.rs` for vendored crates), listed in `ALL` in `src/packages.rs`. An adapter says what to compare and opens nothing: `src/packages/compare.rs` and `src/signed.rs` alone make an answer. The battery in `src/packages/tests/battery.rs` runs on every one |
 | The status document: the queue and the last runs as one view, and what of an entry it leaves out | `crates/core/src/status.rs` |
+| What a repository says of a run that passed, and the full record behind it | the form is `Declaration` in `crates/core/src/certificate.rs`; `src/certificate.rs` writes and checks; why is [ADR-0006](project/adr/0006-a-declaration-of-a-passed-run.md) |
 | One run by its name, with its command and what it printed, which the status leaves out | `crates/core/src/run_data.rs` |
-| What is portable and what is macOS's | `crates/core` builds with no Darwin-only API and names no backend; stages, launchers, `container`, `setup`, the CLI and the MCP server are in `src/` |
+| What is portable and what is macOS's | `crates/core` builds with no Darwin-only API and names no backend; stages, launchers, the runs of `container`, `setup`, the CLI and the MCP server are in `src/` |
 | The product's one executable: the command line is the library's `command()` in `src/lib.rs`, and the app's executable is it too when started as `explosive-sandbox` | `src/lib.rs`, `crates/ffi/src/command.rs`, `Main` in `apps/macos/App/ExplosiveSandboxApp.swift`; what else is in the bundle, `scripts/fill-bundle.sh` |
+| One run as it is asked for, from its spec to every answer about it; what a tool of a model may ask | `src/request.rs`, and `answer` in `src/mcp.rs`, which the command `tool` and the MCP server share |
 | How a run is asked to end, and by whom; the proof that a pid is a run's | `Stop` and `Caller` in `crates/core/src/backend.rs`, `src/process.rs`, `src/stop.rs`, `signal_owner` in `crates/core/src/queue.rs`; why each run is a process is [ADR-0003](project/adr/0003-a-process-for-each-run-and-none-at-rest.md) |
 | The Claude Code plugin that the app carries: its tools and what it asks the person | `apps/macos/marketplace/explosive-sandbox/hooks/`; the tools' names, descriptions and schemas come from `src/mcp.rs`, printed by `explosive-sandbox tools` |
+| Where `container` is started from, that its signature is valid, and whether it is Apple's | `crates/core/src/program.rs`; `hooks/register.ts`, of the plugin released before the app, has the same two places, since it runs without the binary |
 | What the macOS app calls of the core, and the shape it gets it in | `crates/ffi/src/`, the one crate that knows UniFFI; the Swift source and the XCFramework under `crates/ffi/swift/generated/` are built from it, never edited or committed |
 | What the macOS app knows and decides: reading the state, untrusted text, its link, the notice, Orchard | the library `SandboxKit` of the Swift package `apps/macos/SandboxKit`; its library `SandboxUI` draws, and the app target in `apps/macos/App` only wires |
 | Decisions | [`project/adr/`](project/adr/) |
@@ -30,7 +34,8 @@ shaped for Linux and Windows later.
   as `best-effort`. A test that asserts a verdict also asserts `enforced`.
 - **Refuse, never fall back.** A backend whose probe fails returns `refused` with the reason. No code
   path may run a command with less isolation than the spec asked for.
-- **The original project is never writable.** Every backend runs on an APFS clone with the policy's
+- **The original project is never writable by what runs.** The host writes in it only what a certificate asks for, once the run is over: a new declaration in
+  `.explosive-sandbox/journal/` and, with the first, `.explosive-sandbox/README.md`, following no link and replacing nothing (`src/certificate.rs`). Every backend runs on an APFS clone with the policy's
   `masks` removed (the container backend mounts the clone); no exception or mount points at the
   original path, and the host never follows a path inside a run directory. On `macos-native` an app the
   project ships can still be started through LaunchServices outside App Sandbox and reach the original,
@@ -70,7 +75,7 @@ shaped for Linux and Windows later.
   `tests/container_service.rs` runs `container system stop`, which ends every container on the machine:
   check `container list` and ask the user before running it, or name the other targets
   (`--lib`, `--test <name>`) to leave it out. The tests that say "free space fell" sample
-  the whole disk, so they fail when anything else writes: run one alone before believing it.
+  the whole disk. They wait for the other container tests, and still fail when another program writes: run one alone before believing it.
 - `claude plugin test apps/macos/marketplace/explosive-sandbox` — the tests of the hooks module of the app's plugin: its tools, its
   questions and the `/sandbox-status` pane. The plugin at the repository's root, under `hooks/`, is the one released before the app. It is
   left as it is, and tested from a copy, since the command also takes every test below the folder:

@@ -3,8 +3,8 @@
 //! journal live.
 //!
 //! Layout under the directory, all created mode 0700: `policy.json`, `launchers/`, `work/native/` (the
-//! launchers' read-write exception), `work/container/`, `queue/` and `journal/`. The queue and the
-//! journal are never under `work/`, which a native workload can write.
+//! launchers' read-write exception), `work/container/`, `queue/` and `journal/`; `certificates/` is made when there is
+//! the first. The queue, the journal and the certificates are never under `work/`, which a native workload can write.
 
 use std::ffi::CString;
 use std::ffi::{OsStr, OsString};
@@ -80,6 +80,12 @@ pub fn queue_dir(data: &Path) -> PathBuf {
 /// The journal directory under `data`.
 pub fn journal_dir(data: &Path) -> PathBuf {
     data.join("journal")
+}
+
+/// The directory of the full records of the certificates under `data`, one directory for each, by its digest. It is
+/// made by who writes the first one.
+pub fn certificates_dir(data: &Path) -> PathBuf {
+    data.join("certificates")
 }
 
 /// The root container runs work under, `<data>/work/container/`.

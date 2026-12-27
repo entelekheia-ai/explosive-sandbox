@@ -125,8 +125,7 @@ pub struct Policy {
     /// written before the key existed: `refuse`.
     #[serde(default)]
     pub container_service: ContainerService,
-    /// Whether a comparison of a run with npm's signatures may ask npm's public registry, which tells it the names and versions of the
-    /// packages. Written only when it is not `allow`: a version that does not know the key refuses every run of a policy that has it.
+    /// Whether a comparison of a run may ask the public registries of its packages, npm's and crates.io, about them, which tells these their names and versions. Written only when it is not `allow`: a version that does not know the key refuses every run of a policy that has it.
     #[serde(default, skip_serializing_if = "VerifyNetwork::is_default")]
     pub verify_network: VerifyNetwork,
     /// The weakest disk enforcement a run may get: a spec may ask for `hard` under a `soft` floor,
@@ -149,7 +148,7 @@ pub enum ContainerService {
     Never,
 }
 
-/// Whether a comparison may use the network. One that may not is made all the same, with what npm's cache has.
+/// Whether a comparison may use the network. One that may not is made all the same, with what the caches of this machine and the commit's lockfile say.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum VerifyNetwork {
@@ -350,6 +349,12 @@ impl Policy {
             .into_iter()
             .filter_map(|(key, is_open)| is_open.then_some(key))
             .collect()
+    }
+
+    /// Whether `real`, a canonical path, is under one of [`project_paths`](Policy::project_paths), compared by path
+    /// component after the links of each entry are resolved. An entry that does not exist holds nothing.
+    pub fn admits_project(&self, real: &Path) -> bool {
+        under_any(real, &self.project_paths)
     }
 
     /// Reads and validates the policy file at `path`.
@@ -681,7 +686,7 @@ fn canonical_project(project: &Path) -> Result<PathBuf, Refusal> {
 /// sides and by path component. Returns the canonical path it checked.
 fn check_project_admitted(project: &Path, policy: &Policy) -> Result<PathBuf, Refusal> {
     let real = canonical_project(project)?;
-    if under_any(&real, &policy.project_paths) {
+    if policy.admits_project(&real) {
         return Ok(real);
     }
     Err(Refusal::keyed(

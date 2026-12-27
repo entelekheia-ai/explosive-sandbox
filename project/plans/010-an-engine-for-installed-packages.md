@@ -17,7 +17,7 @@ vibe-ops-template: plan@3
 
 | Field | Value |
 |---|---|
-| Status | Backlog |
+| Status | In Progress |
 | Created | 2026-12-25 |
 | Author | Danilo Borges |
 | Depends on | [Plan-006](./shipped/006-run-provenance.md) |
@@ -48,8 +48,8 @@ uses them. Rust's crates and Swift's packages come next, then Python's wheels. T
 - The engine, with npm and pnpm on it, and the record and the answers by package manager.
 - An adapter for cargo, for crates vendored in the project.
 - An adapter for SwiftPM, whose packages are folders of a git commit and not archives.
-- Three steps of the scale: `signed`, `git-commit` and `locked`. The name of the other is kept for later.
-- A measurement for Python, and an adapter if it shows that one is worth it.
+- The whole scale. An adapter comes in with every step its package manager has something for, and none is left for later.
+- An adapter for Python, after a measurement of what an installed environment leaves to compare.
 - One battery of hostile cases that every adapter passes.
 
 ### Out of scope
@@ -58,7 +58,6 @@ uses them. Rust's crates and Swift's packages come next, then Python's wheels. T
   read. An adapter is compiled in.
 - **Go.** It pins a module by a hash of its own over a folder. The engine has a place for folders, and Go would be its next user.
 - **Swift's binary targets and packages from a registry.** The first are archives named inside a dependency, and have no step.
-- **`published`.** It sends names of packages to a new host, which needs a rule for what may be private and a consent of its own.
 - **Crates from git.** `cargo vendor` writes another `Cargo.toml` for one, and `Cargo.lock` does not say in which folder of the repository
   it is, so it is not the commit's folder. It has no step.
 - **A `CARGO_HOME` in the project.** Cargo leaves a database and indexes beside the crates, which nothing vouches for.
@@ -104,17 +103,33 @@ reference, so that the trait is not npm's under another name.
 
 Package managers differ in what they give to check a package by, so each package gets a step of one scale, the highest that was proved:
 
-| Step | Means | Proved by | Built here for |
-|---|---|---|---|
-| `signed` | the host published this under that name | a signature of the host, with a key held here | npm, pnpm |
-| `published` | the host says that this is what it has under that name | its answer over HTTPS, now | none |
-| `git-commit` | this is what a repository has at the commit that the lockfile names | the commit's tree, hashed again | Swift |
-| `locked` | this is the archive that the project's commit asked for | a hash in a lockfile that is the commit's | npm, cargo; pnpm with the network |
-| none | nothing vouches for it | | |
+| Step | Means | npm, pnpm | cargo | Swift | Python |
+|---|---|---|---|---|---|
+| `signed` | the host published this under that name, by a signature | npm's keys | crates.io has none | git hosts have none | PyPI's signed statements, for the files that have one |
+| `published` | the host says, now and over HTTPS, that this is what it has under that name | the same answer has the signature | the index of crates.io | the version's tag at the repository's address | PyPI's index |
+| `git-commit` | this is what a repository has at the commit that the lockfile names | not what they install | not what `cargo vendor` writes | the commit's tree | not what they install |
+| `locked` | a lockfile of the project's commit has this archive's hash for this package, at this folder | yes; pnpm when npm's cache has the archive | yes | it has no archive | yes |
+| none | nothing vouches for it | | | | |
 
 **A contradiction wins over every step.** A project's `.npmrc` can have sent npm to another archive, whose hash the lockfile then has. The
 files match the lockfile, and npm signed something else. That is `differs`, and `locked` does not rescue it. The same holds for any step
-that was asked and answered no. With the network off nobody asked, and the first line says that: `25 npm locked, their signatures not asked`.
+that was asked and answered no. With the network off nobody asked, and the first line says that: `25 npm locked, their signatures not asked`. A version that a host has
+withdrawn is still what it published, and the answer says that it was withdrawn.
+
+**What may be asked.** Asking a host about a package tells it the package's name, which can be a private one. A host is asked only what the
+package manager of this machine has asked it before, and that is read in its own cache, outside the project:
+
+| | The evidence, in the user's cache |
+|---|---|
+| npm, pnpm | as today: the lockfile's address, or pnpm's record of the public registry |
+| cargo | an entry for the crate in the index of `index.crates.io`; a mirror has an index of its own |
+| Swift | the clone made from that very address |
+| Python | the package among uv's answers from `pypi`; other indexes are kept apart |
+
+A name with no such evidence is not asked, and the package keeps the step it has without the network. The cached answer itself gives no step:
+a project's settings can have led the package manager through a proxy. So a host is asked again, by this program, with no
+setting of the project, no credentials and no redirect to another host, as npm's registry is today. `verifyNetwork` governs all hosts, and every text
+that names npm's registry names them all: the reference, the policy's description, and in Plan-007 what the app and the plugin tell the user.
 
 **`locked` is proved as the run starts,** when the lockfile and the archive are both at hand. The record has, for each such package, which
 lockfile it was, and the lockfile's own hash. `verify` then has one thing to compare: that hash with the one the commit asked for has at that
@@ -131,7 +146,7 @@ with none leaves the run `unconfirmed`.
 A package that was altered is `differs` also when the altered one is in the commit, as today for npm. A dependency changed and committed is what
 a reader of the answer should see, and the reason says that the commit has it.
 
-pnpm keeps files and not archives, so with the network off its packages have no step, as today.
+pnpm keeps files and not archives, so with the network off its packages have a step only where npm's cache has the archive.
 
 ### The record and the answers
 
@@ -157,6 +172,8 @@ made anew from the archive and compared, or counts as a difference. A crate from
 Cargo has to be told to use the folder. In a file of the project that is a `.cargo/config.toml`, which is the commit's or one more unknown
 file; given to cargo with `--config` it needs none.
 
+Tried on ref-id: cargo's cached index has all of its 25 crates, each with the hash that `Cargo.lock` has.
+
 ### Swift
 
 SwiftPM makes a clone of each dependency at the commit that `Package.resolved` names, in `.build/checkouts/`. Measured with Swift 6.4 on
@@ -167,7 +184,10 @@ nothing in that folder is believed.
 What is beside the packages is the harder part: the clones' own `.git`, the bare repositories, a state file and a link. Git and SwiftPM
 read settings from some of them. Each is recognised exactly or stays an unknown file, and the track begins by measuring which of them an
 offline build needs. The bare repositories are not among them: a build with the network not asked worked after they were deleted. The
-commit's object can then come from SwiftPM's own cache on this machine. A library often does not commit its `Package.resolved`, and its packages then have no step.
+commit's object can then come from SwiftPM's own cache on this machine. A library often does not commit its `Package.resolved`, and its packages then have no `git-commit`.
+
+`published` is the version's tag at the repository's address. The answer is read from the list of references that a git host gives over HTTPS,
+and no `git` runs. A package pinned to a branch or a commit has no version, and stops at `git-commit`.
 
 ### Python
 
@@ -177,6 +197,9 @@ Python outside the project, and one made on a Mac does not run in a Linux contai
 environment in the project's folder, then what of it can be recognised, and where an archive would come from. Bytecode is code, and is never
 let through by its name.
 
+PyPI's signed statements are checked by certificates that live for minutes and a public log, not by a fixed key. The measurement also says what
+checking one takes, in code and in dependencies, before the track begins to build.
+
 ## Tracks
 
 Tracks 1 and 2 come before Plan-009's Track 1, since all write in `src/compose.rs` and `src/verify.rs` and the release fixes the form.
@@ -185,28 +208,30 @@ nothing. Track 4 needs a bare repository to be read in `src/repo.rs`, which Plan
 Plan-007's Track 3 mends a doubt in `src/packages.rs`, and Plan-008's Track 4 splits the type of a hash: both come after Track 2 and find
 the code in its new place.
 
-- [ ] **Track 1 — The engine, with npm and pnpm.** Code moves, and fields get their names by package manager. At the end, the tests of npm
+- [x] **Track 1 — The engine, with npm and pnpm.** Code moves, and fields get their names by package manager. At the end, the tests of npm
       and pnpm pass with their expectations changed in the names of fields alone; the same three real projects give the same answers and
       counts before and after, online and offline, in no more time; a test holds a package that npm's signature contradicts to
       `differs`, which none does today; the status shows the counts and no name; a second adapter, made up in the tests and shaped as
       cargo, is added in one module and one line; and the battery of hostile cases passes on both. A security review on the strongest
-      model reads it before it merges.
-- [ ] **Track 2 — The scale.** `locked`, for npm. At the end, a project whose lockfile is the commit's is `verified` with the network off,
+      model reads it before it merges. Dossier: [045](../tasks/045-the-engine-with-npm-and-pnpm.md).
+- [x] **Track 2 — The scale.** `locked`, for npm. At the end, a project whose lockfile is the commit's is `verified` with the network off,
       and its first line says that no signature was asked; the package of Track 1 that npm contradicts is still `differs`, and with the
       network off is never called signed; a lockfile that is not the commit's, one inside a package, one in another folder and an entry
       with no hash give no step; and a run with no commit has none locked. It writes ADR-0007, on the scale, which supersedes what
       ADR-0002 says of npm's signature, and corrects `docs/reference/verify.md`. A security review on the strongest model reads it
-      before it merges.
-- [ ] **Track 3 — Cargo.** At the end, a clean clone of a public Rust project with its crates vendored, and cargo told so with
-      `--config`, is `verified` with the network off; one byte changed in a crate, a file more, a file less, another version under the same
+      before it merges. Dossier: [046](../tasks/046-the-scale-of-what-vouches.md).
+- [x] **Track 3 — Cargo.** At the end, a clean clone of a public Rust project with its crates vendored, and cargo told so with
+      `--config`, is `verified` with the network off as `locked`, and with it as `published`; a crate that is not in cargo's index of crates.io is never
+      asked about; one byte changed in a crate, a file more, a file less, another version under the same
       name, a changed `.cargo-checksum.json` and a `Cargo.lock` that is not the commit's are each told; and the battery passes. A security
-      review on the strongest model reads it before it merges.
+      review on the strongest model reads it before it merges. Dossier: [047](../tasks/047-the-crates-of-cargo.md).
 - [ ] **Track 4 — Swift.** First what an offline build needs in `.build`. At the end, a clean clone of a public Swift project with its packages
-      resolved is `verified` with the network off; a file changed, added and removed in a package, another commit under the same version, a
+      resolved is `verified` with the network off as `git-commit`, and with it as `published`; no address that SwiftPM has not used is
+      asked; a tag that now leads to another commit is `differs`; a file changed, added and removed in a package, another commit under the same version, a
       clone whose `.git` has a setting of its own and a `Package.resolved` that is not the commit's are each told; and the battery passes. A
       security review on the strongest model reads it before it merges.
 - [ ] **Track 5 — Python.** The measurement, on five public projects, and a decision recorded here. Then the adapter, if it is worth it,
-      with the same acceptance as cargo's.
+      with the same acceptance as cargo's and with `signed` for the files that have a statement.
 - [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file itself is
       kept. Stays unchecked until the plan is actually closed; a track list that is otherwise complete but has
       this box open is not finished.
@@ -243,9 +268,13 @@ the code in its new place.
   three packages equal to their commits.
   Date / Author: 2026-12-26 / Danilo Borges
 
-- Decision: `published` is a name kept for later, and crates from git have no step.
-  Rationale: a review of 2026-12-26, which tried them with cargo. The first would send names to a new host under a consent given for npm,
-  and the second does not match what `cargo vendor` writes.
+- Decision: an adapter comes in whole, with every step its package manager has something for, `published` among them.
+  Rationale: the maintainer's ruling. What cargo already asks crates.io as it installs, the sandbox may ask too. The names a host was asked
+  before are in the package manager's own cache, which tells a public name from a private one, a mirror's included.
+  Date / Author: 2026-12-26 / Danilo Borges
+
+- Decision: crates from git have no step.
+  Rationale: a review of 2026-12-26, which tried them: `cargo vendor` writes another `Cargo.toml` for one.
   Date / Author: 2026-12-26 / the coordinating session, revertible by the maintainer
 
 - Decision: a contradiction makes a run `differs` whatever else vouches, and `locked` is proved as the run starts.
@@ -262,6 +291,52 @@ the code in its new place.
   reviews stay with the session that runs the plan.
   Rationale: they are the promises every later adapter rests on.
   Date / Author: 2026-12-25 / the coordinating session, revertible by the maintainer
+
+- Decision: what is kept of a comparison and what the status shows have the count of packages by package manager and by step, with those that are
+  contradicted and those with no step counted apart.
+  Rationale: Plan-009's certificate reads it from there, and does not change the form again.
+  Date / Author: 2026-12-26 / the coordinating session, revertible by the maintainer
+
+- Decision: ADR-0007 changes the header of ADR-0002 alone, which it supersedes in part.
+  Rationale: an accepted record keeps its text.
+  Date / Author: 2026-12-26 / the coordinating session, revertible by the maintainer
+
+- Decision: a host that has no word on a package, or a signature this program cannot judge, leaves it without a step, and the run `unconfirmed`. `differs` is for a
+  host that signed something else.
+  Rationale: a missing word says that nobody vouches for the package, not that it is another one. The lockfile does not rescue it either, since the host
+  was asked.
+  Date / Author: 2026-12-26 / the session that runs the plan, revertible by the maintainer
+
+- Decision: among the kept answers about a run's own commit, one that `differs` stands before a later one that is `verified`.
+  Rationale: with `locked` a comparison with the network off can be `verified` where one that asked had found a contradiction.
+  Date / Author: 2026-12-26 / the session that runs the plan, revertible by the maintainer
+
+- Decision: `locked` says that a lockfile of the commit which governs the folder has this archive's hash for this package. It does not say that an installation would
+  give the same today, and it is decided from lockfiles alone.
+  Rationale: two reviews found ever more ways by which npm and pnpm pass over a lockfile that is there: settings, hooks, manifests, versions. To follow them is to be the package
+  manager, and who writes the commit gains nothing by them. What is left is a stale lockfile of the commit, by which another archive can stand in the folder it
+  names; ADR-0007 states it.
+  Date / Author: 2026-12-26 / the session that runs the plan, revertible by the maintainer
+
+- Decision: a `.npmrc` that a mask took out of a run, or that cannot be read, keeps npm from being asked about the project's packages.
+  Rationale: it could name a private registry, and asking tells the names. Who masks it to keep a token gets `locked` in the place of `signed`.
+  Date / Author: 2026-12-26 / the session that runs the plan, revertible by the maintainer
+
+- Decision: that an adapter changes neither `src/compose.rs` nor `src/verify.rs` holds from the commit that gives the engine its step `published`. That commit comes before
+  cargo's adapter and is apart from it.
+  Rationale: the step is of every host that does not sign, and names no package manager. Track 2 brought the four names, and left the engine with no way to prove this one, since npm has
+  no use for it. Swift and Python find it made.
+  Date / Author: 2026-12-26 / the session that runs the plan and the coordinating session, revertible by the maintainer
+
+- Decision: `locked` stays as it is built: a lockfile of the commit has this archive's hash for this package in this folder, and not that an installation would give the same today.
+  Rationale: the maintainer's ruling, asked with the case of an old lockfile left in the commit, which still names its packages for its own folder. The other way was no step by a
+  lockfile, and `unconfirmed` with the network off for each project with packages.
+  Date / Author: 2026-12-26 / Danilo Borges
+
+- Decision: a project whose `.npmrc` sets another registry can be `verified` with the network on, by the commit's lockfile, and the first line says that the registry was not asked and why.
+  Rationale: the maintainer's ruling. The names can be private, so npm is not asked, and projects behind a mirror keep their answer. A signature in npm's cache that is against a package still makes the
+  run `differs`. The other way was `unconfirmed`.
+  Date / Author: 2026-12-26 / Danilo Borges
 
 ## Outcomes & Retrospective
 

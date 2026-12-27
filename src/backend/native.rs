@@ -1058,6 +1058,7 @@ fn observations(watched: &Watched, cleared: &Cleared) -> Observations {
         pid_limit_hit: false,
         disk_limit_hit: false,
         interruption: interruption(watched, cleared),
+        outlived: None,
         exit_code: status.and_then(|s| s.code()),
         signal: status.and_then(|s| s.signal()),
     }

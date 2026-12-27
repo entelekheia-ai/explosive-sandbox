@@ -6,7 +6,7 @@ Each run is a process of its own, and ends in one of these ways before its time:
 |---|---|
 | Whoever started it | `SIGTERM`, `SIGINT` (Ctrl-C) or `SIGHUP` to its process; in Claude Code, Escape; over MCP, a cancelled call |
 | You, from anywhere | `explosive-sandbox stop <name>`, with the run's local name as `status` shows it |
-| Nobody | the process that started it ended, for a run started with `--with-parent`, as the plugin and the MCP server do |
+| Nobody | the process that started it ended, for a run that the plugin or the MCP server started, or one with `--with-parent` |
 
 A run whose command had started ends as `interrupted`: the verdict says who asked and has what the command had printed. One that
 waited or was being prepared ends as `refused`, since it never ran. Both are in the journal, and no other run is touched. Only a
@@ -19,7 +19,7 @@ container could not be seen to end the verdict says that too, and the next run s
 `refusal`, when
 
 - no run of that name waits or is at work;
-- the run is of a version up to 0.3.0, whose process can own other runs: it ends by itself, or with its session;
+- the run is of a version up to 0.2.0, whose process can own other runs: it ends by itself, or with its session;
 - its process is not proven to be the run's, by the time it started;
 - it does not end within thirty seconds. It is not killed, which would leave its sandbox behind: its own timeout still
   ends it.

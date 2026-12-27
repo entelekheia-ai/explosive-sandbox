@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use crate::backend::Backend;
-use crate::backend::container::{ContainerBackend, container_command};
+use crate::backend::container::{ContainerBackend, container_command, installed_container};
 use crate::backend::native::sign_launchers;
 use crate::data;
 use crate::policy::{MAX_POLICY_BYTES, Policy};
+use crate::program::Container;
 
 /// The read-only prefixes the launchers are signed with: where Homebrew keeps its tools, which the
 /// native backend's `PATH` includes.
@@ -56,9 +57,11 @@ impl Step {
 /// 3. Signs the launchers from `launchers` (the unsigned builds of `scripts/build-launchers.sh`) with
 ///    `sign_launchers`. Without `launchers`, the ones of the app this executable is in are signed; in none, already signed ones are left alone and none is a skipped
 ///    step, not a failure: the default policy allows only the container backend.
-/// 4. Checks the container system and the policy's default image; with `pull`, pulls the image first.
+/// 4. Says which `container` program is used and whether Apple signed it. It fails when there is none or its signature is
+///    not valid, and the two steps after it then fail too.
+/// 5. Checks the container system and the policy's default image; with `pull`, pulls the image first.
 ///    A system that is not running is reported, never started.
-/// 5. Checks that the init image `container` boots every VM from (`vminit.image` of its system
+/// 6. Checks that the init image `container` boots every VM from (`vminit.image` of its system
 ///    properties) is present; with `pull`, pulls it when it is not. Without it the first container run
 ///    fetches it itself, which can outlast the run's timeout. Only with `pull`, like the default image:
 ///    a pull is a network fetch the user did not ask for.
@@ -89,6 +92,7 @@ pub fn setup(
     let mut steps = vec![Step::ok(format!("data directory {}", data.display()))];
     steps.push(policy(&data, adopt_from));
     steps.push(sign(&data, launchers));
+    steps.push(program(installed_container()));
     steps.push(container(&data, pull));
     steps.push(init_image(pull));
     steps
@@ -249,16 +253,27 @@ fn sign(data: &Path, launchers: Option<&Path>) -> Step {
     }
 }
 
+/// The step that says which `container` was `found`, or why none is used.
+fn program(found: Result<Container, String>) -> Step {
+    match found {
+        Ok(c) if c.signed_by_apple => Step::ok(format!(
+            "container program {}, signed by Apple",
+            c.path.display()
+        )),
+        Ok(c) => Step::ok(format!(
+            "container program {}, with a valid signature that is not Apple's",
+            c.path.display()
+        )),
+        Err(why) => Step::failed(format!("container program: {why}")),
+    }
+}
+
 fn container(data: &Path, pull: bool) -> Step {
     let image = Policy::load(&data::policy_path(data))
         .map(|p| p.images.default)
         .unwrap_or_else(|_| Policy::default().images.default);
     if pull {
-        let pulled = container_command()
-            .args(["image", "pull", &image])
-            .stdin(Stdio::null())
-            .output();
-        match pulled {
+        match container_cli(&["image", "pull", &image]) {
             Ok(o) if o.status.success() => {}
             Ok(o) => {
                 return Step::failed(format!(
@@ -299,7 +314,7 @@ fn parse_init_image(properties: &str) -> Option<String> {
 
 /// Runs `container <args>`; the error says what kept it from running.
 fn container_cli(args: &[&str]) -> Result<std::process::Output, String> {
-    container_command()
+    container_command()?
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -358,6 +373,26 @@ fn init_image_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_program_step_says_which_one_and_who_signed_it() {
+        let step = |signed_by_apple| {
+            program(Ok(Container {
+                path: "/somewhere/container".into(),
+                signed_by_apple,
+            }))
+        };
+        for (signed_by_apple, says) in [(true, "signed by Apple"), (false, "not Apple's")] {
+            let step = step(signed_by_apple);
+            assert!(step.ok && step.line.contains(says), "{step:?}");
+            assert!(step.line.contains("/somewhere/container"), "{step:?}");
+        }
+        let failed = program(Err("its signature is not valid".into()));
+        assert!(
+            !failed.ok && failed.line.contains("not valid"),
+            "{failed:?}"
+        );
+    }
 
     #[test]
     fn pull_is_offered_only_for_a_missing_image() {

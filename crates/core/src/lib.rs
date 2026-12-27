@@ -7,6 +7,7 @@
 
 pub mod backend;
 pub mod capture;
+pub mod certificate;
 pub mod context;
 pub mod data;
 pub mod dirs;

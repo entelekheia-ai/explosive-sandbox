@@ -18,14 +18,10 @@ case "$1 $2" in
 "image ls") printf 'NAME TAG DIGEST\nalpine latest abc\n' ;;
 "run -d")
   : > "$ES_FAKE_RIG/up"
-  while [ "$1" != --name ]; do shift; done
-  echo "$2" >> "$ES_FAKE_RIG/running"
   until [ -e "$ES_FAKE_RIG/gate" ]; do sleep 0.02; done
   exit 0 ;;
 "stop --time")
-  [ -e "$ES_FAKE_RIG/nostop" ] && exit 1
-  sed -i '' "/^$4\$/d" "$ES_FAKE_RIG/running" ;;
-"list --quiet") cat "$ES_FAKE_RIG/running" ;;
+  [ ! -e "$ES_FAKE_RIG/nostop" ] ;;
 esac
 "#;
 
@@ -158,17 +154,19 @@ fn a_run_stopped_before_its_command_is_refused_recorded_and_cleaned() {
     }
 }
 
-/// Class: a container that its run could not see end. The run says so, and its name stays until a later run has ended it.
+/// `container stop` also fails for a container that is gone. What says that one may still be there is a machine that holds the run's folder,
+/// and here is none; the tests of the backend have one.
 #[test]
-fn a_container_that_does_not_stop_is_said_and_ended_by_a_later_run() {
+fn a_stop_that_fails_with_no_machine_left_is_an_end() {
     if !common::takes_a_fake() {
         return;
     }
     let rig = fake_rig(1);
-    let running = || std::fs::read_to_string(rig.root.join("running")).unwrap_or_default();
     std::fs::write(rig.root.join("nostop"), "").unwrap();
     let mut child = Running(run(&rig, &quick()).spawn().unwrap());
-    wait_for("the container to be started", || running().contains("es-r"));
+    wait_for("the container to be started", || {
+        rig.root.join("up").exists()
+    });
     signal(child.0.id(), "-TERM");
     std::fs::write(rig.root.join("gate"), "").unwrap();
     child.0.wait().unwrap();
@@ -176,18 +174,8 @@ fn a_container_that_does_not_stop_is_said_and_ended_by_a_later_run() {
     assert_eq!(verdict["verdict"], "refused");
     let reason = verdict["refusal"]["reason"].as_str().unwrap();
     assert!(reason.contains("its caller interrupted it"), "{reason}");
-    assert!(reason.contains("could not be seen to end"), "{reason}");
-    let first = running();
-    let stages = rig.data.join("work/container");
-    assert_eq!(left_in(&stages), 1, "the name by which it is found");
-
-    // The next cannot end it either, and leaves it to be found again.
-    run(&rig, &quick()).spawn().unwrap().wait().unwrap();
-    assert!(running().contains(&first));
-    std::fs::remove_file(rig.root.join("nostop")).unwrap();
-    run(&rig, &quick()).spawn().unwrap().wait().unwrap();
-    assert_eq!(running(), "", "every one was ended");
-    assert_eq!(left_in(&stages), 0);
+    assert!(!reason.contains("could not be stopped"), "{reason}");
+    assert_eq!(left_in(&rig.data.join("work/container")), 0);
 }
 
 /// `nohup` starts a process for which a closed terminal does nothing, and it stays so.

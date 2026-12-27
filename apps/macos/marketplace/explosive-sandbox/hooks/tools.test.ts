@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, test } from 'claude-code/testing'
-import { ALLOW, argumentsOf, KERNEL_QUESTION, networkQuestion, OFFLINE, RUN, runArguments, START, startArguments, startFor, START_QUESTION, START_WITH_KERNEL, STATUS, understand, VALIDATE } from './tools'
+import {
+  ALLOW, argumentsOf, callArguments, CHECK, KERNEL_QUESTION, networkQuestion, OFFLINE, RUN, SAVE, START, startArguments, startFor, START_QUESTION, START_WITH_KERNEL, STATUS,
+  understand, VALIDATE, VERIFY,
+} from './tools'
 
 const ok = { verdict: 'ok', exitCode: 0 }
 const stopped = { verdict: 'refused', refusal: { key: 'containerService', reason: 'stopped' } }
@@ -13,7 +16,7 @@ function engine(on: any, verdicts: object[], asks: string[] | undefined, answers
     seen.runs.push({ args: e.argv.slice(1), spec: JSON.parse(e.input) })
     const verdict = verdicts.shift()
     if (verdict) yield { stream: 'stdout', text: `${JSON.stringify(verdict)}\n` }
-    if (verdict && e.argv.includes('--verify')) yield { stream: 'stdout', text: '{"result":"verified"}\n' }
+    if (verdict && JSON.parse(e.input).verify) yield { stream: 'stdout', text: `${JSON.stringify({ ...verdict, verification: { result: 'verified' } })}\n` }
     if (!verdict) yield { stream: 'stderr', text: 'killed' }
     return { value: { code: 0, signal: null } }
   })
@@ -54,18 +57,15 @@ test('a run gets the arguments the model gave, and the ones of the plugin', asyn
   const seen = engine(on, [ok], [])
   expect(await call($, RUN, { argv: ['true'], limits: { memoryMiB: 64 } })).toEqual(ok)
   expect(seen.runs).toEqual([
-    { args: ['run', '--spec', '-', '--entry', 'mcp', '--with-parent'], spec: { argv: ['true'], limits: { memoryMiB: 64 } } },
+    { args: ['tool', 'sandbox_run'], spec: { argv: ['true'], limits: { memoryMiB: 64 } } },
   ])
   expect(seen.questions).toEqual([])
 })
 
 test('secure and an approval are the plugin\'s to pass', async () => {
-  const flags = (o: object) => runArguments({ isSecure: false, verify: false, isApproved: false, ...o }).slice(6)
-  expect(flags({ isSecure: true })).toEqual(['--secure'])
-  expect(flags({ verify: true })).toEqual(['--verify'])
-  expect(flags({ verify: true, isApproved: true })).toEqual(['--verify', '--network-approved'])
-  // An approval with nothing to approve is none.
-  expect(flags({ isApproved: true })).toEqual([])
+  const of = (o: object) => callArguments({ tool: 'x', isSecure: false, isApproved: false, ...o })
+  expect(of({})).toEqual(['tool', 'x'])
+  expect(of({ isSecure: true, isApproved: true })).toEqual(['tool', 'x', '--secure', '--network-approved'])
 })
 
 /** Whatever the model calls the approval, it stays in the spec, which the program refuses for a field it does not know. */
@@ -74,7 +74,7 @@ test('a model cannot approve itself', async ($, on) => {
   const claims = { networkApproved: true, 'network-approved': true, verifyApproved: true, isApproved: true }
   await call($, RUN, { argv: ['true'], verify: true, ...claims })
   expect(seen.runs[0]!.args.includes('--network-approved')).toBe(false)
-  expect(seen.runs[0]!.spec).toEqual({ argv: ['true'], ...claims })
+  expect(seen.runs[0]!.spec).toEqual({ argv: ['true'], verify: true, ...claims })
 })
 
 test('the network is asked for before the run, and only a yes approves it', async ($, on) => {
@@ -103,7 +103,7 @@ test('a policy that cannot be told is asked about', async ($, on) => {
   const seen = engine(on, [ok], undefined, [ALLOW])
   await call($, RUN, { argv: ['true'], verify: true, project: '/work/private\u202e\n' })
   expect(seen.questions).toEqual([networkQuestion('/work/private')])
-  expect(seen.questions[0]).toContain('/work/private with npm')
+  expect(seen.questions[0]).toContain('/work/private with the registries')
 })
 
 test('a stopped system is started on a yes without the kernel, which is a question of its own', async ($, on) => {
@@ -135,7 +135,28 @@ test('a run whose process gives no verdict is an error that says so', async ($, 
   expect(await call($, RUN, { argv: ['true'] })).toContain('without a verdict')
 })
 
-test('the other two tools print what the program does', async ($, on) => {
+test('a certificate is asked for as it came, and rests on a comparison', async ($, on) => {
+  const seen = engine(on, [ok], ['verifyNetwork'], [ALLOW])
+  const certificate = { about: '--secure\u0000', reading: 'r' }
+  await call($, RUN, { argv: ['true'], certificate })
+  expect(seen.questions.length).toBe(1)
+  expect(seen.runs).toEqual([{ args: ['tool', 'sandbox_run', '--network-approved'], spec: { argv: ['true'], certificate } }])
+})
+
+for (const [tool, name, asks] of [
+  [VERIFY, 'sandbox_verify', 1],
+  [SAVE, 'sandbox_certificate_save', 1],
+  [CHECK, 'sandbox_certificate_check', 0],
+] as [string, string, number][]) {
+  test(`${name} asks for the network when it compares, and answers what the program does`, async ($, on) => {
+    const seen = engine(on, [{ result: 'x' }], ['verifyNetwork'], [ALLOW])
+    expect(await call($, tool, { repo: '/work/a' })).toEqual({ result: 'x' })
+    expect(seen.questions).toEqual(asks ? [networkQuestion('/work/a')] : [])
+    expect(seen.runs).toEqual([{ args: ['tool', name, ...(asks ? ['--network-approved'] : [])], spec: { repo: '/work/a' } }])
+  })
+}
+
+test('the tools that only read print what the program does', async ($, on) => {
   engine(on, [], [])
   expect((await call($, VALIDATE, { argv: ['true'] })).ok).toBe(true)
   expect(await call($, STATUS, {})).toEqual({ ran: ['status'] })
@@ -149,7 +170,10 @@ test('what the engine adds to a call is not the model\'s', async () => {
 
 test('a verdict is told from what is none, and a start from what needs none', async () => {
   expect(understand('{"verdict":"ok"}\n')).toEqual({ verdict: 'ok' })
-  for (const odd of ['', 'x', '{}', 'null', '{"ok":false}']) expect(understand(odd)).toBe(undefined)
+  expect(understand('{"verdict":"ok"}\n{"verdict":"ok","verification":{}}\n')).toEqual({ verdict: 'ok', verification: {} })
+  // Cut in the middle of the second line.
+  expect(understand('{"verdict":"ok"}\n{"verdict":"o')).toEqual({ verdict: 'ok' })
+  for (const odd of ['', 'x', 'null', '[]']) expect(understand(odd)).toBe(undefined)
   expect([ok, stopped, noKernel, { verdict: 'refused', refusal: { key: 'setup', reason: 'no image' } }, { verdict: 'refused' }].map(startFor)).toEqual([undefined, 'system', 'kernel', undefined, undefined])
   expect(startArguments('/x/container', 'system')).toEqual(['/x/container', 'system', 'start', '--disable-kernel-install'])
   // Never by a name, which a folder of the project in the PATH could answer.

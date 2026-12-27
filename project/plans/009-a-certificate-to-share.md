@@ -16,7 +16,7 @@ vibe-ops-template: plan@3
 
 | Field | Value |
 |---|---|
-| Status | Backlog |
+| Status | In Progress |
 | Created | 2026-12-25 |
 | Author | Danilo Borges |
 | Depends on | [Plan-006](./shipped/006-run-provenance.md), [Plan-010](./010-an-engine-for-installed-packages.md) Tracks 1 and 2 |
@@ -100,10 +100,10 @@ MCP is the main way agents use the sandbox, so what a run can be asked is asked 
 
 | | |
 |---|---|
-| MCP | `sandbox_run` with `"certificate": {"about": "Hostile input against the four implementations"}` |
-| Command line | `run --spec <file> --certificate "Hostile input against the four implementations"` |
+| MCP | `sandbox_run` with `"certificate": {"about": "Hostile input against the four implementations", "reading": "No input…"}` |
+| Command line | `run --spec <file> --certificate "Hostile input against the four implementations" --reading "No input…"` |
 
-A run already made has the same, by its name: `certificate save --run <run> --repo <dir> --about "<sentence>"`, and a tool of that name
+A run already made has the same, by its name: `certificate save --run <run> --repo <dir> --about "<sentence>" --reading "<sentences>"`, and a tool of that name
 over MCP. Everything below holds for both.
 
 It asks for `verify` too, against the run's own commit, or takes the answer that is kept. The declaration is written only when both hold: the command ended with 0,
@@ -127,35 +127,42 @@ repository:
 
 ```json
 {
-  "formatVersion": 1,
   "commit": "2d00fbf…",
   "testedAt": "2026-12-25",
   "about": "Hostile input against the four implementations",
-  "ended": { "kind": "ok", "exitCode": 0 },
-  "filesMatchCommit": { "result": "verified", "excepted": 1, "packages": { "npm": { "signed": 117 }, "cargo": { "locked": 25 } } },
-  "testFiles": 0,
-  "enforced": { "memory": "hard", "network": "blocked", "filesystem": "hard", "disk": "soft" },
+  "reading": "No input of the round made a parser crash or hang. It says nothing of memory errors that do not crash.",
+  "packages": { "npm": { "signed": 117 }, "cargo": { "locked": 25 } },
+  "excepted": 1,
+  "enforced": { "memory": "hard", "network": "blocked", "filesystem": "clone", "pids": "hard", "disk": "soft", "tree": "contained" },
   "by": "explosive-sandbox 0.3.0",
-  "record": "sha256:…",
-  "reading": "Written by who ran the test; nothing signs it. Exit code 0 means that the command ended with 0. Only the project's files and the packages counted here were compared: not its .git, nor what came with the system image."
+  "record": "sha256:…"
 }
 ```
 
-- `about` is a sentence of who asks, with a bound and no control characters.
-- `projectFolder` is there only when the project is a folder inside the repository, as a package of a monorepo, and says which. With
-  `about`, it is the only free text.
-- `ended` is how the command ended. A command that prints failures and exits with 0 is `ok`, and `reading` tells the reader.
-- `filesMatchCommit` is the answer of `verify`, with how many files were let through, and how many packages each step of Plan-010's
-  scale vouches for. Never a path. It is not called `verified`, since a
-  reader would take that for the project.
+What is the same in every declaration is not in it, and the page of the folder says it once: that there is one only when the command ended with 0 and the files
+were `verified`, and that a command which prints failures and ends with 0 passes for one that passed.
+
+- `about` is a sentence of who asks: what the test is. It has a bound and no control characters.
+- `reading` is of who asks too: what was concluded from this run. It is required, and bound as `about` is, with more room. With `certificate save` it is
+  written after the result was read; as a parameter of a run it goes with the request, and is published only if the run passes. It is never
+  taken from what the program printed, which can be hostile.
+- `projectFolder` is there only when the project is a folder inside the repository, as a package of a monorepo, and says which. `about`, `reading` and
+  it are the only free texts, and the reference warns not to describe in them the method, nor a flaw that is not fixed.
+- `packages` has how many packages each step of Plan-010's scale vouches for, by package manager. `excepted` is how many files were let through with
+  nothing to vouch for them, `testFiles` how many test files there were, and `outsideLockfile` how many of the packages no lockfile of the commit names. Each is there only when there is something to count, and none has a path.
+- `by` is the version that wrote it, and the form follows from it: `check` says that it does not know the form of a version later than its own.
 - `enforced` is the verdict's, whole. On `macos-native` it says `best-effort` for the file system, and a reader has to see it.
 
 It is written on the host, after the run let go of its place, in a folder that may hold a hostile project. The folders are opened
 without following a link, the file is created new and never replaced, and nothing else in the repository is read but the objects
 `verify` already reads. `AGENTS.md` says that the original project is never writable. That stays true of what runs, and the line
-gains this one exception: a new file, in this folder alone, that whoever asked for the run asked for.
+gains this one exception: two new files that whoever asked for the run asked for, the declaration and the page below.
 
-Whoever may ask for a run may ask for this, an agent included. What it can write is one small file of a fixed form in a project that
+The first declaration comes with `.explosive-sandbox/README.md`, written by the same rules, when the folder has none in any letter case. One that is there is
+never replaced nor added to, since it can be the project's. It says in short what the files of `journal/` are, who writes them, that nothing signs them, what
+they do not prove, that a passed run is the only kind there is, and what each field and each step means, and has the address of the reference at the tag of the version. It names no run.
+
+Whoever may ask for a run may ask for this, an agent included. What it can write is one small file of a fixed form, and once a page that is always the same, in a project that
 the policy already allows. It shows in `git status`, and publishing it is a commit of the user's.
 
 The next run needs no exception for the folder. Once the declaration is committed, it is a file of the commit as any other.
@@ -173,14 +180,16 @@ As a run ends, all of that is at hand. For a run already made the journal has th
 digest, what the policy filled in, and a hash of the spec. `save` takes the spec with `--spec`, and refuses it when the hash is
 another. Without it the declaration is written all the same, and the record says that it holds no spec and no text of a test file.
 
-The record is written before the declaration, only for a run that gets one, and is not rotated. So the reference page no longer says
+The record is written before the declaration, only for a run that gets one, and is not rotated. The declaration is a part of what the hash covers. Past 1 GiB in
+`certificates/` there is no new declaration, and nothing is saved where `secure` is on. So the reference page no longer says
 that deleting `journal/` erases what is stored.
 
 `certificate check <file> --repo <dir>`, and a tool that does the same over MCP, says whether the declaration is well formed, whether
 the repository has its commit, and, on the machine that has the record, whether the record is still the one it names. Everything in
 the file can be someone else's: it is read with a bound and without following a link, the digest that names a folder must be 64
-hexadecimal digits, and text is printed with its control characters escaped. Without the record, the answer is that nothing of the
-test could be checked, never that the declaration is good.
+hexadecimal digits, and text is printed with its control characters escaped. A file that is not to the last byte as it was
+written is never good, since a field can be hidden by a name twice or by layout alone. Without the record, the answer is that nothing of the
+test could be checked, never that the declaration is good. Over MCP the repository, and the project of the run, have to be admitted by the policy.
 
 ### What it proves
 
@@ -190,7 +199,7 @@ test could be checked, never that the declaration is good.
 | someone the user shows the record to | that the record is the one declared then, and what was run | that the record is of a real run |
 | who repeats the test from the record | the outcome, by their own run | that the image and the machine are equivalent: an image built on one machine cannot be fetched by its digest |
 
-The file says in its own text that nothing signs it. The README and the reference say the same, and never "proof" or "certified
+The page beside the declarations says that nothing signs them. The README and the reference say the same, and never "proof" or "certified
 by".
 
 ### ref-id as the first use
@@ -225,19 +234,19 @@ since `by` names the version and the trial may change the form.
 The order is 1, 2, 3, 4. Plan-010's Tracks 1 and 2 come before Track 1, and its Track 3, on cargo, between Tracks 2 and 3. Track 1 writes in `src/stage.rs`, `src/compose.rs` and `src/verify.rs`, and is in before Plan-007's
 Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 waits for Track 3.
 
-- [ ] **Track 1 — Tested and tester.** The place, the refusals, the kind of member, and the count in every form of the answer. At the
+- [x] **Track 1 — Tested and tester.** ([050](../tasks/050-tested-and-tester.md)) The place, the refusals, the kind of member, and the count in every form of the answer. At the
       end, a run of an unchanged project with one test file is `verified` and says so in its first line, in the kept answer and in the
       status; a file under `Sources/` or at a new `build.rs` leaves it `unconfirmed`; one under `.git` or `.GIT` is refused, as is a
       run with test files on a project that has the folder; and an untracked file of the project is never covered by a test file beside
       it. It writes ADR-0005 and corrects `README.md` and `docs/reference/verify.md`. A security review on the strongest model reads it
       before it merges.
-- [ ] **Track 2 — The declaration.** The parameter on both entrances, `certificate save`, the public form, the private record, `certificate check`, the
+- [x] **Track 2 — The declaration.** ([051](../tasks/051-the-form-of-the-declaration.md), [052](../tasks/052-the-record-and-the-writing.md), [053](../tasks/053-asking-for-a-declaration.md)) The parameter on both entrances, `certificate save`, the public form, the private record, `certificate check`, the
       reference page, and `verify` as a tool. At the end, one run over MCP leaves the declaration, and the same on the command line; a command that fails, files
       that differ and packages without proof leave none, and say why; a run made before
       gets one by its name, and is refused with a spec that is not its own; a declaration of a run made to have a distinct text in the command,
       the output, the image, the environment, each path and each test file has none of them; a `.explosive-sandbox` or a `journal` in it
       that is a link, a file or a pipe is refused; the record outlives the journal and one changed byte of it fails `check`; and a forged
-      declaration is never answered as good. It writes ADR-0006, on the public form and what it does not prove, and corrects `AGENTS.md`
+      declaration is never answered as good; the first declaration makes the folder's `README.md`, the second leaves it alone, and one of the project's stays as it is; and no field has to be the same in the declarations of two runs. It writes ADR-0006, on the public form and what it does not prove, and corrects `AGENTS.md`
       and `docs/reference/journal.md`. A security review on the strongest model reads it before it merges.
 - [ ] **Track 3 — The trial on ref-id.** The image, a local build of this version, a planted finding that makes the round fail, the
       round, and a declaration on a branch. At the end, the form was corrected by what the use showed, and its text was read by the
@@ -250,7 +259,8 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
 
 ## Success criteria
 
-- A run with a certificate that passes writes one file, and `git status -uall` in the repository shows that file and no other.
+- The first run with a certificate that passes writes the declaration and the folder's `README.md`, a later one the declaration alone, and
+  `git status -uall` in the repository shows those and no other.
 - `certificate check`, in a fresh clone that has the commit and on a machine without the record, finds the form and the commit right
   and says that it could not check the test.
 - `cargo test --workspace` and `cargo test --features integration` pass, and `./scripts/check.sh; echo $?` prints `0`.
@@ -324,6 +334,32 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
   and the security reviews' triage stay with the session that runs the plan.
   Rationale: the form is a promise to readers outside, and a plausible wrong sentence in it is the failure to avoid.
   Date / Author: 2026-12-25 / the coordinating session, revertible by the maintainer
+
+- Decision: `reading` is written by who writes the test, as `about` is, and is no fixed text of the product.
+  Rationale: the maintainer's ruling: `about` is what is tested and `reading` what was concluded from the run, which changes from a test of hostile input to one of
+  memory exploits. The first design had one text for all.
+  Date / Author: 2026-12-26 / Danilo Borges
+
+- Decision: `reading` is required and never comes from the program's output.
+  Rationale: the code under test can be hostile.
+  Date / Author: 2026-12-26 / the coordinating session, revertible by the maintainer
+
+- Decision: the declaration has no fixed notice; what it does not prove is said in a page of its folder.
+  Rationale: the maintainer's ruling: it need not be in the JSON, and can live in a README or an AGENTS.md there.
+  Date / Author: 2026-12-26 / Danilo Borges
+
+- Decision: that page is a `README.md` and no `AGENTS.md`, and is made once and never changed.
+  Rationale: a file of instructions made by us would enter the context of the project's agents by itself. An existing page can be the project's.
+  Date / Author: 2026-12-26 / the coordinating session, revertible by the maintainer
+
+- Decision: nothing that is the same in every declaration is in the JSON.
+  Rationale: the maintainer's ruling: it makes no sense to repeat fixed data there.
+  Date / Author: 2026-12-26 / Danilo Borges
+
+- Decision: by that rule `$schema`, `formatVersion`, `ended` and the result of `verify` are out, and `testFiles`, `excepted` and `projectFolder` are there only
+  when they say something. A declaration of a run that failed, if there ever is one, brings the field of the result with it.
+  Rationale: only a run that ended with 0 on `verified` files has a declaration, and the version in `by` tells the form.
+  Date / Author: 2026-12-26 / the coordinating session, revertible by the maintainer
 
 ## Outcomes & Retrospective
 

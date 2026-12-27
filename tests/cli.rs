@@ -352,5 +352,55 @@ fn tools_names_every_folder_whose_files_change_with_the_queue_and_the_journal() 
     let said: serde_json::Value = serde_json::from_slice(&out.unwrap().stdout).unwrap();
     let folders = ["queue/waiting", "queue", "journal"].map(|f| data.join(f));
     assert_eq!(said["watch"], serde_json::json!(folders));
-    assert_eq!(said["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(said["tools"].as_array().unwrap().len(), 6);
+}
+
+/// What a model sends to a tool can have a secret, and a refusal goes into a conversation.
+#[test]
+fn a_tool_that_cannot_be_called_so_says_it_without_what_it_was_given() {
+    use std::io::Write;
+    let t = tempfile::tempdir().unwrap();
+    for (name, args) in [
+        ("sandbox_verify", r#"{"run":"r","repo":"S3CRET"}"#),
+        ("sandbox_verify", r#"{"run":"r","repo":"/","S3CRET":1}"#),
+        ("sandbox_certificate_save", r#"{"spec":"S3CRET"}"#),
+        ("sandbox_certificate_check", "S3CRET"),
+        ("sandbox_other", r#"{"a":"S3CRET"}"#),
+        ("sandbox_run", r#"{"argv":["true"],"verify":"S3CRET"}"#),
+    ] {
+        let mut child = common::bin()
+            .args(["tool", name])
+            .env("EXPLOSIVE_SANDBOX_DATA", t.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(args.as_bytes());
+        let out = child.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(said.lines().count(), 1, "{name}: {said}");
+        let answer: serde_json::Value = serde_json::from_str(&said).unwrap();
+        assert!(!answer["refusal"]["reason"].is_null(), "{name}: {said}");
+        assert!(!said.contains("S3CRET"), "{name}: {said}");
+    }
+}
+
+#[test]
+fn the_help_of_verify_names_what_vouches_for_a_package() {
+    for (args, needle) in [
+        (&["run", "--help"][..], "hashes of the commit's lockfile"),
+        (
+            &["verify", "--help"],
+            "of a package that something vouches for",
+        ),
+        (
+            &["verify", "--help"],
+            "by the hash in the commit's lockfile",
+        ),
+    ] {
+        let out = bin().args(args).env("COLUMNS", "400").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(needle), "{args:?}: {flat}");
+    }
 }

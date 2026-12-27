@@ -41,6 +41,7 @@ fn on(backend: &str) {
             "project": project,
             "backend": backend,
             "limits": {"memoryMiB": 256, "timeoutMs": 60000},
+            "env": {"TOKEN": "SECRET-first"},
         })
     };
     let script = "rm gone; echo made > made; echo more >> edit; chmod +x kept";
@@ -61,6 +62,12 @@ fn on(backend: &str) {
             secure["secure"] = json!(true);
             secure
         }),
+        // The first spec again, through the other entrance and with another value of its variable.
+        rig.run_mcp(&{
+            let mut again = spec(script);
+            again["env"]["TOKEN"] = json!("SECRET-second");
+            again
+        }),
     ];
     let lines = lines(&rig);
     assert_eq!(lines.len(), verdicts.len());
@@ -71,6 +78,45 @@ fn on(backend: &str) {
         assert!(checked.admissible, "{:?}", checked.reason);
         // A run refused before it had a stage says nothing of files.
         assert_eq!(line["data"]["files"].is_object(), !refused, "{line}");
+    }
+    // What a declaration needs: there for a run that had a stage, and not for a secure one.
+    for (line, verdict) in lines.iter().zip(&verdicts) {
+        let data = &line["data"];
+        let has = verdict["verdict"] != "refused" && data.get("omitted").is_none();
+        assert_eq!(data["filled"]["network"] == "offline", has, "{line}");
+        assert_eq!(data["filled"]["masks"] == json!([".env"]), has, "{line}");
+        assert_eq!(
+            data["filled"]["limits"]["memoryMiB"].is_u64(),
+            has,
+            "{line}"
+        );
+        let hash = data["specHash"].as_str();
+        assert_eq!(
+            hash.is_some_and(|h| h.len() == 71 && h.starts_with("sha256:")),
+            has,
+            "{line}"
+        );
+        let image = data.get("image");
+        assert_eq!(
+            image.is_some(),
+            has && backend == "apple-container",
+            "{line}"
+        );
+        if let Some(image) = image {
+            assert_eq!(image["name"], "alpine");
+            let digest = image["digest"]
+                .as_str()
+                .expect("asked twice, with one answer");
+            assert!(
+                digest.len() == 71 && digest.starts_with("sha256:"),
+                "{digest}"
+            );
+        }
+    }
+    assert_eq!(lines[0]["data"]["specHash"], lines[6]["data"]["specHash"]);
+    assert_ne!(lines[0]["data"]["specHash"], lines[1]["data"]["specHash"]);
+    for line in &lines {
+        assert!(!line.to_string().contains("SECRET-"), "{line}");
     }
     let changed = &lines[0]["data"]["changed"];
     let kinds: Vec<_> = changed["files"]
@@ -97,7 +143,10 @@ fn on(backend: &str) {
     assert_eq!(over(&lines[0]), over(&lines[1]));
     assert_eq!(lines[1]["data"]["changed"]["files"], json!([]));
     assert_eq!(lines[0]["data"]["files"]["count"], 3);
-    assert!(!lines[0].to_string().contains(".env"));
+    // The masks of the policy are in `filled`, by their patterns; nothing else of the line names the masked file.
+    let mut unfilled = lines[0].clone();
+    unfilled["data"].as_object_mut().unwrap().remove("filled");
+    assert!(!unfilled.to_string().contains(".env"), "{unfilled}");
     // The native backend takes no run without a project.
     assert_eq!(lines[2]["data"]["unnamed"], "inline-files");
     if backend == "apple-container" {
@@ -288,9 +337,80 @@ fn what_is_known_of_the_packages_does_not_enter_the_verdict() {
     )
     .unwrap();
     assert_eq!(scripts.map(run), before);
-    let packages = &lines(&rig).pop().unwrap()["data"]["packages"];
+    let packages = &lines(&rig).pop().unwrap()["data"]["packages"]["npm"];
     assert_eq!(
         (&packages["unconfirmed"], &packages["doubted"]),
         (&json!(1), &json!(1))
+    );
+}
+
+/// A test file runs beside the project and is counted; the same file among the project's own is one more file that the
+/// commit does not have.
+#[test]
+fn a_test_file_leaves_an_unchanged_project_verified() {
+    let rig = Rig::new();
+    rig.setup_launchers();
+    rig.write_policy(&policy(&rig.root, &[], "alpine"));
+    let project = rig.project("p", &[("a", "1")]);
+    std::fs::create_dir(project.join("Sources")).unwrap();
+    std::fs::write(project.join("Sources/kept"), "2").unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&project)
+            .args(["-c", "user.name=x", "-c", "user.email=x@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "x"]);
+    let check = |file: &str| {
+        let spec = json!({
+            "argv": ["/bin/sh", "-c", "true"], "project": project, "backend": "macos-native",
+            "files": {file: "test"},
+        });
+        let spec_file = rig.root.join("spec.json");
+        std::fs::write(&spec_file, spec.to_string()).unwrap();
+        let mut run = rig.cmd();
+        run.args(["run", "--verify", "--offline", "--spec"]);
+        let out = run.arg(&spec_file).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        let said: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(said[0]["enforced"]["memory"], "soft");
+        let answers = rig.data.join("journal/verifications.jsonl");
+        let answers = std::fs::read_to_string(answers).unwrap();
+        let kept: Value = serde_json::from_str(answers.lines().last().unwrap()).unwrap();
+        let status = rig
+            .cmd()
+            .args(["status", "--recent", "1"])
+            .output()
+            .unwrap();
+        let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+        let brief = status["recent"][0]["verification"].clone();
+        (said[1].clone(), kept, brief)
+    };
+    let (report, kept, brief) = check(".explosive-sandbox/tests/a.sh");
+    assert_eq!(report["result"], "verified", "{report}");
+    let first =
+        "verified, with 1 test file beside the project: every file of the project is the commit's.";
+    assert!(
+        report["summary"].as_str().unwrap().starts_with(first),
+        "{report}"
+    );
+    assert_eq!(
+        (&kept["testFiles"], &brief["testFiles"], &brief["result"]),
+        (&json!(1), &json!(1), &json!("verified"))
+    );
+    let (report, kept, brief) = check("Sources/x.swift");
+    assert_eq!(report["result"], "unconfirmed", "{report}");
+    assert_eq!(
+        (&kept["testFiles"], &brief["testFiles"]),
+        (&Value::Null, &Value::Null)
     );
 }

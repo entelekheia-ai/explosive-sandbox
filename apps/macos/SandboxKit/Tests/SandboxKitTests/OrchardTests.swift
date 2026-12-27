@@ -82,6 +82,21 @@ import XCTest
 }
 
 final class ContainerProgramTests: XCTestCase {
+  func testItIsTheOneTheCoreGivesWhateverThePathSays() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+    try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+    let path = String(cString: getenv("PATH"))
+    defer {
+      setenv("PATH", path, 1)
+      try? FileManager.default.removeItem(atPath: root)
+    }
+    FileManager.default.createFile(
+      atPath: "\(root)/container", contents: Data("#!/bin/sh\n".utf8), attributes: [.posixPermissions: 0o755])
+    setenv("PATH", "\(root):\(path)", 1)
+    XCTAssertEqual(ContainerProgram.installed(), try? containerProgram())
+    XCTAssertNotEqual(ContainerProgram.installed(), "\(root)/container")
+  }
+
   private func shell(_ script: String, within seconds: TimeInterval = 5, atMost: Int = 1 << 20) -> String? {
     ContainerProgram.output(of: "/bin/sh", ["-c", script], within: seconds, atMost: atMost)
       .map { String(decoding: $0, as: UTF8.self) }

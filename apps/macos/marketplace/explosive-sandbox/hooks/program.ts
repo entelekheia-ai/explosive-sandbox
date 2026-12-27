@@ -28,8 +28,10 @@ export async function read($: EngineInterface, args: string[], stdin?: string): 
 export type Offer = {
   tools: { name: string; description?: string; inputSchema?: Record<string, unknown> }[]
   watch: string[]
-  /** Where Apple's `container` is, by the same search the program makes; null when it is not installed. */
+  /** Where `container` is, by the same search the program makes and once its signature was found valid; null when there is none to start. */
   container?: string | null
+  /** Why there is none. */
+  noContainer?: string | null
 }
 
 export async function offer($: EngineInterface): Promise<Offer | undefined> {

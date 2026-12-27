@@ -2,18 +2,19 @@
 //! The one function that takes a spec to a verdict. The CLI's `run` and the MCP server's `sandbox_run`
 //! both call it, so a spec yields the same verdict whichever way it arrives.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::backend::Stop;
 use crate::backend::container::{self, ContainerBackend};
 use crate::backend::native::NativeBackend;
+use crate::certificate;
 use crate::context::{RunContext, owner_alive};
 use crate::data;
 use crate::drive::{Ended, drive};
-use crate::packages::{Caches, npm_cache};
+use crate::packages::Managers;
 use crate::policy::{ContainerService, Policy, Refusal, ResolvedRun};
-use crate::spec::{BackendId, DiskMode};
+use crate::spec::{BackendId, DiskMode, RunSpec};
 use crate::stage::image;
 use crate::stage::{Stage, millis};
 use crate::verdict::Verdict;
@@ -62,7 +63,11 @@ pub fn run_text(
         Ok(d) => data::canonical(&d),
         Err(refusal) => return Verdict::refused(refusal, None, None).into(),
     };
-    match run.backend {
+    // The same text that was just read into a spec.
+    let spec_hash = serde_json::from_str::<RunSpec>(text)
+        .ok()
+        .map(|spec| certificate::spec_hash(&spec));
+    let mut ended = match run.backend {
         BackendId::MacosNative => {
             let backend = NativeBackend::new(data.clone());
             drive(&backend, &policy, &run, context, &data, wait, stop, |id| {
@@ -92,25 +97,26 @@ pub fn run_text(
             let backend = ContainerBackend::new(image)
                 .with_service(service)
                 .with_project_of(context);
-            let ended = drive(&backend, &policy, &run, context, &data, wait, stop, |id| {
-                let stage =
-                    container_stage(&data, id, &run, &policy, &container::stop_run_container)?;
+            drive(&backend, &policy, &run, context, &data, wait, stop, |id| {
+                let orphans = stopping_orphans(data::container_root(&data));
+                let stage = container_stage(&data, id, &run, &policy, &orphans)?;
+                backend.note_image();
                 hash_stage(&stage, &run, context, cancelled);
                 Ok((Box::new(stage), 0))
-            });
-            if backend.left_container() {
-                keep_name(&data::container_root(&data).join(&context.local_name));
-            }
-            ended
+            })
         }
+    };
+    if let Some(provenance) = &mut ended.provenance {
+        provenance.spec_hash = spec_hash;
     }
+    ended
 }
 
-/// Makes `stage`, which its run has removed, an empty directory: the name by which a later run's sweep finds the container that this one
-/// could not see end.
-fn keep_name(stage: &Path) {
-    use std::os::unix::fs::DirBuilderExt;
-    let _ = std::fs::DirBuilder::new().mode(0o700).create(stage);
+/// Ends the container of the run it is called with, whose directory is in `root`, and says whether it is gone. All the
+/// calls share one deadline for asking `container`, which begins now.
+pub(crate) fn stopping_orphans(root: PathBuf) -> impl Fn(&str) -> bool {
+    let by = Instant::now() + container::ORPHANS_DEADLINE;
+    move |id| container::stop_run_container(id, &root.join(id), by)
 }
 
 /// Builds the stage of a container run under `<data>/work/container/`, after removing the stages that
@@ -152,34 +158,32 @@ fn hash_stage(
     context: &RunContext,
     cancelled: &dyn Fn() -> bool,
 ) {
-    let (npm, pnpm) = (npm_cache(), crate::pnpm::cache());
-    let caches = Caches {
-        npm: npm.as_deref(),
-        pnpm: pnpm.as_deref(),
-    };
-    stage.hash(caches, cancelled);
+    stage.hash(&Managers::of_user(), cancelled);
     stage.members(context.subject(), run.project.as_deref(), cancelled);
 }
 
 /// Removes every run directory under `root` whose host is gone ([`owner_alive`] is `Some(false)`):
-/// a CLI or MCP process killed in the middle of a run leaves its stage behind. For each, `stop` is
-/// called with the run id first, so a container the dead host started does not run on unwatched; then
-/// the images a dead run left attached are detached ([`detach_orphan_images`]), so the
+/// a CLI or MCP process killed in the middle of a run leaves its stage behind. So does a run whose container could not
+/// be ended ([`crate::stage::was_kept`]), and its host may go on. For each, `stop` is
+/// called with the run id first, so a container left there does not run on unwatched, and says whether it is
+/// gone: the directory and the image of one that is still up are left for the next run, which stops it again. Then
+/// the images the others left attached are detached ([`detach_orphan_images`]), so the
 /// removal does not descend into a mounted volume. A directory whose host still runs, or whose name is
-/// not a run id, is left alone. One whose container `stop` did not see end stays, since its name is all that tells of that
-/// container, and with it every image: one can be in use. Best effort: a directory that cannot be removed now is tried again by
+/// not a run id, is left alone. Best effort: a directory that cannot be removed now is tried again by
 /// the next run, and a failed listing of the attached images skips the detaching.
-fn remove_orphan_stages(root: &Path, stop: &dyn Fn(&str) -> bool) {
+pub(crate) fn remove_orphan_stages(root: &Path, stop: &dyn Fn(&str) -> bool) {
     let Ok(names) = crate::stage::names_in(root) else {
         return;
     };
-    let dead = names.into_iter().filter(|n| owner_alive(n) == Some(false));
-    let (dead, left): (Vec<_>, Vec<_>) = dead.partition(|name| stop(name));
+    let dead: Vec<String> = names
+        .into_iter()
+        .filter(|n| owner_alive(n).is_some_and(|alive| !alive || crate::stage::was_kept(root, n)))
+        .filter(|name| stop(name))
+        .collect();
     if !dead.is_empty()
-        && left.is_empty()
         && let Ok(attached) = image::attached()
     {
-        detach_orphan_images(root, &attached, &|target| {
+        detach_orphan_images(root, &dead, &attached, &|target| {
             let _ = image::detach(target);
         });
     }
@@ -189,27 +193,25 @@ fn remove_orphan_stages(root: &Path, stop: &dyn Fn(&str) -> bool) {
 }
 
 /// Detaches, by calling `detach` once with a target, every image in `attached` (what `hdiutil info`
-/// lists) that a dead run left under `root`: its backing file is exactly
+/// lists) that one of the runs `dead` left under `root`: its backing file is exactly
 /// `<root>/<id>/`[`IMAGE_FILE`](crate::stage::image::IMAGE_FILE) or one of its mount points is exactly
-/// `<root>/<id>/`[`MOUNT_DIR`](crate::stage::image::MOUNT_DIR), and [`owner_alive`] of `<id>` is
-/// `Some(false)`. Paths are compared, never resolved.
+/// `<root>/<id>/`[`MOUNT_DIR`](crate::stage::image::MOUNT_DIR), with `<id>` in `dead`. Paths are
+/// compared, never resolved.
 ///
 /// The target is the dead run's mount point when the image is mounted there; else the image's first
 /// mount point when it is mounted elsewhere; else, for an image attached but not mounted, its device.
 /// A mount point is preferred because device numbers are reused at once: a device read from an
 /// earlier listing may by now belong to a live run's image (possibly of another host), whereas
 /// `hdiutil detach <path>` refuses a path that is not a mount point, even with `-force`.
-fn detach_orphan_images(root: &Path, attached: &[image::Attached], detach: &dyn Fn(&str)) {
+fn detach_orphan_images(
+    root: &Path,
+    dead: &[String],
+    attached: &[image::Attached],
+    detach: &dyn Fn(&str),
+) {
     let dead_run = |path: &Path, leaf: &str| {
-        let Some(run) = path.parent() else {
-            return false;
-        };
-        run.parent() == Some(root)
-            && path.file_name().is_some_and(|f| f == leaf)
-            && run
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|id| owner_alive(id) == Some(false))
+        dead.iter()
+            .any(|id| path == root.join(id).join(leaf).as_path())
     };
     for a in attached {
         let dead_mount = a
@@ -283,8 +285,10 @@ mod tests {
         let stopped = std::cell::RefCell::new(Vec::new());
         remove_orphan_stages(root, &|id| {
             stopped.borrow_mut().push(id.to_owned());
-            true
+            false
         });
+        assert!(root.join(&orphan).exists(), "its container is still up");
+        remove_orphan_stages(root, &|_| true);
 
         let mut left = crate::stage::names_in(root).unwrap();
         left.sort();
@@ -292,6 +296,25 @@ mod tests {
         want.sort();
         assert_eq!(left, want);
         assert_eq!(stopped.into_inner(), vec![orphan]);
+    }
+
+    /// Class: the host of a run whose container could not be ended lives on, as the MCP server does. The run's directory
+    /// is there for the next sweep, and with it what the container may still write.
+    #[test]
+    fn a_stage_that_was_kept_is_swept_while_its_host_lives() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let id = run_id();
+        let files = BTreeMap::from([("a".into(), "b".into())]);
+        let stage = Stage::create_masked(root, &id, None, &files, None, &[]).unwrap();
+        stage.keep();
+        remove_orphan_stages(root, &|_| panic!("the run is not over"));
+        drop(stage);
+        assert!(root.join(&id).join("project/a").exists());
+        remove_orphan_stages(root, &|_| false);
+        assert!(root.join(&id).join("project/a").exists());
+        remove_orphan_stages(root, &|_| true);
+        assert!(!root.join(&id).exists());
     }
 
     /// The orphan sweep is part of building every container stage: the stage a dead host left is gone

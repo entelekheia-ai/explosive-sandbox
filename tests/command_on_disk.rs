@@ -272,6 +272,11 @@ fn a_command_is_only_in_the_file_of_its_run_and_nowhere_when_secure() {
                     only("journal/runs.jsonl"),
                     "{what}"
                 );
+                // The fake is not Apple's, and the line says so, `--secure` or not.
+                let line = std::fs::read_to_string(rig.data.join("journal/runs.jsonl")).unwrap();
+                let line: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(line["data"]["containerSignedByApple"], false, "{what}");
+                assert_eq!(line["data"]["formatVersion"], 1, "{what}");
                 let ended = status(&rig);
                 assert_eq!(ended["recent"].as_array().unwrap().len(), 1, "{what}");
                 let shown = ended.to_string().contains(SECRET);

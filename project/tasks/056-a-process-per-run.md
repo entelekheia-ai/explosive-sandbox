@@ -101,3 +101,7 @@ Gate: that of [Track 1](./055-one-executable.md), and `claude plugin test` over 
   `container_service` with no failure but the test that watches the whole disk, which passed alone; 41 tests of the app's plugin and 34 of the
   one at the root, from a copy; clippy with nothing to say; the built app's executable has no entry for a stand-in of `container`.
 - Observation: the pane did not look at the folder of the waiting runs, whose files change alone: `tools` names it now.
+- Ruling: when the work of Plans 009 and 010 came in, `--entry` and `--network-approved` left `run`, and the hidden command `tool <name>` took their
+  place: a tool's arguments go in on standard input as they came. The module and the MCP server share it, for the comparison and the declarations
+  too — a declaration has text that a model chooses, which as an argument can keep the process from starting — cost if wrong: the module's
+  calls are written again.

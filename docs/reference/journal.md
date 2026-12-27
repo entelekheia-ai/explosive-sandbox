@@ -12,16 +12,20 @@ redacted: a password on a command line or a token a program prints is stored as 
 A line holds the run's identifier and start and end times, the entrance (`cli` or `mcp`), the command
 (`argv`), the project's path, the limits the spec asked for, and the whole verdict: `stdout`, `stderr`,
 the paths and contents of changed files, and the reason of a refusal. It says which files the run started
-from too: the commit the project is at and what differs from it, each with its hash, which installed npm packages are
+from too: the commit the project is at and what differs from it, each with its hash, which installed packages are
 as they were published, and the names and hashes of the files the run
-created, changed or deleted. Nothing signs it, and it does not cover the project's own `.git`, whose hash is apart.
+created, changed or deleted. For a run in a container it says whether Apple signed the `container` program that ran it
+(`containerSignedByApple`). Nothing signs it, and it does not cover the project's own `.git`, whose hash is apart.
 `explosive-sandbox schema journal-entry` prints its shape.
 
 Lines are kept by count and size, not by age. When `runs.jsonl` holds 1000 lines, or the next line would
 take it past 64 MiB, it becomes `runs.1.jsonl`, replacing the one before. A single line larger than
 64 MiB, which a run that asks for a large `outputBytes` can produce even under the default policy, has a
 file to itself. Delete the `journal/`
-directory to erase what is stored.
+directory to erase what it stores. A run that got a [declaration](./certificate.md) has its whole line in `certificates/` too, which is not rotated: delete that one as well.
+
+A line also has the image's name and digest, what the policy filled in, and a hash of the spec without the values of its environment variables, by which a
+spec shown later can be told to be that run's.
 
 To keep the text out, ask for it in any of these ways; one is enough, and none turns off another:
 

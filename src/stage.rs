@@ -25,16 +25,30 @@ use std::time::{Duration, Instant};
 use crate::compose::{self, Members};
 use crate::dirs::{list_names, own};
 pub(crate) use crate::dirs::{names_in, open_dir};
-use crate::packages::{self, Standing};
+use crate::packages::compare::Compared;
+use crate::packages::{self, Managers};
 use crate::policy::Refusal;
 use crate::repo::{self, NoCommit, Repo, hex};
-use crate::state::{ChangeKind, FileChange, FilesChanged, FilesRead, PackagesFound, Provenance};
+use crate::spec::{TESTS, folded, is_test};
+use crate::state::{
+    ChangeKind, FileChange, FilesChanged, FilesRead, Packages, PackagesFound, Provenance,
+};
 use crate::verdict::ChangedFile;
 
 pub(crate) mod image;
 pub(crate) mod tree;
 
 use tree::{Entry, Gap, Gaps, Id, Kind};
+
+/// The directory in a run directory that says that its stage was kept ([`Stage::keep`]). The guest of a container sees
+/// nothing of the run directory but `project/`, so it cannot make one.
+const KEPT: &CStr = c"kept";
+
+/// Whether the run `name` under `work_root` left its stage on purpose ([`Stage::keep`]) and is done with it, although
+/// its host may still run.
+pub(crate) fn was_kept(work_root: &Path, name: &str) -> bool {
+    open_dir(&work_root.join(name)).is_ok_and(|run| stat_at(&run, KEPT).is_some())
+}
 
 /// `clonefileat` flag: a final symlink is cloned as a link, never followed (`<sys/clonefile.h>`).
 const CLONE_NOFOLLOW: u32 = 0x0001;
@@ -59,11 +73,15 @@ pub struct Stage {
     built: Duration,
     /// The paths a mask removed.
     masked: Vec<String>,
+    /// Whether test files were written below [`TESTS`], where neither the project nor the stage had anything before.
+    tests: bool,
     read: OnceLock<Contents>,
     members: OnceLock<Result<Members, Gap>>,
     changes: OnceLock<FilesChanged>,
     /// Set when a process of the run may still be writing.
     unsettled: OnceLock<()>,
+    /// Set when the VM that holds the stage may still run.
+    kept: OnceLock<()>,
     /// The directories from the run directory down to `project/`: one on the clone path, two (the
     /// mount point, then `project`) on the image path.
     project_path: Vec<CString>,
@@ -74,10 +92,12 @@ pub struct Stage {
 /// The hashes of what a stage held before its run.
 #[derive(Debug, Default)]
 pub(crate) struct Contents {
-    /// The installed packages, as they compare with what was published, and what stands beside them.
-    pub packages: packages::Found,
+    /// The installed packages of each manager, as they compare with what was published, and what stands beside them.
+    pub packages: Vec<packages::Found>,
     /// The files that are let through wherever they are ([`packages::is_tolerated`]).
     pub tolerated: HashSet<String>,
+    /// The test files, by path: what the stage wrote below [`TESTS`](explosive_sandbox_core::spec::TESTS).
+    pub tests: HashSet<String>,
     /// By path, of every file, symlink and folder that has one. The root's, under the empty path, does not
     /// cover the project's own `.git`.
     pub ids: HashMap<String, Id>,
@@ -92,7 +112,7 @@ pub(crate) struct Contents {
 
 /// How long composing the members of a stage may take.
 const COMPOSING: Duration = Duration::from_secs(5);
-/// The most bytes the lists of [`PackagesFound`] have together as JSON.
+/// The most bytes the lists of [`Packages`] have together as JSON.
 const MAX_PACKAGES: usize = 64 * 1024;
 /// The most bytes [`FilesChanged::files`] has as JSON.
 const MAX_CHANGES: usize = 64 * 1024;
@@ -137,39 +157,91 @@ impl Changes {
     }
 }
 
-/// What the journal says of `packages`; `None` when there is none.
-fn packages_found(found: &packages::Found) -> Option<PackagesFound> {
-    let packages::Found {
-        packages,
-        loose,
-        linked,
-        npmrc,
-        placed: _,
-    } = found;
-    let count = |standing| packages.values().filter(|p| p.standing == standing).count() as u64;
+/// What the journal says of the packages of each manager that has any, by its name; `None` when there is none.
+///
+/// The lists of all share [`MAX_PACKAGES`]. `verify` goes by the links, so the other lists of a manager can take the room of its own links
+/// and not that of another's: each has as many as it would have alone, as far as the links of all fit, in equal parts.
+fn packages_found(found: &[packages::Found]) -> Option<Packages> {
+    let is_any = |one: &&packages::Found| {
+        !(one.packages.is_empty() && one.loose.is_empty() && one.linked.is_empty())
+    };
+    let mut all: Vec<_> = found
+        .iter()
+        .filter(is_any)
+        .map(|one| (one, counted(one)))
+        .collect();
+    let altered = |one: &packages::Found| -> Vec<_> {
+        let each = one.packages.values();
+        each.filter_map(|p| p.altered.clone()).collect()
+    };
+    let doubted = |one: &packages::Found| -> Vec<_> {
+        let each = one.packages.values();
+        each.filter_map(|p| p.doubted.clone()).collect()
+    };
+    // The links of each as it would have them alone, and the bytes they take.
+    let mut links: Vec<_> = all
+        .iter_mut()
+        .map(|(one, said)| {
+            let mut left = MAX_PACKAGES;
+            packages::fit(altered(one), &mut left);
+            packages::fit(doubted(one), &mut left);
+            let before = left;
+            let links = kept(one.linked.clone(), &mut left, said);
+            (before - left, links, said)
+        })
+        .collect();
+    // Who needs least first, so that what it leaves goes to the others.
+    links.sort_by_key(|(size, ..)| *size);
     let mut left = MAX_PACKAGES;
-    let altered = packages.values().filter_map(|p| p.altered.clone());
-    let (altered, cut) = packages::fit(altered.collect(), &mut left);
-    let doubted = packages.values().filter_map(|p| p.doubted.clone());
-    let (doubted, cut_too) = packages::fit(doubted.collect(), &mut left);
-    // What `verify` needs to follow the links goes before what is only shown.
-    let (linked_list, cut_links) = packages::fit(linked.clone(), &mut left);
-    let (loose_list, cut_last) = packages::fit(loose.clone(), &mut left);
-    let any = !packages.is_empty() || !loose.is_empty() || !linked.is_empty();
-    any.then(|| PackagesFound {
-        intact: count(Standing::Intact),
-        altered: count(Standing::Altered),
-        unconfirmed: count(Standing::Unconfirmed) + count(Standing::Claimed),
-        doubted: packages.values().filter(|p| p.doubted.is_some()).count() as u64,
-        loose: loose.len() as u64,
-        altered_list: Some(altered),
-        doubted_list: Some(doubted),
-        loose_list: Some(loose_list),
-        linked: linked.len() as u64,
-        linked_list: Some(linked_list),
-        npmrc: npmrc.clone(),
-        cut: cut || cut_too || cut_last || cut_links,
-    })
+    let mut waiting = links.len();
+    for (_, links, said) in links {
+        let mut part = left / waiting;
+        left -= part;
+        said.linked_list = kept(links.unwrap_or_default(), &mut part, said);
+        left += part;
+        waiting -= 1;
+    }
+    for (one, said) in &mut all {
+        said.altered_list = kept(altered(one), &mut left, said);
+    }
+    for (one, said) in &mut all {
+        said.doubted_list = kept(doubted(one), &mut left, said);
+    }
+    for (one, said) in &mut all {
+        said.loose_list = kept(one.loose.clone(), &mut left, said);
+    }
+    let all = all.into_iter();
+    let all: Packages = all
+        .map(|(one, said)| (one.manager.to_owned(), said))
+        .collect();
+    Some(all).filter(|all| !all.is_empty())
+}
+
+/// The counts of `one`, with no list.
+fn counted(one: &packages::Found) -> PackagesFound {
+    let all = || one.packages.values();
+    let count = |is| all().filter(|p| p.standing.is() == is).count() as u64;
+    PackagesFound {
+        intact: count(Compared::Intact),
+        altered: count(Compared::Altered),
+        unconfirmed: count(Compared::Unconfirmed) + count(Compared::Claimed),
+        doubted: all().filter(|p| p.doubted.is_some()).count() as u64,
+        loose: one.loose.len() as u64,
+        linked: one.linked.len() as u64,
+        settings: one.settings.iter().map(|word| (*word).to_owned()).collect(),
+        ..Default::default()
+    }
+}
+
+/// [`packages::fit`] for a list of `said`, which says when any was cut.
+fn kept<T: serde::Serialize>(
+    items: Vec<T>,
+    left: &mut usize,
+    said: &mut PackagesFound,
+) -> Option<Vec<T>> {
+    let (kept, cut) = packages::fit(items, left);
+    said.cut |= cut;
+    Some(kept)
 }
 
 /// The bytes `text` takes as JSON, its quotes included.
@@ -207,7 +279,9 @@ impl Stage {
     /// Refuses, never falling back to a copy, when the project cannot be cloned — a project on another
     /// volume than `work_root` is refused naming the volume. Refuses an inline file or `cwd` that
     /// passes through a symlink or lands on a non-regular file (a FIFO never blocks the call), a mask
-    /// that is not a valid glob, a masked path that could not be removed, and a clone nested deeper
+    /// that is not a valid glob, a masked path that could not be removed, a test file (a key of
+    /// `files` below [`TESTS`]) when the project or the stage has anything at that place under any
+    /// spelling the disk can take for it, and a clone nested deeper
     /// than the walk goes (an unwalked directory could hide a masked file). A refused stage removes
     /// its directory.
     pub fn create_masked(
@@ -258,10 +332,12 @@ impl Stage {
             begun,
             built: Duration::ZERO,
             masked: Vec::new(),
+            tests: false,
             read: OnceLock::new(),
             members: OnceLock::new(),
             changes: OnceLock::new(),
             unsettled: OnceLock::new(),
+            kept: OnceLock::new(),
             project_path: project_path
                 .iter()
                 .map(|c| CString::new(*c).expect("a literal without NUL"))
@@ -359,6 +435,7 @@ impl Stage {
             .project_fd()
             .map_err(|e| symlink_refusal("project", &e))?;
         apply_masks(&project_fd, "", masks, 0, &mut self.masked)?;
+        self.claim_tests(&project_fd, project, files)?;
         for (rel, content) in files {
             write_nofollow(&project_fd, rel, content.as_bytes()).map_err(full)?;
         }
@@ -390,6 +467,7 @@ impl Stage {
             .project_fd()
             .map_err(|e| symlink_refusal("project", &e))?;
         apply_masks(&project_fd, "", masks, 0, &mut self.masked)?;
+        self.claim_tests(&project_fd, project, files)?;
         for (rel, content) in files {
             write_nofollow(&project_fd, rel, content.as_bytes())?;
         }
@@ -397,6 +475,28 @@ impl Stage {
             make_dirs_nofollow(&project_fd, cwd)?;
         }
         (self.before, self.unlisted) = tree::list(&project_fd);
+        Ok(())
+    }
+
+    /// When `files` has a test file, takes the place of the test files for them, before any file is written: refuses
+    /// when the stage at `stage`, or `project` itself, has anything there.
+    fn claim_tests(
+        &mut self,
+        stage: &OwnedFd,
+        project: Option<&Path>,
+        files: &BTreeMap<String, String>,
+    ) -> Result<(), Refusal> {
+        if !files.keys().any(|key| is_test(key)) {
+            return Ok(());
+        }
+        check_place_free(stage)?;
+        // The project too: a mask, and the copy to a disk image, leave things out of the stage.
+        if let Some(project) = project {
+            let src = canonical_project(project)?;
+            let src_fd = open_dir(&src).map_err(|e| io_refusal("open the project", &src, &e))?;
+            check_place_free(&src_fd)?;
+        }
+        self.tests = true;
         Ok(())
     }
 
@@ -417,24 +517,31 @@ impl Stage {
     /// Reads and hashes what the stage holds, once, before its run: a second call gives what the first read. Nothing is
     /// kept for another run, since a program that has a file mapped can change it and leave no trace in what the system
     /// says of it. Gives up after [`tree::BUDGET`] or when cancelled.
-    pub(crate) fn hash(&self, caches: packages::Caches, cancelled: &dyn Fn() -> bool) -> &Contents {
+    pub(crate) fn hash(&self, managers: &Managers, cancelled: &dyn Fn() -> bool) -> &Contents {
         self.read
-            .get_or_init(|| self.hash_now(caches, cancelled, tree::BUDGET))
+            .get_or_init(|| self.hash_now(managers, cancelled, tree::BUDGET))
     }
 
     fn hash_now(
         &self,
-        caches: packages::Caches,
+        managers: &Managers,
         cancelled: &dyn Fn() -> bool,
         budget: Duration,
     ) -> Contents {
         let started = Instant::now();
         let mut gaps = self.unlisted;
-        let mut packages = packages::Found::default();
+        let mut packages = Vec::new();
+        let tests: HashSet<String> = self
+            .before
+            .iter()
+            .filter(|(path, e)| self.tests && matches!(e.kind, Kind::File { .. }) && is_test(path))
+            .map(|(path, _)| path.clone())
+            .collect();
         let late = || started.elapsed() >= budget || cancelled();
         let tolerated: HashSet<String> = self
             .before
             .iter()
+            .filter(|(path, _)| !tests.contains(*path))
             .filter(|(path, e)| {
                 // Past the budget the hashing below gives up at once, and says so.
                 let first = || (!late()).then(|| self.first_bytes(path)).flatten();
@@ -460,15 +567,21 @@ impl Stage {
             ids.extend(tree::trees(&project, &ids));
         }
         if gaps.project.is_none() {
+            // The test files are not the project's: no package is looked for among them.
+            let beside = self.tests.then(|| {
+                let mut entries = self.before.clone();
+                entries.retain(|path, _| path != TESTS && !is_test(path));
+                entries
+            });
             let stage = packages::Stage {
-                entries: &self.before,
+                entries: beside.as_ref().unwrap_or(&self.before),
                 ids: &ids,
                 masked: &self.masked,
                 tolerated: &tolerated,
-                text: &|path, most| self.text(path, most),
+                open: &|path| self.open(path),
                 target: &|path| self.target(path),
             };
-            match packages::inspect(&stage, caches, &|| started.elapsed() >= budget, cancelled) {
+            match packages::inspect(&stage, managers, &|| started.elapsed() >= budget, cancelled) {
                 Ok(found) => packages = found,
                 Err(gap) => gaps.add("", gap),
             }
@@ -483,6 +596,7 @@ impl Stage {
         Contents {
             packages,
             tolerated,
+            tests,
             gap: gaps.project,
             files,
             bytes,
@@ -535,6 +649,7 @@ impl Stage {
                 tree: contents.ids.get("").map(|id| swhid(Kind::Dir, id)),
                 git: git.map(|(entry, id)| swhid(entry.kind, id)),
                 root: None,
+                test_files: contents.tests.len() as u64,
                 no_commit: members.and_then(|m| m.no_commit),
                 coarse: members.is_some_and(|m| m.coarse),
                 incomplete: contents.gap.or(missed),
@@ -542,16 +657,19 @@ impl Stage {
             members: members.map(|m| m.list.clone()),
             packages: packages_found(&contents.packages),
             changed: self.changes.get().cloned(),
+            container_signed_by_apple: None,
+            image: None,
+            filled: None,
+            spec_hash: None,
         })
     }
 
-    /// The text of the file at `path` in `project/`, following no link; `None` when it is not one of at most `most` bytes.
-    fn text(&self, path: &str, most: u64) -> Option<String> {
+    /// Opens the regular file at `path` in `project/`, following no link.
+    fn open(&self, path: &str) -> Option<File> {
         let parts = components(path).ok()?;
         let (name, dirs) = parts.split_last()?;
         let dir = descend(&self.project_fd().ok()?, dirs, false).ok()?;
-        let (bytes, cut) = read_at(&dir, name, most)?;
-        String::from_utf8(bytes).ok().filter(|_| !cut)
+        open_regular(&dir, name)
     }
 
     /// The first bytes of the file at `path` in `project/`, as many as [`packages::is_tolerated`] looks at.
@@ -608,6 +726,13 @@ impl Stage {
     /// Says that a process of the run was left alive, so that no comparison after it is whole.
     pub(crate) fn unsettle(&self) {
         let _ = self.unsettled.set(());
+    }
+
+    /// Has the drop of this stage leave everything in place, its image attached, because a VM may still work in it, for a
+    /// later run to remove ([`was_kept`]). No comparison after it is whole either.
+    pub(crate) fn keep(&self) {
+        self.unsettle();
+        let _ = self.kept.set(());
     }
 
     /// The files created or modified in the clone since the snapshot, sorted by path. Every path's
@@ -772,6 +897,12 @@ impl Stage {
 
 impl Drop for Stage {
     fn drop(&mut self) {
+        if self.kept.get().is_some() {
+            // Its own drop would detach it.
+            std::mem::forget(self.image.take());
+            let _ = mkdir_at(&self.root_fd, KEPT);
+            return;
+        }
         // The image goes first: emptying the run directory would otherwise descend into the mounted
         // volume, and the rmdir of its mount point would fail with EBUSY.
         drop(self.image.take());
@@ -805,6 +936,62 @@ fn canonical_project(project: &Path) -> Result<PathBuf, Refusal> {
         )));
     }
     Ok(src)
+}
+
+/// Refuses when the project folder `root` has anything at [`TESTS`], or at its parent what is no folder: a folder, a
+/// file, a link or a pipe, under any spelling its disk can take for the place. No link is followed, and what cannot be
+/// looked at is refused too.
+fn check_place_free(root: &OwnedFd) -> Result<(), Refusal> {
+    let (parent, leaf) = TESTS.split_once('/').expect("the place is two folders");
+    let in_the_way = |path: &str, why: &str| {
+        Refusal::unkeyed(format!(
+            "`{path}` is in the way of the test files: {why}, and they go to `{TESTS}/`, which must be free"
+        ))
+    };
+    // What `name` is in `dir`, at the path `path`: `None` for nothing. Both the listing and the file system are asked,
+    // since each knows spellings that the other does not.
+    let look = |dir: &OwnedFd, prefix: &str, name: &str| -> Result<Option<libc::stat>, Refusal> {
+        let path = format!("{prefix}{name}");
+        let unread =
+            |e: &std::io::Error| in_the_way(&path, &format!("it cannot be looked at ({e})"));
+        let mut listed = false;
+        for other in list_names(dir).map_err(|e| unread(&e))? {
+            let other = other.to_string_lossy();
+            if other == name {
+                listed = true;
+            } else if folded(&other) == folded(name) {
+                let why = "the project has that name, which the disk can take for another";
+                return Err(in_the_way(&format!("{prefix}{other}"), why));
+            }
+        }
+        let c_name = CString::new(name).expect("a part of a literal");
+        match stat_at(dir, &c_name) {
+            Some(st) if listed => Ok(Some(st)),
+            Some(_) => Err(in_the_way(&path, "the disk has it under another spelling")),
+            None => {
+                let e = std::io::Error::last_os_error();
+                match e.raw_os_error() {
+                    Some(libc::ENOENT) => Ok(None),
+                    _ => Err(unread(&e)),
+                }
+            }
+        }
+    };
+    let Some(st) = look(root, "", parent)? else {
+        return Ok(());
+    };
+    if file_type(&st) != libc::S_IFDIR {
+        return Err(in_the_way(
+            parent,
+            "the project has it, and it is no folder",
+        ));
+    }
+    let c_parent = CString::new(parent).expect("a part of a literal");
+    let dir = step_dir(root, &c_parent, false).map_err(|e| symlink_refusal(parent, &e))?;
+    match look(&dir, &format!("{parent}/"), leaf)? {
+        Some(_) => Err(in_the_way(TESTS, "the project has it")),
+        None => Ok(()),
+    }
 }
 
 /// Copies the tree under `src` into the empty directory `dst` through descriptors that follow no

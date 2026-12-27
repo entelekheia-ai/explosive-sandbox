@@ -3,7 +3,7 @@
 //! `explosive-sandbox`.
 //!
 //! Every function but [`is_run_name`] and [`data_dir`] blocks: on the disk, and [`status`] and [`run`] on the
-//! locks of the queue and the journal too. The doc comments are copied into the Swift source.
+//! locks of the queue and the journal too, [`container_program`] on the check of a signature. The doc comments are copied into the Swift source.
 
 mod command;
 mod entry;
@@ -125,6 +125,21 @@ pub fn data_dir() -> Result<String, CoreError> {
         })
 }
 
+/// The absolute path of `container`, looked for only where Apple's installer and Homebrew put it. Its signature is checked
+/// before the first answer, and again when the file has changed.
+///
+/// Refuses with key `setup` when there is none, when the signature of the one found is not valid, and when that could not
+/// be told. Blocks for ten seconds at most.
+#[uniffi::export]
+pub fn container_program() -> Result<String, CoreError> {
+    let program = program::container()?;
+    Ok(program
+        .path
+        .to_str()
+        .expect("the places are UTF-8")
+        .to_owned())
+}
+
 /// The status of the data directory `data_dir`, with at most `recent` runs that ended.
 ///
 /// Refuses when `data_dir` is not absolute, when `recent` is over 250, when another user can change the data directory, the queue or the
@@ -167,13 +182,6 @@ pub fn run(data_dir: String, local_name: String) -> Result<Option<Run>, CoreErro
 #[uniffi::export]
 pub fn is_run_name(name: String) -> bool {
     context::is_local_name(&name)
-}
-
-/// The absolute path of Apple's `container`, where the command line finds it too: from the `PATH` of this process, and then
-/// from where its installers put it. Nothing when it is not installed.
-#[uniffi::export]
-pub fn container_program() -> Option<String> {
-    program::container()?.into_os_string().into_string().ok()
 }
 
 /// What a run of `spec`, the JSON text of a run spec, resolves to under the policy at `policy_path`, as

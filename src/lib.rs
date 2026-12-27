@@ -2,12 +2,13 @@
 //! explosive-sandbox: run a command in a disposable, memory-capped sandbox and get a typed verdict.
 
 mod backend;
+mod certificate;
 mod compose;
 mod mcp;
 mod packages;
-mod pnpm;
 mod process;
 mod repo;
+mod request;
 mod run;
 mod setup;
 mod signed;
@@ -27,12 +28,13 @@ use explosive_sandbox_core::{
     spec, state, status, verdict,
 };
 
+use explosive_sandbox_core::certificate::Request;
+
 use crate::context::RunContext;
 use crate::document::{schema_of, validate_output, validate_text};
 use crate::policy::Refusal;
 use crate::spec::{BackendId, RunSpec};
 use crate::state::{Entry, QueueEntry};
-use crate::verdict::Verdict;
 
 /// The command line.
 #[derive(Parser)]
@@ -74,7 +76,9 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         adopt_policy_from: Option<PathBuf>,
     },
-    /// Run a spec in the sandbox and print the verdict; the exit code is 0 whatever the verdict says.
+    /// Run a spec in the sandbox and print the verdict; the exit code is 0 whatever the verdict says, except with
+    /// `--certificate`.
+    #[command(group(clap::ArgGroup::new("asks").args(["verify", "certificate"]).multiple(true)))]
     Run {
         /// Path to the spec JSON, or `-` for standard input.
         #[arg(long)]
@@ -85,23 +89,26 @@ enum Command {
         /// Keep no text of the run in the journal, only sizes; the printed verdict is complete.
         #[arg(long)]
         secure: bool,
-        /// When the run has ended, compare what it started from with its own commit and with npm's signatures, print the answer as a second
-        /// line, as `verify` does, and keep it. Neither the verdict nor the exit code changes.
+        /// When the run has ended, compare what it started from with its own commit, and its packages with npm's signatures,
+        /// what crates.io says and the hashes of the commit's lockfile, print the answer as a second line, as `verify` does, and keep it.
+        /// Neither the verdict nor the exit code changes.
         #[arg(long)]
         verify: bool,
-        /// With `--verify`, ask no registry.
-        #[arg(long, requires = "verify")]
+        /// Ask for a declaration of the run in the tested repository, with this as what was tested; it is public, as is
+        /// `--reading`. The run is compared as with `--verify`, and a last line names the file or says why there is none.
+        /// The exit code is then 0 with a declaration and 4 without.
+        #[arg(long, value_name = "ABOUT", requires = "reading")]
+        certificate: Option<String>,
+        /// With `--certificate`, what you conclude from the run, written before its result is known. It is public: leave
+        /// out how the test was made and any flaw that is not mended.
+        #[arg(long, requires = "certificate")]
+        reading: Option<String>,
+        /// With `--verify` or `--certificate`, ask no registry.
+        #[arg(long, requires = "asks")]
         offline: bool,
-        /// The entrance recorded for the run; a tool that starts this command for a model says `mcp`.
-        #[arg(long, value_enum, default_value_t = Entrance::Cli, hide = true)]
-        entry: Entrance,
         /// End the run when the process that started this one ends.
         #[arg(long)]
         with_parent: bool,
-        /// With `--entry mcp`, the user was asked and said yes to `--verify` using the network. It is the word of what starts this
-        /// command, and counts only while the policy's `verifyNetwork` is `ask`.
-        #[arg(long, requires = "verify", hide = true)]
-        network_approved: bool,
     },
     /// Stop one run, waiting or at work, and wait until it has ended: its verdict is then `interrupted`, or `refused` when its
     /// command had not started. The exit code is 2 when it was not stopped, and why is printed.
@@ -117,8 +124,9 @@ enum Command {
     },
     /// Compare the files a recorded run started from with a git commit, running no git, and print a report as JSON. The
     /// exit code is 0 when it is verified, 1 when something differs, 2 when there is no answer, and 3 when nothing differs
-    /// but something is not known to be the commit's or a published package's. Asks npm's public registry for the
-    /// signatures and the archives that npm's cache does not have; the archives are read and thrown away.
+    /// but something is not known to be the commit's, or of a package that something vouches for. Asks npm's public registry and
+    /// crates.io about the packages known to come from there, for signatures, hashes and the archives that this machine does not have;
+    /// the archives are read and thrown away.
     Verify {
         /// The run: its local name, as `status` shows it, or its identifier.
         #[arg(long)]
@@ -130,17 +138,36 @@ enum Command {
         /// from.
         #[arg(long)]
         commit: Option<String>,
-        /// Ask no registry: the names of the packages stay on this machine, and those whose signature and archive are not
-        /// both in npm's cache are not verified.
+        /// Ask no registry: the names of the packages stay on this machine. A package is then vouched for by a signature
+        /// in npm's cache, or by the hash in the commit's lockfile when the cache of its package manager has the archive.
         #[arg(long)]
         offline: bool,
+    },
+    /// Write or check the declaration of a passed run.
+    Certificate {
+        #[command(subcommand)]
+        action: CertificateAction,
     },
     /// Print what the tools are, for a plugin that registers them, and the folders whose files change when the queue or the
     /// journal does.
     #[command(hide = true)]
     Tools,
-    /// Serve the `sandbox_run`, `sandbox_validate` and `sandbox_status` tools over MCP on standard input
-    /// and output.
+    /// Answer one call of the tool `name` for a model, whose arguments are the JSON on standard input. It ends when the process that
+    /// started it does.
+    #[command(hide = true)]
+    Tool {
+        /// The tool, as `tools` names it.
+        name: String,
+        /// Keep no text of a run in the journal, only sizes.
+        #[arg(long)]
+        secure: bool,
+        /// The user was asked and said yes to this call using the network. It is the word of what starts this command, and counts only
+        /// while the policy's `verifyNetwork` is `ask`.
+        #[arg(long)]
+        network_approved: bool,
+    },
+    /// Serve the `sandbox_run`, `sandbox_validate`, `sandbox_status`, `sandbox_verify`, `sandbox_certificate_save` and
+    /// `sandbox_certificate_check` tools over MCP on standard input and output.
     Mcp {
         /// Keep no text of any run in the journal, only sizes; the verdicts sent are complete.
         #[arg(long)]
@@ -167,20 +194,42 @@ enum Command {
     },
 }
 
-/// The names `--entry` takes.
-#[derive(Clone, Copy, ValueEnum)]
-enum Entrance {
-    Cli,
-    Mcp,
-}
-
-impl From<Entrance> for Entry {
-    fn from(name: Entrance) -> Entry {
-        match name {
-            Entrance::Cli => Entry::Cli,
-            Entrance::Mcp => Entry::Mcp,
-        }
-    }
+#[derive(Subcommand)]
+enum CertificateAction {
+    /// Write the declaration of a run already made in the repository of its project, and keep the full record. The exit
+    /// code is 0 with a declaration and 4 without.
+    Save {
+        /// The run: its local name, as `status` shows it, or its identifier.
+        #[arg(long)]
+        run: String,
+        /// The project's folder, the one the run started from.
+        #[arg(long)]
+        repo: PathBuf,
+        /// What was tested. It is public, as is `--reading`.
+        #[arg(long)]
+        about: String,
+        /// What you conclude from the run. It is public: leave out how the test was made and any flaw that is not mended.
+        #[arg(long)]
+        reading: String,
+        /// The spec of that run, which the record then keeps with its test files; `-` for standard input.
+        #[arg(long)]
+        spec: Option<String>,
+        /// Ask no registry.
+        #[arg(long)]
+        offline: bool,
+        /// Policy file; default `$EXPLOSIVE_SANDBOX_DATA/policy.json`, else the Application Support one.
+        #[arg(long)]
+        policy: Option<PathBuf>,
+    },
+    /// Check a declaration against the repository and the record on this machine. The exit code is 0 when they agree, 1
+    /// when the record says something else, 2 when the file is no declaration, and 3 when a part could not be checked.
+    Check {
+        /// The declaration's file.
+        file: PathBuf,
+        /// A checkout that has the declaration's commit.
+        #[arg(long)]
+        repo: PathBuf,
+    },
 }
 
 /// The names `schema` takes.
@@ -192,6 +241,7 @@ enum Document {
     QueueEntry,
     JournalEntry,
     Status,
+    Declaration,
 }
 
 impl From<Document> for document::Document {
@@ -203,6 +253,7 @@ impl From<Document> for document::Document {
             Document::QueueEntry => Self::QueueEntry,
             Document::JournalEntry => Self::JournalEntry,
             Document::Status => Self::Status,
+            Document::Declaration => Self::Declaration,
         }
     }
 }
@@ -314,69 +365,55 @@ pub fn command() -> u8 {
             policy,
             secure,
             verify,
+            certificate,
+            reading,
             offline,
-            entry,
             with_parent,
+        } => {
+            let asked = request::Asked {
+                entry: Entry::Cli,
+                secure,
+                verify,
+                certificate: certificate
+                    .zip(reading)
+                    .map(|(about, reading)| Request { about, reading }),
+                offline,
+                asker: verify::Asker::User,
+                policy,
+                with_parent,
+            };
+            let mut printed = true;
+            let answers = request::carry_out(read_spec(&spec), &asked, &mut |verdict| {
+                let text = serde_json::to_string(verdict).expect("a verdict serializes");
+                printed = print_line(&text);
+            });
+            if let Some((report, _)) = &answers.compared {
+                let shown = print_line(&reported(report).0.to_string());
+                // Without a certificate the exit code is the verdict line's alone.
+                printed &= shown || answers.declared.is_none();
+            }
+            let mut code = 0;
+            if let Some(declared) = &answers.declared {
+                let line = serde_json::json!({"certificate": certificate::answer_of(declared)});
+                printed &= print_line(&line.to_string());
+                code = if declared.is_ok() { 0 } else { 4 };
+            }
+            if printed { code } else { 1 }
+        }
+        Command::Tool {
+            name,
+            secure,
             network_approved,
         } => {
-            let text = read_spec(&spec);
-            let parsed: Option<RunSpec> = text
-                .as_ref()
-                .ok()
-                .and_then(|t| serde_json::from_str(t).ok());
-            let secure = secure
-                || journal::secure_from_env()
-                || parsed.is_none()
-                    && text
-                        .as_ref()
-                        .is_ok_and(|t| journal::unreadable_asks_for_secure(t));
-            let mut context = RunContext::mint(entry.into(), parsed.as_ref(), secure);
-            // This process owns this run alone, so a signal to it is a request about this run.
-            process::take_requests(with_parent);
-            context.owner_start = process::start_of(std::process::id());
-            let asked_policy = policy.clone();
-            let ended = match text.and_then(|text| {
-                let policy_path = match policy {
-                    Some(p) => p,
-                    None => default_policy_path()?,
-                };
-                Ok(run::run_text(
-                    &text,
-                    &policy_path,
-                    &context,
-                    &process::asked,
-                ))
-            }) {
-                Ok(ended) => ended,
-                Err(refusal) => Verdict::refused(refusal, None, None).into(),
+            let asker = match network_approved {
+                // Then it is the user who asks.
+                true => verify::Asker::User,
+                false => verify::Asker::Client,
             };
-            let verdict = ended.verdict;
-            // Before printing, so a reader that has closed the pipe still leaves a line.
-            journal::record_ended(&context, parsed.as_ref(), &verdict, ended.provenance);
-            let text = serde_json::to_string(&verdict).expect("a verdict serializes");
-            let printed = print_line(&text);
-            if verify {
-                // The run has ended, and let go of its slot. Its verdict and exit code stay as they are.
-                let project = parsed.as_ref().and_then(|spec| spec.project.as_deref());
-                // One with no project has no commit either, which the answer says.
-                let project = project.unwrap_or(std::path::Path::new("/"));
-                let asker = match entry {
-                    Entrance::Cli => verify::Asker::User,
-                    // Then it is the user who asks.
-                    Entrance::Mcp if network_approved => verify::Asker::User,
-                    Entrance::Mcp => verify::Asker::Client,
-                };
-                let offline = kept_offline(offline, asked_policy, asker);
-                let asked = || process::asked().is_some();
-                let (report, kept) =
-                    verify::of_user(&context.local_name, project, None, offline, &asked);
-                let answer = match (entry, kept) {
-                    // The short form: the lists of a report can have thousands of paths, and a tool's answer goes into a conversation.
-                    (Entrance::Mcp, Some(kept)) => serde_json::to_value(kept).unwrap_or_default(),
-                    _ => reported(report).0,
-                };
-                print_line(&answer.to_string());
-            }
+            let secure = secure || journal::secure_from_env();
+            let printed = mcp::answer(&name, read_spec("-"), secure, asker, &mut |answer| {
+                print_line(&answer.to_string())
+            });
             if printed { 0 } else { 1 }
         }
         Command::Stop { run } => {
@@ -406,24 +443,29 @@ pub fn command() -> u8 {
             commit,
             offline,
         } => {
-            let (out, code) = verified(&run, &repo, commit.as_deref(), offline);
+            let compared = compared(&run, &repo, commit.as_deref(), offline, None);
+            let (out, code) = reported(&compared.0);
             if print_line(&out.to_string()) {
                 code
             } else {
                 1
             }
         }
+        Command::Certificate { action } => certificate_command(action),
         Command::Tools => {
             let watch = data::data_dir().map(|data| {
                 let data = data::canonical(&data);
                 let queue = data::queue_dir(&data);
                 [queue::waiting_dir(&queue), queue, data::journal_dir(&data)]
             });
+            // Its signature is checked before its path is told.
+            let container = backend::container::installed_container();
             let out = serde_json::json!({
                 "tools": mcp::tools(),
                 "watch": watch.unwrap_or_default(),
                 // Only a path that is text: the plugin starts what this names.
-                "container": program::container().and_then(|p| p.into_os_string().into_string().ok()),
+                "container": container.as_ref().ok().and_then(|c| c.path.to_str()),
+                "noContainer": container.as_ref().err(),
             });
             if print_line(&out.to_string()) { 0 } else { 1 }
         }
@@ -472,44 +514,84 @@ pub fn command() -> u8 {
     }
 }
 
-/// Compares the run `name` and gives the answer to print, and its exit code. The user's policy can keep it offline.
-fn verified(
+/// Does what `certificate` asks, and prints its one line.
+fn certificate_command(action: CertificateAction) -> u8 {
+    let (out, code) = match action {
+        CertificateAction::Save {
+            run,
+            repo,
+            about,
+            reading,
+            spec,
+            offline,
+            policy,
+        } => {
+            let request = Request { about, reading };
+            let spec = spec.map(|source| {
+                // What does not fit is not repeated: it can have the value of a variable.
+                read_spec(&source).and_then(|text| {
+                    serde_json::from_str::<RunSpec>(&text)
+                        .map_err(|_| Refusal::unkeyed("the spec is not a run spec"))
+                })
+            });
+            let declared = spec.transpose().and_then(|spec| {
+                certificate::save(
+                    &run,
+                    &repo,
+                    &request,
+                    spec.as_ref(),
+                    journal::secure_from_env(),
+                    policy.clone().map_or_else(default_policy_path, Ok),
+                    &|| {
+                        let asked = compared(&run, &repo, None, offline, policy.clone());
+                        certificate::kept_of(Some(&asked))
+                    },
+                    &|| false,
+                )
+            });
+            let code = if declared.is_ok() { 0 } else { 4 };
+            let line = serde_json::json!({"certificate": certificate::answer_of(&declared)});
+            (line, code)
+        }
+        CertificateAction::Check { file, repo } => match data::data_dir() {
+            Ok(data) => {
+                let checked = certificate::check(&data, &file, &repo);
+                (checked.to_json(), checked.exit_code())
+            }
+            Err(refusal) => (status::refused(&refusal), 2),
+        },
+    };
+    if print_line(&out.to_string()) {
+        code
+    } else {
+        1
+    }
+}
+
+/// Compares the run `name` for the user. The policy at `policy`, theirs when `None`, can keep it offline.
+fn compared(
     name: &str,
     repo: &std::path::Path,
     commit: Option<&str>,
     offline: bool,
-) -> (serde_json::Value, u8) {
-    let offline = kept_offline(offline, None, verify::Asker::User);
-    reported(verify::of_user(name, repo, commit, offline, &|| false).0)
-}
-
-/// Why a comparison asks no registry, if it does not: `offline` was asked for, or the policy at `policy`, the user's when `None`, says
-/// so to `asker`.
-fn kept_offline(
-    offline: bool,
     policy: Option<PathBuf>,
-    asker: verify::Asker,
-) -> Option<verify::Offline> {
-    if offline {
-        return Some(verify::Offline::Requested);
-    }
+) -> certificate::Compared {
     let policy = policy.map_or_else(default_policy_path, Ok);
-    policy.map_or(Some(verify::Offline::Policy), |path| {
-        verify::kept_offline(&path, asker)
-    })
+    let offline = request::kept_offline(offline, policy, verify::Asker::User);
+    verify::of_user(name, repo, commit, offline, &|| false)
 }
 
 /// A comparison's answer to print, and its exit code.
-fn reported(report: Result<verify::Report, Refusal>) -> (serde_json::Value, u8) {
+fn reported(report: &Result<verify::Report, Refusal>) -> (serde_json::Value, u8) {
     match report {
         Ok(report) => (
-            serde_json::to_value(&report).expect("a report is always JSON"),
+            serde_json::to_value(report).expect("a report is always JSON"),
             match report.result {
                 verify::Outcome::Verified => 0,
                 verify::Outcome::Differs => 1,
                 verify::Outcome::Unconfirmed => 3,
             },
         ),
-        Err(refusal) => (status::refused(&refusal), 2),
+        Err(refusal) => (status::refused(refusal), 2),
     }
 }
