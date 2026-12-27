@@ -1,9 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
 #
-# Build what the Swift package in crates/ffi/swift is made of, into its generated/ directory: the core as a
-# static library for Apple silicon and Intel in one XCFramework, and the Swift source UniFFI writes for it.
-# Needs Xcode and both Rust targets: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+# Build what the Swift package in crates/ffi/swift is made of, into its generated/ directory: the core and the command
+# line as a static library for Apple silicon in an XCFramework, and the Swift source UniFFI writes for it.
+# Needs Xcode and the Rust target aarch64-apple-darwin.
 #
 #   scripts/build-xcframework.sh
 set -eu
@@ -13,12 +13,12 @@ cd "$(dirname "$0")/.."
 OUT=crates/ffi/swift/generated
 LIB=libexplosive_sandbox_ffi.a
 
-# Set, it also reaches the proc macros, which rustc then cannot load. Rust's own floor for both targets is
-# older than the macOS 13 of the Swift package.
+# Set, it also reaches the proc macros, which rustc then cannot load. Rust's own floor for the target is
+# older than the macOS 26 of the Swift package.
 unset MACOSX_DEPLOYMENT_TARGET
 
 cargo build --release --locked -p explosive-sandbox-ffi --lib --target-dir target \
-  --target aarch64-apple-darwin --target x86_64-apple-darwin
+  --target aarch64-apple-darwin
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -30,11 +30,11 @@ mkdir "$work/headers"
 mv "$work/ExplosiveSandboxCoreFFI.h" "$work/headers/"
 # The one name under which a compiler finds a module map by itself.
 mv "$work/ExplosiveSandboxCoreFFI.modulemap" "$work/headers/module.modulemap"
-lipo -create "target/aarch64-apple-darwin/release/$LIB" "target/x86_64-apple-darwin/release/$LIB" \
-  -output "$work/$LIB"
+cp crates/ffi/include/ExplosiveSandboxCommand.h "$work/headers/"
+printf '\nmodule ExplosiveSandboxCommand {\n  header "ExplosiveSandboxCommand.h"\n  export *\n}\n' >> "$work/headers/module.modulemap"
 
 rm -rf "$OUT"
 mkdir -p "$OUT/ExplosiveSandboxCore"
 mv "$work/ExplosiveSandboxCore.swift" "$OUT/ExplosiveSandboxCore/"
-xcodebuild -create-xcframework -library "$work/$LIB" -headers "$work/headers" \
+xcodebuild -create-xcframework -library "target/aarch64-apple-darwin/release/$LIB" -headers "$work/headers" \
   -output "$OUT/ExplosiveSandboxCoreFFI.xcframework"

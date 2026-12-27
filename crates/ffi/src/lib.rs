@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The core as the macOS app calls it, through UniFFI.
+//! The core as the macOS app calls it, through UniFFI, and the command line, which its executable is when it is started as
+//! `explosive-sandbox`.
 //!
 //! Every function but [`is_run_name`] and [`data_dir`] blocks: on the disk, and [`status`] and [`run`] on the
 //! locks of the queue and the journal too, [`container_program`] on the check of a signature. The doc comments are copied into the Swift source.
 
+mod command;
 mod entry;
 mod run;
 

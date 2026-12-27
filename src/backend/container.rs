@@ -13,13 +13,13 @@
 use std::collections::BTreeMap;
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use super::openfiles::{ProcError, VmProcess, is_held_by_a_vm, kill_vm};
-use super::{Backend, RunReport};
+use super::{Backend, Caller, RunReport, Stop};
 use crate::capture::{capped_reader, collect};
 use crate::context::{RunContext, container_name};
 use crate::journal::tell;
@@ -432,6 +432,14 @@ pub fn installed_container() -> Result<Container, String> {
             signed_by_apple: false,
         });
     }
+    // Only a debug build takes the word of a test about where it is: a shipped one looks in two fixed places.
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("EXPLOSIVE_SANDBOX_TEST_CONTAINER") {
+        return Ok(Container {
+            path: path.into(),
+            signed_by_apple: false,
+        });
+    }
     program::container().map_err(|r| r.reason)
 }
 
@@ -440,6 +448,10 @@ pub fn installed_container() -> Result<Container, String> {
 /// as in [`installed_container`].
 pub fn container_command() -> Result<Command, String> {
     let mut command = Command::new(installed_container()?.path);
+    // The name a person sees in a list of processes, whatever the place it was found in.
+    command.arg0("container");
+    // A key in the terminal ends the run, which then ends these: it is not for them, or the run would lose what it still asks.
+    command.process_group(0);
     for (name, _) in std::env::vars_os().filter(|(n, _)| is_kept_from_container(n)) {
         command.env_remove(name);
     }
@@ -1200,13 +1212,13 @@ impl ContainerBackend {
     }
 
     /// Refuses, naming `setup`, unless the container system runs and `image` is present locally.
-    /// A stopped system is refused naming `containerService` when `service` is `Refuse`; with `Start`
+    /// A stopped system is refused naming `containerService` unless `service` is `Start`, with which
     /// it is started once (never installing the kernel) and checked again. Never pulls: a pull is a
     /// network fetch the user did not ask for.
     fn check(image: &str, service: ContainerService) -> Result<(), Refusal> {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         if !system_running()? {
-            if service == ContainerService::Refuse {
+            if service != ContainerService::Start {
                 return Err(stopped_refusal());
             }
             let started = start_outcome(ctl(
@@ -1254,14 +1266,14 @@ fn system_running() -> Result<bool, Refusal> {
             .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["status", "running"]))
 }
 
-/// The refusal for a stopped system under `containerService: refuse`; it names the key that allows
+/// The refusal for a stopped system that the policy does not let a run start; it names the key that allows
 /// starting it.
 fn stopped_refusal() -> Refusal {
     Refusal::keyed(
         "containerService",
         "the container system is not running (it stops at every logout and restart): start it with \
-         `container system start`, or set `containerService` to `start` in the policy (and the \
-         plugin's `container_service` setting) to let a run start it",
+         `container system start`, or set `containerService` to `start` in the policy \
+         to let a run start it",
     )
 }
 
@@ -1357,6 +1369,8 @@ struct Watched {
     status: Option<ExitStatus>,
     /// The host ended the run for its timeout.
     timed_out: bool,
+    /// Who made the host end the run, when someone did.
+    stopped: Option<Stop>,
     /// Why the client's end does not say how the command ended, when it does not.
     lost: Option<String>,
 }
@@ -1370,12 +1384,13 @@ fn watch(
     name: &str,
     timeout: Duration,
     disk: &DiskWatch,
-    started: &dyn Fn(),
+    caller: &dyn Caller,
 ) -> Watched {
     // Read before the call, whose time counts against the timeout and does not extend it.
     let released = Instant::now();
-    started();
+    let mut told = caller.started();
     let mut timed_out = false;
+    let mut stopped = None;
     let mut ending: Option<Instant> = None;
     loop {
         match child.try_wait() {
@@ -1388,6 +1403,7 @@ fn watch(
                 return Watched {
                     status: Some(status),
                     timed_out,
+                    stopped,
                     lost,
                 };
             }
@@ -1397,14 +1413,22 @@ fn watch(
                 return Watched {
                     status: None,
                     timed_out,
+                    stopped,
                     lost: Some(format!("waiting for the workload: {e}")),
                 };
             }
         }
+        told = told || caller.started();
+        if ending.is_none() {
+            stopped = caller.stop();
+        }
         match ending {
             // The clock is read before the VM: a deadline that has passed is a timeout, whatever else
             // went away by the time the host looked.
-            None if released.elapsed() >= timeout || (disk.exceeded() && !disk.vm_gone()) => {
+            None if released.elapsed() >= timeout
+                || (disk.exceeded() && !disk.vm_gone())
+                || stopped.is_some() =>
+            {
                 timed_out = released.elapsed() >= timeout;
                 // A failed kill is not fatal here: the exec stays unfinished, the grace below
                 // abandons it, and the stop, which is asked for again, ends the guest.
@@ -1417,6 +1441,7 @@ fn watch(
                 return Watched {
                     status: child.wait().ok(),
                     timed_out,
+                    stopped,
                     lost: None,
                 };
             }
@@ -1468,14 +1493,19 @@ impl Gated<'_, '_> {
     /// workload: the command then provably never ran. After any other end of the release it may have, so
     /// a step that fails becomes the report's `interruption`, and every later step still runs, each
     /// within its own deadline. A limit the host had observed by then stays in the report beside it.
-    /// `started` is called once a release succeeded, and not when the command only may have started.
-    fn release(mut self, started: &dyn Fn()) -> Result<RunReport, Refusal> {
+    /// `caller` is told of the start once a release succeeded, and not when the command only may have started.
+    fn release(mut self, caller: &dyn Caller) -> Result<RunReport, Refusal> {
         let cap = self.run.limits.output_bytes;
         let disk_limit = self.run.limits.disk_mib.saturating_mul(1 << 20);
         let dir = self.stage.dir();
         let out = capped_reader(self.child.stdout.take().expect("piped"), cap);
         let err = capped_reader(self.child.stderr.take().expect("piped"), cap);
 
+        // The last moment at which nothing has run.
+        if let Some(who) = caller.stop() {
+            reap(&mut self.child);
+            return Err(who.refusal());
+        }
         let released = ctl(&self.inv[RELEASE], CONTROL_DEADLINE);
         let never_ran = released
             .as_ref()
@@ -1493,7 +1523,7 @@ impl Gated<'_, '_> {
                 self.name,
                 Duration::from_millis(self.run.limits.timeout_ms),
                 &disk,
-                started,
+                caller,
             ),
             // The gate may have opened all the same. Nothing watched the command, so it is not waited
             // for: the counters step kills whatever is in `work`.
@@ -1515,6 +1545,11 @@ impl Gated<'_, '_> {
         disk.settle(dir, disk_limit);
         let vm_gone = disk.vm_gone();
         let outlived = self.stopper.stop();
+        let lost = match watched.stopped {
+            // The end of its client is part of the stop, and says nothing more.
+            Some(who) => Some(who.interruption()),
+            None => watched.lost,
+        };
         let (disk_peak, disk_limit_hit) = disk.finish(dir, disk_limit);
         let (stdout, out_cut) = collect(&out);
         let (stderr, err_cut) = collect(&err);
@@ -1535,7 +1570,7 @@ impl Gated<'_, '_> {
                 oom_killed: read.is_some_and(|c| c.oom_kill > 0),
                 disk_limit_hit,
                 pid_limit_hit: read.is_some_and(|c| c.pids_max > 0),
-                interruption: interruption(watched.lost, vm_gone, unread),
+                interruption: interruption(lost, vm_gone, unread),
                 outlived,
                 exit_code: watched.status.and_then(|s| s.code()),
                 signal: watched.status.and_then(|s| s.signal()),
@@ -1601,7 +1636,7 @@ impl Backend for ContainerBackend {
         &self,
         run: &ResolvedRun,
         stage: &Stage,
-        started: &dyn Fn(),
+        caller: &dyn Caller,
     ) -> Result<RunReport, Refusal> {
         // `enforced` claims `disk: hard` from the spec; only an image-backed stage makes it true.
         if run.limits.disk == DiskMode::Hard && !stage.on_image() {
@@ -1617,7 +1652,7 @@ impl Backend for ContainerBackend {
             .unwrap_or_default();
         let name = container_name(&id);
         let inv = invocations(run, &name, stage.dir(), self.project.as_deref())?;
-        self.run_invocations(run, stage, &name, &inv, started)
+        self.run_invocations(run, stage, &name, &inv, caller)
     }
 }
 
@@ -1630,7 +1665,7 @@ impl ContainerBackend {
         stage: &Stage,
         name: &str,
         inv: &[Vec<String>],
-        on_start: &dyn Fn(),
+        caller: &dyn Caller,
     ) -> Result<RunReport, Refusal> {
         if let Some(image) = &run.image {
             ContainerBackend::check(image, self.service)?;
@@ -1640,11 +1675,14 @@ impl ContainerBackend {
         if !baseline.complete || baseline.bytes > disk_limit {
             return Err(disk_baseline_refusal(baseline, run.limits.disk_mib));
         }
+        if let Some(who) = caller.stop() {
+            return Err(who.refusal());
+        }
         let container = installed_container().map_err(setup_refusal)?;
         self.signed_by_apple
             .get_or_init(|| container.signed_by_apple);
         let mut stopper = Stopper::new(name, stage);
-        let ran = start_and_release(run, stage, name, inv, on_start, baseline, &mut stopper);
+        let ran = start_and_release(run, stage, name, inv, caller, baseline, &mut stopper);
         match (ran, stopper.stop()) {
             (Err(mut refusal), Some(why)) => {
                 refusal.reason = format!("{}; {why}", refusal.reason);
@@ -1661,7 +1699,7 @@ fn start_and_release(
     stage: &Stage,
     name: &str,
     inv: &[Vec<String>],
-    on_start: &dyn Fn(),
+    caller: &dyn Caller,
     baseline: Usage,
     stopper: &mut Stopper,
 ) -> Result<RunReport, Refusal> {
@@ -1695,7 +1733,7 @@ fn start_and_release(
         baseline,
         stopper,
     };
-    gated.release(on_start)
+    gated.release(caller)
 }
 
 #[cfg(test)]
@@ -3603,10 +3641,7 @@ echo hi > /tmp/a && echo tmp=written; echo hi > made.txt && echo work=written";
             |inv, _| {
                 // The release returns, and a moment later the client this run started is killed; its
                 // arguments name this run's container, so it can be no other.
-                let client = format!(
-                    "^/[^ ]*/container exec --user .* {} sh -c read",
-                    inv[SETUP][2]
-                );
+                let client = format!("^container exec --user .* {} sh -c read", inv[SETUP][2]);
                 let release = inv[RELEASE].clone();
                 inv[RELEASE] = [
                 "sh",

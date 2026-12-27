@@ -306,6 +306,10 @@ pub struct QueueData {
     pub local_name: String,
     /// The process that runs or waits.
     pub pid: u32,
+    /// When that process started, as the system gives it: compared for equality alone, it tells a process from a later one with its pid.
+    /// Present when the process takes a signal as a request to end its run, and owns no other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_start: Option<String>,
     /// The entrance the run came through.
     pub entry: Entry,
     /// Why `id` names no project; absent when it does.
@@ -400,6 +404,7 @@ impl QueueEntry {
                 format_version: FORMAT_VERSION,
                 local_name: run.local_name.clone(),
                 pid: std::process::id(),
+                owner_start: run.owner_start.clone(),
                 entry: run.entry,
                 unnamed: run.unnamed,
                 backend,

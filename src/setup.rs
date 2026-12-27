@@ -55,7 +55,7 @@ impl Step {
 ///    is relative, or when its policy is a link, is not a regular file of the effective user, is
 ///    writable by group or others, is larger than 1 MiB, is not a valid policy, or cannot be copied.
 /// 3. Signs the launchers from `launchers` (the unsigned builds of `scripts/build-launchers.sh`) with
-///    `sign_launchers`. Without `launchers`, already signed ones are left alone and none is a skipped
+///    `sign_launchers`. Without `launchers`, the ones of the app this executable is in are signed; in none, already signed ones are left alone and none is a skipped
 ///    step, not a failure: the default policy allows only the container backend.
 /// 4. Says which `container` program is used and whether Apple signed it. It fails when there is none or its signature is
 ///    not valid, and the two steps after it then fail too.
@@ -219,8 +219,22 @@ fn write_policy(data: &Path) -> Step {
     }
 }
 
+/// The launchers that came with the executable `exe`, a link or not: in an app, `Contents/Helpers/launchers`, beside the
+/// `MacOS` it is in. `None` when there are none there, as for a binary built by Cargo.
+fn bundled_launchers(exe: &Path) -> Option<PathBuf> {
+    let exe = exe.canonicalize().ok()?;
+    let contents = exe
+        .parent()
+        .filter(|d| d.file_name().is_some_and(|name| name == "MacOS"))?
+        .parent()?;
+    Some(contents.join("Helpers/launchers")).filter(|d| d.is_dir())
+}
+
 fn sign(data: &Path, launchers: Option<&Path>) -> Step {
-    let Some(dir) = launchers else {
+    let bundled = std::env::current_exe()
+        .ok()
+        .and_then(|exe| bundled_launchers(&exe));
+    let Some(dir) = launchers.or(bundled.as_deref()) else {
         let present = data.join("launchers").join("offline").is_file();
         return Step::ok(if present {
             "launchers already signed; pass --launchers <dir> to sign them again"
@@ -529,6 +543,27 @@ mod tests {
         let data = data::create_layout(&t.path().join("d")).unwrap();
         let step = sign(&data, None);
         assert!(step.ok && step.line.contains("skipped"), "{step:?}");
+    }
+
+    #[test]
+    fn an_app_has_its_launchers_beside_its_executable() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let macos = root.join("Some.app/Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::write(macos.join("Some"), "").unwrap();
+        std::os::unix::fs::symlink("Some", macos.join("explosive-sandbox")).unwrap();
+        let outside = root.join("linked");
+        std::os::unix::fs::symlink(macos.join("explosive-sandbox"), &outside).unwrap();
+        assert_eq!(bundled_launchers(&outside), None, "none in the app");
+
+        let launchers = root.join("Some.app/Contents/Helpers/launchers");
+        std::fs::create_dir_all(&launchers).unwrap();
+        for exe in [macos.join("explosive-sandbox"), outside] {
+            assert_eq!(bundled_launchers(&exe), Some(launchers.clone()));
+        }
+        std::fs::write(root.join("plain"), "").unwrap();
+        assert_eq!(bundled_launchers(&root.join("plain")), None);
     }
 
     #[test]

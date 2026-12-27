@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: Apache-2.0
+//! One run as it is asked for, from its spec to every answer about it. The command line's `run` and the tools of a model come through
+//! here, so both get the same answers.
+
+use std::path::{Path, PathBuf};
+
+use explosive_sandbox_core::certificate::Request;
+
+use crate::certificate::{self, Compared, Declared};
+use crate::context::RunContext;
+use crate::data;
+use crate::journal;
+use crate::policy::Refusal;
+use crate::process;
+use crate::spec::RunSpec;
+use crate::state::Entry;
+use crate::verdict::Verdict;
+use crate::verify::{self, Asker, Offline};
+
+/// What is asked beside the spec.
+pub struct Asked {
+    pub entry: Entry,
+    /// Keep no text of the run.
+    pub secure: bool,
+    /// Compare the run once it has ended.
+    pub verify: bool,
+    /// What to write in a declaration of the run, when one is asked for.
+    pub certificate: Option<Request>,
+    /// Ask no registry.
+    pub offline: bool,
+    /// On whose word the comparison may use the network.
+    pub asker: Asker,
+    /// The policy file; the user's when `None`.
+    pub policy: Option<PathBuf>,
+    /// End the run when the process that started this one ends.
+    pub with_parent: bool,
+}
+
+/// What came of a run beside its verdict.
+pub struct Answers {
+    /// The comparison, when one was made.
+    pub compared: Option<Compared>,
+    /// The declaration, or why there is none; `None` when none was asked for.
+    pub declared: Option<Result<Declared, Refusal>>,
+}
+
+/// Carries out the run of the spec `text`, and records it. `told` gets the verdict as soon as the run has ended, before a comparison, which
+/// can take minutes. A signal to this process is from here on a request to end the run, or what follows it: call it once in a process.
+pub fn carry_out(
+    text: Result<String, Refusal>,
+    asked: &Asked,
+    told: &mut dyn FnMut(&Verdict),
+) -> Answers {
+    let parsed: Option<RunSpec> = text
+        .as_ref()
+        .ok()
+        .and_then(|t| serde_json::from_str(t).ok());
+    let unreadable_is_secure = || {
+        let text = text.as_ref();
+        parsed.is_none() && text.is_ok_and(|t| journal::unreadable_asks_for_secure(t))
+    };
+    let secure = asked.secure || journal::secure_from_env() || unreadable_is_secure();
+    let mut context = RunContext::mint(asked.entry, parsed.as_ref(), secure);
+    // This process owns this run alone, so a signal to it is a request about this run.
+    process::take_requests(asked.with_parent);
+    context.owner_start = process::start_of(std::process::id());
+    let cancelled = || process::asked().is_some();
+    let policy = || {
+        asked
+            .policy
+            .clone()
+            .map_or_else(data::policy_path_from_env, Ok)
+    };
+
+    // What would leave the run without its declaration refuses it before it starts.
+    let barred = match (&asked.certificate, &parsed, &text) {
+        (Some(request), Some(spec), Ok(text)) => {
+            certificate::before_run(text, spec, request, context.secure, policy()).err()
+        }
+        _ => None,
+    };
+    let ready = barred
+        .clone()
+        .map_or(text, Err)
+        .and_then(|text| Ok((text, policy()?)));
+    let ended = match ready {
+        Ok((text, policy)) => crate::run::run_text(&text, &policy, &context, &process::asked),
+        Err(refusal) => Verdict::refused(refusal, None, None).into(),
+    };
+    // Before it is told, so a reader that has closed the pipe still leaves a line.
+    journal::record_ended(&context, parsed.as_ref(), &ended.verdict, ended.provenance);
+    told(&ended.verdict);
+
+    // The run has ended, and let go of its slot. One with no project has no commit either, which the answer says.
+    let project = parsed.as_ref().and_then(|spec| spec.project.as_deref());
+    let project = project.unwrap_or(Path::new("/"));
+    let for_certificate = asked.certificate.is_some()
+        && barred.is_none()
+        && !cancelled()
+        && certificate::may_have(&context.local_name);
+    let compared = (asked.verify || for_certificate).then(|| {
+        let offline = kept_offline(asked.offline, policy(), asked.asker);
+        verify::of_user(&context.local_name, project, None, offline, &cancelled)
+    });
+    let declared = asked.certificate.as_ref().map(|request| {
+        if let Some(refusal) = barred {
+            return Err(refusal);
+        }
+        let unread = || Refusal::unkeyed("there is no declaration: the spec could not be read");
+        certificate::save(
+            &context.local_name,
+            project,
+            request,
+            Some(parsed.as_ref().ok_or_else(unread)?),
+            context.secure,
+            policy(),
+            &|| certificate::kept_of(compared.as_ref()),
+            &cancelled,
+        )
+    });
+    Answers { compared, declared }
+}
+
+/// Why a comparison asks no registry, if it does not: `is_offline` was asked for, or `policy` says so to `asker`.
+pub fn kept_offline(
+    is_offline: bool,
+    policy: Result<PathBuf, Refusal>,
+    asker: Asker,
+) -> Option<Offline> {
+    if is_offline {
+        return Some(Offline::Requested);
+    }
+    policy.map_or(Some(Offline::Policy), |path| {
+        verify::kept_offline(&path, asker)
+    })
+}

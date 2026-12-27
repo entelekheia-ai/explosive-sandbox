@@ -1,0 +1,12 @@
+{
+  "name": "entelekheia-explosive-sandbox",
+  "owner": { "name": "Danilo Borges" },
+  "metadata": { "description": "The plugin that comes with the Explosive Sandbox app, which is where it runs from." },
+  "plugins": [
+    {
+      "name": "explosive-sandbox",
+      "source": "./explosive-sandbox",
+      "description": "Run untrusted code in a disposable, memory-capped sandbox and get back a typed verdict of how it ended."
+    }
+  ]
+}

@@ -1,25 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Where a run's command is on disk while the run waits, while it holds its slot and after it ended, for
-//! every way of asking `--secure`. A fake stands in for `container`: its start takes as long as the test wants,
-//! and then fails. The fake stands in for a whole process, so each command line runs in one of its own: this
-//! test binary again, on [`the_command_itself`].
+//! every way of asking `--secure`. The runs go through the built binary with a fake `container`: starting the container takes as long as the test wants, and then fails.
+
+mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, Stdio};
+use std::path::Path;
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
-use clap::Parser;
+use common::{Rig, policy};
 use serde_json::{Value, json};
-
-use crate::backend::container::STAND_IN;
-use crate::policy::Policy;
-
-/// Names the rig's directory for the fake and the process it stands in.
-const RIG: &str = "ES_FAKE_RIG";
-/// The command line of [`the_command_itself`], as a JSON list.
-const ARGS: &str = "ES_FAKE_ARGS";
 
 /// The text searched for, which is only in the command.
 const SECRET: &str = "S3CRET-IN-THE-COMMAND";
@@ -92,78 +84,37 @@ impl Drop for Running {
     }
 }
 
-/// A directory of its own, with the fake, and the data directory of the commands.
-struct Rig {
-    _tmp: tempfile::TempDir,
-    root: PathBuf,
-    data: PathBuf,
-}
-
-impl Rig {
-    /// The command line `args` on this rig's data directory. Its output follows what the test harness prints,
-    /// which has no `{`.
-    fn cmd(&self, args: &[&str]) -> Command {
-        let module = module_path!().split_once("::").unwrap().1;
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command
-            .args(["--exact", "--nocapture"])
-            .arg(format!("{module}::the_command_itself"))
-            .env(RIG, &self.root)
-            .env(ARGS, json!(args).to_string())
-            .env("EXPLOSIVE_SANDBOX_DATA", &self.data);
-        command
-    }
-}
-
 fn rig() -> Rig {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(tmp.path()).unwrap();
-    let data = root.join("data");
-    std::fs::create_dir(&data).unwrap();
-    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut policy = serde_json::to_value(Policy::default()).unwrap();
-    policy["images"] = json!({"default": "alpine", "allowed": ["alpine"]});
-    policy["queue"] = json!({"memoryBudgetMiB": 4096, "maxConcurrent": 1});
-    std::fs::write(data.join("policy.json"), policy.to_string()).unwrap();
-    let fake = root.join("container");
-    std::fs::write(&fake, FAKE).unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-    Rig {
-        _tmp: tmp,
-        root,
-        data,
-    }
-}
-
-/// Not a test of its own: the process of [`Rig::cmd`], which is the program with the fake in the place of
-/// `container`. Without the rig it does nothing.
-#[test]
-fn the_command_itself() {
-    let Some(rig) = std::env::var_os(RIG).map(PathBuf::from) else {
-        return;
-    };
-    let Ok(args) = std::env::var(ARGS) else {
-        return;
-    };
-    STAND_IN.set(rig.join("container")).unwrap();
-    let args: Vec<String> = serde_json::from_str(&args).unwrap();
-    let args = std::iter::once("explosive-sandbox".to_owned()).chain(args);
-    let done = crate::execute(crate::Cli::parse_from(args));
-    std::process::exit(if done == ExitCode::SUCCESS { 0 } else { 1 });
+    let rig = Rig::new();
+    let mut policy = policy(&rig.root, &[], "alpine");
+    policy["queue"]["maxConcurrent"] = json!(1);
+    rig.write_policy(&policy);
+    std::fs::set_permissions(&rig.data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let bin = rig.root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(bin.join("container"), FAKE).unwrap();
+    let mode = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(bin.join("container"), mode).unwrap();
+    rig
 }
 
 /// A process that holds the rig's only slot, with an entry that has no command.
 fn hold_slot(rig: &Rig) -> Running {
-    let queue = rig.data.join("queue").display().to_string();
-    #[rustfmt::skip]
-    let args = [
-        "queue-hold", "--dir", &queue, "--budget-mib", "4096", "--max-concurrent", "1",
-        "--ceiling-mib", "1", "--hold-ms", "60000",
-    ];
-    let child = rig.cmd(&args).stdout(Stdio::piped()).spawn().unwrap();
+    let child = rig
+        .cmd()
+        .args(["queue-hold", "--dir"])
+        .arg(rig.data.join("queue"))
+        .args(["--budget-mib", "4096", "--max-concurrent", "1"])
+        .args(["--ceiling-mib", "1", "--hold-ms", "60000"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     let mut hold = Running(child);
-    let mut lines = BufReader::new(hold.0.stdout.as_mut().unwrap()).lines();
-    assert!(lines.any(|l| l.unwrap().contains("acquired")));
+    let mut line = String::new();
+    BufReader::new(hold.0.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.starts_with("acquired"), "{line:?}");
     hold
 }
 
@@ -178,7 +129,10 @@ fn start(rig: &Rig, way: &Way) -> Running {
         spec["secure"] = json!(secure);
     }
     let mut child = rig
-        .cmd(way.args)
+        .cmd()
+        .args(way.args)
+        .env(common::FAKE_CONTAINER, rig.root.join("bin/container"))
+        .env("ES_FAKE_RIG", &rig.root)
         .envs(way.env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -215,14 +169,14 @@ fn verdict(run: &mut Running, way: &Way) -> Value {
     let verdict = if way.args[0] == "mcp" {
         let answer = out
             .lines()
-            .filter_map(|l| json_in(&l.unwrap()))
+            .map(|l| serde_json::from_str::<Value>(&l.unwrap()).unwrap())
             .find(|v| v["id"] == 2)
             .expect("an answer to the call");
         answer["result"]["structuredContent"].clone()
     } else {
         let mut text = String::new();
         out.read_to_string(&mut text).unwrap();
-        json_in(&text).unwrap()
+        serde_json::from_str(&text).unwrap()
     };
     drop(run.0.stdin.take());
     assert!(run.0.wait().unwrap().success());
@@ -260,21 +214,18 @@ fn files_with_the_secret(dir: &Path) -> Vec<String> {
 }
 
 fn status(rig: &Rig) -> Value {
-    let out = rig.cmd(&["status"]).output().unwrap();
+    let out = rig.cmd().arg("status").output().unwrap();
     assert_eq!(out.status.code(), Some(0));
-    json_in(&String::from_utf8(out.stdout).unwrap()).unwrap()
-}
-
-/// The JSON document that `said` ends with, after what the test harness printed; `None` when there is none.
-fn json_in(said: &str) -> Option<Value> {
-    said.find('{')
-        .map(|at| serde_json::from_str(&said[at..]).unwrap())
+    serde_json::from_slice(&out.stdout).unwrap()
 }
 
 /// Class: a secret in the command of a run. It is in the one file that describes the run and in no other,
 /// in none at all when the run asked for `--secure`, and the status shows it only once the run ended.
 #[test]
 fn a_command_is_only_in_the_file_of_its_run_and_nowhere_when_secure() {
+    if !common::takes_a_fake() {
+        return;
+    }
     std::thread::scope(|s| {
         for (i, way) in WAYS.iter().enumerate() {
             s.spawn(move || {
@@ -339,6 +290,9 @@ fn a_command_is_only_in_the_file_of_its_run_and_nowhere_when_secure() {
 /// same and at most a second late, and the slot is free.
 #[test]
 fn a_queue_lock_held_by_another_process_delays_the_end_by_a_second_at_most() {
+    if !common::takes_a_fake() {
+        return;
+    }
     let rig = rig();
     let mut run = start(&rig, &WAYS[0]);
     wait_for("the container starts", || rig.root.join("up").exists());
@@ -360,4 +314,24 @@ fn a_queue_lock_held_by_another_process_delays_the_end_by_a_second_at_most() {
     drop(lock);
     drop(hold_slot(&rig));
     assert!(!files_with_the_secret(&rig.data).contains(&slot));
+}
+
+#[test]
+fn a_run_whose_reader_has_gone_cleans_up_and_exits_by_itself() {
+    if !common::takes_a_fake() {
+        return;
+    }
+    let rig = rig();
+    let mut run = start(&rig, &WAYS[0]);
+    wait_for("the container to be started", || {
+        rig.root.join("up").exists()
+    });
+    drop(run.0.stdout.take());
+    std::fs::write(rig.root.join("gate"), "").unwrap();
+    let status = run.0.wait().unwrap();
+    assert_eq!(status.code(), Some(1), "not ended by a signal: {status:?}");
+    let left = std::fs::read_dir(rig.data.join("work/container")).unwrap();
+    assert_eq!(left.count(), 0, "the stage is removed");
+    let journal = std::fs::read_to_string(rig.data.join("journal/runs.jsonl")).unwrap();
+    assert_eq!(journal.lines().count(), 1);
 }

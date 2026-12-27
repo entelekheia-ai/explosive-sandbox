@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use libproc::pid_rusage::{RUsageInfoV4, pidrusage};
 use libproc::processes::{ProcFilter, pids_by_type};
 
-use super::{Backend, RunReport};
+use super::{Backend, Caller, RunReport, Stop};
 use crate::capture::{capped_reader, collect};
 use crate::data::native_root;
 use crate::policy::{Refusal, ResolvedRun};
@@ -737,6 +737,8 @@ struct Watched {
     status: std::io::Result<std::process::ExitStatus>,
     timed_out: bool,
     oom: bool,
+    /// Who made the host end the run, when someone did.
+    stopped: Option<Stop>,
     /// The largest footprint sampled, in bytes; `None` when the watch ended before its first sample.
     peak: Option<u64>,
 }
@@ -751,30 +753,32 @@ impl Watched {
 /// Waits for the leader, sampling the footprint of every process in the launchers' containers; past
 /// the ceiling or the timeout it sweeps them on every sample until the leader is gone. A wait that fails
 /// ends the watch with what was seen until then; the leader may still run, and the caller ends it.
-/// `started` is called once, first.
+/// `caller` is told of the start first, and asked on every turn whether the run is to end, which is done as for the timeout.
 fn wait_watching(
     child: &mut Child,
     path_of: ContainerPathFn,
     ours: &[Vec<u8>],
     ceiling: u64,
     timeout: Duration,
-    started: &dyn Fn(),
+    caller: &dyn Caller,
 ) -> Watched {
     // Read before the call, whose time counts against the timeout and does not extend it.
     let start = Instant::now();
-    started();
+    let mut told = caller.started();
     let mut peak = None;
-    let (mut timed_out, mut oom) = (false, false);
+    let (mut timed_out, mut oom, mut stopped) = (false, false, None);
     loop {
         if let Some(status) = child.try_wait().transpose() {
             return Watched {
                 status,
                 timed_out,
                 oom,
+                stopped,
                 peak,
             };
         }
-        if oom || timed_out {
+        told = told || caller.started();
+        if oom || timed_out || stopped.is_some() {
             sweep_pass(path_of, ours);
         } else {
             let used = footprint(&container_pids(path_of, ours));
@@ -783,8 +787,10 @@ fn wait_watching(
                 oom = true;
             } else if start.elapsed() >= timeout {
                 timed_out = true;
+            } else {
+                stopped = caller.stop();
             }
-            if oom || timed_out {
+            if oom || timed_out || stopped.is_some() {
                 sweep_pass(path_of, ours);
             }
         }
@@ -940,7 +946,7 @@ impl Backend for NativeBackend {
         &self,
         run: &ResolvedRun,
         stage: &Stage,
-        on_start: &dyn Fn(),
+        caller: &dyn Caller,
     ) -> Result<RunReport, Refusal> {
         // The lock this stage was built under; every return below releases it.
         let _held = {
@@ -984,6 +990,10 @@ impl Backend for NativeBackend {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
+        // The last moment at which nothing has run.
+        if let Some(who) = caller.stop() {
+            return Err(who.refusal());
+        }
         let started = Instant::now();
         let mut child = cmd
             .spawn()
@@ -994,7 +1004,7 @@ impl Backend for NativeBackend {
         let ceiling = run.limits.memory_mib.saturating_mul(1024 * 1024);
         let timeout = Duration::from_millis(run.limits.timeout_ms);
         // The command runs from here on: nothing below returns an error.
-        let watched = wait_watching(&mut child, path_of, &ours, ceiling, timeout, on_start);
+        let watched = wait_watching(&mut child, path_of, &ours, ceiling, timeout, caller);
         if watched.status.is_err() {
             let _ = child.kill();
         }
@@ -1054,7 +1064,7 @@ fn observations(watched: &Watched, cleared: &Cleared) -> Observations {
     }
 }
 
-/// Why the host did not see the run to its end: a wait for the leader that failed, or processes that
+/// Why the host did not see the run to its end: someone who stopped it, a wait for the leader that failed, or processes that
 /// outlived the sweep after it. `None` when the leader was reaped and the sweep left nobody.
 fn interruption(watched: &Watched, cleared: &Cleared) -> Option<String> {
     let failed = watched
@@ -1062,8 +1072,11 @@ fn interruption(watched: &Watched, cleared: &Cleared) -> Option<String> {
         .as_ref()
         .err()
         .map(|e| format!("waiting for the command failed: {e}"));
-    let why: Vec<String> = failed
+    let why: Vec<String> = watched
+        .stopped
+        .map(Stop::interruption)
         .into_iter()
+        .chain(failed)
         .chain(cleared.survivors("after the run"))
         .collect();
     (!why.is_empty()).then(|| why.join("; "))
@@ -1202,6 +1215,7 @@ mod tests {
             status: ended(0),
             timed_out: false,
             oom: false,
+            stopped: None,
             peak: Some(1),
         };
         assert_eq!(
@@ -1258,6 +1272,7 @@ mod tests {
             status: ended(9),
             timed_out: false,
             oom: false,
+            stopped: None,
             peak: Some((3 << 20) + 1),
         };
         let v = verdict_of(&watched, &Cleared::Empty);

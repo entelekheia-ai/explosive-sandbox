@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The MCP server: `sandbox_run`, `sandbox_validate`, `sandbox_status`, `sandbox_verify`,
-//! `sandbox_certificate_save` and `sandbox_certificate_check` over stdio, built on the same functions the CLI calls,
-//! so a request gives the same answer whichever way it arrives. A model chooses every argument.
+//! The MCP server: `sandbox_run`, `sandbox_validate`, `sandbox_status`, `sandbox_verify`, `sandbox_certificate_save` and
+//! `sandbox_certificate_check` over stdio. A run is a process of its own, the command line's `tool sandbox_run`; the others call the
+//! functions the command line calls. So a request gives the same answer whichever way it arrives. A model chooses every argument.
 
+use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -20,6 +23,8 @@ use crate::context::RunContext;
 use crate::data;
 use crate::journal;
 use crate::policy::{Policy, Refusal};
+use crate::process;
+use crate::request::{Asked, carry_out, kept_offline};
 use crate::spec::RunSpec;
 use crate::state::Entry;
 use crate::status;
@@ -31,12 +36,14 @@ use crate::verify::{self, Asker, Offline};
 /// ones past the cap are refused without waiting for a slot, only for the journal, for a bounded time.
 const MAX_PENDING_RUNS: usize = 4;
 
+/// How often a run's process is looked at, and whether its caller still wants it.
+const TURN: Duration = Duration::from_millis(20);
+
 /// The most calls in flight of each of `sandbox_verify`, `sandbox_certificate_save` and `sandbox_certificate_check`.
 /// Each holds a blocking thread; the ones past the cap are refused at once.
 const MAX_PENDING_OTHERS: usize = 2;
 
-/// How long `sandbox_status` has to answer. Reading the queue waits for its lock with no limit of its own,
-/// and a process stopped while it holds that lock would keep the caller, who asks again and again, waiting.
+/// How long `sandbox_status` has to answer.
 const STATUS_WAIT: Duration = Duration::from_secs(5);
 
 /// The input of `sandbox_status`.
@@ -102,16 +109,7 @@ impl<'de> serde::Deserialize<'de> for RunArgs {
     fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<RunArgs, D::Error> {
         use serde::de::Error;
         let mut all = serde_json::Map::deserialize(from)?;
-        let verify = match all.remove("verify") {
-            None => false,
-            Some(serde_json::Value::Bool(verify)) => verify,
-            Some(_) => return Err(D::Error::custom("verify is not true or false")),
-        };
-        let certificate = all
-            .remove("certificate")
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(D::Error::custom)?;
+        let (verify, certificate) = beside(&mut all).map_err(D::Error::custom)?;
         let spec = serde_json::from_value(all.into()).map_err(D::Error::custom)?;
         Ok(RunArgs {
             spec,
@@ -119,6 +117,22 @@ impl<'de> serde::Deserialize<'de> for RunArgs {
             certificate,
         })
     }
+}
+
+/// Takes out of the arguments `all` of `sandbox_run` what is not the spec's: `verify` and `certificate`.
+fn beside(
+    all: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<(bool, Option<Request>), String> {
+    let verify = match all.remove("verify") {
+        None => false,
+        Some(serde_json::Value::Bool(verify)) => verify,
+        Some(_) => return Err("verify is not true or false".into()),
+    };
+    let certificate = all.remove("certificate").map(serde_json::from_value);
+    let certificate = certificate
+        .transpose()
+        .map_err(|e| format!("certificate: {e}"))?;
+    Ok((verify, certificate))
 }
 
 impl schemars::JsonSchema for RunArgs {
@@ -149,6 +163,68 @@ impl schemars::JsonSchema for RunArgs {
             properties.insert("certificate".to_owned(), certificate);
         }
         schema
+    }
+}
+
+/// One call of `sandbox_run`, on its way to a process of its own.
+struct RunRequest {
+    /// The arguments of the call, as JSON.
+    text: String,
+    secure: bool,
+}
+
+impl RunRequest {
+    /// Starts `tool sandbox_run` for this request and gives what it answers ([`answer`]). The process ends its run when `cancelled()` is true or when this one is gone, so nothing that happens to it or
+    /// to the server touches another run.
+    ///
+    /// Errors when the process cannot be started, or ends without a verdict, as one that was killed does.
+    fn carry_out(&self, cancelled: &dyn Fn() -> bool) -> Result<serde_json::Value, String> {
+        let program = std::env::current_exe().map_err(|e| format!("where this program is: {e}"))?;
+        let mut command = Command::new(program);
+        // The name that makes the app's executable the command line.
+        command
+            .arg0("explosive-sandbox")
+            .args(["tool", "sandbox_run"])
+            .args(self.secure.then_some("--secure"));
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("the run's process cannot be started: {e}"))?;
+        // A process that ended before it read all of it says why itself.
+        let _ = child
+            .stdin
+            .take()
+            .map(|mut stdin| stdin.write_all(self.text.as_bytes()));
+        let mut stdout = child.stdout.take().expect("piped");
+        let answer = std::thread::spawn(move || {
+            let mut answer = String::new();
+            stdout.read_to_string(&mut answer).map(|_| answer)
+        });
+        let mut was_told = false;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(e) => return Err(format!("waiting for the run's process: {e}")),
+            }
+            if !was_told && cancelled() {
+                was_told = true;
+                // SAFETY: no memory is involved. The child was not reaped yet, so the pid is its own.
+                unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+            }
+            std::thread::sleep(TURN);
+        };
+        let answer = answer.join().ok().and_then(Result::ok).unwrap_or_default();
+        // The last whole line has all there is.
+        let mut lines = answer.lines().rev();
+        lines
+            .find_map(|line| serde_json::from_str(line).ok())
+            .ok_or_else(|| {
+                format!(
+                    "the run's process ended without a verdict ({status}); the status shows whether the run is recorded"
+                )
+            })
     }
 }
 
@@ -227,11 +303,9 @@ fn admitted(repo: &Path) -> Result<(Policy, PathBuf), Refusal> {
     }
 }
 
-/// Why a client's comparison is kept offline, by the user's policy.
-fn client_offline() -> Option<Offline> {
-    data::policy_path_from_env().map_or(Some(Offline::Policy), |path| {
-        verify::kept_offline(&path, Asker::Client)
-    })
+/// Why a comparison asked for by `asker` is kept offline, by the user's policy.
+fn offline_for(asker: Asker) -> Option<Offline> {
+    kept_offline(false, data::policy_path_from_env(), asker)
 }
 
 /// The short form of a comparison: the lists of a report can have thousands of paths.
@@ -241,6 +315,147 @@ fn short_form((report, kept): &certificate::Compared) -> serde_json::Value {
         (None, Err(refusal)) => status::refused(refusal),
         (None, Ok(_)) => serde_json::Value::Null,
     }
+}
+
+/// The answer of `sandbox_verify`.
+fn verify_answer(
+    args: &VerifyArgs,
+    asker: Asker,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> serde_json::Value {
+    match admitted_for(&args.run, &args.repo) {
+        Err(refusal) => status::refused(&refusal),
+        Ok(repo) => short_form(&verify::of_user(
+            &args.run,
+            &repo,
+            args.commit.as_deref(),
+            offline_for(asker),
+            cancelled,
+        )),
+    }
+}
+
+/// The answer of `sandbox_certificate_save`.
+fn save_answer(
+    args: SaveArgs,
+    secure: bool,
+    asker: Asker,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> serde_json::Value {
+    let repo = match admitted_for(&args.run, &args.repo) {
+        Ok(repo) => repo,
+        Err(refusal) => return status::refused(&refusal),
+    };
+    let request = Request {
+        about: args.about,
+        reading: args.reading,
+    };
+    let declared = certificate::save(
+        &args.run,
+        &repo,
+        &request,
+        args.spec.as_ref(),
+        secure,
+        data::policy_path_from_env(),
+        &|| {
+            let asked = verify::of_user(&args.run, &repo, None, offline_for(asker), cancelled);
+            certificate::kept_of(Some(&asked))
+        },
+        cancelled,
+    );
+    serde_json::json!({"certificate": certificate::answer_of(&declared)})
+}
+
+/// The answer of `sandbox_certificate_check`.
+fn check_answer(args: &CheckArgs) -> serde_json::Value {
+    let checked = admitted(&args.repo).and_then(|(policy, repo)| {
+        certificate::check_named(&data::data_dir()?, &repo, &args.file, &policy)
+    });
+    match checked {
+        Ok(checked) => checked.to_json(),
+        Err(refusal) => status::refused(&refusal),
+    }
+}
+
+/// The canonical folder `repo`, when the policy admits it and it is of the run `run`.
+fn admitted_for(run: &str, repo: &Path) -> Result<PathBuf, Refusal> {
+    let (policy, repo) = admitted(repo)?;
+    certificate::is_of(run, &repo, &policy)?;
+    Ok(repo)
+}
+
+/// Answers one call of the tool `name` in a process of its own, with the arguments `text`, and gives whether `print` could print all of
+/// it. `sandbox_run` prints its verdict as soon as there is one, and then, when more was asked, one line with everything; every other
+/// tool prints one line. The process that started this one ends the call when it ends.
+///
+/// `asker` is on whose word a comparison may use the network. What a model sends never says it.
+pub fn answer(
+    name: &str,
+    text: Result<String, Refusal>,
+    secure: bool,
+    asker: Asker,
+    print: &mut dyn FnMut(&serde_json::Value) -> bool,
+) -> bool {
+    if name == "sandbox_run" {
+        return answer_run(text, secure, asker, print);
+    }
+    process::take_requests(true);
+    let cancelled = || process::asked().is_some();
+    let answered = text.and_then(|text| match name {
+        "sandbox_verify" => Ok(verify_answer(&arguments(&text)?, asker, &cancelled)),
+        "sandbox_certificate_save" => Ok(save_answer(arguments(&text)?, secure, asker, &cancelled)),
+        "sandbox_certificate_check" => Ok(check_answer(&arguments(&text)?)),
+        _ => Err(Refusal::unkeyed("there is no such tool here")),
+    });
+    print(&answered.unwrap_or_else(|refusal| status::refused(&refusal)))
+}
+
+/// The arguments of a tool. The error does not repeat them: they can have the value of a variable.
+fn arguments<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Refusal> {
+    serde_json::from_str(text).map_err(|_| Refusal::unkeyed("the arguments do not fit the tool"))
+}
+
+fn answer_run(
+    text: Result<String, Refusal>,
+    secure: bool,
+    asker: Asker,
+    print: &mut dyn FnMut(&serde_json::Value) -> bool,
+) -> bool {
+    let (mut verify, mut certificate) = (false, None);
+    // What is no object goes on as it is, for the refusal of a spec that cannot be read.
+    let text = text.and_then(|text| match serde_json::from_str(&text) {
+        Ok(serde_json::Value::Object(mut all)) => {
+            (verify, certificate) = beside(&mut all).map_err(Refusal::unkeyed)?;
+            Ok(serde_json::Value::Object(all).to_string())
+        }
+        _ => Ok(text),
+    });
+    let asked = Asked {
+        entry: Entry::Mcp,
+        secure,
+        verify,
+        certificate,
+        offline: false,
+        asker,
+        policy: None,
+        with_parent: true,
+    };
+    let mut all = serde_json::Value::Null;
+    let mut printed = true;
+    let answers = carry_out(text, &asked, &mut |verdict| {
+        all = serde_json::to_value(verdict).expect("a verdict serializes");
+        printed = print(&all);
+    });
+    if let Some(compared) = &answers.compared {
+        all["verification"] = short_form(compared);
+    }
+    if let Some(declared) = &answers.declared {
+        all["certificate"] = certificate::answer_of(declared);
+    }
+    if answers.compared.is_some() || answers.declared.is_some() {
+        printed = print(&all);
+    }
+    printed
 }
 
 /// The refusal of a call past the cap of its tool.
@@ -292,7 +507,6 @@ impl Sandbox {
             verify,
             certificate: request,
         } = args;
-        let text = spec_text(&spec)?;
         let secure = self.secure;
         let Some(place) = Pending::take(&self.pending_runs, MAX_PENDING_RUNS) else {
             // One at a time: a blocking thread for each of a burst would undo the cap. The turn
@@ -316,62 +530,26 @@ impl Sandbox {
             .await?;
             return refused_run(verdict, request.is_some());
         };
-        // The token is cancelled when the client sends `notifications/cancelled`; the run polls it.
-        let cancel = context.ct;
-        let (verdict, answer, declared) = blocking(move || {
-            let _place = place;
-            let context = RunContext::mint(Entry::Mcp, Some(&spec), secure);
-            let cancelled = || cancel.is_cancelled();
-            // What would leave the run without its declaration refuses it before it starts.
-            let barred = request.as_ref().and_then(|request| {
-                let policy = data::policy_path_from_env();
-                certificate::before_run(&text, &spec, request, context.secure, policy).err()
-            });
-            let ended = match barred.clone().map_or_else(data::policy_path_from_env, Err) {
-                Ok(policy) => crate::run::run_text_unless(&text, &policy, &context, &cancelled),
-                Err(refusal) => Verdict::refused(refusal, None, None).into(),
-            };
-            journal::record_ended(&context, Some(&spec), &ended.verdict, ended.provenance);
-            // The run has let go of its slot, and its line is written. One with no project has no commit either,
-            // which the answer says.
-            let project = spec.project.as_deref().unwrap_or(Path::new("/"));
-            let for_certificate = request.is_some()
-                && barred.is_none()
-                && !cancelled()
-                && certificate::may_have(&context.local_name);
-            let answer = ((verify || for_certificate) && !cancelled()).then(|| {
-                let offline = client_offline();
-                verify::of_user(&context.local_name, project, None, offline, &cancelled)
-            });
-            let declared = request.map(|request| match barred {
-                Some(refusal) => Err(refusal),
-                None => certificate::save(
-                    &context.local_name,
-                    project,
-                    &request,
-                    Some(&spec),
-                    context.secure,
-                    data::policy_path_from_env(),
-                    &|| certificate::kept_of(answer.as_ref()),
-                    &cancelled,
-                ),
-            });
-            (ended.verdict, answer, declared)
-        })
-        .await?;
-        let mut result = structured(verdict)?;
-        if (answer.is_some() || declared.is_some())
-            && let Some(content) = &mut result.structured_content
-        {
-            if let Some(answer) = &answer {
-                content["verification"] = short_form(answer);
-            }
-            if let Some(declared) = &declared {
-                content["certificate"] = certificate::answer_of(declared);
-            }
-            result = CallToolResult::structured(content.take());
+        let mut all = serde_json::to_value(&spec)
+            .map_err(|e| ErrorData::internal_error(format!("cannot serialize: {e}"), None))?;
+        if verify {
+            all["verify"] = true.into();
         }
-        Ok(result)
+        if let Some(Request { about, reading }) = request {
+            all["certificate"] = serde_json::json!({"about": about, "reading": reading});
+        }
+        let request = RunRequest {
+            text: all.to_string(),
+            secure,
+        };
+        let cancel = context.ct;
+        blocking(move || {
+            let _place = place;
+            request.carry_out(&|| cancel.is_cancelled())
+        })
+        .await?
+        .map(CallToolResult::structured)
+        .map_err(|why| ErrorData::internal_error(why, None))
     }
 
     /// Checks a run spec against the user's policy without running it.
@@ -443,21 +621,7 @@ impl Sandbox {
         let cancel = context.ct;
         let value = blocking(move || {
             let _place = place;
-            let cancelled = || cancel.is_cancelled();
-            let repo = admitted(&args.repo).and_then(|(policy, repo)| {
-                certificate::is_of(&args.run, &repo, &policy)?;
-                Ok(repo)
-            });
-            match repo {
-                Err(refusal) => status::refused(&refusal),
-                Ok(repo) => short_form(&verify::of_user(
-                    &args.run,
-                    &repo,
-                    args.commit.as_deref(),
-                    client_offline(),
-                    &cancelled,
-                )),
-            }
+            verify_answer(&args, Asker::Client, &|| cancel.is_cancelled())
         })
         .await?;
         Ok(CallToolResult::structured(value))
@@ -480,34 +644,7 @@ impl Sandbox {
         let cancel = context.ct;
         let value = blocking(move || {
             let _place = place;
-            let cancelled = || cancel.is_cancelled();
-            let repo = admitted(&args.repo).and_then(|(policy, repo)| {
-                certificate::is_of(&args.run, &repo, &policy)?;
-                Ok(repo)
-            });
-            let repo = match repo {
-                Ok(repo) => repo,
-                Err(refusal) => return status::refused(&refusal),
-            };
-            let request = Request {
-                about: args.about,
-                reading: args.reading,
-            };
-            let declared = certificate::save(
-                &args.run,
-                &repo,
-                &request,
-                args.spec.as_ref(),
-                secure,
-                data::policy_path_from_env(),
-                &|| {
-                    let offline = client_offline();
-                    let asked = verify::of_user(&args.run, &repo, None, offline, &cancelled);
-                    certificate::kept_of(Some(&asked))
-                },
-                &cancelled,
-            );
-            serde_json::json!({"certificate": certificate::answer_of(&declared)})
+            save_answer(args, secure, Asker::Client, &|| cancel.is_cancelled())
         })
         .await?;
         Ok(CallToolResult::structured(value))
@@ -528,13 +665,7 @@ impl Sandbox {
         };
         let value = blocking(move || {
             let _place = place;
-            let checked = admitted(&args.repo).and_then(|(policy, repo)| {
-                certificate::check_named(&data::data_dir()?, &repo, &args.file, &policy)
-            });
-            match checked {
-                Ok(checked) => checked.to_json(),
-                Err(refusal) => status::refused(&refusal),
-            }
+            check_answer(&args)
         })
         .await?;
         Ok(CallToolResult::structured(value))
@@ -548,6 +679,11 @@ impl ServerHandler for Sandbox {
             "Runs untrusted code in a disposable sandbox. Call sandbox_validate to see what a spec resolves to, sandbox_run to run it, sandbox_status to see the queue and the last runs. sandbox_verify compares a run with a commit; sandbox_certificate_save and sandbox_certificate_check write and check a public declaration of a passed run.",
         )
     }
+}
+
+/// What the server offers, for a caller that has tools of its own to register: each tool's `name`, `description` and `inputSchema`.
+pub fn tools() -> serde_json::Value {
+    serde_json::to_value(Sandbox::tool_router().list_all()).unwrap_or_default()
 }
 
 /// Serves the six tools on standard input and output until the client closes them.

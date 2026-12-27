@@ -22,6 +22,8 @@ use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -39,6 +41,8 @@ const MUTEX: &str = "queue.lock";
 const START_WAIT: Duration = Duration::from_millis(250);
 /// How long a run that ended waits for the mutex, before it gives its verdict.
 const END_WAIT: Duration = Duration::from_secs(1);
+/// How long a reader of the queue waits for the mutex. Whoever holds it does so for some milliseconds, unless it is suspended.
+const READ_WAIT: Duration = Duration::from_secs(5);
 
 /// The queue: a directory of lock files shared by every process of this user.
 pub struct Queue {
@@ -71,15 +75,21 @@ pub struct Slot {
 }
 
 impl Slot {
-    /// Writes to the slot's file that the command of its run started at this moment. Never fails: when the
-    /// queue's mutex is not free within 250 ms, or the file cannot be written, the entry stays as it was.
-    pub fn started(&self) {
+    /// Writes to the slot's file that the command of its run started `at` a moment, and says whether there is nothing left to
+    /// do. It is not done when the queue's mutex is not free, which is waited for 250 ms the `first` time and not at all after
+    /// it; the entry then stays as it was. One that cannot be written is not tried again.
+    pub fn started(&self, at: Timestamp, first: bool) -> bool {
         let mut entry = self.entry.clone();
-        entry.data.started_at = Some(Timestamp::now().rfc3339());
-        let Ok(line) = entry.to_line() else { return };
-        if let Some(_mutex) = mutex_within(&self.dir, START_WAIT) {
-            let _ = rewrite(&self.file.0, self.line.as_bytes(), line.as_bytes());
-        }
+        entry.data.started_at = Some(at.rfc3339());
+        let Ok(line) = entry.to_line() else {
+            return true;
+        };
+        let wait = if first { START_WAIT } else { Duration::ZERO };
+        let Some(_mutex) = mutex_within(&self.dir, wait) else {
+            return false;
+        };
+        let _ = rewrite(&self.file.0, self.line.as_bytes(), line.as_bytes());
+        true
     }
 }
 
@@ -147,6 +157,8 @@ pub enum QueueError {
     TimedOut,
     /// The caller's `cancelled` check returned true while it waited.
     Cancelled,
+    /// Another process held the queue's mutex for as long as a reader waits.
+    Busy,
 }
 
 impl From<std::io::Error> for QueueError {
@@ -168,11 +180,20 @@ impl std::fmt::Display for QueueError {
             ),
             QueueError::TimedOut => write!(f, "timed out waiting for a queue slot"),
             QueueError::Cancelled => write!(f, "cancelled while waiting for a queue slot"),
+            QueueError::Busy => write!(
+                f,
+                "another process holds the queue's lock and does not let go of it"
+            ),
         }
     }
 }
 
 impl std::error::Error for QueueError {}
+
+/// Where the runs that wait have their files, in the queue directory `queue`.
+pub fn waiting_dir(queue: &Path) -> PathBuf {
+    queue.join(WAITING_DIR)
+}
 
 /// Opens the queue directory without following a symlink and requires it to belong to this user
 /// with no group or other access: a directory anyone else can write to would let them swap a slot
@@ -398,11 +419,115 @@ pub struct Snapshot {
     pub waiters: Vec<StoredEntry>,
 }
 
-/// Waits for the queue's mutex.
-fn lock_mutex(dir: &OwnedFd) -> std::io::Result<Locked> {
-    let file = open(dir, MUTEX, true)?;
-    file.lock()?;
-    Ok(Locked(file))
+/// The queue's mutex for a reader.
+fn lock_to_read(dir: &OwnedFd) -> Result<Locked, QueueError> {
+    let end = Instant::now() + READ_WAIT;
+    lock_in_turn(open(dir, MUTEX, true)?, &|| Instant::now() >= end)?.ok_or(QueueError::Busy)
+}
+
+/// Takes the lock on `file` in the order it was asked for, or gives up, with `None`, once `gives_up()` is true. Whoever tries
+/// again and again instead can be passed over for as long as others come and go.
+fn lock_in_turn(file: File, gives_up: &dyn Fn() -> bool) -> std::io::Result<Option<Locked>> {
+    match file.try_lock() {
+        Ok(()) => return Ok(Some(Locked(file))),
+        Err(TryLockError::Error(e)) => return Err(e),
+        Err(TryLockError::WouldBlock) => {}
+    }
+    // Whoever holds the lock has already kept a thread of this process waiting for as long as it was worth. No second one is left
+    // behind, or a reader that asks again and again would gather them.
+    if GIVEN_UP.load(Ordering::Acquire) > 0 {
+        while !gives_up() {
+            if lock_within(&file, false, FIRST_SLEEP)? {
+                return Ok(Some(Locked(file)));
+            }
+        }
+        return Ok(None);
+    }
+    // The system's own wait has no limit, so a thread waits. One given up on goes on until it has its turn, and lets go of it at
+    // once.
+    let wait = Arc::new(AtomicU8::new(WAITING));
+    let (turn, taken) = std::sync::mpsc::channel();
+    let its = Arc::clone(&wait);
+    std::thread::Builder::new().spawn(move || {
+        let locked = file.lock().map(|()| Locked(file));
+        if its.swap(TAKEN, Ordering::AcqRel) == WAITING {
+            let _ = turn.send(locked);
+        } else {
+            drop(locked);
+            GIVEN_UP.fetch_sub(1, Ordering::AcqRel);
+        }
+    })?;
+    loop {
+        match taken.recv_timeout(FIRST_SLEEP) {
+            Ok(locked) => return locked.map(Some),
+            Err(_) if !gives_up() => {}
+            Err(_) => {
+                GIVEN_UP.fetch_add(1, Ordering::AcqRel);
+                if wait.swap(LEFT_ALONE, Ordering::AcqRel) == WAITING {
+                    return Ok(None);
+                }
+                // Its turn came just now, and what it has is on its way.
+                GIVEN_UP.fetch_sub(1, Ordering::AcqRel);
+                let locked = taken.recv().map_err(std::io::Error::other)?;
+                return locked.map(Some);
+            }
+        }
+    }
+}
+
+/// How many threads of this process wait for a lock that nobody here wants any more.
+static GIVEN_UP: AtomicUsize = AtomicUsize::new(0);
+
+/// A thread's wait for a lock: nobody has decided it yet, its turn came, or it was given up on.
+const WAITING: u8 = 0;
+const TAKEN: u8 = 1;
+const LEFT_ALONE: u8 = 2;
+
+/// What became of a request to signal the process of a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signalled {
+    /// It was sent.
+    Yes,
+    /// No run of that name holds a slot or waits.
+    NotLive,
+    /// The process does not say that it takes the signal: a version before `ownerStart`, which can own other runs.
+    Unwilling,
+    /// The pid is of another process than the entry's.
+    OtherProcess,
+}
+
+/// Has `send` signal the process of the run `local_name` of the queue at `dir`, by its pid, and only when it is proven to be the
+/// run's: the lock of its slot or of its waiting file is held, and `start_of` gives for the pid the start its entry has. The
+/// queue's mutex is held from the reading to the signal, so the run cannot let go of its slot in between.
+///
+/// Errors as [`snapshot`], and with `Io` what `send` failed with.
+pub fn signal_owner(
+    dir: &Path,
+    local_name: &str,
+    start_of: &dyn Fn(u32) -> Option<String>,
+    send: &dyn Fn(u32) -> std::io::Result<()>,
+) -> Result<Signalled, QueueError> {
+    let Some((fd, _mutex)) = open_to_read(dir)? else {
+        return Ok(Signalled::NotLive);
+    };
+    let live = read_live(dir, &fd)?;
+    let named =
+        |e: &&StoredEntry| e.data.get("localName").and_then(|n| n.as_str()) == Some(local_name);
+    let all = live.holders.iter().flatten().chain(&live.waiters);
+    let Some(entry) = all.into_iter().find(named) else {
+        return Ok(Signalled::NotLive);
+    };
+    let pid = entry.data.get("pid").and_then(|p| p.as_u64());
+    let start = entry.data.get("ownerStart").and_then(|s| s.as_str());
+    let (Some(pid), Some(start)) = (pid.and_then(|p| u32::try_from(p).ok()), start) else {
+        return Ok(Signalled::Unwilling);
+    };
+    // 0 and 1 are never a run's, and a signal to 0 goes to this process's own group.
+    if pid <= 1 || start_of(pid).as_deref() != Some(start) {
+        return Ok(Signalled::OtherProcess);
+    }
+    send(pid)?;
+    Ok(Signalled::Yes)
 }
 
 /// The holders and waiters of the queue at `dir`, read under its mutex, so no admission happens in
@@ -414,22 +539,34 @@ fn lock_mutex(dir: &OwnedFd) -> std::io::Result<Locked> {
 /// parse, is not named as a local name, or was left by a process that is gone is not a waiter.
 ///
 /// Errors: `Io` when the queue directory or its waiting directory is a symlink, is not owned by the
-/// user or is open to group or others, when a slot file is a symlink, or on any other I/O failure.
+/// user or is open to group or others, when a slot file is a symlink, or on any other I/O failure; `Busy` when another process
+/// holds the mutex for five seconds.
 pub fn snapshot(dir: &Path) -> Result<Snapshot, QueueError> {
+    match open_to_read(dir)? {
+        Some((fd, _mutex)) => read_live(dir, &fd),
+        None => Ok(Snapshot::default()),
+    }
+}
+
+/// The queue directory `dir` and its mutex, held; `None` when there is no such directory.
+fn open_to_read(dir: &Path) -> Result<Option<(OwnedFd, Locked)>, QueueError> {
     let fd = match open_queue_dir(dir) {
-        Err(QueueError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Snapshot::default());
-        }
+        Err(QueueError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         other => other?,
     };
-    let _mutex = lock_mutex(&fd)?;
+    let mutex = lock_to_read(&fd)?;
+    Ok(Some((fd, mutex)))
+}
+
+/// [`snapshot`] of `dir`, open as `fd`, by one who holds its mutex.
+fn read_live(dir: &Path, fd: &OwnedFd) -> Result<Snapshot, QueueError> {
     let mut snapshot = Snapshot::default();
 
-    for name in slot_files(&fd)? {
-        let file = open(&fd, &name, false)?;
+    for name in slot_files(fd)? {
+        let file = open(fd, &name, false)?;
         match file.try_lock() {
             Ok(()) => drop(Locked(file)),
-            Err(TryLockError::WouldBlock) => snapshot.holders.push(read_entry(&fd, &name)),
+            Err(TryLockError::WouldBlock) => snapshot.holders.push(read_entry(fd, &name)),
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
     }
@@ -512,7 +649,19 @@ impl Queue {
             if cancelled() {
                 return Err(QueueError::Cancelled);
             }
-            match self.attempt(dir, entry, &mut waiting)? {
+            // The mutex is waited for as the slot is, with the same ends: a process suspended while it holds it stops nobody for good.
+            // The mutex has the time a reader gives it even past the deadline, which is about the slot: it is held for moments, and
+            // under load its turn can still take one.
+            let patience = Instant::now() + READ_WAIT;
+            let is_late = || deadline.is_some_and(|d| Instant::now() >= d.max(patience));
+            let gives_up = || cancelled() || is_late();
+            let Some(mutex) = lock_in_turn(open(&dir, MUTEX, true)?, &gives_up)? else {
+                return Err(match cancelled() {
+                    true => QueueError::Cancelled,
+                    false => QueueError::TimedOut,
+                });
+            };
+            match self.attempt(dir, mutex, entry, &mut waiting)? {
                 Ok(slot) => {
                     sweep(&self.dir);
                     let waited = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -520,28 +669,29 @@ impl Queue {
                 }
                 Err(not_taken) => dir = not_taken,
             }
-            let mut nap = pause;
-            if let Some(d) = deadline {
-                let left = d.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(QueueError::TimedOut);
-                }
-                nap = nap.min(left);
-            }
-            sleep(nap);
-            pause = (pause * 2).min(MAX_SLEEP);
+            pause = self.nap(pause, deadline)?;
         }
     }
 
-    /// One attempt under the selection mutex; `dir`, the queue directory, goes to the slot, and is given back
+    /// Sleeps for `pause`, at most until `deadline`, and gives the next pause; `TimedOut` past the deadline.
+    fn nap(&self, pause: Duration, deadline: Option<Instant>) -> Result<Duration, QueueError> {
+        let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        if left.is_some_and(|left| left.is_zero()) {
+            return Err(QueueError::TimedOut);
+        }
+        sleep(left.map_or(pause, |left| pause.min(left)));
+        Ok((pause * 2).min(MAX_SLEEP))
+    }
+
+    /// One attempt under the queue's `mutex`; `dir`, the queue directory, goes to the slot, and is given back
     /// when no slot is free or the budget does not fit.
     fn attempt(
         &self,
         dir: OwnedFd,
+        mutex: Locked,
         entry: &QueueEntry,
         waiting: &mut Option<Waiting>,
     ) -> Result<Result<Slot, OwnedFd>, QueueError> {
-        let mutex = lock_mutex(&dir)?;
         let mut chosen: Option<Locked> = None;
         let mut held_mib: u64 = 0;
         for i in 0..self.max_concurrent {
@@ -612,6 +762,49 @@ mod tests {
     fn entry(ceiling_mib: u64) -> QueueEntry {
         let run = RunContext::mint(Entry::Cli, None, false);
         QueueEntry::waiting(&run, BackendId::AppleContainer, ceiling_mib)
+    }
+
+    /// A process suspended while it holds the mutex stops nobody for good, and what waited in vain leaves no lock behind.
+    #[test]
+    fn a_mutex_never_let_go_of_ends_every_wait_in_time() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        let q = Queue::new(path.clone(), 100, 1);
+        drop(q.acquire(&entry(1), None).unwrap());
+        let suspended = File::open(path.join(MUTEX)).unwrap();
+        suspended.lock().unwrap();
+        let at = Instant::now();
+        let late = Some(at + Duration::from_millis(200));
+        std::thread::scope(|s| {
+            // At once, because each takes the five seconds it gives the mutex.
+            s.spawn(|| {
+                let waited = q.acquire(&entry(1), late);
+                assert!(matches!(waited, Err(QueueError::TimedOut)));
+            });
+            s.spawn(|| assert!(matches!(snapshot(&path), Err(QueueError::Busy))));
+        });
+        assert!(at.elapsed() < Duration::from_secs(8));
+        // Who no longer wants the slot does not wait for the mutex either.
+        let at = Instant::now();
+        let unwanted = || at.elapsed() > Duration::from_millis(400);
+        let gone = q.acquire_unless(&entry(1), None, &unwanted);
+        assert!(matches!(gone, Err(QueueError::Cancelled)));
+        assert!(at.elapsed() < Duration::from_secs(2));
+        // One reader that comes back leaves no more threads than the first did.
+        let left = GIVEN_UP.load(Ordering::Acquire);
+        assert!(left > 0);
+        assert!(matches!(snapshot(&path), Err(QueueError::Busy)));
+        assert_eq!(GIVEN_UP.load(Ordering::Acquire), left);
+        suspended.unlock().unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while GIVEN_UP.load(Ordering::Acquire) > 0 {
+            assert!(Instant::now() < end, "a thread kept waiting");
+            sleep(FIRST_SLEEP);
+        }
+        let (_slot, _) = q
+            .acquire(&entry(1), Some(Instant::now() + Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(snapshot(&path).unwrap().holders.len(), 1);
     }
 
     #[test]
@@ -728,7 +921,7 @@ mod tests {
                     while !stop.load(relaxed) {
                         // Three runs, three slots and room for all: none ever waits for another's.
                         let (slot, _) = q.acquire(&e, soon()).expect("a slot is free");
-                        slot.started();
+                        slot.started(Timestamp::now(), true);
                         drop(slot);
                     }
                 });
@@ -756,7 +949,7 @@ mod tests {
         let (slot, _) = Queue::new(path.clone(), 100, 1)
             .acquire(&entry(1), None)
             .unwrap();
-        slot.started();
+        slot.started(Timestamp::now(), true);
         assert!(slot_json(&path)["data"]["startedAt"].is_string());
         // What a child process being started has for a moment. Held and empty would be the whole budget.
         let _copy = slot.file.0.try_clone().unwrap();

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import ExplosiveSandboxCore
 import Foundation
 
 /// The images Apple's `container` has on this Mac, the only ones a run can use: none is ever downloaded for it.

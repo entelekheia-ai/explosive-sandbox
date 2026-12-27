@@ -12,8 +12,19 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+/// The command under test: Cargo's binary, or the one `EXPLOSIVE_SANDBOX_TEST_BIN` names, which is how the same tests run over
+/// the app's executable.
 pub fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_explosive-sandbox"))
+    let built = env!("CARGO_BIN_EXE_explosive-sandbox").into();
+    Command::new(std::env::var_os("EXPLOSIVE_SANDBOX_TEST_BIN").unwrap_or(built))
+}
+
+/// Names the program that stands in for `container`, which only a debug build takes: a shipped one looks in two fixed places.
+pub const FAKE_CONTAINER: &str = "EXPLOSIVE_SANDBOX_TEST_CONTAINER";
+
+/// Whether the command under test can be given a [`FAKE_CONTAINER`]; the tests that need one are skipped over a shipped build.
+pub fn takes_a_fake() -> bool {
+    std::env::var_os("EXPLOSIVE_SANDBOX_TEST_BIN").is_none()
 }
 
 /// One test's world: a canonical temporary root holding the data directory and the projects.
