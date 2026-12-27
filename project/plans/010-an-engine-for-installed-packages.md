@@ -229,7 +229,7 @@ the code in its new place.
       resolved is `verified` with the network off as `git-commit`, and with it as `published`; no address that SwiftPM has not used is
       asked; a tag that now leads to another commit is `differs`; a file changed, added and removed in a package, another commit under the same version, a
       clone whose `.git` has a setting of its own and a `Package.resolved` that is not the commit's are each told; and the battery passes. A
-      security review on the strongest model reads it before it merges.
+      security review on the strongest model reads it before it merges. Dossier: [048](../tasks/048-the-packages-of-swift.md).
 - [ ] **Track 5 — Python.** The measurement, on five public projects, and a decision recorded here. Then the adapter, if it is worth it,
       with the same acceptance as cargo's and with `signed` for the files that have a statement.
 - [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file itself is
