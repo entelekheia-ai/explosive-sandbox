@@ -34,20 +34,19 @@ pub(super) struct Folder {
 
 impl Folder {
     /// What the tree `tree` of `repo` has. [`NoCommit::OutOfTime`] when `late()`, and [`NoCommit::Unreadable`] when a tree is not there, is broken or is
-    /// over the bounds, and when two of its paths are one as text.
+    /// over the bounds, and when a name in it is no text: no stage has such a name, so no folder is this one.
     pub(super) fn read(repo: &Repo, tree: Id, late: &dyn Fn() -> bool) -> Result<Folder, NoCommit> {
         let mut folder = Folder::default();
         let mut left = (MAX_ENTRIES, MAX_NAMES);
         let mut open = vec![(String::new(), tree)];
         while let Some((above, tree)) = open.pop() {
-            for entry in repo.tree(tree)? {
+            for entry in repo.tree_within(tree, left)? {
                 if late() {
                     return Err(NoCommit::OutOfTime);
                 }
-                // No stage has a name that is no text, so the file is one that is missing.
-                let name = String::from_utf8_lossy(&entry.name);
+                let name = String::from_utf8(entry.name).map_err(|_| NoCommit::Unreadable)?;
                 let path = match &above[..] {
-                    "" => name.into_owned(),
+                    "" => name,
                     above => format!("{above}/{name}"),
                 };
                 let rest = left.0.checked_sub(1).zip(left.1.checked_sub(path.len()));
@@ -57,16 +56,12 @@ impl Folder {
                     Mode::File { exec } => Kind::File { exec },
                     Mode::Link => Kind::Link,
                     Mode::Dir => {
-                        if !folder.folders.insert(path.clone()) {
-                            return Err(NoCommit::Unreadable);
-                        }
+                        folder.folders.insert(path.clone());
                         open.push((path, entry.id));
                         continue;
                     }
                     Mode::Submodule => {
-                        if folder.submodules.insert(path, entry.id).is_some() {
-                            return Err(NoCommit::Unreadable);
-                        }
+                        folder.submodules.insert(path, entry.id);
                         continue;
                     }
                 };
@@ -79,13 +74,7 @@ impl Folder {
                     false => Vec::new(),
                 };
                 let id = entry.id;
-                if folder
-                    .files
-                    .insert(path, Tracked { kind, id, first })
-                    .is_some()
-                {
-                    return Err(NoCommit::Unreadable);
-                }
+                folder.files.insert(path, Tracked { kind, id, first });
             }
         }
         Ok(folder)

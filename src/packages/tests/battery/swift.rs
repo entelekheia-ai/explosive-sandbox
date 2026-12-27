@@ -95,6 +95,11 @@ fn a_host_that_asks_who_is_asking_has_said_nothing() {
         assert_eq!(told.report["result"], "unconfirmed", "{}", told.report);
         assert_eq!(told.report["vouched"], json!({name: {"none": 1}}));
     };
+    // One that was not asked is not told as one that said nothing.
+    let told = run(&world, || Answer::OutOfTime);
+    assert_eq!(told.report["vouched"], json!({"swift": {"git-commit": 1}}));
+    let says = "packages: 1 swift git-commit, their hosts not asked in the time there is: ";
+    assert!(summary(&told).contains(says), "{}", summary(&told));
     none(&run(&world, || Answer::None), "swift");
     let (world, _) = clean(&Npms, &[&Npms]);
     none(&run(&world, || Answer::WhoAsks), "npm");
@@ -282,6 +287,12 @@ fn an_address_that_swift_has_not_used_is_asked_about_by_no_path() {
             "another file",
             Some(config(&address) + "[include]\n\tpath = x\n"),
         ),
+        ("two sections on one line", {
+            Some(config(&address) + "[x][remote \"origin\"]\n\turl = https://x.example/zebra\n")
+        }),
+        ("a section that is not known", {
+            Some(config(&address) + "[http]\n\tproxy = x\n")
+        }),
         ("another form", Some(config(&address).replace(" = ", "="))),
         (
             "too long",

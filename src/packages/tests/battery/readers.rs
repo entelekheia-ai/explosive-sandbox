@@ -11,7 +11,7 @@ use super::*;
 use crate::packages::swift::tests::config;
 
 /// Where the folder is that [`one_project_is_read`] is to read.
-const READ: &str = "EXPLOSIVE_SANDBOX_TEST_READ";
+pub(super) const READ: &str = "EXPLOSIVE_SANDBOX_TEST_READ";
 /// What a run over any of these may take beside what an empty one does, in a debug build that shares the machine with the other tests.
 const MOST: u64 = 64 << 20;
 const LONGEST: Duration = Duration::from_secs(10);
@@ -42,7 +42,7 @@ fn one_project_is_read() {
     stage.hash(&Managers::new(all), &|| false);
 }
 
-fn costs_little(what: &str, at: &Path) {
+pub(super) fn costs_little(what: &str, at: &Path) {
     let (peak, took) = cost_of("battery::readers::one_project_is_read", READ, at);
     assert!(peak < MOST, "{what}: {} MiB", peak >> 20);
     assert!(took < LONGEST, "{what}: {took:?}");

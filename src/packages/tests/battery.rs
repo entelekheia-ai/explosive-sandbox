@@ -30,6 +30,7 @@ mod left_out;
 mod locks;
 mod overlap;
 mod readers;
+mod repositories;
 mod swift;
 mod vendored;
 

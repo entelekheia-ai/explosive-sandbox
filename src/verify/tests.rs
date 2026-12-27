@@ -1358,6 +1358,34 @@ fn the_links_of_a_manager_that_is_not_known_are_without_proof() {
     assert_eq!(report["vouched"], vouched);
 }
 
+/// Class: a file told as in a package that has the name which is shown in the place of its folder's, one that is no text.
+#[test]
+fn a_file_in_a_folder_whose_name_is_no_text_is_in_no_package() {
+    let managers = managers(None, None);
+    let mut content = Content::default();
+    for folder in ["a", "\u{fffd}"] {
+        let one = Asked {
+            manager: "npm",
+            package: Package {
+                name: "x".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+            id: [7; 20],
+            may_ask: true,
+            at_host: false,
+        };
+        let at = format!("node_modules/{folder}").into_bytes();
+        content.named.insert(at, one);
+    }
+    let of = |folder: &[u8]| {
+        let mut paths = Paths::default();
+        paths.add(&[b"node_modules/", folder, b"/.DS_Store"].concat());
+        excepted(&paths, &content, &managers)
+    };
+    assert!(of(b"a").contains("x@1.0.0 + .DS_Store"), "{}", of(b"a"));
+    assert!(!of(b"\xff").contains("x@1.0.0"), "{}", of(b"\xff"));
+}
+
 /// Class: a word that a later version adds to say what makes an answer worse, passed over by this one.
 #[test]
 fn a_member_with_a_word_that_is_not_known_is_refused() {

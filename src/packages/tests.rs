@@ -811,9 +811,17 @@ fn a_commit_over_the_bounds_says_nothing() {
     };
     let is = |name: Id| judge_at(&rig, "r", name).standing.is();
     let blob = object("blob", b"1").unwrap();
+    // In two folders: a tree has a bound in bytes too.
     let files = |count: usize| -> Id {
-        let each = (0..count).map(|n| entry("100644", &format!("{n:06}"), blob));
-        commit(keep("tree", &each.collect::<Vec<_>>().concat()))
+        let half = |all: std::ops::Range<usize>| {
+            let each = all.map(|n| entry("100644", &format!("{n:06}"), blob));
+            keep("tree", &each.collect::<Vec<_>>().concat())
+        };
+        let (a, b) = (half(0..count / 2), half(count / 2..count));
+        commit(keep(
+            "tree",
+            &[entry("40000", "a", a), entry("40000", "b", b)].concat(),
+        ))
     };
     assert_eq!(is(nested(64, "d")), Compared::Altered);
     assert_eq!(is(nested(65, "d")), Compared::Unconfirmed, "depth");
@@ -823,26 +831,24 @@ fn a_commit_over_the_bounds_says_nothing() {
         Compared::Unconfirmed,
         "path"
     );
-    let one = judge_at(&rig, "r", files(100_000));
+    let one = judge_at(&rig, "r", files(99_998));
     let altered = one.altered.unwrap();
     // One more and all of them missing, of which the first are told.
-    assert_eq!((altered.count, altered.differences.len()), (100_001, 50));
-    assert_eq!(altered.differences[49].path, "000049");
-    assert_eq!(is(files(100_001)), Compared::Unconfirmed, "entries");
-    // A name that is no text can be in no stage, so it is missing.
+    assert_eq!((altered.count, altered.differences.len()), (99_999, 50));
+    assert_eq!(altered.differences[49].path, "a/000049");
+    assert_eq!(is(files(99_999)), Compared::Unconfirmed, "entries");
+    // A name that is no text can be in no stage, and is none that can be told.
     let bad = [&b"100644 \xff\0"[..], &blob].concat();
-    let bad = judge_at(&rig, "r", commit(keep("tree", &[bad, vec![]].concat())));
-    assert_eq!(bad.altered.unwrap().count, 2);
-    // Each of these would be one path in what is told.
-    let two = [&b"100644 \xfe\0"[..], &blob, b"100644 \xff\0", &blob].concat();
-    assert_eq!(is(commit(keep("tree", &two))), Compared::Unconfirmed);
+    assert_eq!(is(commit(keep("tree", &bad))), Compared::Unconfirmed);
     // A commit over the bound of an object.
     let long = format!(
         "tree {}\n\n{}",
         hex(&keep("tree", b"")),
-        "x".repeat(32 << 20)
+        "x".repeat(2 << 20)
     );
     assert_eq!(is(keep("commit", long.as_bytes())), Compared::Unconfirmed);
+    let long = &long[..2 << 20];
+    assert_eq!(is(keep("commit", long.as_bytes())), Compared::Altered);
 }
 
 /// Class: files that nothing vouches for, called the commit's, or the package called altered for them: a commit has of a submodule only the name.
@@ -1018,6 +1024,86 @@ fn the_repositories_of_a_run_are_opened_once_and_have_one_deadline() {
     assert_eq!(late.err(), Some(Incomplete::OutOfTime));
 }
 
+/// Class: a time that is the product of two counts, of the files that are missing and of the paths a mask took out; and a path told as masked for how it starts.
+#[test]
+fn a_missing_file_is_masked_by_its_path_or_a_folder_above_it_and_many_take_little_time() {
+    let rig = Rig::new(&[("masked", "1"), ("in/a/x", "1"), ("inner", "1")]);
+    for n in 0..200 {
+        let each = (0..200).map(|m| (format!("more/{n}/{m}"), "1"));
+        let each: Vec<_> = each.collect();
+        rig.write(&each.iter().map(|(at, x)| (&at[..], *x)).collect::<Vec<_>>());
+    }
+    git(&rig.at("p"), &["add", "-A"]);
+    git(&rig.at("p"), &["commit", "-qm", "x"]);
+    let name = keep_bare(&rig);
+    let made = by_commit("r", name);
+    let manager = Manager {
+        adapter: Box::leak(Box::new(made)),
+        caches: vec![Some(rig.at("cache"))],
+    };
+    let entry = |(path, kind): (&str, Kind)| {
+        let stat = crate::stage::tree::Stat::NONE;
+        (path.to_owned(), crate::stage::tree::Entry { kind, stat })
+    };
+    let file = Kind::File { exec: false };
+    let all = [("top", Kind::Dir), ("top/a", Kind::Dir), ("top/a/x", file)];
+    let entries: Entries = all.map(entry).into();
+    let own = [
+        "top/a/masked",
+        "top/a/in",
+        "top/a/mor",
+        "top/a/more/0/1",
+        "x",
+    ];
+    let own = own.map(str::to_owned).into_iter();
+    let masked: Vec<_> = { (0..20_000).map(|n| format!("s/{n}/.env")) }
+        .chain(own)
+        .collect();
+    let stage = Stage {
+        entries: &entries,
+        ids: &HashMap::from([("top/a/x".to_owned(), [1; 20])]),
+        masked: &masked,
+        tolerated: &HashSet::new(),
+        open: &|_| None,
+        target: &|_| None,
+    };
+    let nobody = Owners::new();
+    let repos = Repos::until(Instant::now() + READING);
+    let folders = Folders::Tops(BTreeSet::from(["top".to_owned()]));
+    let hidden = Hidden {
+        by: &nobody,
+        from: 0,
+    };
+    let start = Instant::now();
+    let found = inspect_one(
+        &stage,
+        &manager,
+        folders,
+        hidden,
+        &repos,
+        &|| false,
+        &|| false,
+    );
+    let took = start.elapsed();
+    let one = found.unwrap().packages.remove("top/a").unwrap();
+    let altered = one.altered.unwrap();
+    assert!(altered.count > 40_000, "{}", altered.count);
+    let kinds: Vec<_> = { altered.differences.iter() }
+        .filter(|one| !one.path.starts_with("more/"))
+        .map(|one| (&one.path[..], one.kind))
+        .collect();
+    use PathDifference::{Masked, Missing};
+    let want = [("in/a/x", Masked), ("inner", Missing), ("masked", Masked)];
+    assert_eq!(kinds, want);
+    let more = altered.differences.iter();
+    let more = more.filter(|one| one.path.starts_with("more/"));
+    for one in more {
+        assert_eq!(one.kind == Masked, one.path == "more/0/1", "{}", one.path);
+    }
+    println!("{took:?}");
+    assert!(took < Duration::from_secs(4), "{took:?}");
+}
+
 /// Class: a word of the scale that a lockfile does not give: a hash of one kind taken for one of another, or a commit for another.
 #[test]
 fn a_lockfile_vouches_for_the_commit_that_it_names_and_for_no_archive() {
@@ -1084,7 +1170,7 @@ fn a_reference_of_a_repository_leads_to_its_commit() {
     git(&rig.at("p"), &["tag", "-a", "-m", "x", "1.1.0"]);
     let name = keep_bare(&rig);
     let caches = [Some(rig.at("cache"))];
-    let of = |name: &str| files(&caches).reference(0, "r", name);
+    let of = |name: &str| files(&caches).reference(0, "r", &[name.to_owned()]);
     for _ in 0..2 {
         assert_eq!(of("refs/tags/1.0.0"), Some(name));
         assert_eq!(of("refs/tags/1.1.0"), Some(name));

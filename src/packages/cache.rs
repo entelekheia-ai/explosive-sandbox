@@ -47,14 +47,12 @@ impl Files<'_> {
         Some(open(&self.at(nth, path)?, most)?.take(most))
     }
 
-    /// The commit that the reference `name`, a full one, has in the bare repository at `path` in the cache `nth`, that of an annotated tag being the one it
-    /// is of. `None` when there is none, when `name` does not start with `refs/`, and for what is no such repository.
-    pub(crate) fn reference(&self, nth: usize, path: &str, name: &str) -> Option<Id> {
-        let resolve = |repo: &Repo| match name.starts_with("refs/") {
-            true => repo.resolve(name),
-            false => Err(NoCommit::NoSuchCommit),
-        };
-        self.in_repository(nth, path, resolve).ok()
+    /// The commit that the first of the full references `names` that is there has in the bare repository at `path` in the cache `nth`, that of an annotated
+    /// tag being the one it is of. `None` when none is there, when the first one that is cannot be read, whatever the next has, and for what is no such
+    /// repository. A name that does not start with `refs/` is none.
+    pub(crate) fn reference(&self, nth: usize, path: &str, names: &[String]) -> Option<Id> {
+        self.in_repository(nth, path, |repo| repo.first_reference(names))
+            .ok()
     }
 
     /// What `of` reads in the bare repository whose folder is at `path` in the cache `nth` ([`Repos::read`]). An error when the path is not plain

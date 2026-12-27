@@ -194,6 +194,7 @@ Each clone is held against the commit that `Package.resolved` names, read in Swi
 
 - `git-commit` needs a `Package.resolved` in the project's commit. Many libraries keep it out: their packages have a step only when their host is asked.
 - `published` is the commit of the version's tag, as the host of the package's address has it now. A tag that leads to another commit since makes the run `differs`.
+- SwiftPM's cache can have the version's tag at another commit than `Package.resolved` names, which is not told while the host is not asked.
 - A package at a branch or at a commit has no version. Its host is not asked, and `git-commit` is its highest step.
 - A package at an address that is not plain `https://`, as over SSH, has no step. Nor has one with a submodule, whose files the commit does not name; what differs elsewhere in it is told.
 - A file that git changes as it writes it, by line endings or large-file storage, makes the package an altered one.

@@ -91,7 +91,7 @@ impl Host for Git {
     }
     fn cached_as(&self, caches: &Files, package: &Package) -> Option<Hash> {
         let tag = format!("refs/tags/{}", package.version);
-        let commit = caches.reference(0, &repository(&package.name), &tag)?;
+        let commit = caches.reference(0, &repository(&package.name), &[tag])?;
         Some(Hash::Commit(commit))
     }
 }
@@ -373,7 +373,7 @@ fn zlib(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// An object of git's as it keeps one by itself, with its name.
-fn loose(kind: &str, content: &[u8]) -> (String, Vec<u8>) {
+pub(super) fn loose(kind: &str, content: &[u8]) -> (String, Vec<u8>) {
     let head = format!("{kind} {}\0", content.len());
     let name = object(kind, content).unwrap();
     (hex(&name), zlib(&[head.as_bytes(), content].concat()))
@@ -413,7 +413,7 @@ fn tree(files: &[(String, Body)], out: &mut Vec<(String, Vec<u8>)>) -> String {
     name
 }
 
-const BY: &str = "author x <x> 0 +0000\ncommitter x <x> 0 +0000\n\nx\n";
+pub(super) const BY: &str = "author x <x> 0 +0000\ncommitter x <x> 0 +0000\n\nx\n";
 
 pub(super) type Objects = Vec<(String, Vec<u8>)>;
 

@@ -68,30 +68,31 @@ pub(super) fn cached(caches: &Files, name: &str) -> Option<(String, String)> {
     (Repository::at(address)?.name == name).then(|| (folder, address.to_owned()))
 }
 
-/// The address in `config` of what the repository was made from. Each line is the name of a section, or a tab, a key, ` = ` and a value. `None` for any other
-/// line, for one that takes in another file or changes an address, and when `origin` or its address is there twice.
+/// The address in `config` of what the repository was made from. Each line is the whole name of a section that SwiftPM's git writes, or a tab, a key, ` = `
+/// and a value. `None` for any other line, any other section and any other key of `origin`, each of which can take in another file or change an address, and
+/// when a section or the address is there twice.
 pub(super) fn origin(config: &str) -> Option<&str> {
     const ORIGIN: &str = "[remote \"origin\"]";
-    let (mut is_origin, mut has_origin) = (false, false);
+    const SECTIONS: [&str; 2] = ["[core]", ORIGIN];
+    /// Any other can have git ask elsewhere, or by another program.
+    const KEYS: [&str; 4] = ["url", "fetch", "mirror", "tagOpt"];
+    let mut left = SECTIONS.to_vec();
+    let mut is_origin = false;
     let mut found = None;
     for line in config.lines() {
+        // Git reads more than one section on one line, so this is no matter of how it starts and ends.
         if line.starts_with('[') {
-            let is = |start: &str| {
-                let own = line.get(..start.len());
-                own.is_some_and(|own| own.eq_ignore_ascii_case(start))
-            };
+            left.swap_remove(left.iter().position(|section| *section == line)?);
             is_origin = line == ORIGIN;
-            // Another of a remote can be the same one in other letters, or after a comment.
-            let is_other = is("[include") || is("[url") || is("[remote") && !is_origin;
-            if !line.ends_with(']') || is_other || is_origin && has_origin {
-                return None;
-            }
-            has_origin |= is_origin;
             continue;
         }
         let (key, value) = line.strip_prefix('\t')?.split_once(" = ")?;
         let is_key = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
         if !key.bytes().all(is_key) || value.contains(['\\', '"', '#', ';']) {
+            return None;
+        }
+        let is_known = KEYS.iter().any(|known| key.eq_ignore_ascii_case(known));
+        if is_origin && !is_known {
             return None;
         }
         if is_origin && key.eq_ignore_ascii_case("url") && found.replace(value).is_some() {
@@ -155,11 +156,9 @@ impl Host for GitHost {
 
     fn cached_as(&self, caches: &Files, package: &Package) -> Option<Hash> {
         let (at, _) = cached(caches, &package.name)?;
-        let of = |tag: String| caches.reference(CACHE, &at, &format!("refs/tags/{tag}"));
-        tags_of(&package.version)
-            .into_iter()
-            .find_map(of)
-            .map(Hash::Commit)
+        let tags = tags_of(&package.version).into_iter();
+        let tags: Vec<_> = tags.map(|tag| format!("refs/tags/{tag}")).collect();
+        caches.reference(CACHE, &at, &tags).map(Hash::Commit)
     }
 }
 

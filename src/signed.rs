@@ -42,6 +42,8 @@ const MAX_RECORD: u64 = 16 << 20;
 /// host can take up 768 MiB, and no more.
 const MAX_HELD: u64 = 256 << 20;
 const MAX_THREADS: usize = 8;
+/// The most runs of `curl` at once. One host has at most eight of them, and each does little but wait.
+const MAX_RUNS: usize = 32;
 /// The most signatures looked at for one version: a host gives one for each of its keys.
 const MAX_SIGNATURES: usize = 8;
 const MAX_AT_ONCE: usize = 32;
@@ -200,7 +202,10 @@ pub(crate) enum Answer {
     /// It asks who is asking, and nobody says so here. A host of git answers this of a repository that is private and of one that is not there, so it says
     /// nothing of any version; of a registry it is as [`Answer::None`].
     WhoAsks,
+    /// It was asked, and none came.
     Unreachable,
+    /// It was not asked in the time there is.
+    OutOfTime,
 }
 
 /// The network, as hosts are asked over it.
@@ -379,8 +384,8 @@ pub(crate) fn prove(
             whole.collect()
         };
         let mut answers = ask(&urls);
-        // Once more for the few whose connection broke; when it is most of them, there is no network.
-        let is_lost = |answer: &Answer| matches!(answer, Answer::Unreachable);
+        // Once more for the few whose connection broke, or that there was no time for; when it is most of them, there is no network.
+        let is_lost = |answer: &Answer| matches!(answer, Answer::Unreachable | Answer::OutOfTime);
         let lost: Vec<_> = (0..answers.len())
             .filter(|n| is_lost(&answers[*n]))
             .collect();
@@ -394,6 +399,7 @@ pub(crate) fn prove(
             for (one, host) in about {
                 let hash = match &answer {
                     Answer::Unreachable => Err(Unproven::Unreachable),
+                    Answer::OutOfTime => Err(Unproven::OutOfTime),
                     Answer::TooLarge => Err(Unproven::TooLarge),
                     Answer::NoRoom => Err(Unproven::NoRoom),
                     Answer::WhoAsks if names_commits(managers, one) => Err(Unproven::Unreachable),
@@ -655,10 +661,15 @@ struct Known {
 
 /// What `of` gives for each of `items`, in their order, over a few threads.
 fn each<T: Sync, R: Send>(items: &[T], of: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    each_over(MAX_THREADS, items, of)
+}
+
+/// [`each`], over at most so many `threads`.
+fn each_over<T: Sync, R: Send>(threads: usize, items: &[T], of: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let next = AtomicUsize::new(0);
     let done = Mutex::new(Vec::with_capacity(items.len()));
     std::thread::scope(|scope| {
-        for _ in 0..MAX_THREADS.min(items.len()) {
+        for _ in 0..threads.min(items.len()) {
             scope.spawn(|| {
                 while let Some((n, item)) = {
                     let n = next.fetch_add(1, Ordering::Relaxed);
@@ -680,32 +691,47 @@ fn each<T: Sync, R: Send>(items: &[T], of: impl Fn(&T) -> R + Sync) -> Vec<R> {
 /// Asks for each of `urls`: the hosts are this program's, and no setting of the project or the user is
 /// read, a proxy's included. What is sent is the address, which has the name and the version of a package.
 pub(crate) fn ask_hosts(urls: &[Url], stop: Stop) -> Vec<Answer> {
-    let end = Instant::now() + ASKING;
-    let size = urls.len().div_ceil(MAX_THREADS).max(1);
-    let parts: Vec<_> = urls.chunks(size).collect();
-    let room = Room::new(MAX_HELD);
-    each(&parts, |part| ask_some(part, end, stop, &room))
-        .into_iter()
-        .flatten()
-        .collect()
+    let run = |urls: &[Url], end, room: &Room| run_curl(&config(urls), end, stop, room);
+    ask_all(urls, Instant::now() + ASKING, stop, &run)
 }
 
-/// Asks for each of `urls` in turn, a few with each `curl`, until `end`. One that outlives this process ends at its first
+/// Asks for some addresses in turn until a time: the answers of the first of them, and whether it went on to the next one after these. `None` when nothing could
+/// be started.
+type Run<'a> = &'a (dyn Fn(&[Url], Instant, &Room) -> Option<(Vec<Answer>, bool)> + Sync);
+
+/// Asks for each of `urls` until `end`, over a few `run`s at once. None has the addresses of two hosts, so one that is slow takes no other's time while there are
+/// not more parts than [`MAX_RUNS`].
+fn ask_all(urls: &[Url], end: Instant, stop: Stop, run: Run) -> Vec<Answer> {
+    let host = |url: &Url| url.as_str().split('/').nth(2).map(str::to_owned);
+    let size = urls.len().div_ceil(MAX_THREADS).max(1);
+    let hosts = urls.chunk_by(|a, b| host(a) == host(b));
+    let parts: Vec<_> = hosts.flat_map(|of_one| of_one.chunks(size)).collect();
+    let room = Room::new(MAX_HELD);
+    each_over(MAX_RUNS, &parts, |part| {
+        ask_some(part, end, stop, &room, run)
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Asks for each of `urls` in turn, a few with each `run`, until `end`. One that outlives this process ends at its first
 /// address without an answer. The bytes of all answers are taken off `room`, and nothing more is asked when there was not enough.
-fn ask_some(urls: &[Url], end: Instant, stop: Stop, room: &Room) -> Vec<Answer> {
+fn ask_some(urls: &[Url], end: Instant, stop: Stop, room: &Room, run: Run) -> Vec<Answer> {
     let mut answers = Vec::with_capacity(urls.len());
     while answers.len() < urls.len() && !room.is_over() && Instant::now() < end && !stop() {
         let next = &urls[answers.len()..];
         let next = &next[..next.len().min(MAX_AT_ONCE)];
-        let got = run_curl(&config(next), end, stop, room).unwrap_or_default();
-        // The one it stopped at is passed over.
-        let none = got.is_empty();
+        let (got, went_on) = run(next, end, room).unwrap_or_default();
+        // The one it stopped at was asked, and is passed over.
+        let is_cut = got.len() < next.len() && went_on && Instant::now() >= end;
+        let is_passed = got.is_empty() || is_cut;
         answers.extend(got.into_iter().take(next.len()));
-        if none {
-            answers.push(room.no_answer());
+        if is_passed {
+            answers.push(room.or(Answer::Unreachable));
         }
     }
-    answers.resize_with(urls.len(), || room.no_answer());
+    answers.resize_with(urls.len(), || room.or(Answer::OutOfTime));
     answers
 }
 
@@ -782,11 +808,11 @@ impl Room {
         self.is_over.load(Ordering::Relaxed)
     }
 
-    /// What is said of an address of which nothing was read.
-    fn no_answer(&self) -> Answer {
+    /// What is said of an address of which nothing was read: `why`, unless there was no room.
+    fn or(&self, why: Answer) -> Answer {
         match self.is_over() {
             true => Answer::NoRoom,
-            false => Answer::Unreachable,
+            false => why,
         }
     }
 }
@@ -829,7 +855,8 @@ fn between(mark: &str) -> String {
     format!("\n{mark} %{{http_code}} %{{exitcode}}\n")
 }
 
-fn run_curl(config: &str, end: Instant, stop: Stop, room: &Room) -> Option<Vec<Answer>> {
+/// A [`Run`] over the addresses of `config`, which ends when it is to `stop` too.
+fn run_curl(config: &str, end: Instant, stop: Stop, room: &Room) -> Option<(Vec<Answer>, bool)> {
     let mark = mark()?;
     let most = MAX_RECORD.to_string();
     let between = between(&mark);
@@ -859,9 +886,11 @@ fn run_curl(config: &str, end: Instant, stop: Stop, room: &Room) -> Option<Vec<A
     Some(answers(&text, &mark))
 }
 
-/// The answers in what `curl` wrote, in the order asked. Only a whole line that starts with `mark` ends one.
-fn answers(text: &[u8], mark: &str) -> Vec<Answer> {
+/// The answers in what `curl` wrote, in the order asked, and whether it went on after the last of them: it ends by itself at one that fails. Only a whole line
+/// that starts with `mark` ends one.
+fn answers(text: &[u8], mark: &str) -> (Vec<Answer>, bool) {
     let (mut start, mut at) = (0, 0);
+    let mut goes_on = true;
     let mut out = Vec::new();
     for line in text.split_inclusive(|b| *b == b'\n') {
         let before = at;
@@ -878,6 +907,7 @@ fn answers(text: &[u8], mark: &str) -> Vec<Answer> {
         start = at;
         let said = String::from_utf8_lossy(said);
         let (status, exit) = said.trim().split_once(' ').unwrap_or_default();
+        goes_on = exit == "0";
         out.push(match status {
             // By `curl` itself, or by one that does not look at what comes.
             "200" if exit == TOO_LARGE || body.len() as u64 > MAX_RECORD => Answer::TooLarge,
@@ -890,7 +920,7 @@ fn answers(text: &[u8], mark: &str) -> Vec<Answer> {
             _ => Answer::Unreachable,
         });
     }
-    out
+    (out, goes_on)
 }
 
 /// `bytes` as a text that is as long as they are, since an answer can say how long its parts are: each byte that is of no UTF-8 is a question mark.

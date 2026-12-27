@@ -198,10 +198,6 @@ fn a_repository_is_looked_for_where_swift_keeps_it() {
 fn the_address_of_a_repository_is_the_one_that_git_would_use() {
     let good = config(EXTRAS);
     assert_eq!(origin(&good), Some(EXTRAS));
-    assert_eq!(
-        origin(&(good.clone() + "[extensions]\n\tx = y\n")),
-        Some(EXTRAS)
-    );
     let url = format!("\turl = {EXTRAS}\n");
     for text in [
         String::new(),
@@ -209,6 +205,8 @@ fn the_address_of_a_repository_is_the_one_that_git_would_use() {
         good.replace(&url, &url.repeat(2)),
         good.replace(&url, &format!("{url}\tURL = x\n")),
         good.replace(&url, &format!("\turl = \"{EXTRAS}\"\n")),
+        good.replace(&url, &format!("{url}\tvcs = x\n")),
+        good.replace(&url, &format!("{url}\tProxy = x\n")),
         good.replace(&url, &format!("\turl = {EXTRAS} # x\n")),
         good.replace(&url, &format!("\turl = {EXTRAS}\\\n")),
         good.replace(&url, &format!("url = {EXTRAS}\n")),
@@ -221,6 +219,22 @@ fn the_address_of_a_repository_is_the_one_that_git_would_use() {
         good.clone() + "[includeIf \"x\"]\n\tpath = x\n",
         good.clone() + "[URL \"x\"]\n\tinsteadOf = y\n",
         good.clone() + "[core] x = y\n",
+        good.clone() + "[core]\n",
+        good.clone() + "[extensions]\n\tx = y\n",
+        good.clone() + "[http]\n\tproxy = x\n",
+        good.clone() + "[x][remote \"origin\"]\n\turl = x\n",
+        good.clone() + "[x][url \"x\"]\n\tinsteadOf = y\n",
+        good.clone() + "[x][include]\n\tpath = x\n",
+        good.clone() + "[x] [include]\n\tpath = x\n",
+        good.clone() + "[core \"]\"][include]\n\tpath = x\n",
+        good.clone() + "[CORE]\n\tx = y\n",
+        good.replace("[core]", "[core \"\"]"),
+        good.replace("[core]", "[core][remote \"origin\"]"),
+        good.replace("[core]", "[core] "),
+        good.replace("[core]", "[ core]"),
+        good.replace("[remote \"origin\"]", "[core][remote \"origin\"]"),
+        good.replace("[remote \"origin\"]", "[remote  \"origin\"]"),
+        good.replace("[remote \"origin\"]", "[remote.origin]"),
         good.clone() + "\n",
         good.clone() + "# x\n",
     ] {

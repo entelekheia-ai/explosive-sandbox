@@ -2,6 +2,7 @@
 //! Comparing a package with what it should be. [`Standing`] is made here alone: its field is private to this module, so no adapter can
 //! give one.
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
 
@@ -314,16 +315,15 @@ fn by_file<W: Wanted>(
             });
         }
     }
+    // Made for the first that is missing, since of most packages none is.
+    let masked =
+        LazyCell::new(|| -> HashSet<&str> { stage.masked.iter().map(|m| &m[..]).collect() });
     for (rest, want) in wanted {
         if !seen.contains(rest.as_str()) {
             let path = format!("{folder}/{rest}");
-            let masked = |m: &String| {
-                path.strip_prefix(m.as_str())
-                    .is_some_and(|end| end.is_empty() || end.starts_with('/'))
-            };
             differences.add(PackageDifference {
                 path: rest.clone(),
-                kind: match stage.masked.iter().any(masked) {
+                kind: match up_from(&path).any(|up| masked.contains(up)) {
                     true => PathDifference::Masked,
                     false => PathDifference::Missing,
                 },
@@ -452,10 +452,11 @@ impl OfCommit {
         is_whole.then(|| OfCommit::ids(&self.0.files))
     }
 
-    /// Whether a package with the files of `other` can be this commit's: they differ in its submodules at most.
+    /// Whether a package with the files of `other` can be this commit's: they differ at most in what is below the paths of its
+    /// submodules. A file or a link at such a path is no submodule.
     pub(crate) fn can_be(&self, other: &OfCommit) -> bool {
         let mut files = other.0.files.clone();
-        files.retain(|path, _| !up_from(path).any(|up| self.0.submodules.contains_key(up)));
+        files.retain(|path, _| !above(path).any(|up| self.0.submodules.contains_key(up)));
         let own = OfCommit::ids(&self.0.files);
         OfCommit::ids(&files).iter().any(|id| own.contains(id))
     }

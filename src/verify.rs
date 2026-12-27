@@ -1182,6 +1182,8 @@ fn excepted(paths: &Paths, content: &Content, managers: &Managers) -> String {
         let above = path.match_indices('/').map(|(end, _)| &path[..end]);
         let package = above
             .rev()
+            // One with a name that is no text has this in its place, which can be another's name.
+            .filter(|folder| !folder.contains(char::REPLACEMENT_CHARACTER))
             .find_map(|folder| content.named.get(folder.as_bytes()));
         let package = package.filter(|one| {
             let manager = managers.get(one.manager);
@@ -1757,7 +1759,7 @@ impl Compare<'_> {
     }
 
     fn read(&mut self, tree: Id) -> Result<Vec<TreeEntry>, NoCommit> {
-        let entries = self.repo.tree(tree)?;
+        let entries = self.repo.tree_within(tree, (self.left, usize::MAX))?;
         self.left = self
             .left
             .checked_sub(entries.len())
