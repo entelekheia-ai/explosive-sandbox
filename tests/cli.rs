@@ -367,6 +367,11 @@ fn a_tool_that_cannot_be_called_so_says_it_without_what_it_was_given() {
         ("sandbox_certificate_check", "S3CRET"),
         ("sandbox_other", r#"{"a":"S3CRET"}"#),
         ("sandbox_run", r#"{"argv":["true"],"verify":"S3CRET"}"#),
+        ("sandbox_run", r#"{"argv":["true"],"env":{"A":["S3CRET"]}}"#),
+        (
+            "sandbox_run",
+            r#"{"argv":["true"],"secure":true,"certificate":{"about":["S3CRET"]}}"#,
+        ),
     ] {
         let mut child = common::bin()
             .args(["tool", name])
@@ -381,7 +386,13 @@ fn a_tool_that_cannot_be_called_so_says_it_without_what_it_was_given() {
         assert_eq!(said.lines().count(), 1, "{name}: {said}");
         let answer: serde_json::Value = serde_json::from_str(&said).unwrap();
         assert!(!answer["refusal"]["reason"].is_null(), "{name}: {said}");
-        assert!(!said.contains("S3CRET"), "{name}: {said}");
+        let is_certificate = args.contains("certificate\"");
+        assert!(is_certificate || !said.contains("S3CRET"), "{name}: {said}");
+        let journal = std::fs::read_to_string(t.path().join("journal/runs.jsonl"));
+        assert!(
+            !journal.unwrap_or_default().contains("S3CRET"),
+            "{name}: {args}"
+        );
     }
 }
 

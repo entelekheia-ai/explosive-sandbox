@@ -51,7 +51,14 @@ pub fn schema_errors(schema: &serde_json::Value, instance: &serde_json::Value) -
     let validator = jsonschema::validator_for(schema).expect("a generated schema compiles");
     validator
         .iter_errors(instance)
-        .map(|e| format!("{}: {e}", e.instance_path()))
+        .map(|e| {
+            let path = e.instance_path().to_string();
+            // A value there can be a secret, and what is said goes to a model and into the journal.
+            match path.starts_with("/env") {
+                true => format!("{path}: {}", e.masked()),
+                false => format!("{path}: {e}"),
+            }
+        })
         .collect()
 }
 
@@ -81,7 +88,6 @@ fn read_text<T: DeserializeOwned>(document: Document, name: &str, text: &str) ->
     let instance = match serde_json::from_str::<serde_json::Value>(text) {
         Ok(instance) => instance,
         Err(e) => {
-            let e = read.err().unwrap_or(e);
             return Err(format!("{name} is not valid JSON: {e}"));
         }
     };

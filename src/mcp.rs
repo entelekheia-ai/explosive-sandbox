@@ -384,26 +384,45 @@ fn admitted_for(run: &str, repo: &Path) -> Result<PathBuf, Refusal> {
     Ok(repo)
 }
 
+/// On whose word the packages of the folder `repo` may be asked about: the user's, when `approved` is that very folder. A path that a model gives can
+/// be a link, or too long to be read, so the user is shown where it leads, and the yes is for that alone.
+fn asker_for(approved: Option<&Path>, repo: &Path) -> Asker {
+    let is_it =
+        approved.is_some_and(|dir| std::fs::canonicalize(repo).is_ok_and(|repo| repo == dir));
+    match is_it {
+        true => Asker::User,
+        false => Asker::Client,
+    }
+}
+
 /// Answers one call of the tool `name` in a process of its own, with the arguments `text`, and gives whether `print` could print all of
 /// it. `sandbox_run` prints its verdict as soon as there is one, and then, when more was asked, one line with everything; every other
 /// tool prints one line. The process that started this one ends the call when it ends.
 ///
-/// `asker` is on whose word a comparison may use the network. What a model sends never says it.
+/// `approved` is the folder whose packages the user let the network be asked about. What a model sends never says it.
 pub fn answer(
     name: &str,
     text: Result<String, Refusal>,
     secure: bool,
-    asker: Asker,
+    approved: Option<&Path>,
     print: &mut dyn FnMut(&serde_json::Value) -> bool,
 ) -> bool {
     if name == "sandbox_run" {
-        return answer_run(text, secure, asker, print);
+        return answer_run(text, secure, approved, print);
     }
     process::take_requests(true);
     let cancelled = || process::asked().is_some();
     let answered = text.and_then(|text| match name {
-        "sandbox_verify" => Ok(verify_answer(&arguments(&text)?, asker, &cancelled)),
-        "sandbox_certificate_save" => Ok(save_answer(arguments(&text)?, secure, asker, &cancelled)),
+        "sandbox_verify" => {
+            let args: VerifyArgs = arguments(&text)?;
+            let asker = asker_for(approved, &args.repo);
+            Ok(verify_answer(&args, asker, &cancelled))
+        }
+        "sandbox_certificate_save" => {
+            let args: SaveArgs = arguments(&text)?;
+            let asker = asker_for(approved, &args.repo);
+            Ok(save_answer(args, secure, asker, &cancelled))
+        }
         "sandbox_certificate_check" => Ok(check_answer(&arguments(&text)?)),
         _ => Err(Refusal::unkeyed("there is no such tool here")),
     });
@@ -418,25 +437,29 @@ fn arguments<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Refusal> {
 fn answer_run(
     text: Result<String, Refusal>,
     secure: bool,
-    asker: Asker,
+    approved: Option<&Path>,
     print: &mut dyn FnMut(&serde_json::Value) -> bool,
 ) -> bool {
-    let (mut verify, mut certificate) = (false, None);
+    let (mut verify, mut certificate, mut is_secure) = (false, None, secure);
     // What is no object goes on as it is, for the refusal of a spec that cannot be read.
     let text = text.and_then(|text| match serde_json::from_str(&text) {
         Ok(serde_json::Value::Object(mut all)) => {
-            (verify, certificate) = beside(&mut all).map_err(Refusal::unkeyed)?;
+            (verify, certificate) = beside(&mut all).map_err(|why| {
+                // Its record quotes nothing for one who asked for that.
+                is_secure |= journal::unreadable_asks_for_secure(&text);
+                Refusal::unkeyed(why)
+            })?;
             Ok(serde_json::Value::Object(all).to_string())
         }
         _ => Ok(text),
     });
     let asked = Asked {
         entry: Entry::Mcp,
-        secure,
+        secure: is_secure,
         verify,
         certificate,
         offline: false,
-        asker,
+        asker: &|project| asker_for(approved, project),
         policy: None,
         with_parent: true,
     };
@@ -737,5 +760,26 @@ mod tests {
         assert!(Pending::take(&server.pending_saves, MAX_PENDING_OTHERS).is_some());
         drop(held);
         assert!(take().is_some());
+    }
+
+    #[test]
+    fn a_yes_is_for_the_folder_that_was_shown_and_no_other() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let (open, private) = (root.join("open"), root.join("private"));
+        std::fs::create_dir(&open).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        std::os::unix::fs::symlink(&private, open.join("docs")).unwrap();
+        for (repo, is_it) in [
+            (open.clone(), true),
+            (open.join("../open/."), true),
+            (open.join("docs"), false),
+            (open.join("../private"), false),
+            (root.join("none"), false),
+        ] {
+            let asker = asker_for(Some(&open), &repo);
+            assert_eq!(asker == Asker::User, is_it, "{repo:?}");
+        }
+        assert!(asker_for(None, &open) == Asker::Client);
     }
 }

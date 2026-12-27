@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use super::{Sweep, clear_acl_at, empty_fd, list_names, open_dir, remove_children, remove_entry};
 use super::{names_in, stat_at, step_dir, unfreeze_at};
 use crate::data;
+use crate::journal::tell;
 use crate::policy::Refusal;
 use crate::queue::open_queue_dir;
 
@@ -26,6 +27,8 @@ use crate::queue::open_queue_dir;
 pub(crate) const COMMAND: &str = "empty-trash";
 /// The most stages there are in it. Runs side by side make them faster than one process deletes them.
 const MOST: usize = 4;
+/// How the name of a stage starts that could not be deleted. It is told to whoever runs next, and is no longer in the way.
+const STUCK: &str = "stuck-";
 /// How long a run waits for another that puts its own in.
 const TURN: Duration = Duration::from_millis(250);
 
@@ -54,7 +57,8 @@ fn moved(trash: &Path, work: &OwnedFd, name: &CStr, run: &OwnedFd) -> io::Result
         let ours = stat_of(run);
         ours.is_some_and(|ours| (ours.st_dev, ours.st_ino) == (there.st_dev, there.st_ino))
     });
-    if !is_ours || list_names(&into)?.len() >= MOST {
+    let there = list_names(&into)?;
+    if !is_ours || there.iter().filter(|name| !is_stuck(name)).count() >= MOST {
         return Ok(false);
     }
     // SAFETY: valid descriptors and C strings. A rename follows no link at either name.
@@ -70,6 +74,10 @@ fn moved(trash: &Path, work: &OwnedFd, name: &CStr, run: &OwnedFd) -> io::Result
         0 => Ok(true),
         _ => Err(io::Error::last_os_error()),
     }
+}
+
+fn is_stuck(name: &CStr) -> bool {
+    name.to_bytes().starts_with(STUCK.as_bytes())
 }
 
 /// The trash, when it is the user's alone and no link.
@@ -94,10 +102,20 @@ fn stat_of(fd: &OwnedFd) -> Option<libc::stat> {
     }
 }
 
-/// Starts the process that empties the trash of the data directory `data`, when there is something in it. It is in a session of its own and has
-/// nothing of this one's open, so nobody waits for it. Never fails: what stays is there for the next run.
+/// Starts the process that empties the trash of the data directory `data`, when there is something in it, and says on standard error what no process
+/// could delete. It is in a session of its own and keeps nothing of this one's open, so nobody waits for it. Never fails: what stays is there for the next run.
 pub(crate) fn start_emptying(data: &Path) {
-    if names_in(&data::trash_dir(data)).map_or(true, |names| names.is_empty()) {
+    let trash = data::trash_dir(data);
+    let names = names_in(&trash).unwrap_or_default();
+    let (stuck, left): (Vec<_>, Vec<_>) = names.iter().partition(|name| name.starts_with(STUCK));
+    for name in stuck {
+        let path = trash.join(name);
+        tell(format!(
+            "what an ended run left at {} could not be deleted: remove it by hand",
+            path.display()
+        ));
+    }
+    if left.is_empty() {
         return;
     }
     let Ok(program) = std::env::current_exe() else {
@@ -125,6 +143,21 @@ pub(crate) fn start_emptying(data: &Path) {
     let _ = command.spawn();
 }
 
+/// Closes every descriptor but the first three. A caller of the run can have given it others, and would wait for them.
+pub(crate) fn close_inherited() {
+    let Ok(open) = std::fs::read_dir("/dev/fd") else {
+        return;
+    };
+    let open = open.filter_map(|fd| fd.ok()?.file_name().to_str()?.parse::<libc::c_int>().ok());
+    // Taken whole first: the folder that is read has one too.
+    for fd in open.collect::<Vec<_>>() {
+        if fd > 2 {
+            // SAFETY: called first in a process that opened nothing yet, so no descriptor here is anyone's.
+            unsafe { libc::close(fd) };
+        }
+    }
+}
+
 /// Empties the trash of the data directory `data`, giving way to every other process. Refuses a data directory or a trash that others can
 /// change.
 pub(crate) fn empty_giving_way(data: &Path) -> Result<(), Refusal> {
@@ -146,23 +179,51 @@ fn empty(trash: &Path) -> io::Result<()> {
             return Ok(());
         }
         let mut names = list_names(&dir)?;
-        names.retain(|name| !stuck.contains(name));
+        names.retain(|name| !stuck.contains(name) && !is_stuck(name));
         // Looked at again once the lock was let go: a run that puts one in after this look finds the lock taken, and starts nobody else.
         if names.is_empty() {
             drop((dir, lock));
             let left = list_names(&open_trash(trash)?)?;
-            if left.iter().all(|name| stuck.contains(name)) {
+            if { left.iter() }.all(|name| stuck.contains(name) || is_stuck(name)) {
                 return Ok(());
             }
             continue;
         }
         for name in names {
             remove(&dir, &name);
-            if stat_at(&dir, &name).is_some() {
+            if !is_gone(&dir, &name) && !set_aside(&dir, &name) {
                 stuck.insert(name);
             }
         }
     }
+}
+
+/// Whether the directory `dir` has no entry `name`. One that cannot be looked at is there.
+fn is_gone(dir: &OwnedFd, name: &CStr) -> bool {
+    stat_at(dir, name).is_none() && io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
+}
+
+/// Gives the entry `name` of the trash `dir` a name of [`STUCK`]. No more than [`MOST`] have one, so that what cannot be deleted does not fill the
+/// disk one run after another: the ones past it stay in the way of the next runs.
+fn set_aside(dir: &OwnedFd, name: &CStr) -> bool {
+    let is_full = || {
+        list_names(dir).map_or(true, |all| {
+            all.iter().filter(|n| is_stuck(n)).count() >= MOST
+        })
+    };
+    let Ok(aside) = CString::new([STUCK.as_bytes(), name.to_bytes()].concat()) else {
+        return false;
+    };
+    // SAFETY: valid descriptors and C strings.
+    !is_full()
+        && unsafe {
+            libc::renameat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                dir.as_raw_fd(),
+                aside.as_ptr(),
+            )
+        } == 0
 }
 
 /// Removes the entry `name` of the trash `dir`, following no link.

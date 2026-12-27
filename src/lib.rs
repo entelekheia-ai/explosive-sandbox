@@ -161,10 +161,11 @@ enum Command {
         /// Keep no text of a run in the journal, only sizes.
         #[arg(long)]
         secure: bool,
-        /// The user was asked and said yes to this call using the network. It is the word of what starts this command, and counts only
-        /// while the policy's `verifyNetwork` is `ask`.
-        #[arg(long)]
-        network_approved: bool,
+        /// The user was asked and said yes to this call asking the network about the packages of this folder, a canonical path, and of no
+        /// other; empty for a run with no project. It is the word of what starts this command, and counts only while the policy's
+        /// `verifyNetwork` is `ask`.
+        #[arg(long, value_name = "DIR")]
+        network_approved: Option<PathBuf>,
     },
     /// Serve the `sandbox_run`, `sandbox_validate`, `sandbox_status`, `sandbox_verify`, `sandbox_certificate_save` and
     /// `sandbox_certificate_check` tools over MCP on standard input and output.
@@ -382,7 +383,7 @@ pub fn command() -> u8 {
                     .zip(reading)
                     .map(|(about, reading)| Request { about, reading }),
                 offline,
-                asker: verify::Asker::User,
+                asker: &|_| verify::Asker::User,
                 policy,
                 with_parent,
             };
@@ -409,13 +410,9 @@ pub fn command() -> u8 {
             secure,
             network_approved,
         } => {
-            let asker = match network_approved {
-                // Then it is the user who asks.
-                true => verify::Asker::User,
-                false => verify::Asker::Client,
-            };
             let secure = secure || journal::secure_from_env();
-            let printed = mcp::answer(&name, read_spec("-"), secure, asker, &mut |answer| {
+            let approved = network_approved.as_deref();
+            let printed = mcp::answer(&name, read_spec("-"), secure, approved, &mut |answer| {
                 print_line(&answer.to_string())
             });
             if printed { 0 } else { 1 }
@@ -492,6 +489,7 @@ pub fn command() -> u8 {
             }
         }
         Command::EmptyTrash => {
+            stage::trash::close_inherited();
             let emptied = data::data_dir()
                 .and_then(|data| stage::trash::empty_giving_way(&data::canonical(&data)));
             match emptied {

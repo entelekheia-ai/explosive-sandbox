@@ -35,11 +35,10 @@ export const START = 'Start it'
 export const START_WITH_KERNEL = 'Start it and download the kernel'
 export const NOT_NOW = 'Not now'
 
-/** The model chooses the folder, so the question says which one it is. */
-export function networkQuestion(project: unknown): string {
-  const whose = plain(project, 200)
+/** The question names the folder as the program resolved it, whole: what the model wrote can be a link, or too long to be read. */
+export function networkQuestion(project: string): string {
   return (
-    `Claude asks to check the packages of ${whose || 'the files it was given'} with the registries they come from. That sends the names and ` +
+    `Claude asks to check the packages of ${project} with the registries they come from. That sends the names and ` +
     'versions of npm packages to registry.npmjs.org, and of vendored crates to crates.io, and downloads from there the archives that are ' +
     'missing here. Allow it?'
   )
@@ -57,21 +56,25 @@ async function agrees($: EngineInterface, question: string, yes: string, no: str
   }
 }
 
-/** What the policy leaves to the person for `spec`. When it cannot be told, everything is: asking once too often costs a click. */
-async function needs($: EngineInterface, spec: string): Promise<Need[]> {
-  const said = await read($, ['validate', '--spec', '-'], spec)
-  if (said?.ok === false) return []
-  return Array.isArray(said?.asks) ? said.asks : ['verifyNetwork', 'containerService']
+/** What the policy leaves to the person for `spec`. When it cannot be told, the start of `container` is: asking once too often costs a click. */
+async function needs($: EngineInterface, spec: object): Promise<{ asks: Need[]; project?: unknown }> {
+  const said = await read($, ['validate', '--spec', '-'], JSON.stringify(spec))
+  if (said?.ok === false) return { asks: [] }
+  return Array.isArray(said?.asks) ? { asks: said.asks, project: said.resolved?.project } : { asks: ['containerService'] }
 }
 
-/** The smallest spec, for what the policy leaves to the person whatever the run is. */
-const ANY_RUN = JSON.stringify({ argv: ['true'] })
+/** The folder whose packages the person let the network be asked about, if they did. One that cannot be shown whole and as it is, is not asked about. */
+async function approves($: EngineInterface, spec: object): Promise<string | undefined> {
+  const { asks, project } = await needs($, spec)
+  if (!asks.includes('verifyNetwork') || typeof project !== 'string' || plain(project, 400) !== project) return undefined
+  return (await agrees($, networkQuestion(project), ALLOW, OFFLINE)) ? project : undefined
+}
 
-type Asked = { tool: string; isSecure: boolean; isApproved: boolean }
+type Asked = { tool: string; isSecure: boolean; approved?: string | undefined }
 
 /** The arguments of one call. The approval is this module's own answer, and is never read from what the model sent. */
-export function callArguments({ tool, isSecure, isApproved }: Asked): string[] {
-  return ['tool', tool, ...(isSecure ? ['--secure'] : []), ...(isApproved ? ['--network-approved'] : [])]
+export function callArguments({ tool, isSecure, approved }: Asked): string[] {
+  return ['tool', tool, ...(isSecure ? ['--secure'] : []), ...(approved ? [`--network-approved=${approved}`] : [])]
 }
 
 /** The last whole answer the program printed: a run prints its verdict, and then the verdict with what was asked beside it. */
@@ -165,18 +168,15 @@ export function registerTools(on: On, options: { isSecure: boolean }): void {
     try {
       const args = argumentsOf(e)
       const { verify, certificate, ...rest } = args
-      const spec = JSON.stringify(rest)
-      const asked = { tool: 'sandbox_run', isSecure: options.isSecure, isApproved: false }
       // A declaration rests on a comparison. Asked before the run, which then holds no slot while the person thinks.
       const compares = verify === true || certificate !== undefined
-      if (compares && (await needs($, spec)).includes('verifyNetwork')) {
-        asked.isApproved = await agrees($, networkQuestion(rest.project), ALLOW, OFFLINE)
-      }
+      const approved = compares ? await approves($, rest) : undefined
+      const asked = { tool: 'sandbox_run', isSecure: options.isSecure, approved }
       let verdict = await carryOut($, args, asked)
       // Twice at most: a stopped system can also turn out to have no kernel.
       for (let turn = 0; turn < 2 && !('problem' in verdict); turn += 1) {
         const what = startFor(verdict)
-        if (!what || !(await needs($, spec)).includes('containerService') || !(await starts($, what))) break
+        if (!what || !(await needs($, rest)).asks.includes('containerService') || !(await starts($, what))) break
         verdict = await carryOut($, args, asked)
       }
       return 'problem' in verdict ? { deny: verdict.problem } : { result: JSON.stringify(verdict) }
@@ -196,9 +196,9 @@ export function registerTools(on: On, options: { isSecure: boolean }): void {
       atWork += 1
       try {
         const args = argumentsOf(e)
-        const isOpen = compares && (await needs($, ANY_RUN)).includes('verifyNetwork')
-        const isApproved = isOpen && (await agrees($, networkQuestion(args.repo), ALLOW, OFFLINE))
-        const said = await carryOut($, args, { tool: name, isSecure: options.isSecure, isApproved })
+        // As a run in that folder, which the program resolves and the policy admits, or not.
+        const approved = compares ? await approves($, { argv: ['true'], project: args.repo }) : undefined
+        const said = await carryOut($, args, { tool: name, isSecure: options.isSecure, approved })
         return 'problem' in said ? { deny: said.problem } : { result: JSON.stringify(said) }
       } finally {
         atWork -= 1

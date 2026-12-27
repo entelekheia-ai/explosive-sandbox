@@ -36,8 +36,11 @@ pub(crate) struct Lock {
     pub importers: HashMap<String, String>,
     /// What each folder and each package has under a name: every package, as `name@version`, that some entry of it has there, as one with
     /// other peers can have another. An empty one stands for what is no version, as a folder, of which nothing can be told.
-    pub needs: HashMap<(Holder, String), BTreeSet<String>>,
+    pub needs: HashMap<Holder, Needs>,
 }
+
+/// What one holder has, by the name it has it under. Its key is held once, however much it needs: a lockfile can give it any length.
+pub(crate) type Needs = HashMap<String, BTreeSet<String>>;
 
 /// Who has a package installed for it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -81,7 +84,7 @@ fn hash_in(resolution: &str) -> Option<String> {
 }
 
 /// Reads a lockfile as pnpm does; `None` for one with a line that pnpm does not write.
-fn by_shape(text: &str) -> Option<Lock> {
+fn by_shape<'a>(text: &'a str) -> Option<Lock> {
     // What an entry of `packages` has: its hash, and whether it says of itself what its key is to say.
     let mut entries: HashMap<&str, (Option<String>, bool)> = HashMap::new();
     let mut patched: HashSet<&str> = HashSet::new();
@@ -101,8 +104,8 @@ fn by_shape(text: &str) -> Option<Lock> {
             aliases.insert((name.to_owned(), to.to_owned()));
         }
     };
-    let (mut needs, mut needed) = (HashMap::<_, BTreeSet<String>>::new(), 0);
-    let mut need = |holder: Holder, name: &str, to: &str| {
+    let (mut needs, mut needed) = (Vec::<(&str, bool, Needs)>::new(), 0);
+    let mut need = |holder: &'a str, is_folder: bool, name: &str, to: &str| {
         needed += 1;
         if needed > MAX_ENTRIES {
             return false;
@@ -114,20 +117,23 @@ fn by_shape(text: &str) -> Option<Lock> {
         };
         let is_plain = { full.rsplit_once('@') }.is_some_and(|(_, version)| is_version(version));
         let full = if is_plain { full } else { String::new() };
-        let all = needs.entry((holder, name.to_owned())).or_default();
-        all.insert(full);
+        // The lines of one holder come together, and are told by where its key is in the text: to read it for each would cost its length.
+        if !{ needs.last() }.is_some_and(|(last, ..)| std::ptr::eq(*last, holder)) {
+            needs.push((holder, is_folder, Needs::new()));
+        }
+        let of = needs.last_mut().map(|(.., of)| of);
+        of.into_iter()
+            .for_each(|of| _ = of.entry(name.to_owned()).or_default().insert(full.clone()));
         true
     };
     // Notes what a line says is needed, and whether there is room for it.
-    let mut fits = |path: &[&str], value: Value| match (path, value) {
+    let mut fits = |path: &[&'a str], value: Value| match (path, value) {
         (["importers", folder, group, name, "version"], Value::Word(to)) if is_group(group) => {
-            need(Holder::Folder((*folder).to_owned()), name, to)
+            need(folder, true, name, to)
         }
-        ([group, name, "version"], Value::Word(to)) if is_group(group) => {
-            need(Holder::Folder(".".to_owned()), name, to)
-        }
+        ([group, name, "version"], Value::Word(to)) if is_group(group) => need(".", true, name, to),
         (["snapshots" | "packages", key, group, name], Value::Word(to)) if is_group(group) => {
-            need(Holder::Package(package(key).replace('/', "+")), name, to)
+            need(key, false, name, to)
         }
         _ => true,
     };
@@ -197,13 +203,24 @@ fn by_shape(text: &str) -> Option<Lock> {
             hash.filter(|_| is_key && is_installed && !is_told && !is_patched),
         );
     }
+    let mut held: HashMap<Holder, Needs> = HashMap::new();
+    for (key, is_folder, of) in needs {
+        let holder = match is_folder {
+            true => Holder::Folder(key.to_owned()),
+            false => Holder::Package(package(key).replace('/', "+")),
+        };
+        let all = held.entry(holder).or_default();
+        for (name, to) in of {
+            all.entry(name).or_default().extend(to);
+        }
+    }
     let known = packages.into_iter();
     Some(Lock {
         packages: known.filter_map(|(of, hash)| Some((of, hash?))).collect(),
         aliases,
         archives: Some(archives),
         importers,
-        needs,
+        needs: held,
     })
 }
 

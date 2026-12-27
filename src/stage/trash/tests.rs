@@ -47,6 +47,18 @@ impl Rig {
         })
     }
 
+    /// Empties the trash. Another test can start a process at that moment, which has the lock too until it is another program.
+    fn emptied(&self) -> bool {
+        (0..200).any(|_| {
+            empty(&self.trash).unwrap();
+            let is_empty = self.left()[0].is_empty();
+            if !is_empty {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            is_empty
+        })
+    }
+
     fn is_whole_outside(&self) -> bool {
         self.outside.join("precious").exists()
     }
@@ -153,8 +165,8 @@ fn deleting_the_trash_follows_no_link_and_leaves_nothing() {
     symlink(&rig.outside, rig.trash.join("link")).unwrap();
     assert_eq!(rig.left()[0], ["link", "r0"]);
 
-    empty(&rig.trash).unwrap();
-    assert_eq!(rig.left(), [vec![""; 0], vec![]]);
+    assert!(rig.emptied());
+    assert_eq!(rig.left()[1], [""; 0]);
     assert!(rig.is_whole_outside());
 }
 
@@ -174,8 +186,43 @@ fn emptying_ends_when_another_process_does_it_and_when_nothing_can_be_deleted() 
     empty(&rig.trash).unwrap();
     assert_eq!(rig.left()[0], ["r0"]);
     allow(0o700).unwrap();
-    empty(&rig.trash).unwrap();
-    assert_eq!(rig.left()[0], [""; 0]);
+    assert!(rig.emptied());
+}
+
+/// Class: stages that cannot be deleted, one run after another. They do not keep the trash full, nor fill the disk without end.
+#[test]
+fn what_cannot_be_deleted_is_out_of_the_way_four_times_at_most() {
+    let rig = Rig::new();
+    std::fs::create_dir_all(&rig.trash).unwrap();
+    let dir = open_dir(&rig.trash).unwrap();
+    let is_aside = |n: usize| {
+        let name = format!("r{n}");
+        std::fs::create_dir(rig.trash.join(&name)).unwrap();
+        set_aside(&dir, &CString::new(name).unwrap())
+    };
+    assert_eq!(
+        [0, 1, 2, 3, 4].map(is_aside),
+        [true, true, true, true, false]
+    );
+    std::fs::remove_dir(rig.trash.join("r4")).unwrap();
+    std::fs::set_permissions(
+        &rig.trash,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    drop(rig.stage("s"));
+    assert!(rig.left()[0].contains(&"s".to_owned()), "there is room");
+    for _ in 0..200 {
+        empty(&rig.trash).unwrap();
+        if !rig.trash.join("s").exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        rig.left()[0],
+        ["stuck-r0", "stuck-r1", "stuck-r2", "stuck-r3"]
+    );
 }
 
 /// Class: a trash that is not the user's own, which another could have filled with links.

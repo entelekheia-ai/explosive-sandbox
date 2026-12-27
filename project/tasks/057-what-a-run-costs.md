@@ -69,7 +69,7 @@ Gate: that of [Track 2](./056-a-process-per-run.md).
 - [x] P0 — items 1, 3 and 4
 - [x] P0 — item 2
 - [x] P0 — items 5 and 6
-- [ ] P0 — items 7 and 8 (7 is done; 8, the security review, is not)
+- [x] P0 — items 7 and 8
 
 ## Surprises & Discoveries
 
@@ -125,4 +125,12 @@ Gate: that of [Track 2](./056-a-process-per-run.md).
   and the hashing of what ran, and neither is given up for a number — cost if wrong: some 0.1 s a run.
 - Ruling: the record does not name the link that leads to another version; its package has the doubt — a field more in the journal is easier to add
   than to take back — cost if wrong: a reader has to look for the link.
-
+- Observation: the security review found one blocker, one major point, two minor ones and three notes, and all are mended. The blocker was new in this
+  track: each dependency of a `pnpm-lock.yaml` kept a copy of its holder's key, so a file of 400 KB took 2.2 GB of the Mac's memory, outside every
+  ceiling. A holder's key is now held once and told by its place in the text: 18 MB for the same file.
+- Ruling: a yes to the network is for one folder, which the program resolved and the question showed whole, and `--network-approved` carries it —
+  the question showed the model's own path, which can be a link or too long to read — cost if wrong: a path over 400 characters, or with a character that is
+  not shown, is compared offline with no question.
+- Ruling: a stage that cannot be deleted is renamed out of the way, four at the most, and every run says where it is — cost if wrong: up to four stages stay on
+  the disk until the user removes them.
+- Ruling: what the schema says of `env` names the place and never the value — cost if wrong: a wrong type there is a little harder to see.

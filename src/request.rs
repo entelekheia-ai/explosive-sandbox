@@ -19,7 +19,7 @@ use crate::verdict::Verdict;
 use crate::verify::{self, Asker, Offline};
 
 /// What is asked beside the spec.
-pub struct Asked {
+pub struct Asked<'a> {
     pub entry: Entry,
     /// Keep no text of the run.
     pub secure: bool,
@@ -29,8 +29,8 @@ pub struct Asked {
     pub certificate: Option<Request>,
     /// Ask no registry.
     pub offline: bool,
-    /// On whose word the comparison may use the network.
-    pub asker: Asker,
+    /// On whose word the comparison of the project it is given may use the network.
+    pub asker: &'a dyn Fn(&Path) -> Asker,
     /// The policy file; the user's when `None`.
     pub policy: Option<PathBuf>,
     /// End the run when the process that started this one ends.
@@ -105,7 +105,7 @@ pub fn carry_out(
         && !cancelled()
         && certificate::may_have(&context.local_name);
     let compared = (asked.verify || for_certificate).then(|| {
-        let offline = kept_offline(asked.offline, policy(), asked.asker);
+        let offline = kept_offline(asked.offline, policy(), (asked.asker)(project));
         verify::of_user(&context.local_name, project, None, offline, &cancelled)
     });
     let declared = asked.certificate.as_ref().map(|request| {

@@ -344,7 +344,7 @@ impl<'a> Tree<'a> {
                 (Holder::Folder(folder.to_owned()), key_in(top, link))
             }
         };
-        lock.needs.get(&(holder, name.to_owned()))
+        lock.needs.get(&holder)?.get(name)
     }
 
     /// Whether pnpm's lockfile has `package`, which is at `folder`, from the public registry.

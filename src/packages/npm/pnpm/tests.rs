@@ -265,6 +265,27 @@ fn a_lockfile_with_more_packages_than_are_told_apart_vouches_for_nothing() {
     }
 }
 
+/// Class: a key of any length whose every line below it is remembered. The holder's key is held once, and read once.
+#[test]
+fn what_a_long_key_needs_costs_no_more_than_its_lines() {
+    let (key, count) = ("k".repeat(1 << 20), 100_000);
+    let needs: String = (0..count).map(|n| format!("      a{n}: 1.0.0\n")).collect();
+    let start = std::time::Instant::now();
+    for (above, group) in [("snapshots", "dependencies"), ("importers", "dependencies")] {
+        let needs = match above {
+            "importers" => needs.replace(": 1.0.0\n", ":\n        version: 1.0.0\n"),
+            _ => needs.clone(),
+        };
+        let text =
+            format!("lockfileVersion: '9.0'\n{above}:\n  {key}@1.0.0:\n    {group}:\n{needs}");
+        let lock = locked(&text).unwrap();
+        assert_eq!(lock.needs.len(), 1, "{above}");
+        assert_eq!(lock.needs.values().next().unwrap().len(), count);
+    }
+    // One read of the key for each line is 200 GB.
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
 /// Class: a package without the patch that the lockfile asks for, called the one it asks for.
 #[test]
 fn a_package_that_is_patched_has_no_archive() {
