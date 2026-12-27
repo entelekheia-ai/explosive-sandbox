@@ -21,7 +21,7 @@ packages is under the name of their package manager, which is `npm` for pnpm's t
 | `result` | Exit | |
 |---|---|---|
 | `verified` | 0 | every file of the project is the commit's or of a package that something vouches for, except those the first line names, and every tracked one was there |
-| `differs` | 1 | a tracked file is missing or not the commit's, or a package was altered or is not the one its registry has |
+| `differs` | 1 | a tracked file is missing or not the commit's, or a package was altered or is not the one its registry or host has |
 | none | 2 | there is no answer: the run or the commit is not there, no command ran, or no list of files was kept |
 | `unconfirmed` | 3 | nothing differs, and some of what the run had could not be compared: built output, a file never committed, a submodule, or a package with no proof |
 
@@ -75,12 +75,12 @@ commit asked for tracks and a test file was at differs.
 Each installed package has the highest step of this scale that was proved, and the first line counts them, as in
 `verified, packages: 117 npm signed, 25 npm locked, their signatures not asked: …`:
 
-| Step | It means | npm, pnpm | cargo |
-|---|---|---|---|
-| `signed` | its registry published this under that name, by a signature | yes | crates.io signs nothing |
-| `published` | its registry says, asked now, that this is what it has under that name | the signature comes with the same answer | yes |
-| `git-commit` | this is what a repository has at the commit that the lockfile names | they install none | a crate from git has no step |
-| `locked` | a lockfile of the project's commit has this archive's hash for this package | yes | yes |
+| Step | It means | npm, pnpm | cargo | Swift |
+|---|---|---|---|---|
+| `signed` | its registry published this under that name, by a signature | yes | crates.io signs nothing | its hosts sign nothing |
+| `published` | its registry or host says, asked now, that this is what it has under that name | the signature comes with the same answer | yes | yes |
+| `git-commit` | this is what a repository has at the commit that the lockfile names | they install none | a crate from git has no step | yes |
+| `locked` | a lockfile of the project's commit has this archive's hash for this package | yes | yes | it has no archives |
 
 Any step leaves a run `verified`, unless something contradicts the package. `vouched` has two words more: `contradicted`, for one
 that was altered or that its registry signed another of, which makes the run `differs` whatever else vouches; and
@@ -100,7 +100,10 @@ asked and names no archive for that version (`no-version`: it has none, or refus
 answers (`no-room`), has no signature though it signs, or gives a signature that does not hold or is by a key this version does
 not know, it does not make up for that. Nor does it when npm's cache has such a signature.
 
-The lockfile is the nearest one above the outermost folder that holds the package: a `node_modules`, or the folder of vendored crates. It names nothing when
+**`git-commit`** is to a folder of a commit what `locked` is to an archive, by the same rules: the files have to be those of the commit that the lockfile names, and that
+commit has to be in the cache of the package manager on this machine.
+
+The lockfile is the nearest one above the outermost folder that holds the package: a `node_modules`, the folder of vendored crates, or `.build`. It names nothing when
 
 - it is not tracked, was changed, is a link, or is inside a package;
 - there is an `npm-shrinkwrap.json` beside it, or a lockfile further up in the project that says another thing of the package, cannot be read, or
@@ -175,18 +178,49 @@ versions 1.37 to 1.96 of cargo write is known.
   further up; one that `Cargo.lock` has under one name and version from two registries; and one of a `Cargo.lock` that is a link or in a form that cargo does not write, as with CRLF at the ends of its lines. Such a run is `verified`, since its files are the commit's. Where the crates are not in
   the commit it is `unconfirmed`.
 
+### Swift
+
+Packages are compared where `swift package resolve` puts them, `.build/checkouts`. Resolve them on your machine; then a run without a network can build and test with them:
+
+```sh
+swift package --disable-experimental-prebuilts resolve
+swift test
+```
+
+The first is for your machine, and the second for the `argv` of the run. The option matters where a package uses `swift-syntax`: without it SwiftPM on a Mac also fetches that library compiled, and
+nothing vouches for it.
+
+Each clone is held against the commit that `Package.resolved` names, read in SwiftPM's cache on this machine, `~/Library/Caches/org.swift.swiftpm`. No `git` runs, and every object is hashed again.
+
+- `git-commit` needs a `Package.resolved` in the project's commit. Many libraries keep it out: their packages have a step only when their host is asked.
+- `published` is the commit of the version's tag, as the host of the package's address has it now. A tag that leads to another commit since makes the run `differs`.
+- A package at a branch or at a commit has no version. Its host is not asked, and `git-commit` is its highest step.
+- A package at an address that is not plain `https://`, as over SSH, has no step. Nor has one with a submodule, whose files the commit does not name; what differs elsewhere in it is told.
+- A file that git changes as it writes it, by line endings or large-file storage, makes the package an altered one.
+- What SwiftPM keeps beside the clones is let through when it is what SwiftPM writes: `workspace-state.json` when it says no more than `Package.resolved` does, `.lock` when it is the number of a process, and
+  two short files that are always the same. **What a build left in `.build` is a file like any other**, and leaves the run `unconfirmed`. Start from a `.build` that only `resolve` wrote, or have the policy's `masks`
+  take the rest out.
+
+**Two things are left out of what the run has**, since a build does not need them and settings in them can start programs: the `.git` of each clone, and `.build/repositories`. They stay in your project,
+and `verified` says nothing of them. The first line says how many: `verified, 2 paths a build does not need left out, packages: 1 swift git-commit, …`, and the run's record has it as `unneeded`. This is for
+a clone that `Package.resolved` names. In a project with more than 256 such paths, one that takes over 5 seconds to look through, or one with a folder that cannot be read, all of them stay, the run is
+`unconfirmed`, and the first line says why that can be.
+
+Checked with Swift 6.4 in Linux containers, for packages of source, macros and build plugins. Not checked: the native backend, packages that bring a compiled library, and plugins that run `git`.
+
 Where the folders of two package managers lie in each other, a package belongs to the manager of the outermost package it is in. One that could not be compared with anything gives way to
 one in it that could.
 
 ## What is asked of the network
 
-Runs ask nothing. `verify` asks these registries, and no other:
+Runs ask nothing. `verify` asks these, and no other:
 
 | | For | It is told |
 |---|---|---|
 | `registry.npmjs.org` | the signatures and the archives that npm's cache does not have | the names and versions of those packages |
 | `index.crates.io` | the hash of each version, always | the names of the crates |
 | `static.crates.io` | an archive that cargo's cache does not have | the names and versions of those crates |
+| the host of each Swift package's address, as `github.com` | the commit of each version's tag, always | the address of the repository |
 
 An archive is read and thrown away: nothing is installed, kept or run. A registry is asked only about packages known to come from there:
 
@@ -195,7 +229,9 @@ An archive is read and thrown away: nothing is installed, kept or run. A registr
 - by pnpm, when `node_modules/.modules.yaml` names the public registry for it, which versions to 11.22 write at each
   install, or when pnpm's cache on this machine has the public registry's own word on the same archive;
 - by cargo, when `Cargo.lock` has it from crates.io **and** cargo's own index of `sparse+https://index.crates.io/` on this machine, as cargo 1.68 and later keep it, has that name and version: cargo asked for it before. A mirror has an index of its own, which is no
-  evidence.
+  evidence;
+- by SwiftPM, when its cache on this machine has the repository made from that address: SwiftPM asked for it before. No credential is sent and no redirect followed. So
+  the host of a private repository gives no answer, and the lockfile vouches for the package as if nobody had been asked. No commit is fetched.
 
 Any other could be private, and is told to no one. Two cases escape: a private package installed by pnpm to 11.22 before its
 registry was taken out of the settings, and a registry of yours, set outside the project, that gives npm public addresses

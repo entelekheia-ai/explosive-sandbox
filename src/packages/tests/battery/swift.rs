@@ -75,6 +75,31 @@ fn over(world: &World, text: &str) -> Told {
     world.run_over(&[], Some(network))
 }
 
+/// Class: a private package told as one that its host denies, though a host of git asks who is asking before it says anything; or a registry's refusal
+/// that no longer counts.
+#[test]
+fn a_host_that_asks_who_is_asking_has_said_nothing() {
+    let run = |world: &World, answer: fn() -> Answer| {
+        let network = Network {
+            ask: &|urls| urls.iter().map(|_| answer()).collect(),
+            fetch: &|url| panic!("fetched {}", url.as_str()),
+        };
+        world.run_over(&[], Some(network))
+    };
+    let (world, _) = resolved();
+    let told = run(&world, || Answer::WhoAsks);
+    assert_eq!(told.report["vouched"], json!({"swift": {"git-commit": 1}}));
+    let says = "packages: 1 swift git-commit, their hosts gave no answer: ";
+    assert!(summary(&told).contains(says), "{}", summary(&told));
+    let none = |told: &Told, name: &str| {
+        assert_eq!(told.report["result"], "unconfirmed", "{}", told.report);
+        assert_eq!(told.report["vouched"], json!({name: {"none": 1}}));
+    };
+    none(&run(&world, || Answer::None), "swift");
+    let (world, _) = clean(&Npms, &[&Npms]);
+    none(&run(&world, || Answer::WhoAsks), "npm");
+}
+
 /// The plan's first case: a clean clone with its packages resolved, offline and with its host.
 #[test]
 fn a_project_as_swift_leaves_it_is_verified() {

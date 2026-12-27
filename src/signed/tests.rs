@@ -391,12 +391,12 @@ fn a_host_that_refuses_has_answered() {
             Answer::TooLarge => "too large",
             Answer::NoRoom => "no room",
             Answer::None => "none",
+            Answer::WhoAsks => "who asks",
             Answer::Unreachable => "unreachable",
         }
     };
     for no in [
-        "400", "401", "402", "403", "404", "405", "406", "407", "409", "410", "418", "422", "451",
-        "499",
+        "400", "402", "403", "404", "405", "406", "407", "409", "410", "418", "422", "451", "499",
     ] {
         assert_eq!(of(no), "none", "{no}");
     }
@@ -407,6 +407,7 @@ fn a_host_that_refuses_has_answered() {
     ] {
         assert_eq!(of(silent), "unreachable", "{silent}");
     }
+    assert_eq!(of("401"), "who asks");
     assert_eq!(of("200"), "text");
 }
 
@@ -681,7 +682,7 @@ fn each_answer_is_of_the_one_asked_in_its_place() {
                 let word = NPM.host().unwrap().word(&package("react", "19.0.0"), text);
                 word.map_or("none", |_| "react")
             }
-            Answer::None => "none",
+            Answer::None | Answer::WhoAsks => "none",
             Answer::Unreachable | Answer::TooLarge | Answer::NoRoom => "unreachable",
         })
         .collect();
@@ -1970,7 +1971,7 @@ fn an_answer_is_whole_only_when_curl_says_so_and_it_is_within_the_bound() {
             Answer::Cut(_) => ("cut", 0),
             Answer::TooLarge => ("too large", 0),
             Answer::NoRoom => ("no room", 0),
-            Answer::None => ("none", 0),
+            Answer::None | Answer::WhoAsks => ("none", 0),
             Answer::Unreachable => ("unreachable", 0),
         }
     };

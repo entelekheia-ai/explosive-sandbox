@@ -197,6 +197,9 @@ pub(crate) enum Answer {
     NoRoom,
     /// It has none, or refuses to say.
     None,
+    /// It asks who is asking, and nobody says so here. A host of git answers this of a repository that is private and of one that is not there, so it says
+    /// nothing of any version; of a registry it is as [`Answer::None`].
+    WhoAsks,
     Unreachable,
 }
 
@@ -393,7 +396,8 @@ pub(crate) fn prove(
                     Answer::Unreachable => Err(Unproven::Unreachable),
                     Answer::TooLarge => Err(Unproven::TooLarge),
                     Answer::NoRoom => Err(Unproven::NoRoom),
-                    Answer::None => hash_now(host, &one.package, None),
+                    Answer::WhoAsks if names_commits(managers, one) => Err(Unproven::Unreachable),
+                    Answer::None | Answer::WhoAsks => hash_now(host, &one.package, None),
                     Answer::Text(_) | Answer::Cut(_) if Instant::now() >= reading || stop() => {
                         Err(Unproven::NotRead)
                     }
@@ -613,6 +617,12 @@ pub(crate) fn prove(
         }
     };
     proofs.enumerate().map(proof).collect()
+}
+
+/// Whether the packages of its manager are folders of commits.
+fn names_commits(managers: &Managers, one: &Asked) -> bool {
+    let manager = managers.get(one.manager);
+    manager.is_some_and(|manager| manager.adapter().locks_commits())
 }
 
 /// The manager of `one` and who can be asked about it. Fails when nobody can, or when it has no name that can be asked about.
@@ -875,6 +885,7 @@ fn answers(text: &[u8], mark: &str) -> Vec<Answer> {
             "200" => Answer::Cut(plain_text(body)),
             // Private and withdrawn versions are said not to be there. A refusal is an answer too, but for the two that ask to come again.
             "408" | "429" => Answer::Unreachable,
+            "401" => Answer::WhoAsks,
             _ if status.starts_with('4') => Answer::None,
             _ => Answer::Unreachable,
         });

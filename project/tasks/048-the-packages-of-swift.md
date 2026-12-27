@@ -173,6 +173,7 @@ A commit of its own, before the adapter, as in Track 3. Nothing of it names Swif
 - Observation: read by this adapter, a real answer of GitHub's for `swift-collections`, with 805 references, has for each of the 37 tags in SwiftPM's cache the commit that git says.
 - Ruling: `.build/.lock` is SwiftPM's own when it is the number of a process and nothing else — the first trial on a public project had one, which SwiftPM 6.4.4 writes when a command of its works there, and was `unconfirmed` by it alone — none: the number is not told.
 - Ruling: the repository in the cache can be of the pin's address with `.git` or without — SwiftPM keeps one for both, and in the second public project one package of 25 had the other form and no proof by that alone. The host is asked at the address SwiftPM used — where a host has two repositories by the two forms, it is the one SwiftPM took the files from.
+- Ruling: a host of git that answers 401 has given no answer, and the lockfile can stand in for it — GitHub and GitLab say so of a private repository and of one that is not there, asked without a credential, and one private dependency would leave every project `unconfirmed` with the network on and `verified` with it off — a repository that was deleted is `git-commit`, which it is. npm's and crates.io's 401 is a refusal, as before.
 
 ## Closure
 
