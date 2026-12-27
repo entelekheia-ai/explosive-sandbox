@@ -578,15 +578,15 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
   and no run, no process of the product exists. It writes ADR-0003: no process at rest, one for each run, which
   executable the module starts and what vouches for it. A security review on the strongest model reads it before
   it merges.
-- [ ] **Track 3 — What a run costs.** The trash and its limit, the single probe, the journal read from its end,
-      and the doubt that is missing on a link to another version. The disk watch is fixed before this plan
-      starts, by the rule under "The cost of a run". At the end, on a project of some 17,000 files, a run
-      answers in some half of the time of before (it came to 52% for a container, of which 1 s is the start of
-      its machine and the command, and to 42% for a native run), measured on the same machine; an idle run uses
-      at most 5% of a core, with that fix in; a deletion that was killed is finished by the next run; four runs
-      in a loop for ten minutes never leave more than four stages in the trash; a link to another version than
-      the lockfile's leaves a doubt in the record; and a link planted in a stage is not followed by the
-      deletion. A security review on the strongest model reads it before it merges.
+- [x] **Track 3 — What a run costs.** ([dossier](../tasks/057-what-a-run-costs.md)) The trash and its limit, the
+  single probe, the journal read from its end, and the doubt that is missing on a link to another version. The
+  disk watch is fixed before this plan starts, by the rule under "The cost of a run". At the end, on a project
+  of some 17,000 files, a run answers in some half of the time of before (it came to 52% for a container, of
+  which 1 s is the start of its machine and the command, and to 42% for a native run), measured on the same
+  machine; an idle run uses at most 5% of a core, with that fix in; a deletion that was killed is finished by
+  the next run; four runs in a loop for ten minutes never leave more than four stages in the trash; a link to
+  another version than the lockfile's leaves a doubt in the record; and a link planted in a stage is not
+  followed by the deletion. A security review on the strongest model reads it before it merges.
 - [ ] **Track 4 — Admission and usage.** The rule, the optional `maxConcurrent`, the published sample, the
       status document. It starts with a working day's numbers of memory. At the end, with room, four container
       runs work at once and a fifth waits; native runs waiting for each other hold no slot, and a container run
