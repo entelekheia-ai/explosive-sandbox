@@ -46,12 +46,14 @@ pub enum WaitsFor {
     Native,
 }
 
-/// The memory one run can take.
+/// The memory one run can take, and whether it goes alone.
 #[derive(Debug, Clone, Copy)]
 pub struct Claim {
     pub ceiling_mib: u64,
     /// Whether it is in a virtual machine, which takes [`HEADROOM_MIB`] more.
     pub is_vm: bool,
+    /// Whether it goes one at a time with the others that do: a native run, or one that may be.
+    pub goes_alone: bool,
     /// What it takes now, as the host measured it; `None` when that is not known, and it is then taken for nothing. Never what the
     /// workload says of itself.
     pub host_mib: Option<u64>,
@@ -63,9 +65,11 @@ impl Claim {
         self.ceiling_mib.saturating_add(headroom)
     }
 
-    /// What it may still take. The rest is no longer available, and is not asked for twice.
+    /// What it may still take. What a virtual machine has is no longer available, and is not asked for twice. The footprint of several
+    /// processes says less: a page that they share counts in each, and leaves the available memory once.
     fn left(&self) -> u64 {
-        self.whole().saturating_sub(self.host_mib.unwrap_or(0))
+        let taken = self.host_mib.filter(|_| self.is_vm);
+        self.whole().saturating_sub(taken.unwrap_or(0))
     }
 }
 
@@ -91,8 +95,11 @@ impl Rule {
 
     /// Why `new` does not enter beside `held`; `None` when it does.
     ///
-    /// With nothing at work its ceiling is not compared with the budget, which the caller does without the headroom.
+    /// Runs that go alone go one at a time, whatever room there is. With nothing at work its ceiling is not compared with the budget, which the caller does without the headroom.
     pub fn refuses(&self, held: &[Claim], new: &Claim) -> Option<WaitsFor> {
+        if new.goes_alone && held.iter().any(|h| h.goes_alone) {
+            return Some(WaitsFor::Native);
+        }
         if held.is_empty() {
             let critical = |m: Machine| m.pressure == Pressure::Critical;
             return self
@@ -169,6 +176,7 @@ mod tests {
     const RUN: Claim = Claim {
         ceiling_mib: 512,
         is_vm: true,
+        goes_alone: false,
         host_mib: None,
     };
 
@@ -253,8 +261,31 @@ mod tests {
         assert_eq!(rule.refuses(&[big], &big), Some(WaitsFor::Budget));
         let native = Claim {
             is_vm: false,
+            goes_alone: true,
             ..big
         };
-        assert_eq!(rule.refuses(&[native], &native), None);
+        assert_eq!(rule.refuses(&[native], &big), Some(WaitsFor::Budget));
+        let smaller = Claim {
+            ceiling_mib: 1920,
+            ..big
+        };
+        assert_eq!(rule.refuses(&[native], &smaller), None);
+        assert_eq!(rule.refuses(&[native], &native), Some(WaitsFor::Native));
+        assert_eq!(rule.room_for(&[smaller], &native), 1);
+    }
+
+    /// Its processes can share what the sum of their footprints counts for each.
+    #[test]
+    fn a_native_run_at_work_is_asked_for_whole() {
+        let native = Claim {
+            is_vm: false,
+            goes_alone: true,
+            host_mib: Some(512),
+            ..RUN
+        };
+        let need = 2458 + 640 + 512;
+        assert_eq!(rule(need, Pressure::Normal).refuses(&[native], &RUN), None);
+        let short = rule(need - 1, Pressure::Normal).refuses(&[native], &RUN);
+        assert_eq!(short, Some(WaitsFor::Memory));
     }
 }

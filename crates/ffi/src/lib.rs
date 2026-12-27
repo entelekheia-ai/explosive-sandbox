@@ -2,7 +2,7 @@
 //! The core as the macOS app calls it, through UniFFI, and the command line, which its executable is when it is started as
 //! `explosive-sandbox`.
 //!
-//! Every function but [`is_run_name`] and [`data_dir`] blocks: on the disk, and [`status`] and [`run`] on the
+//! Every function but [`is_run_name`], [`most_at_once`] and [`data_dir`] blocks: on the disk, and [`status`] and [`run`] on the
 //! locks of the queue and the journal too, [`container_program`] on the check of a signature. The doc comments are copied into the Swift source.
 
 mod command;
@@ -173,7 +173,7 @@ pub fn container_program() -> Result<String, CoreError> {
 pub fn status(data_dir: String, recent: u32) -> Result<Status, CoreError> {
     // On every target this is built for, a `u32` fits; what does not is over the limit anyway.
     let recent = usize::try_from(recent).unwrap_or(usize::MAX);
-    let status = core_status::read_on(absolute(&data_dir)?, recent, explosive_sandbox::machine())?;
+    let status = core_status::read_on(absolute(&data_dir)?, recent, explosive_sandbox::machine)?;
     let entries = |of: Vec<_>| of.into_iter().map(Entry::from).collect();
     Ok(Status {
         format_version: status.format_version,
@@ -198,6 +198,12 @@ pub fn status(data_dir: String, recent: u32) -> Result<Status, CoreError> {
         waiters: entries(status.waiters),
         recent: entries(status.recent),
     })
+}
+
+/// The most runs that are at work at once, whatever the policy says and however large the machine is. Does not block.
+#[uniffi::export]
+pub fn most_at_once() -> u32 {
+    admission::MOST_AT_ONCE
 }
 
 /// The run of the data directory `data_dir` named `local_name`, with its command and what it printed: a run that

@@ -22,13 +22,15 @@ A run asks for a slot, and waits until there is room for it. Nothing decides tha
 | One or more at work | It enters when memory pressure is normal, and the memory available covers its ceiling and what the others may still take, and leaves a tenth of the machine. |
 | At the most | Four, or half the processors when that is less, and never more than `queue.memoryBudgetMiB` holds. |
 
-A run in a container counts 128 MiB beyond its ceiling, which its virtual machine is given. What a run at work takes already is no longer
-available, so only the rest of its ceiling is asked for; before it has said what it uses, all of it is. The number is the one macOS charges to the
-virtual machine or to the processes, never one that the workload gives. A run alone enters when its ceiling fits the budget without the 128 MiB. If
+A run in a container counts 128 MiB beyond its ceiling, which its virtual machine is given. What the virtual machine of a run at work takes
+already is no longer available, so only the rest is asked for; before the run has said what it uses, all of it is. The number is the one macOS
+charges to the virtual machine, never one that the workload gives. A run on `macos-native` is always asked for whole, since its processes can share
+memory that counts once for each. A run alone enters when its ceiling fits the budget without the 128 MiB. If
 the Mac's memory cannot be read, runs go one at a time.
 
 `queue.maxConcurrent` in the policy is a limit below that rule: with 1, runs go one at a time. Leave it out to have the rule alone. A version up
-to 0.2.0 refuses every run under a policy that leaves it out.
+to 0.2.0 refuses every run under a policy that leaves it out, and one beside this version lets its own runs in by the number and the budget alone: it
+heeds neither the memory pressure nor what is available, nor the 128 MiB. This version counts the runs of both.
 
 Runs on `macos-native` go one at a time in any case, by a lock of the user that covers every data directory. A run waits for it before it has a slot,
 so a run in a container can enter meanwhile.

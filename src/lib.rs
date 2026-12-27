@@ -434,7 +434,7 @@ pub fn command() -> u8 {
             }
         }
         Command::Status { recent } => {
-            let (out, ok) = status::output(Some(recent), machine());
+            let (out, ok) = status::output(Some(recent), machine);
             match (print_line(&out.to_string()), ok) {
                 (true, true) => 0,
                 (true, false) => 2,

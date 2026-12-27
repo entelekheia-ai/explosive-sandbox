@@ -166,11 +166,16 @@ pub struct StatusEntry {
 /// policy is missing or invalid, when a file cannot be read, or when another process holds the journal
 /// for over [`journal::LOCK_WAIT`].
 pub fn read(data: &Path, recent: usize) -> Result<Status, Refusal> {
-    read_on(data, recent, None)
+    read_on(data, recent, || None)
 }
 
-/// [`read`] with what is known of the `machine`, without which there is none in the document, and runs are said to go one at a time.
-pub fn read_on(data: &Path, recent: usize, machine: Option<Machine>) -> Result<Status, Refusal> {
+/// [`read`] with what `machine` says of the machine, and without it when that is `None`: runs are then said to go one at a time. It is asked
+/// after the queue and what the runs use are read, as an admission does, so that no memory is shown as free twice.
+pub fn read_on(
+    data: &Path,
+    recent: usize,
+    machine: impl FnOnce() -> Option<Machine>,
+) -> Result<Status, Refusal> {
     check_recent(recent, MAX_READ)?;
     data::check_private(&data::canonical(data))?;
     let policy = Policy::load(&data::policy_path(data))?;
@@ -180,6 +185,7 @@ pub fn read_on(data: &Path, recent: usize, machine: Option<Machine>) -> Result<S
     let usage =
         |held: &Option<StoredEntry>| queue::usage(&queue_dir, held.as_ref()?, &Timestamp::now());
     let usage: Vec<Option<Usage>> = queue.holders.iter().map(usage).collect();
+    let machine = machine();
     let last = journal::recent(data, recent).map_err(no_journal)?;
     let ids: Vec<&str> = last.iter().map(|e| e.id.as_str()).collect();
     // Beside what is asked: a file of answers that cannot be read hides no run.
@@ -209,18 +215,14 @@ pub fn read_on(data: &Path, recent: usize, machine: Option<Machine>) -> Result<S
     let usual = Claim {
         ceiling_mib: policy.memory_mib.default,
         is_vm: policy.backends.default != BackendId::MacosNative,
+        goes_alone: policy.backends.default == BackendId::MacosNative,
         host_mib: None,
-    };
-    // Native runs go one at a time, whatever room there is.
-    let most = match usual.is_vm {
-        true => u32::MAX,
-        false => u32::from(held.iter().all(|h| h.is_vm)),
     };
     let machine = machine.map(|m| MachineStatus {
         memory_mib: m.memory_mib,
         available_mib: m.available_mib,
         pressure: m.pressure,
-        room_for: rule.room_for(&held, &usual).min(most),
+        room_for: rule.room_for(&held, &usual),
     });
     Ok(Status {
         format_version: FORMAT_VERSION,
@@ -355,7 +357,7 @@ fn bare_packages(packages: &mut Value) -> bool {
 
 /// The output of `status` and `sandbox_status` over this process's data directory, and whether it is a
 /// document: a [`Status`] on `machine`, or [`refused`], which also answers a `recent` over [`MAX_RECENT`].
-pub fn output(recent: Option<usize>, machine: Option<Machine>) -> (Value, bool) {
+pub fn output(recent: Option<usize>, machine: fn() -> Option<Machine>) -> (Value, bool) {
     let recent = recent.unwrap_or(DEFAULT_RECENT);
     let read_checked = |dir: PathBuf| {
         check_recent(recent, MAX_RECENT)?;
@@ -1326,12 +1328,14 @@ mod tests {
         let (_t, data) = data();
         let (slot, _) = hold(&data, 512);
         let machine = |available_mib| {
-            Some(Machine {
-                memory_mib: 24576,
-                available_mib,
-                pressure: Pressure::Normal,
-                processors: 12,
-            })
+            move || {
+                Some(Machine {
+                    memory_mib: 24576,
+                    available_mib,
+                    pressure: Pressure::Normal,
+                    processors: 12,
+                })
+            }
         };
         let read = |available_mib| {
             let status = read_on(&data, 0, machine(available_mib)).unwrap();
@@ -1357,7 +1361,15 @@ mod tests {
             memory: Some(3 << 20),
             host: 240 << 20,
         });
-        let shown = read(2458 + 640 + 639);
+        // Said after the queue was read, and so not part of what is shown.
+        let later = read_on(&data, 0, || {
+            slot.uses(crate::backend::Used {
+                memory: None,
+                host: 600 << 20,
+            });
+            machine(2458 + 640 + 639)()
+        });
+        let shown = serde_json::to_value(later.unwrap()).unwrap();
         assert_eq!(shown["machine"]["roomFor"], 1);
         let usage = &shown["holders"][0]["usage"];
         assert_eq!(
@@ -1412,7 +1424,7 @@ mod tests {
                 pressure: Pressure::Normal,
                 processors: 12,
             };
-            let budget = read_on(&data, 0, Some(machine)).unwrap().budget;
+            let budget = read_on(&data, 0, || Some(machine)).unwrap().budget;
             assert_eq!((budget.max_concurrent, budget.automatic), (want, false));
         }
     }

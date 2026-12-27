@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import ExplosiveSandboxCore
 import Foundation
 
 /// One thing a policy allows and the one before it did not. A usual value that is higher is none: a run could have
@@ -32,8 +33,9 @@ public enum PolicyLoosening: Equatable, Sendable {
       }
     }
     let atOnce = ["queue", "maxConcurrent"]
-    // The core lets no more than four in, whatever the number, and that many where there is none.
-    func most(_ policy: JSON) -> UInt64 { min(policy[atOnce]?.whole ?? 4, 4) }
+    // The core lets no more in, whatever the number, and that many where there is none.
+    let limit = UInt64(mostAtOnce())
+    func most(_ policy: JSON) -> UInt64 { min(policy[atOnce]?.whole ?? limit, limit) }
     if let old = before[atOnce]?.whole, most(after) > most(before) {
       all.append(.moreAtOnce(from: old, to: after[atOnce]?.whole))
     }

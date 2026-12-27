@@ -510,20 +510,19 @@ pub fn usage(queue: &Path, entry: &StoredEntry, now: &Timestamp) -> Option<Usage
 }
 
 /// What the holder of a slot can take, given its `entry` and what it uses. One whose content cannot be told takes the whole budget, which
-/// blocks it instead of overcommitting it, and one that names no known backend is taken for a virtual machine.
+/// blocks it instead of overcommitting it, and one that names no backend counts as a virtual machine and as a native run, since it can be
+/// either.
 pub fn claim(entry: Option<&StoredEntry>, usage: Option<&Usage>, budget_mib: u64) -> Claim {
     let of = |name: &str| entry.and_then(|e| e.data.get(name));
+    let backend = of("backend").and_then(|b| b.as_str());
     Claim {
         ceiling_mib: of("ceilingMiB")
             .and_then(|c| c.as_u64())
             .unwrap_or(budget_mib),
-        is_vm: !entry.is_some_and(is_native),
+        is_vm: backend != Some(BackendId::MacosNative.as_str()),
+        goes_alone: backend.is_none_or(|b| b == BackendId::MacosNative.as_str()),
         host_mib: usage.map(|u| u.host_mib),
     }
-}
-
-fn is_native(entry: &StoredEntry) -> bool {
-    entry.data.get("backend").and_then(|b| b.as_str()) == Some(BackendId::MacosNative.as_str())
 }
 
 /// The queue as it is at one moment.
@@ -797,7 +796,7 @@ impl Queue {
                     false => QueueError::TimedOut(waits_for),
                 });
             };
-            match self.attempt(dir, mutex, entry, first.is_some(), &mut waiting)? {
+            match self.attempt(dir, mutex, entry, &mut waiting)? {
                 Ok(slot) => {
                     sweep(&self.dir);
                     let waited = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -817,13 +816,12 @@ impl Queue {
     }
 
     /// One attempt under the queue's `mutex`; `dir`, the queue directory, goes to the slot, and is given back with what the run waits for
-    /// when it does not enter. `one_at_a_time` is for a run that holds the lock of all native runs.
+    /// when it does not enter.
     fn attempt(
         &self,
         dir: OwnedFd,
         mutex: Locked,
         entry: &QueueEntry,
-        one_at_a_time: bool,
         waiting: &mut Option<Waiting>,
     ) -> Result<Result<Slot, (OwnedFd, WaitsFor)>, QueueError> {
         // Every slot there is, also one past the limit of this queue: a limit can be lowered, and another session can have its own.
@@ -851,6 +849,7 @@ impl Queue {
         let new = Claim {
             ceiling_mib: entry.data.ceiling_mib,
             is_vm: entry.data.backend != BackendId::MacosNative,
+            goes_alone: entry.data.backend == BackendId::MacosNative,
             host_mib: None,
         };
         let rule = Rule {
@@ -859,11 +858,7 @@ impl Queue {
             // After what the runs use: what one takes between the two is asked for twice, and the other way it would be given twice.
             machine: (self.machine)(),
         };
-        let what = if one_at_a_time && held.iter().flatten().any(is_native) {
-            Some(WaitsFor::Native)
-        } else {
-            rule.refuses(&claims, &new)
-        };
+        let what = rule.refuses(&claims, &new);
         let mut chosen = None;
         for i in 0..rule.most_at_once() {
             if what.is_some() || chosen.is_some() {
@@ -1703,14 +1698,18 @@ mod tests {
         assert!(other.try_lock().is_err(), "the run has the lock");
     }
 
-    /// 0.2.0 takes its slot and then waits for the lock. Each of the two would have what the other waits for.
+    /// Versions up to 0.2.0 take a slot and then wait for the lock. Each of the two would have what the other waits for.
     #[test]
     fn a_native_run_lets_go_of_the_lock_that_the_holder_of_a_slot_waits_for() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("q");
-        for slots in [1, 4] {
+        for (slots, names_itself) in [(1, true), (4, true), (1, false)] {
             let q = queue(path.clone(), 4096, slots);
             let (older, _) = q.acquire(&native_entry(), None).unwrap();
+            if !names_itself {
+                // All that 0.1.2 writes.
+                std::fs::write(path.join("slot-0"), "512").unwrap();
+            }
             let first = open_lock(d.path());
             std::thread::scope(|s| {
                 let end = Instant::now() + Duration::from_secs(20);
@@ -1723,7 +1722,7 @@ mod tests {
                 });
                 sleep(Duration::from_millis(100));
                 let its = open_lock(d.path());
-                // As 0.2.0 asks for it.
+                // As they ask for it.
                 while its.try_lock().is_err() {
                     assert!(Instant::now() < end, "it never let go");
                     sleep(FIRST_SLEEP);
@@ -1731,7 +1730,9 @@ mod tests {
                 assert!(!new.is_finished());
                 its.unlock().unwrap();
                 drop(older);
-                drop(new.join().unwrap());
+                let slot = new.join().unwrap();
+                assert!(its.try_lock().is_err(), "it has a slot and not the lock");
+                drop(slot);
             });
         }
     }
@@ -1894,5 +1895,42 @@ mod tests {
             host: 540 * MIB,
         });
         assert!(q.acquire(&entry(512), soon()).is_ok());
+    }
+
+    /// Class: memory that a run takes between the two readings. Read in the other order it would be given twice.
+    #[test]
+    fn what_the_runs_use_is_read_before_the_machine() {
+        static SAMPLE: std::sync::OnceLock<(PathBuf, String)> = std::sync::OnceLock::new();
+        fn machine() -> Option<Machine> {
+            // Written as the machine is read: the run at work took all of its memory just then, and it is still counted as available.
+            if let Some((file, text)) = SAMPLE.get() {
+                std::fs::write(file, text).unwrap();
+            }
+            roomy().map(|m| Machine {
+                memory_mib: 10_000,
+                available_mib: 1000 + 640 + 100,
+                ..m
+            })
+        }
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        let policy = crate::policy::Policy::default().queue;
+        let q = Queue::new(path.clone(), &policy, machine);
+        let (slot, _) = q.acquire(&entry(512), None).unwrap();
+        slot.uses(Used {
+            memory: None,
+            host: 640 * MIB,
+        });
+        let file = usage_dir(&path).join(json_name(&slot.entry.data.local_name));
+        let text = std::fs::read_to_string(&file).unwrap();
+        SAMPLE.set((file.clone(), text)).unwrap();
+        let second = q.acquire_unless(&entry(512), None, soon(), &|| {
+            let _ = std::fs::remove_file(&file);
+            false
+        });
+        assert!(matches!(
+            second,
+            Err(QueueError::TimedOut(Some(WaitsFor::Memory)))
+        ));
     }
 }

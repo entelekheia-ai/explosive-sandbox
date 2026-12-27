@@ -611,7 +611,7 @@ impl Sandbox {
             let turn = turn.await;
             blocking(move || {
                 let _turn = turn;
-                status::output(args.recent, crate::machine()).0
+                status::output(args.recent, crate::machine).0
             })
             .await
         });
