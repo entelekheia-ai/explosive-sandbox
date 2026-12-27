@@ -217,7 +217,8 @@ code is safe; it compares what it can with sources already on the machine, and n
   their content up to the output cap. The clone is destroyed after that is read.
 - **The executable is also a queue**: a global memory budget across concurrent
   runs (default: a fraction of physical RAM) and a maximum number of parallel runs, both in the
-  user's policy file (the author expects to keep parallelism at 1). A run whose ceiling would
+  user's policy file (the author expects to keep parallelism at 1; since the app, the machine's free memory says how many, see
+  [the queue](../reference/queue-and-status.md)). A run whose ceiling would
   exceed the budget, or that finds every slot taken, waits; the verdict records the time queued.
   Because CLI invocations and the MCP server are separate processes, the queue lives on disk, not in
   one process: slot files under the workdir, taken with `flock`, each holding its run's ceiling.

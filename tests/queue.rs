@@ -144,13 +144,14 @@ fn a_killed_holder_releases_its_slot() {
 #[test]
 fn a_ceiling_over_the_remaining_budget_waits() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut a, _) = hold(&dir.path().join("q"), 1000, 2, 700, 1500);
-    // Fits beside A (700 + 200 <= 1000): acquires at once.
-    let (mut c, c_queued) = hold(&dir.path().join("q"), 1000, 2, 200, 0);
+    // Each virtual machine takes 128 MiB of the budget beside its ceiling.
+    let (mut a, _) = hold(&dir.path().join("q"), 1256, 2, 700, 1500);
+    // Fits beside A (828 + 328 <= 1256): acquires at once.
+    let (mut c, c_queued) = hold(&dir.path().join("q"), 1256, 2, 200, 0);
     assert!(c_queued < 1000, "C fits beside A, queued {c_queued}");
     c.wait().unwrap();
-    // 700 + 600 > 1000: waits for A.
-    let (mut b, b_queued) = hold(&dir.path().join("q"), 1000, 2, 600, 0);
+    // 828 + 429 > 1256: waits for A.
+    let (mut b, b_queued) = hold(&dir.path().join("q"), 1256, 2, 301, 0);
     assert!(b_queued >= 1000, "B should have waited, queued {b_queued}");
     a.wait().unwrap();
     b.wait().unwrap();

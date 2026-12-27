@@ -13,6 +13,10 @@
 //! server whose client went away) stays until the next run takes a slot. Version 0.2.0 empties only the slot it
 //! takes.
 //!
+//! A run at work has what it uses in `usage/<localName>.json`, beside the queue directory, written again every few seconds and removed
+//! with its slot. The next run that takes a slot removes what others left there. It is not in the queue directory, where every
+//! change tells the app to read the queue again.
+//!
 //! A run that waits holds a lock on its waiting file, so the file of a process that is gone is known as such
 //! even when its pid belongs to another process by then.
 
@@ -27,8 +31,12 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use crate::context::{Timestamp, owner_alive};
-use crate::dirs::unlink;
+use crate::admission::{Claim, Machine, Rule, Usage, WaitsFor};
+use crate::backend::Used;
+use crate::context::{Timestamp, is_local_name, owner_alive};
+use crate::dirs::{rename, unlink};
+use crate::policy::QueuePolicy;
+use crate::spec::BackendId;
 use crate::state::{QueueEntry, StoredEntry};
 
 const FIRST_SLEEP: Duration = Duration::from_millis(20);
@@ -36,6 +44,8 @@ const MAX_SLEEP: Duration = Duration::from_millis(250);
 /// The most read of a slot or a waiting file; a longer one is no entry.
 const MAX_ENTRY_BYTES: u64 = 64 * 1024;
 const WAITING_DIR: &str = "waiting";
+/// The age from which what a run used says nothing of what it uses.
+const USAGE_LIFE: Duration = Duration::from_secs(10);
 const MUTEX: &str = "queue.lock";
 /// How long a run whose command just started waits for the mutex: nothing watches the command meanwhile.
 const START_WAIT: Duration = Duration::from_millis(250);
@@ -48,7 +58,8 @@ const READ_WAIT: Duration = Duration::from_secs(5);
 pub struct Queue {
     dir: PathBuf,
     budget_mib: u64,
-    max_concurrent: u32,
+    max_concurrent: Option<u32>,
+    machine: fn() -> Option<Machine>,
 }
 
 /// A locked file. Dropping it releases the lock itself and not only this descriptor, of which a child
@@ -72,6 +83,8 @@ pub struct Slot {
     entry: QueueEntry,
     /// What the file held when the slot was taken: `entry` as a line.
     line: String,
+    /// Where what its run uses is written.
+    usage: PathBuf,
 }
 
 impl Slot {
@@ -91,10 +104,43 @@ impl Slot {
         let _ = rewrite(&self.file.0, self.line.as_bytes(), line.as_bytes());
         true
     }
+
+    /// Writes what the run uses now, for whoever reads the queue, in place of what it used before. Best effort: without it the run
+    /// counts for all that it may take.
+    pub fn uses(&self, used: Used) {
+        let mib = |bytes: u64| bytes.div_ceil(1 << 20);
+        let usage = Usage {
+            memory_mib: used.memory.map(mib),
+            host_mib: mib(used.host),
+            at: Timestamp::now().rfc3339(),
+        };
+        let _ = self.write_usage(&usage);
+    }
+
+    fn write_usage(&self, usage: &Usage) -> Result<(), QueueError> {
+        let made = std::fs::DirBuilder::new().mode(0o700).create(&self.usage);
+        if let Err(e) = made
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(e.into());
+        }
+        let dir = open_queue_dir(&self.usage)?;
+        let name = &self.entry.data.local_name;
+        let temporary = temporary_name(name);
+        let file = open(&dir, &temporary, true)?;
+        let text = serde_json::to_vec(usage).map_err(std::io::Error::from)?;
+        file.write_all_at(&text, 0)?;
+        file.set_len(text.len() as u64)?;
+        Ok(rename(&dir, &temporary, &json_name(name))?)
+    }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
+        if let Ok(usage) = open_queue_dir(&self.usage) {
+            unlink(&usage, &temporary_name(&self.entry.data.local_name));
+            unlink(&usage, &json_name(&self.entry.data.local_name));
+        }
         let mutex = mutex_within(&self.dir, END_WAIT);
         // Without the mutex a reader could see the slot held and empty, and count it as the whole budget.
         if mutex.is_some() {
@@ -153,8 +199,8 @@ pub enum QueueError {
     Io(std::io::Error),
     /// The ceiling alone exceeds the whole budget, so waiting could never succeed.
     NeverFits { ceiling_mib: u64, budget_mib: u64 },
-    /// The caller's deadline passed before a slot and budget were available.
-    TimedOut,
+    /// The caller's deadline passed before the run could enter; what it waited for last, when it knew.
+    TimedOut(Option<WaitsFor>),
     /// The caller's `cancelled` check returned true while it waited.
     Cancelled,
     /// Another process held the queue's mutex for as long as a reader waits.
@@ -178,7 +224,7 @@ impl std::fmt::Display for QueueError {
                 f,
                 "a ceiling of {ceiling_mib} MiB can never fit the {budget_mib} MiB queue budget"
             ),
-            QueueError::TimedOut => write!(f, "timed out waiting for a queue slot"),
+            QueueError::TimedOut(_) => write!(f, "timed out waiting for a queue slot"),
             QueueError::Cancelled => write!(f, "cancelled while waiting for a queue slot"),
             QueueError::Busy => write!(
                 f,
@@ -193,6 +239,11 @@ impl std::error::Error for QueueError {}
 /// Where the runs that wait have their files, in the queue directory `queue`.
 pub fn waiting_dir(queue: &Path) -> PathBuf {
     queue.join(WAITING_DIR)
+}
+
+/// Where the runs at work have what they use, for the queue directory `queue`.
+fn usage_dir(queue: &Path) -> PathBuf {
+    queue.with_file_name("usage")
 }
 
 /// Opens the queue directory without following a symlink and requires it to belong to this user
@@ -281,7 +332,7 @@ fn temporary_name(local_name: &str) -> String {
     format!("{local_name}.json.tmp")
 }
 
-fn waiting_name(local_name: &str) -> String {
+fn json_name(local_name: &str) -> String {
     format!("{local_name}.json")
 }
 
@@ -291,6 +342,9 @@ struct Waiting {
     local_name: String,
     /// Locked from before its content was written.
     file: Locked,
+    entry: QueueEntry,
+    /// What the file holds: `entry` as a line.
+    line: String,
 }
 
 impl Waiting {
@@ -316,13 +370,16 @@ impl Waiting {
             dir,
             local_name: local_name.clone(),
             file: Locked(file),
+            entry: entry.clone(),
+            line,
         };
         if !locked {
             return None;
         }
-        waiting.file.0.write_all_at(line.as_bytes(), 0).ok()?;
+        let line = waiting.line.as_bytes();
+        waiting.file.0.write_all_at(line, 0).ok()?;
         let from = CString::new(temporary).ok()?;
-        let to = CString::new(waiting_name(local_name)).ok()?;
+        let to = CString::new(json_name(local_name)).ok()?;
         let fd = waiting.dir.as_raw_fd();
         // SAFETY: a valid descriptor and two C strings.
         if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } != 0 {
@@ -330,12 +387,25 @@ impl Waiting {
         }
         Some(waiting)
     }
+
+    /// Writes that the run waits for `what`, when that is not what the file says. For a caller that holds the queue's mutex, so that no
+    /// reader sees a part of it. In place, since the lock that says that the run lives is on this file.
+    fn waits_for(&mut self, what: WaitsFor) {
+        if self.entry.data.waits_for.replace(what) == Some(what) {
+            return;
+        }
+        if let Ok(line) = self.entry.to_line()
+            && rewrite(&self.file.0, self.line.as_bytes(), line.as_bytes()).is_ok()
+        {
+            self.line = line;
+        }
+    }
 }
 
 impl Drop for Waiting {
     fn drop(&mut self) {
         unlink(&self.dir, &temporary_name(&self.local_name));
-        unlink(&self.dir, &waiting_name(&self.local_name));
+        unlink(&self.dir, &json_name(&self.local_name));
     }
 }
 
@@ -407,6 +477,53 @@ fn empty_free_slots(dir: &OwnedFd) {
             let _ = Locked(file).0.set_len(0);
         }
     }
+}
+
+/// Removes what runs used, but for those that hold a slot, the names in `held`. A file whose name is not a local name's is never touched.
+/// Called with the mutex held, so no run of another name writes meanwhile.
+fn sweep_usage(path: &Path, held: &[String]) {
+    let (Ok(dir), Ok(names)) = (open_queue_dir(path), crate::dirs::names_in(path)) else {
+        return;
+    };
+    for name in names {
+        let of = waiting_owner(&name).filter(|of| is_local_name(of));
+        if of.is_some_and(|of| !held.iter().any(|held| held == of)) {
+            unlink(&dir, &name);
+        }
+    }
+}
+
+/// What the run of `entry`, a holder of the queue at `queue`, uses; `None` when it did not say so in the ten seconds before `now`.
+pub fn usage(queue: &Path, entry: &StoredEntry, now: &Timestamp) -> Option<Usage> {
+    // The name is what an entry says of itself, and only a local name is ever a file name here.
+    let name = entry.data.get("localName")?.as_str()?;
+    let name = is_local_name(name).then(|| json_name(name))?;
+    let dir = open_queue_dir(&usage_dir(queue)).ok()?;
+    let usage: Usage = serde_json::from_slice(&read_bounded(&dir, &name)?).ok()?;
+    let at = Timestamp::parse(&usage.at)?;
+    let is_past = at.millis_since(now) == 0;
+    let is_recent = Duration::from_millis(now.millis_since(&at)) <= USAGE_LIFE;
+    (is_past && is_recent).then(|| Usage {
+        at: at.rfc3339(),
+        ..usage
+    })
+}
+
+/// What the holder of a slot can take, given its `entry` and what it uses. One whose content cannot be told takes the whole budget, which
+/// blocks it instead of overcommitting it, and one that names no known backend is taken for a virtual machine.
+pub fn claim(entry: Option<&StoredEntry>, usage: Option<&Usage>, budget_mib: u64) -> Claim {
+    let of = |name: &str| entry.and_then(|e| e.data.get(name));
+    Claim {
+        ceiling_mib: of("ceilingMiB")
+            .and_then(|c| c.as_u64())
+            .unwrap_or(budget_mib),
+        is_vm: !entry.is_some_and(is_native),
+        host_mib: usage.map(|u| u.host_mib),
+    }
+}
+
+fn is_native(entry: &StoredEntry) -> bool {
+    entry.data.get("backend").and_then(|b| b.as_str()) == Some(BackendId::MacosNative.as_str())
 }
 
 /// The queue as it is at one moment.
@@ -589,28 +706,27 @@ fn read_live(dir: &Path, fd: &OwnedFd) -> Result<Snapshot, QueueError> {
 }
 
 impl Queue {
-    /// A queue over `dir` (created, mode 0700, on first acquire) with a memory budget in MiB and a
-    /// cap on concurrent slots. Takes the values of `QueuePolicy`.
-    pub fn new(dir: PathBuf, budget_mib: u64, max_concurrent: u32) -> Queue {
+    /// A queue over `dir` (created, mode 0700, on first acquire) with the budget and the limit of `policy`. `machine` reads the machine, and
+    /// is asked at every attempt to enter; while it gives `None` runs go one at a time.
+    pub fn new(dir: PathBuf, policy: &QueuePolicy, machine: fn() -> Option<Machine>) -> Queue {
         Queue {
             dir,
-            budget_mib,
-            max_concurrent,
+            budget_mib: policy.memory_budget_mib,
+            max_concurrent: policy.max_concurrent,
+            machine,
         }
     }
 
-    /// Blocks until a slot is free and the ceilings of all held slots plus that of `entry` fit the
-    /// budget, then returns the slot and the milliseconds spent waiting. The slot's file then holds
-    /// `entry` with `heldSince` set.
+    /// Blocks until the [`Rule`] lets the run of `entry` in beside those that hold a slot, then returns the slot and the milliseconds spent
+    /// waiting. The slot's file then holds `entry` with `heldSince` set.
     ///
-    /// Until it returns, the run has a waiting file, mode 0600 in a 0700 directory, that is removed on
+    /// Until it returns, the run has a waiting file, mode 0600 in a 0700 directory, that says what it waits for and is removed on
     /// every exit; a waiting file that cannot be written does not refuse the run. An admission also
-    /// removes the waiting files of dead processes and empties every slot that is free.
+    /// removes the waiting files of dead processes, what runs that are gone used, and empties every slot that is free.
     ///
     /// A ceiling above the whole budget returns `NeverFits` at once; a passed `deadline` returns
-    /// `TimedOut`. A held slot counts its entry's `ceilingMiB`, whichever version wrote it; one whose
-    /// content does not give it counts as the whole budget. A slot held
-    /// by a process that died is free: the kernel dropped its lock. A queue directory that is a
+    /// `TimedOut`. A held slot counts as [`claim`] says, whichever version wrote its entry, and also when it is past the limit of
+    /// this queue. A slot held by a process that died is free: the kernel dropped its lock. A queue directory that is a
     /// symlink, is not owned by the user, or is open to group or others, and a slot file that is a
     /// symlink, return `Io`, as does an `entry` whose `id` the `ref:` scheme refuses.
     pub fn acquire(
@@ -618,14 +734,19 @@ impl Queue {
         entry: &QueueEntry,
         deadline: Option<Instant>,
     ) -> Result<(Slot, u64), QueueError> {
-        self.acquire_unless(entry, deadline, &|| false)
+        self.acquire_unless(entry, None, deadline, &|| false)
     }
 
     /// [`Queue::acquire`] that also gives up with `Cancelled` when `cancelled()` is true, checked
     /// before every attempt, so a caller that no longer wants the slot never takes it.
+    ///
+    /// With `first` it takes the lock of that file before the slot, within the same limits, and holds no slot while it waits for it; the
+    /// lock is held when this returns a slot, and may be when it fails, until the file is closed. Runs with a `first` go one at a time.
+    /// Versions up to 0.2.0 take the two in the other order: while one of theirs holds a slot, this lets go of the lock it needs.
     pub fn acquire_unless(
         &self,
         entry: &QueueEntry,
+        first: Option<&File>,
         deadline: Option<Instant>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(Slot, u64), QueueError> {
@@ -641,13 +762,28 @@ impl Queue {
             .mode(0o700)
             .create(&self.dir)?;
         let mut dir = open_queue_dir(&self.dir)?;
+        let mut waits_for = first.map(|_| WaitsFor::Native);
+        let mut waiter = entry.clone();
+        waiter.data.waits_for = waits_for;
         // Removed on every return below, and by `attempt` on admission.
-        let mut waiting = Waiting::write(&self.dir, entry);
+        let mut waiting = Waiting::write(&self.dir, &waiter);
         let start = Instant::now();
         let mut pause = FIRST_SLEEP;
+        let mut has_first = false;
         loop {
             if cancelled() {
                 return Err(QueueError::Cancelled);
+            }
+            if let Some(first) = first.filter(|_| !has_first) {
+                match first.try_lock() {
+                    Ok(()) => (has_first, waits_for) = (true, None),
+                    Err(TryLockError::Error(e)) => return Err(e.into()),
+                    Err(TryLockError::WouldBlock) => {
+                        waits_for = Some(WaitsFor::Native);
+                        nap(FIRST_SLEEP, deadline, waits_for)?;
+                        continue;
+                    }
+                }
             }
             // The mutex is waited for as the slot is, with the same ends: a process suspended while it holds it stops nobody for good.
             // The mutex has the time a reader gives it even past the deadline, which is about the slot: it is held for moments, and
@@ -658,63 +794,98 @@ impl Queue {
             let Some(mutex) = lock_in_turn(open(&dir, MUTEX, true)?, &gives_up)? else {
                 return Err(match cancelled() {
                     true => QueueError::Cancelled,
-                    false => QueueError::TimedOut,
+                    false => QueueError::TimedOut(waits_for),
                 });
             };
-            match self.attempt(dir, mutex, entry, &mut waiting)? {
+            match self.attempt(dir, mutex, entry, first.is_some(), &mut waiting)? {
                 Ok(slot) => {
                     sweep(&self.dir);
                     let waited = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                     return Ok((slot, waited));
                 }
-                Err(not_taken) => dir = not_taken,
+                Err((not_taken, what)) => {
+                    dir = not_taken;
+                    waits_for = Some(what);
+                }
             }
-            pause = self.nap(pause, deadline)?;
+            if let Some(first) = first.filter(|_| waits_for == Some(WaitsFor::Native)) {
+                first.unlock()?;
+                has_first = false;
+            }
+            pause = nap(pause, deadline, waits_for)?;
         }
     }
 
-    /// Sleeps for `pause`, at most until `deadline`, and gives the next pause; `TimedOut` past the deadline.
-    fn nap(&self, pause: Duration, deadline: Option<Instant>) -> Result<Duration, QueueError> {
-        let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-        if left.is_some_and(|left| left.is_zero()) {
-            return Err(QueueError::TimedOut);
-        }
-        sleep(left.map_or(pause, |left| pause.min(left)));
-        Ok((pause * 2).min(MAX_SLEEP))
-    }
-
-    /// One attempt under the queue's `mutex`; `dir`, the queue directory, goes to the slot, and is given back
-    /// when no slot is free or the budget does not fit.
+    /// One attempt under the queue's `mutex`; `dir`, the queue directory, goes to the slot, and is given back with what the run waits for
+    /// when it does not enter. `one_at_a_time` is for a run that holds the lock of all native runs.
     fn attempt(
         &self,
         dir: OwnedFd,
         mutex: Locked,
         entry: &QueueEntry,
+        one_at_a_time: bool,
         waiting: &mut Option<Waiting>,
-    ) -> Result<Result<Slot, OwnedFd>, QueueError> {
-        let mut chosen: Option<Locked> = None;
-        let mut held_mib: u64 = 0;
-        for i in 0..self.max_concurrent {
-            let name = format!("slot-{i}");
-            let file = open(&dir, &name, true)?;
+    ) -> Result<Result<Slot, (OwnedFd, WaitsFor)>, QueueError> {
+        // Every slot there is, also one past the limit of this queue: a limit can be lowered, and another session can have its own.
+        let mut held = Vec::new();
+        for name in slot_files(&dir)? {
+            let file = match open(&dir, &name, false) {
+                // A link holds no run.
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => continue,
+                file => file?,
+            };
             match file.try_lock() {
-                Ok(()) if chosen.is_none() => chosen = Some(Locked(file)),
                 Ok(()) => drop(Locked(file)),
-                Err(TryLockError::WouldBlock) => {
-                    held_mib = held_mib.saturating_add(self.held_ceiling(&dir, &name));
-                }
+                Err(TryLockError::WouldBlock) => held.push(read_holder(&dir, &name)),
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+        let now = Timestamp::now();
+        let claims: Vec<Claim> = held
+            .iter()
+            .map(|holder| {
+                let usage = holder.as_ref().and_then(|h| usage(&self.dir, h, &now));
+                claim(holder.as_ref(), usage.as_ref(), self.budget_mib)
+            })
+            .collect();
+        let new = Claim {
+            ceiling_mib: entry.data.ceiling_mib,
+            is_vm: entry.data.backend != BackendId::MacosNative,
+            host_mib: None,
+        };
+        let rule = Rule {
+            budget_mib: self.budget_mib,
+            max_concurrent: self.max_concurrent,
+            // After what the runs use: what one takes between the two is asked for twice, and the other way it would be given twice.
+            machine: (self.machine)(),
+        };
+        let what = if one_at_a_time && held.iter().flatten().any(is_native) {
+            Some(WaitsFor::Native)
+        } else {
+            rule.refuses(&claims, &new)
+        };
+        let mut chosen = None;
+        for i in 0..rule.most_at_once() {
+            if what.is_some() || chosen.is_some() {
+                break;
+            }
+            let file = open(&dir, &format!("slot-{i}"), true)?;
+            match file.try_lock() {
+                Ok(()) => chosen = Some(Locked(file)),
+                Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Error(e)) => return Err(e.into()),
             }
         }
         let Some(file) = chosen else {
-            return Ok(Err(dir));
+            let what = what.unwrap_or(WaitsFor::Slot);
+            if let Some(waiting) = waiting {
+                waiting.waits_for(what);
+            }
+            return Ok(Err((dir, what)));
         };
-        if held_mib.saturating_add(entry.data.ceiling_mib) > self.budget_mib {
-            return Ok(Err(dir));
-        }
-        let mut held = entry.clone();
-        held.data.held_since = Some(Timestamp::now().rfc3339());
-        let line = held
+        let mut taken = entry.clone();
+        taken.data.held_since = Some(Timestamp::now().rfc3339());
+        let line = taken
             .to_line()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         file.0
@@ -725,6 +896,10 @@ impl Queue {
                 let _ = file.0.set_len(0);
             })?;
         empty_free_slots(&dir);
+        let usage = usage_dir(&self.dir);
+        let name = |h: &StoredEntry| Some(h.data.get("localName")?.as_str()?.to_owned());
+        let held: Vec<String> = held.iter().flatten().filter_map(name).collect();
+        sweep_usage(&usage, &held);
         // Removed while the mutex is held, so a snapshot never sees one run as holder and waiter.
         drop(waiting.take());
         // Released after the entry is on disk, so a peer never reads it stale.
@@ -732,23 +907,38 @@ impl Queue {
         Ok(Ok(Slot {
             file,
             dir,
-            entry: held,
+            entry: taken,
             line,
+            usage,
         }))
     }
+}
 
-    /// The ceiling recorded in a held slot, as an entry or as the bare number 0.1.2 writes; the whole
-    /// budget when it cannot be told, which blocks the budget instead of overcommitting it.
-    fn held_ceiling(&self, dir: &OwnedFd, name: &str) -> u64 {
-        let ceiling = || {
-            let bytes = read_bounded(dir, name)?;
-            match serde_json::from_slice::<StoredEntry>(&bytes) {
-                Ok(entry) => entry.data.get("ceilingMiB")?.as_u64(),
-                Err(_) => std::str::from_utf8(&bytes).ok()?.trim().parse().ok(),
-            }
-        };
-        ceiling().unwrap_or(self.budget_mib)
+/// Sleeps for `pause`, at most until `deadline`, and gives the next pause; past the deadline, `TimedOut` with `waits_for`.
+fn nap(
+    pause: Duration,
+    deadline: Option<Instant>,
+    waits_for: Option<WaitsFor>,
+) -> Result<Duration, QueueError> {
+    let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+    if left.is_some_and(|left| left.is_zero()) {
+        return Err(QueueError::TimedOut(waits_for));
     }
+    sleep(left.map_or(pause, |left| pause.min(left)));
+    Ok((pause * 2).min(MAX_SLEEP))
+}
+
+/// The entry in a held slot. The bare number 0.1.2 writes is an entry with that ceiling alone.
+fn read_holder(dir: &OwnedFd, name: &str) -> Option<StoredEntry> {
+    let bytes = read_bounded(dir, name)?;
+    serde_json::from_slice(&bytes).ok().or_else(|| {
+        let ceiling: u64 = std::str::from_utf8(&bytes).ok()?.trim().parse().ok()?;
+        Some(StoredEntry {
+            id: String::new(),
+            sets: None,
+            data: serde_json::json!({ "ceilingMiB": ceiling }),
+        })
+    })
 }
 
 #[cfg(test)]
@@ -758,6 +948,27 @@ mod tests {
     use crate::spec::BackendId;
     use crate::state::Entry;
     use std::time::Duration;
+
+    /// A machine with room for all that a test starts.
+    fn roomy() -> Option<Machine> {
+        Some(Machine {
+            memory_mib: 65536,
+            available_mib: 60000,
+            pressure: crate::admission::Pressure::Normal,
+            processors: 16,
+        })
+    }
+
+    /// What two virtual machines count in the budget beside their ceilings.
+    const TWO: u64 = 2 * crate::admission::HEADROOM_MIB;
+
+    fn queue(dir: PathBuf, budget_mib: u64, max_concurrent: u32) -> Queue {
+        let policy = QueuePolicy {
+            memory_budget_mib: budget_mib,
+            max_concurrent: Some(max_concurrent),
+        };
+        Queue::new(dir, &policy, roomy)
+    }
 
     fn entry(ceiling_mib: u64) -> QueueEntry {
         let run = RunContext::mint(Entry::Cli, None, false);
@@ -769,7 +980,7 @@ mod tests {
     fn a_mutex_never_let_go_of_ends_every_wait_in_time() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("q");
-        let q = Queue::new(path.clone(), 100, 1);
+        let q = queue(path.clone(), 100, 1);
         drop(q.acquire(&entry(1), None).unwrap());
         let suspended = File::open(path.join(MUTEX)).unwrap();
         suspended.lock().unwrap();
@@ -779,7 +990,7 @@ mod tests {
             // At once, because each takes the five seconds it gives the mutex.
             s.spawn(|| {
                 let waited = q.acquire(&entry(1), late);
-                assert!(matches!(waited, Err(QueueError::TimedOut)));
+                assert!(matches!(waited, Err(QueueError::TimedOut(_))));
             });
             s.spawn(|| assert!(matches!(snapshot(&path), Err(QueueError::Busy))));
         });
@@ -787,7 +998,7 @@ mod tests {
         // Who no longer wants the slot does not wait for the mutex either.
         let at = Instant::now();
         let unwanted = || at.elapsed() > Duration::from_millis(400);
-        let gone = q.acquire_unless(&entry(1), None, &unwanted);
+        let gone = q.acquire_unless(&entry(1), None, None, &unwanted);
         assert!(matches!(gone, Err(QueueError::Cancelled)));
         assert!(at.elapsed() < Duration::from_secs(2));
         // One reader that comes back leaves no more threads than the first did.
@@ -810,7 +1021,7 @@ mod tests {
     #[test]
     fn never_fits_returns_at_once() {
         let d = tempfile::tempdir().unwrap();
-        let q = Queue::new(d.path().join("q"), 100, 1);
+        let q = queue(d.path().join("q"), 100, 1);
         match q.acquire(&entry(101), None) {
             Err(QueueError::NeverFits {
                 ceiling_mib: 101,
@@ -823,33 +1034,33 @@ mod tests {
     #[test]
     fn times_out_at_the_deadline_while_a_slot_is_held() {
         let d = tempfile::tempdir().unwrap();
-        let q = Queue::new(d.path().join("q"), 100, 1);
+        let q = queue(d.path().join("q"), 100, 1);
         let (_held, _) = q.acquire(&entry(10), None).unwrap();
         let start = Instant::now();
         let r = q.acquire(
             &entry(10),
             Some(Instant::now() + Duration::from_millis(150)),
         );
-        assert!(matches!(r, Err(QueueError::TimedOut)));
+        assert!(matches!(r, Err(QueueError::TimedOut(_))));
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
     fn an_unparsable_held_slot_counts_as_the_whole_budget() {
         let d = tempfile::tempdir().unwrap();
-        let q = Queue::new(d.path().join("q"), 100, 2);
+        let q = queue(d.path().join("q"), 100, 2);
         let (held, _) = q.acquire(&entry(10), None).unwrap();
         // Corrupt the held slot's content: the other slot must now be blocked by the budget.
         std::fs::write(d.path().join("q/slot-0"), "garbage").unwrap();
         let r = q.acquire(&entry(1), Some(Instant::now() + Duration::from_millis(150)));
-        assert!(matches!(r, Err(QueueError::TimedOut)));
+        assert!(matches!(r, Err(QueueError::TimedOut(_))));
         drop(held);
     }
 
     #[test]
     fn a_free_queue_acquires_without_waiting() {
         let d = tempfile::tempdir().unwrap();
-        let q = Queue::new(d.path().join("q"), 100, 2);
+        let q = queue(d.path().join("q"), 100 + TWO, 2);
         let (_a, queued) = q.acquire(&entry(60), None).unwrap();
         assert!(queued < 100);
         let (_b, _) = q.acquire(&entry(40), None).unwrap();
@@ -864,7 +1075,7 @@ mod tests {
         let victim = d.path().join("victim");
         std::fs::write(&victim, "keep").unwrap();
 
-        let q = Queue::new(d.path().join("q"), 100, 1);
+        let q = queue(d.path().join("q"), 100, 1);
         drop(q.acquire(&entry(10), None).unwrap());
         std::fs::remove_file(d.path().join("q/slot-0")).unwrap();
         std::os::unix::fs::symlink(&victim, d.path().join("q/slot-0")).unwrap();
@@ -891,7 +1102,7 @@ mod tests {
             .create(d.path().join("real"))
             .unwrap();
         std::os::unix::fs::symlink(d.path().join("real"), d.path().join("link")).unwrap();
-        let q = Queue::new(d.path().join("link"), 100, 1);
+        let q = queue(d.path().join("link"), 100, 1);
         assert!(matches!(
             q.acquire(&entry(10), None),
             Err(QueueError::Io(_))
@@ -905,7 +1116,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("q");
         drop(
-            Queue::new(path.clone(), 1000, 3)
+            queue(path.clone(), 1000, 3)
                 .acquire(&entry(1), None)
                 .unwrap(),
         );
@@ -915,7 +1126,7 @@ mod tests {
         std::thread::scope(|s| {
             for _ in 0..3 {
                 s.spawn(|| {
-                    let q = Queue::new(path.clone(), 1000, 3);
+                    let q = queue(path.clone(), 1000, 3);
                     let mut e = entry(10);
                     e.data.argv = Some(vec!["work".repeat(1000)]);
                     while !stop.load(relaxed) {
@@ -946,7 +1157,7 @@ mod tests {
     fn a_released_slot_is_empty_and_free() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("q");
-        let (slot, _) = Queue::new(path.clone(), 100, 1)
+        let (slot, _) = queue(path.clone(), 100, 1)
             .acquire(&entry(1), None)
             .unwrap();
         slot.started(Timestamp::now(), true);
@@ -964,7 +1175,7 @@ mod tests {
     fn an_admission_empties_every_free_slot() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("q");
-        let q = Queue::new(path.clone(), 100, 2);
+        let q = queue(path.clone(), 100 + TWO, 2);
         let (_held, _) = q.acquire(&entry(10), None).unwrap();
         let held = std::fs::read(path.join("slot-0")).unwrap();
         for name in ["slot-1", "slot-2", "slot-7", "notes"] {
@@ -1039,11 +1250,11 @@ mod tests {
         for name in ["queue-holder.json", "queue-holder-started.json"] {
             let d = tempfile::tempdir().unwrap();
             let path = d.path().join("q");
-            let q = Queue::new(path.clone(), 600, 2);
+            let q = queue(path.clone(), 600 + TWO, 2);
             let (_held, _) = q.acquire(&entry(1), None).unwrap();
             std::fs::copy(dir.join(name), path.join("slot-0")).unwrap();
             let refused = q.acquire(&entry(600 - 512 + 1), soon());
-            assert!(matches!(refused, Err(QueueError::TimedOut)), "{name}");
+            assert!(matches!(refused, Err(QueueError::TimedOut(_))), "{name}");
             q.acquire(&entry(600 - 512), soon()).unwrap();
         }
     }
@@ -1073,7 +1284,7 @@ mod tests {
     fn a_held_slot_holds_the_entry_with_held_since() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("q");
-        let q = Queue::new(path.clone(), 100, 1);
+        let q = queue(path.clone(), 100, 1);
         let e = entry(10);
         let (_held, _) = q.acquire(&e, None).unwrap();
         let got = slot_json(&path);
@@ -1087,14 +1298,14 @@ mod tests {
     fn a_later_versions_entry_counts_only_what_it_holds() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("q");
-        let q = Queue::new(path.clone(), 100, 2);
+        let q = queue(path.clone(), 100 + TWO, 2);
         let (_held, _) = q.acquire(&entry(10), None).unwrap();
         let later =
             r#"{"id":"x","data":{"formatVersion":9,"backend":"new","ceilingMiB":60,"more":1}}"#;
         std::fs::write(path.join("slot-0"), later).unwrap();
         assert!(matches!(
             q.acquire(&entry(41), soon()),
-            Err(QueueError::TimedOut)
+            Err(QueueError::TimedOut(_))
         ));
         q.acquire(&entry(40), soon()).unwrap();
     }
@@ -1104,7 +1315,7 @@ mod tests {
     fn a_slot_that_is_no_entry_counts_as_the_whole_budget() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("q");
-        let q = Queue::new(path.clone(), 100, 2);
+        let q = queue(path.clone(), 100, 2);
         let (_held, _) = q.acquire(&entry(10), None).unwrap();
         let big = format!(
             r#"{{"id":"x","data":{{"ceilingMiB":1,"pad":"{}"}}}}"#,
@@ -1119,7 +1330,7 @@ mod tests {
             std::fs::write(path.join("slot-0"), text).unwrap();
             assert!(matches!(
                 q.acquire(&entry(1), soon()),
-                Err(QueueError::TimedOut)
+                Err(QueueError::TimedOut(_))
             ));
         }
     }
@@ -1129,12 +1340,12 @@ mod tests {
     fn a_bare_number_in_a_held_slot_is_its_ceiling() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("q");
-        let q = Queue::new(path.clone(), 100, 2);
+        let q = queue(path.clone(), 100 + TWO, 2);
         let (_held, _) = q.acquire(&entry(1), None).unwrap();
         std::fs::write(path.join("slot-0"), "60").unwrap();
         assert!(matches!(
             q.acquire(&entry(41), soon()),
-            Err(QueueError::TimedOut)
+            Err(QueueError::TimedOut(_))
         ));
         q.acquire(&entry(40), soon()).unwrap();
     }
@@ -1144,7 +1355,7 @@ mod tests {
     fn a_waiting_file_replaces_its_name_and_is_not_written_in_place() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("q");
-        let q = Queue::new(path.clone(), 100, 1);
+        let q = queue(path.clone(), 100, 1);
         let (_held, _) = q.acquire(&entry(100), None).unwrap();
         let e = entry(1);
         let waiting = path.join(WAITING_DIR);
@@ -1153,10 +1364,13 @@ mod tests {
             .mode(0o700)
             .create(&waiting)
             .unwrap();
-        let name = waiting.join(waiting_name(&e.data.local_name));
+        let name = waiting.join(json_name(&e.data.local_name));
         std::fs::write(&name, "before").unwrap();
         let mut before = File::open(&name).unwrap();
-        assert!(matches!(q.acquire(&e, soon()), Err(QueueError::TimedOut)));
+        assert!(matches!(
+            q.acquire(&e, soon()),
+            Err(QueueError::TimedOut(_))
+        ));
         let mut text = String::new();
         before.read_to_string(&mut text).unwrap();
         assert_eq!(text, "before");
@@ -1166,7 +1380,7 @@ mod tests {
     fn a_snapshot_waits_for_an_admission_in_progress() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("q");
-        let (_held, _) = Queue::new(path.clone(), 100, 1)
+        let (_held, _) = queue(path.clone(), 100, 1)
             .acquire(&entry(1), None)
             .unwrap();
         let admission = File::open(path.join("queue.lock")).unwrap();
@@ -1184,7 +1398,7 @@ mod tests {
     fn a_waiting_file_exists_while_it_waits_and_goes_on_every_exit() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("q");
-        let q = Queue::new(path.clone(), 100, 1);
+        let q = queue(path.clone(), 100, 1);
         let (held, _) = q.acquire(&entry(10), None).unwrap();
         assert!(waiting_names(&path).is_empty(), "admitted");
 
@@ -1195,16 +1409,18 @@ mod tests {
             let text = std::fs::read_to_string(path.join("waiting").join(&name)).ok();
             *seen.borrow_mut() = text;
         };
-        let r = q.acquire_unless(&e, soon(), &|| {
+        let r = q.acquire_unless(&e, None, soon(), &|| {
             look();
             false
         });
-        assert!(matches!(r, Err(QueueError::TimedOut)));
+        assert!(matches!(r, Err(QueueError::TimedOut(_))));
         let text = seen.borrow_mut().take().expect("a waiting file");
-        assert_eq!(serde_json::from_str::<QueueEntry>(&text).unwrap(), e);
+        let mut waiter: QueueEntry = serde_json::from_str(&text).unwrap();
+        assert_eq!(waiter.data.waits_for.take(), Some(WaitsFor::Slot));
+        assert_eq!(waiter, e);
         assert!(waiting_names(&path).is_empty(), "timed out");
 
-        let r = q.acquire_unless(&e, None, &|| {
+        let r = q.acquire_unless(&e, None, None, &|| {
             look();
             true
         });
@@ -1213,7 +1429,7 @@ mod tests {
         assert!(waiting_names(&path).is_empty(), "cancelled");
         drop(held);
 
-        let r = q.acquire_unless(&e, None, &|| {
+        let r = q.acquire_unless(&e, None, None, &|| {
             look();
             std::fs::remove_file(path.join("slot-0")).unwrap();
             std::os::unix::fs::symlink(d.path().join("v"), path.join("slot-0")).unwrap();
@@ -1228,7 +1444,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("q");
         assert!(
-            Queue::new(path.clone(), 100, 1)
+            queue(path.clone(), 100, 1)
                 .acquire(&entry(101), None)
                 .is_err()
         );
@@ -1240,7 +1456,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("q");
-        let q = Queue::new(path.clone(), 100, 1);
+        let q = queue(path.clone(), 100, 1);
         drop(q.acquire(&entry(1), None).unwrap());
 
         // The final name is a directory: the rename fails and the temporary file is removed.
@@ -1269,7 +1485,7 @@ mod tests {
     fn an_admission_sweeps_the_files_of_dead_processes_only() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("q");
-        let q = Queue::new(path.clone(), 100, 1);
+        let q = queue(path.clone(), 100, 1);
         drop(q.acquire(&entry(1), None).unwrap());
         let (dead, live) = (dead_pid(), std::process::id());
         let stamp = "20261210T140311123456789Z";
@@ -1298,7 +1514,7 @@ mod tests {
     fn a_file_left_by_a_dead_run_goes_even_when_its_pid_is_in_use() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("q");
-        let q = Queue::new(path.clone(), 100, 1);
+        let q = queue(path.clone(), 100, 1);
         drop(q.acquire(&entry(1), None).unwrap());
         let write = |n: u32, end: &str, content: &str| {
             let name = format!(
@@ -1330,12 +1546,12 @@ mod tests {
     fn a_run_that_waits_is_seen_and_not_swept() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("q");
-        let q = Queue::new(path.clone(), 100, 1);
+        let q = queue(path.clone(), 100, 1);
         let _held = q.acquire(&entry(1), None).unwrap();
         let mut waiter = entry(1);
         waiter.data.timeout_ms = Some(1000);
         let seen = std::cell::Cell::new(0);
-        let r = q.acquire_unless(&waiter, None, &|| {
+        let r = q.acquire_unless(&waiter, None, None, &|| {
             sweep(&path);
             seen.set(snapshot(&path).unwrap().waiters.len());
             true
@@ -1349,14 +1565,14 @@ mod tests {
     fn a_snapshot_shows_holders_and_live_waiters() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("q");
-        let q = Queue::new(path.clone(), 100, 2);
+        let q = queue(path.clone(), 100, 2);
         let holder = entry(100);
         let (held, _) = q.acquire(&holder, None).unwrap();
         let waiter = entry(5);
         let dead = format!("r{}-0-20261210T140311123456789Z.json", dead_pid());
 
         let seen = std::cell::RefCell::new(None);
-        let r = q.acquire_unless(&waiter, None, &|| {
+        let r = q.acquire_unless(&waiter, None, None, &|| {
             std::fs::write(path.join("waiting").join(&dead), r#"{"id":"d","data":{}}"#).unwrap();
             *seen.borrow_mut() = Some(snapshot(&path).unwrap());
             true
@@ -1394,7 +1610,7 @@ mod tests {
     fn an_admitted_run_is_a_holder_and_not_a_waiter() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("q");
-        let (_held, _) = Queue::new(path.clone(), 100, 1)
+        let (_held, _) = queue(path.clone(), 100, 1)
             .acquire(&entry(1), None)
             .unwrap();
         let got = snapshot(&path).unwrap();
@@ -1430,5 +1646,253 @@ mod tests {
                 }
             });
         }
+    }
+
+    fn native_entry() -> QueueEntry {
+        let run = RunContext::mint(Entry::Cli, None, false);
+        QueueEntry::waiting(&run, BackendId::MacosNative, 10)
+    }
+
+    /// The lock of all native runs, as another process has it open.
+    fn open_lock(d: &Path) -> File {
+        let path = d.join("native.lock");
+        let options = || {
+            File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+        };
+        options().unwrap()
+    }
+
+    fn waits_for(q: &Path) -> Option<serde_json::Value> {
+        let waiters = snapshot(q).unwrap().waiters;
+        waiters.first()?.data.get("waitsFor").cloned()
+    }
+
+    #[test]
+    fn a_native_run_waits_for_the_lock_with_no_slot_and_within_the_limits_of_the_queue() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        let q = queue(path.clone(), 4096, 1);
+        let other = open_lock(d.path());
+        other.lock().unwrap();
+        let first = open_lock(d.path());
+        let late = q.acquire_unless(&native_entry(), Some(&first), soon(), &|| false);
+        assert!(matches!(
+            late,
+            Err(QueueError::TimedOut(Some(WaitsFor::Native)))
+        ));
+        let asked = std::cell::Cell::new(0);
+        let gone = q.acquire_unless(&native_entry(), Some(&first), None, &|| {
+            asked.set(asked.get() + 1);
+            if asked.get() == 2 {
+                assert_eq!(waits_for(&path), Some("native".into()));
+                // The only slot is there for a run that does not need the lock.
+                drop(q.acquire(&entry(10), soon()).unwrap());
+            }
+            asked.get() > 3
+        });
+        assert!(matches!(gone, Err(QueueError::Cancelled)));
+        assert!(waiting_names(&path).is_empty());
+        other.unlock().unwrap();
+        let slot = q.acquire_unless(&native_entry(), Some(&first), soon(), &|| false);
+        assert!(slot.is_ok());
+        assert!(other.try_lock().is_err(), "the run has the lock");
+    }
+
+    /// 0.2.0 takes its slot and then waits for the lock. Each of the two would have what the other waits for.
+    #[test]
+    fn a_native_run_lets_go_of_the_lock_that_the_holder_of_a_slot_waits_for() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        for slots in [1, 4] {
+            let q = queue(path.clone(), 4096, slots);
+            let (older, _) = q.acquire(&native_entry(), None).unwrap();
+            let first = open_lock(d.path());
+            std::thread::scope(|s| {
+                let end = Instant::now() + Duration::from_secs(20);
+                let q = &q;
+                let first = &first;
+                let new = s.spawn(move || {
+                    let entered =
+                        q.acquire_unless(&native_entry(), Some(first), Some(end), &|| false);
+                    entered.unwrap().0
+                });
+                sleep(Duration::from_millis(100));
+                let its = open_lock(d.path());
+                // As 0.2.0 asks for it.
+                while its.try_lock().is_err() {
+                    assert!(Instant::now() < end, "it never let go");
+                    sleep(FIRST_SLEEP);
+                }
+                assert!(!new.is_finished());
+                its.unlock().unwrap();
+                drop(older);
+                drop(new.join().unwrap());
+            });
+        }
+    }
+
+    /// What a run waits for is in its file while it does, and in the error of one that waited too long.
+    #[test]
+    fn a_run_says_what_it_waits_for() {
+        static MACHINE: std::sync::Mutex<Option<Machine>> = std::sync::Mutex::new(None);
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        let mut policy = crate::policy::Policy::default().queue;
+        let q =
+            |policy: &QueuePolicy| Queue::new(path.clone(), policy, || *MACHINE.lock().unwrap());
+        let make = |available_mib, pressure| {
+            *MACHINE.lock().unwrap() = Some(Machine {
+                memory_mib: 24576,
+                available_mib,
+                pressure,
+                processors: 12,
+            });
+        };
+        use crate::admission::Pressure::*;
+        make(20000, Normal);
+        let (held, _) = q(&policy).acquire(&entry(1024), None).unwrap();
+        let expect = |q: Queue, ceiling, what: WaitsFor| {
+            let seen = std::cell::Cell::new(None);
+            let look = || {
+                seen.set(waits_for(&path));
+                false
+            };
+            let end = Some(Instant::now() + Duration::from_millis(100));
+            let late = q.acquire_unless(&entry(ceiling), None, end, &look);
+            let Err(QueueError::TimedOut(said)) = late else {
+                panic!("{what:?}: it entered");
+            };
+            assert_eq!(said, Some(what));
+            assert_eq!(seen.take(), Some(serde_json::to_value(what).unwrap()));
+        };
+        expect(q(&policy), 3000, WaitsFor::Budget);
+        make(3000, Normal);
+        expect(q(&policy), 512, WaitsFor::Memory);
+        make(20000, Warning);
+        expect(q(&policy), 512, WaitsFor::Pressure);
+        make(20000, Normal);
+        policy.max_concurrent = Some(1);
+        expect(q(&policy), 512, WaitsFor::Slot);
+        policy.max_concurrent = None;
+        let (second, _) = q(&policy).acquire(&entry(512), soon()).unwrap();
+        assert!(second.entry.data.waits_for.is_none());
+        drop((held, second));
+        make(20000, Critical);
+        expect(q(&policy), 512, WaitsFor::Pressure);
+    }
+
+    /// Under a limit lowered since, or one that another session has.
+    #[test]
+    fn a_slot_past_the_limit_counts_while_it_is_held() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        let q = queue(path.clone(), 4096, 3);
+        let held: Vec<_> = (0..3)
+            .map(|_| q.acquire(&entry(10), None).unwrap().0)
+            .collect();
+        let [first, _, third] = held.try_into().ok().unwrap();
+        drop(first);
+        let refused = queue(path.clone(), 4096, 1).acquire(&entry(10), soon());
+        assert!(matches!(
+            refused,
+            Err(QueueError::TimedOut(Some(WaitsFor::Slot)))
+        ));
+        drop(third);
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn what_a_run_uses_is_read_while_it_is_fresh_and_goes_with_its_slot() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("q");
+        let q = queue(path.clone(), 4096, 2);
+        let (slot, _) = q.acquire(&entry(512), None).unwrap();
+        let holder = || snapshot(&path).unwrap().holders.remove(0).unwrap();
+        let now = || usage(&path, &holder(), &Timestamp::now());
+        assert_eq!(now(), None);
+        assert!(!usage_dir(&path).exists(), "a reader makes nothing");
+        slot.uses(Used {
+            memory: Some(5 * MIB),
+            host: 200 * MIB,
+        });
+        slot.uses(Used {
+            memory: None,
+            host: 300 * MIB,
+        });
+        let used = now().unwrap();
+        assert_eq!((used.memory_mib, used.host_mib), (None, 300));
+
+        let names = || crate::dirs::names_in(&usage_dir(&path)).unwrap();
+        let file = usage_dir(&path).join(&names()[0]);
+        let at = |second: u32| format!("2026-12-10T14:03:{second:02}Z");
+        std::fs::write(&file, format!(r#"{{"hostMiB":7,"at":"{}"}}"#, at(20))).unwrap();
+        for (second, is_read) in [(19, false), (20, true), (30, true), (31, false)] {
+            let then = Timestamp::parse(&at(second)).unwrap();
+            assert_eq!(
+                usage(&path, &holder(), &then).is_some(),
+                is_read,
+                "{second}"
+            );
+        }
+        for text in ["", "{}", r#"{"hostMiB":7,"at":"now"}"#, r#"{"hostMiB":-7}"#] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(now(), None, "{text}");
+        }
+        // A slot can say any name.
+        for name in ["../q/slot-0", "/etc/hosts", "notes"] {
+            let mut entry = holder();
+            entry.data["localName"] = name.into();
+            assert_eq!(usage(&path, &entry, &Timestamp::now()), None);
+        }
+
+        // Of a run that is gone, and of nobody.
+        let gone = "r1-0-20261210T140311123456789Z";
+        for name in [
+            format!("{gone}.json"),
+            format!("{gone}.json.tmp"),
+            "notes".into(),
+        ] {
+            std::fs::write(usage_dir(&path).join(name), "{}").unwrap();
+        }
+        let (other, _) = q.acquire(&entry(1), None).unwrap();
+        let mut want = vec![json_name(&slot.entry.data.local_name), "notes".to_owned()];
+        let mut have = names();
+        have.sort();
+        want.sort();
+        assert_eq!(have, want);
+        drop((slot, other));
+        assert_eq!(names(), ["notes"]);
+    }
+
+    /// The memory a run at work has taken is no longer available, and is not asked for again.
+    #[test]
+    fn a_run_enters_beside_one_whose_use_is_known() {
+        fn machine() -> Option<Machine> {
+            roomy().map(|m| Machine {
+                memory_mib: 10_000,
+                available_mib: 1000 + 640 + 100,
+                ..m
+            })
+        }
+        let d = tempfile::tempdir().unwrap();
+        let policy = crate::policy::Policy::default().queue;
+        let q = Queue::new(d.path().join("q"), &policy, machine);
+        let (slot, _) = q.acquire(&entry(512), None).unwrap();
+        let short = q.acquire(&entry(512), soon());
+        assert!(matches!(
+            short,
+            Err(QueueError::TimedOut(Some(WaitsFor::Memory)))
+        ));
+        slot.uses(Used {
+            memory: Some(0),
+            host: 540 * MIB,
+        });
+        assert!(q.acquire(&entry(512), soon()).is_ok());
     }
 }

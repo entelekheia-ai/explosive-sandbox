@@ -4,6 +4,7 @@
 //! Another version of the binary than the app's may have written the data, so each field is read on its own:
 //! one that is missing or of another type than expected is absent, and the rest of the entry stands.
 
+use explosive_sandbox_core::admission;
 use explosive_sandbox_core::context::container_name;
 use explosive_sandbox_core::spec::BackendId;
 use explosive_sandbox_core::state;
@@ -79,6 +80,38 @@ pub struct Entry {
     pub queued_ms: Option<u64>,
     /// What the backend enforced, ordered by name.
     pub enforced: Option<Vec<Enforcement>>,
+    /// What a run that holds a slot uses; absent when it did not say so in the last ten seconds.
+    #[uniffi(default = None)]
+    pub usage: Option<Usage>,
+    /// What a run that waits is waiting for; absent until it knows, and for a run of an older version.
+    #[uniffi(default = None)]
+    pub waits_for: Option<WaitsFor>,
+}
+
+/// The memory a run at work uses.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Usage {
+    /// What the workload uses, in MiB; absent when it is not known.
+    pub memory_mib: Option<u64>,
+    /// What the run takes of the Mac's memory, in MiB.
+    pub host_mib: u64,
+    /// When it was measured, RFC 3339 in UTC.
+    pub at: String,
+}
+
+/// What a run that waits is waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum WaitsFor {
+    /// As many runs are at work as may be.
+    Slot,
+    /// The policy's memory budget.
+    Budget,
+    /// Memory that is available.
+    Memory,
+    /// macOS to be less short of memory.
+    Pressure,
+    /// The native run at work.
+    Native,
 }
 
 /// One thing the backend enforces, and how strongly.
@@ -156,6 +189,18 @@ impl From<StatusEntry> for Entry {
             duration_ms: count("/verdict/durationMs"),
             queued_ms: count("/verdict/queuedMs"),
             enforced: at("/verdict/enforced").and_then(enforced),
+            usage: from.usage.map(|u| Usage {
+                memory_mib: u.memory_mib,
+                host_mib: u.host_mib,
+                at: u.at,
+            }),
+            waits_for: from.waits_for.map(|w| match w {
+                admission::WaitsFor::Slot => WaitsFor::Slot,
+                admission::WaitsFor::Budget => WaitsFor::Budget,
+                admission::WaitsFor::Memory => WaitsFor::Memory,
+                admission::WaitsFor::Pressure => WaitsFor::Pressure,
+                admission::WaitsFor::Native => WaitsFor::Native,
+            }),
             data_json: data.as_ref().map(Value::to_string),
             id,
         }
@@ -208,6 +253,12 @@ mod tests {
             }),
             clipped: true,
             verification: None,
+            usage: Some(admission::Usage {
+                memory_mib: Some(48),
+                host_mib: 300,
+                at: "2026-12-10T14:03:20Z".into(),
+            }),
+            waits_for: Some(admission::WaitsFor::Memory),
         })
     }
 
@@ -304,6 +355,12 @@ mod tests {
                     enforcement("memory", "hard"),
                     enforcement("tree", "contained"),
                 ]),
+                usage: Some(Usage {
+                    memory_mib: Some(48),
+                    host_mib: 300,
+                    at: "2026-12-10T14:03:20Z".into(),
+                }),
+                waits_for: Some(WaitsFor::Memory),
             }
         );
     }
@@ -454,6 +511,8 @@ mod tests {
             omitted: None,
             clipped: false,
             verification: None,
+            usage: None,
+            waits_for: None,
         });
         assert_eq!((&entry.id, &entry.data_json), (&None, &None));
         assert_eq!(entry.local_name, None);

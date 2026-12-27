@@ -2,6 +2,7 @@
 //! The one function that takes a spec to a verdict. The CLI's `run` and the MCP server's `sandbox_run`
 //! both call it, so a spec yields the same verdict whichever way it arrives.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,7 @@ use crate::certificate;
 use crate::context::{RunContext, owner_alive};
 use crate::data;
 use crate::drive::{Ended, drive};
+use crate::machine;
 use crate::packages::Managers;
 use crate::policy::{ContainerService, Policy, Refusal, ResolvedRun};
 use crate::spec::{BackendId, DiskMode, RunSpec};
@@ -34,7 +36,7 @@ fn queue_wait(timeout_ms: u64) -> Duration {
 /// Never fails: every way a request can end without running is a `refused` verdict whose refusal
 /// says why, with `backend` and `enforced` set once the backend was chosen. A policy or data directory
 /// that does not exist is refused naming `setup`. `queuedMs` is the queue wait plus, for `macos-native`,
-/// the wait for the per-user native lock. Blocks for as long as the run and its queue wait take; the
+/// the wait for the per-user native lock, which comes first, and for what the native run before left. Blocks for as long as the run and its queue wait take; the
 /// queue wait is bounded by the run's timeout (at least 60 s) and past it the run is refused naming the
 /// queue. A data directory, `policy.json` or `launchers/` that another user owns or that group or
 /// others can write to is refused naming the path. `context` names the run in the queue and names its stage.
@@ -70,23 +72,24 @@ pub fn run_text(
     let mut ended = match run.backend {
         BackendId::MacosNative => {
             let backend = NativeBackend::new(data.clone());
-            drive(&backend, &policy, &run, context, &data, wait, stop, |id| {
+            let make_stage = |id: &str, lock: Option<File>| {
                 let started = Instant::now();
-                // The per-user native lock gets the same wait as the queue, and the same cancellation.
-                let stage = backend.stage_until(
+                let stage = backend.stage_under(
+                    lock.expect("the lock the backend asked for"),
                     id,
                     run.project.as_deref(),
                     &run.files,
                     run.cwd.as_deref(),
                     &policy.masks,
-                    Some(started + wait),
-                    cancelled,
                 )?;
                 stage.leave_to(data::trash_dir(&data));
                 let waited = started.elapsed().saturating_sub(stage.built());
                 hash_stage(&stage, &run, context, cancelled);
                 Ok((stage, millis(waited)))
-            })
+            };
+            drive(
+                &backend, &policy, &run, context, &data, machine, wait, stop, make_stage,
+            )
         }
         BackendId::AppleContainer => {
             let image = run
@@ -98,7 +101,7 @@ pub fn run_text(
             let backend = ContainerBackend::new(image)
                 .with_service(service)
                 .with_project_of(context);
-            drive(&backend, &policy, &run, context, &data, wait, stop, |id| {
+            let make_stage = |id: &str, _: Option<File>| {
                 let orphans = stopping_orphans(data::container_root(&data));
                 let stage = container_stage(&data, id, &run, &policy, &orphans)?;
                 stage.leave_to(data::trash_dir(&data));
@@ -108,7 +111,10 @@ pub fn run_text(
                     hash_stage(&stage, &run, context, cancelled);
                 });
                 Ok((Box::new(stage), 0))
-            })
+            };
+            drive(
+                &backend, &policy, &run, context, &data, machine, wait, stop, make_stage,
+            )
         }
     };
     if let Some(provenance) = &mut ended.provenance {

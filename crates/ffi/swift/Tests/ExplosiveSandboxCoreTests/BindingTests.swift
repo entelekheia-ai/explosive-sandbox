@@ -131,6 +131,8 @@ final class BindingTests: XCTestCase {
     XCTAssertNil(holder.verdict)
     XCTAssertEqual(
       status.budget, Budget(memoryBudgetMib: 4096, maxConcurrent: 2, heldMib: 512))
+    XCTAssertEqual(status.machine?.memoryMib, ProcessInfo.processInfo.physicalMemory >> 20)
+    XCTAssertNil(holder.usage)
     XCTAssertEqual(status.recent, [])
   }
 

@@ -67,6 +67,9 @@ case "$*" in
   printf "== memory.peak\n10485760\n== memory.events\noom_kill $oom\n== pids.peak\n3\n== pids.events\nmax 0\n"
   [ "$ES_FAKE_CASE" != vm-gone-after-counters ] || end_vm ;;
 *cgroup.kill*) : > "$d/killed" ;;
+*memory.current)
+  [ "$ES_FAKE_CASE" != timeout-memory-hangs ] || while [ -d "$d" ]; do sleep 0.1; done
+  echo 1048576 ;;
 *) echo "the fake does not know: $*" >&2; exit 64 ;;
 esac
 "#;
@@ -325,6 +328,15 @@ fn a_timeout_stands_when_the_counters_are_lost() {
     let v = run_case("timeout-counters-lost", 700);
     assert_eq!(v.verdict, VerdictKind::Timeout, "{v:?}");
     assert_eq!((v.peak_mib, v.interruption.as_deref()), (None, None));
+    assert_kept(&v);
+}
+
+/// The question for the workload's memory is put 2 s after the start, and given up on 5 s later.
+#[test]
+fn a_question_for_the_memory_that_hangs_delays_no_timeout() {
+    let v = run_case("timeout-memory-hangs", 3000);
+    assert_eq!(v.verdict, VerdictKind::Timeout, "{v:?}");
+    assert!((3000..6500).contains(&v.duration_ms), "{v:?}");
     assert_kept(&v);
 }
 

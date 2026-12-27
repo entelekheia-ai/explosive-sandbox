@@ -83,12 +83,62 @@ that stays and prints the value takes its place, and past that too the workload'
 
 ## Implementation order
 
-- [ ] P0 — items 1 and 2
-- [ ] P0 — items 3, 4 and 5
-- [ ] P0 — item 6
-- [ ] P0 — item 7
+- [ ] P0 — items 1 and 2 (2 is done; 1, the sampling of a day, is under way)
+- [x] P0 — items 3, 4 and 5
+- [x] P0 — item 6
+- [x] P0 — item 7
 - [ ] P1 — item 8
 
 ## Surprises & Discoveries
 
-- *(none yet)*
+- Observation: before the change `cargo test --workspace` was green, and so were the library with `integration`, by module, and each `tests/*.rs` but `container_service`. The core's own tests failed once in that second set, over a
+  fixture this track had changed by then, and were green in the first. Formatting, clippy, the check for Linux, the Swift packages and the plugin have no run from before.
+- Observation: one sample by `container exec` costs 0.038 s of processor, 0.013 of its client and 0.025 of the runtime and the virtual machine (20 of them in 9 s). One `exec` that stays and prints a value every
+  2 s cost 0.25 s in 20 s, 0.025 a value. Every 2 s that is 1.9% of a core against 1.3%.
+- Ruling: one `container exec` for each sample, every 2 s, and none that stays — it fits in the 5%, each has its own deadline, and nothing of ours lives in the guest between two — cost if wrong: 0.6% of a core for each
+  run at work.
+- Ruling: the samples are in `<data>/usage/`, beside the queue directory and not in it — the app watches `queue/` through FSEvents and reads the whole status at every change, so a file there would make it read
+  every 2 s for each run with no window open — cost if wrong: one more folder in the data directory.
+- Ruling: the rule takes for what a run uses only what the host measured, the footprint, and never the number the guest gave, which is shown and nothing more — a guest or an image that lies there lets nobody in — cost
+  if wrong: none, the footprint is what leaves the available memory.
+- Ruling: what the runs use is read before the machine is, both under the queue's lock — memory taken between the two is then asked for twice; in the other order it would be given twice — cost if wrong: a run waits a moment
+  longer.
+- Ruling: no new field for the headroom: an entry counts 128 MiB unless its `backend` is `macos-native` — the entries of 0.2.0 have no field and are virtual machines too, and one that cannot be told counts as one — cost if
+  wrong: a later headroom of another size needs the field then.
+- Ruling: every slot file that is held counts, also one past the limit — a limit can be lowered while runs work, and before this those past it counted for nothing — cost if wrong: none.
+- Ruling: `heldMiB` stays the sum of the ceilings, without the headroom — the dossier says that it counts what it always meant — cost if wrong: Track 5's "reserved" is 128 MiB a run lower than what the budget is compared
+  with.
+- Ruling: the queue takes the native lock itself, from a file that the backend opens (`Backend::lock_first`), in the same loop, with one deadline, one cancellation and one waiting file — `status` and `stop` see the
+  run while it waits, and the kernel frees both locks of a process that is killed — cost if wrong: `NativeBackend::stage_until` is now `stage_under(lock, …)`, and its own wait is gone with its test, which the
+  queue's tests replace.
+- Ruling: a native run that has the lock and sees a native run in a slot lets go of the lock and waits again — 0.2.0 takes the slot first and then waits for the lock, so each would have what the other waits for until both are
+  refused, a minute at the least, and with one slot, the policy of every install so far, any two crossing runs do that — cost if wrong: a native run can start some 250 ms later, while the one before lets go of its slot.
+- Ruling: a native run keeps the lock while it waits for memory, for the pressure to pass or for a slot, as the order that was decided has it — cost if wrong: native runs of other data directories wait behind it although none is at
+  work, and their refusal then says that another was at work or before them.
+- Ruling: `roomFor` is one at the most when the policy's usual backend is `macos-native`, and none beside a native run — those go one at a time whatever room there is — cost if wrong: none.
+- Ruling: the wait for the lock and the wait for the slot share one deadline, where each had its own — the run waits once — cost if wrong: a native run behind long ones is refused after its timeout or a minute, and not
+  after twice that.
+- Ruling: `tests/run_start.rs` said that a native run behind the lock has a slot and is prepared; it now says that it has none — that is what the track changes — cost if wrong: none.
+- Ruling: `waitsFor` is kept in the waiting file, rewritten in place under the queue's lock when it changes — a rename would lose the lock that says the run is alive — cost if wrong: none seen.
+- Ruling: `status::read` keeps its two arguments, for the tests under `src/packages/`, which are not this track's, and `read_on` takes the machine — cost if wrong: one function more.
+- Ruling: files outside the list were changed for what does not compile or is not true without it: `crates/core/src/admission.rs` (new, the rule alone), `lib.rs` of both crates, `src/mcp.rs`, `src/stop.rs` (one test),
+  `crates/core/src/run_data.rs`, and a comment of `data.rs`.
+- Ruling: a debug build reads a made-up machine from the file that `EXPLOSIVE_SANDBOX_TEST_MACHINE` names, and every test over the binary gives it one with room — else a test with two slots would wait for the memory of the Mac
+  it is on — a release build has no trace of it.
+- Observation: the processor of a run of `sleep 10` minus one of `sleep 0`, its process and its children, release builds in turns, three times each: -0.01, -0.01 and 0.06 s before (0.24, 0.24, 0.26 against 0.25, 0.25, 0.20);
+  0.15, 0.09 and 0.08 after (0.34, 0.31, 0.31 against 0.19, 0.22, 0.23). With the four samples' share of the runtime and of the virtual machine, some 0.1 s, about 0.2 s in ten where the aim is 0.5.
+- Observation: `hostMiB` of four virtual machines at work at once was 235, 236, 547 and 525; `vmmap -summary` said 235.6, 235.7, 546.8 and 524.4 MB, and `footprint` 236, 236, 547 and 524. Under 1% apart. `memoryMiB` was 1, 1, 144 and
+  145 for two that slept and two that held 150 MB.
+- Observation: on this Mac's own readings (24 GiB, 71% available, normal pressure) and a policy with no number, four container runs were at work and the fifth waited for `slot`. One `status` took 0.01 s.
+- Observation: six native runs at once over one data directory and one slot, three of the release build of before, which takes the slot first, and three of the new one, three times over: all 18 `ok`, none waited over 2.7 s. Without
+  the giving back of the lock the test of it fails at its 20 s.
+- Ruling: a workload that frees memory right after a sample leaves up to that much counted as used, for 2 s, or 10 when its owner is suspended, and memory it fills with what compresses is available again until it is
+  written anew — the rule can then let one run more in than the ceilings of all would allow — what still holds is each ceiling, the count of four, the policy's budget over all of them, and the pressure, which is read again
+  for the next — cost if wrong: at the worst the Mac swaps for as long as runs that add up to the budget last.
+- Ruling: a slot that is held and cannot be opened refuses the run, but for a link, which holds none — taken for free it would let one more in — cost if wrong: none seen.
+- Ruling: the binding gives the new fields to Swift with defaults, and the app draws none — Track 5 draws them, and nothing in the app had to change to compile — cost if wrong: none.
+- Ruling: in the app, more runs at once is told as looser only below four, and a policy that no longer has a number reads "as the memory allows, four at the most" — the core lets no more than four in, whatever the number.
+- Observation: `AcceptanceTests` of `SandboxKit` give FSEvents 2 s, and fail now and then on this Mac while `fseventsd` is at 100% of a core and more: over the binary of before too, with the same two tests, and those pass over both in
+  another run. The Swift side was the new one each time, so that clears what writes and not what reads; the whole package passed, 110 and 31 tests, in two of its four runs, the last over the final code.
+- Observation: over real containers and a machine that was made up, 24 GiB with 3000 MiB available, a second run waited for `memory`, and with 20000 MiB and a warning, for `pressure`; each entered within the seconds after the machine was
+  made well. One with a timeout of 1 s that waited its minute was `refused`: "queue wait ended after 60.0 s without enough memory: what the machine had available did not cover this run and what the ones at work may still take".

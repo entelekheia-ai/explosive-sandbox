@@ -80,7 +80,8 @@ mod tests {
         let mut run = RunContext::mint(Entry::Cli, None, false);
         run.owner_start = start;
         let entry = QueueEntry::waiting(&run, BackendId::AppleContainer, 1);
-        let queue = Queue::new(data::queue_dir(t.path()), 10, 1);
+        let policy = crate::policy::Policy::default().queue;
+        let queue = Queue::new(data::queue_dir(t.path()), &policy, || None);
         let (slot, _) = queue.acquire(&entry, None).unwrap();
         (t, slot, run.local_name)
     }

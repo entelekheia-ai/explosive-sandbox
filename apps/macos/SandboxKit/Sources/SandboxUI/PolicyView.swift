@@ -503,7 +503,7 @@ extension PolicyLoosening {
     func list(_ words: [Exact]) -> String { words.map(\.shown).joined(separator: ", ") }
     switch self {
     case .more(let number, let old, let new): return "\(number.words): \(number.words(of: old)) → \(number.words(of: new))"
-    case .moreAtOnce(let old, let new): return "Runs at once: \(old) → \(new.map(String.init) ?? "no limit")"
+    case .moreAtOnce(let old, let new): return "Runs at once: \(old) → \(new.map(String.init) ?? "as the memory allows, four at the most")"
     case .added(.backends, let words): return "Runs may work in: \(list(words))"
     case .added(.images, let words): return "New image: \(list(words))"
     case .added(.networks, let words): return "New network: \(list(words))"

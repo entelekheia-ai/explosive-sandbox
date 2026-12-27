@@ -16,10 +16,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use super::openfiles::{ProcError, VmProcess, is_held_by_a_vm, kill_vm};
-use super::{Backend, Caller, RunReport, Stop};
+use super::{Backend, Caller, RunReport, Stop, USED_EVERY, Used};
 use crate::capture::{capped_reader, collect};
 use crate::context::{RunContext, container_name};
 use crate::journal::tell;
@@ -64,7 +65,7 @@ pub const GUEST_ROOT: &str = "/work";
 /// The unprivileged uid and gid the workload runs as.
 pub const WORKLOAD_USER: &str = "1000:1000";
 /// MiB added to `--memory` beyond the ceiling, so the reader in `sup` survives an OOM in `work`.
-pub const MEMORY_HEADROOM_MIB: u64 = 128;
+pub const MEMORY_HEADROOM_MIB: u64 = crate::admission::HEADROOM_MIB;
 /// Process cap of the supervisor cgroup `sup`, which holds the reader.
 const SUP_PIDS: u32 = 64;
 /// Seconds the supervisor outlives the timeout, as a backstop if the host never stops it.
@@ -534,6 +535,9 @@ fn stop_deadline() -> Duration {
 
 /// How long the containers that dead hosts left are asked to stop, all of them together, before their VMs are ended.
 pub const ORPHANS_DEADLINE: Duration = Duration::from_secs(5);
+
+/// How long the workload's memory is asked for. An answer that comes later is of no use.
+const MEMORY_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The least one `container stop` is given: it leaves the container 2 s of its own.
 const STOP_LEAST: Duration = Duration::from_secs(3);
@@ -1363,6 +1367,37 @@ fn reap(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// The `exec` that prints what the workload uses, in the cgroup whose peak the verdict reports.
+fn memory_invocation(name: &str) -> Vec<String> {
+    [
+        "container",
+        "exec",
+        name,
+        "cat",
+        "/sys/fs/cgroup/work/memory.current",
+    ]
+    .map(str::to_owned)
+    .into()
+}
+
+/// Asks the container `name` what its workload uses every [`USED_EVERY`], on a thread of its own, since an `exec` can hang and the
+/// timeout must not wait for it. `None` is a time it did not say. The thread asks no more once what is returned is dropped.
+fn ask_memory(name: &str) -> (Receiver<Option<u64>>, Sender<()>) {
+    let (tell, told) = channel();
+    let (goes_on, is_over) = channel();
+    let ask = memory_invocation(name);
+    std::thread::spawn(move || {
+        while is_over.recv_timeout(USED_EVERY) == Err(RecvTimeoutError::Timeout) {
+            let said = ctl(&ask, MEMORY_DEADLINE).ok();
+            let bytes = said.and_then(|d| d.stdout.trim().parse().ok());
+            if tell.send(bytes).is_err() {
+                return;
+            }
+        }
+    });
+    (told, goes_on)
+}
+
 /// How the workload's `container exec` client ended, as far as the host saw it.
 #[derive(Debug, Default)]
 struct Watched {
@@ -1393,6 +1428,7 @@ fn watch(
     let mut timed_out = false;
     let mut stopped = None;
     let mut ending: Option<Instant> = None;
+    let (memory, _asking) = ask_memory(name);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -1420,6 +1456,11 @@ fn watch(
             }
         }
         told = told || caller.started();
+        if let Ok(memory) = memory.try_recv()
+            && let Ok(host) = disk.vm.footprint()
+        {
+            caller.uses(Used { memory, host });
+        }
         if ending.is_none() {
             stopped = caller.stop();
         }

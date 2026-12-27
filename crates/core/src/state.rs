@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::admission::WaitsFor;
 use crate::context::{RunContext, Timestamp};
 use crate::policy::{Refusal, ResolvedLimits, ResolvedRun};
 use crate::spec::{BackendId, Limits, NetworkProfile, RunSpec};
@@ -323,6 +324,9 @@ pub struct QueueData {
     /// When the run got its slot, RFC 3339 in UTC; absent while it waits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_since: Option<String>,
+    /// What the run waits for, as it last found out; absent once it holds a slot, and before it knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<WaitsFor>,
     /// How long the command may run, in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
@@ -410,6 +414,7 @@ impl QueueEntry {
                 backend,
                 ceiling_mib,
                 held_since: None,
+                waits_for: None,
                 timeout_ms: None,
                 started_at: None,
                 argv: None,

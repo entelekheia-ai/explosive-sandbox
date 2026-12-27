@@ -3,11 +3,44 @@
 What `status`, `sandbox_status` and the pane in Claude Code show.
 
 `explosive-sandbox status`, and the MCP tool `sandbox_status`, answer with one JSON document: the memory
-budget and slots, the runs that hold a slot, the runs that wait, and the last ended runs, newest first (20,
-or `--recent <n>` up to 100). It covers every run that shares the data directory, whichever project or session started it.
+budget and slots, the machine's memory, the runs that hold a slot and what they use, the runs that wait and for what, and the last ended runs,
+newest first (20, or `--recent <n>` up to 100). It covers every run that shares the data directory, whichever project or session started it.
 What a run printed and changed is left out and its sizes are given; the [journal](journal.md) has the text, unless it was kept out.
 In Claude Code the plugin's `/sandbox-status` command shows the queue and the last 10 runs in a pane beside the
 chat, read again every two seconds until you close it. Outside the terminal, a run in a container has a button that
 opens it in [Orchard](https://github.com/andrew-waters/orchard), if you have that app in `/Applications`.
 `explosive-sandbox schema status` prints the document's shape. When the state cannot be read, the answer is
 `{"ok": false, "refusal": …}` and the command exits 2.
+
+## How many runs work at once
+
+A run asks for a slot, and waits until there is room for it. Nothing decides that but the runs themselves: each reads the machine when it asks.
+
+| | Rule |
+|---|---|
+| Nothing at work | It enters, unless macOS says that memory pressure is critical. |
+| One or more at work | It enters when memory pressure is normal, and the memory available covers its ceiling and what the others may still take, and leaves a tenth of the machine. |
+| At the most | Four, or half the processors when that is less, and never more than `queue.memoryBudgetMiB` holds. |
+
+A run in a container counts 128 MiB beyond its ceiling, which its virtual machine is given. What a run at work takes already is no longer
+available, so only the rest of its ceiling is asked for; before it has said what it uses, all of it is. The number is the one macOS charges to the
+virtual machine or to the processes, never one that the workload gives. A run alone enters when its ceiling fits the budget without the 128 MiB. If
+the Mac's memory cannot be read, runs go one at a time.
+
+`queue.maxConcurrent` in the policy is a limit below that rule: with 1, runs go one at a time. Leave it out to have the rule alone. A version up
+to 0.2.0 refuses every run under a policy that leaves it out.
+
+Runs on `macos-native` go one at a time in any case, by a lock of the user that covers every data directory. A run waits for it before it has a slot,
+so a run in a container can enter meanwhile.
+
+A run that waited for as long as its timeout, and a minute at the least, is `refused`, and the reason says what it waited for.
+
+## What the status says of memory
+
+| Field | Meaning |
+|---|---|
+| `budget.maxConcurrent` | The most runs that can work at once on this machine and under this policy. `budget.automatic` is `true` when the policy gives no number. |
+| `budget.heldMiB` | The ceilings of the runs at work: what they reserve, not what they use. |
+| `machine` | `memoryMiB`, `availableMiB`, `pressure` (`normal`, `warning` or `critical`), and `roomFor`: how many more runs of the policy's default ceiling would enter now. Absent when the machine cannot be read. |
+| `usage`, of a run at work | `memoryMiB`, what the workload uses, counted as `peakMiB` in its verdict; `hostMiB`, what the run takes of the Mac's memory; and `at`, when that was measured. Measured every two seconds, and absent when the last time is over ten seconds ago. |
+| `waitsFor`, of a run that waits | `slot`, `budget`, `memory`, `pressure`, or `native` for the native run at work. |

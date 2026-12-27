@@ -20,6 +20,7 @@ shaped for Linux and Windows later.
 | The product's one executable: the command line is the library's `command()` in `src/lib.rs`, and the app's executable is it too when started as `explosive-sandbox` | `src/lib.rs`, `crates/ffi/src/command.rs`, `Main` in `apps/macos/App/ExplosiveSandboxApp.swift`; what else is in the bundle, `scripts/fill-bundle.sh` |
 | Where the stage of an ended run goes, and who deletes it after the answer | `src/stage/trash.rs`; `src/request.rs` starts the hidden command `empty-trash`. Nothing reads from `work/trash/`, and no path in it is given to a run |
 | One run as it is asked for, from its spec to every answer about it; what a tool of a model may ask | `src/request.rs`, and `answer` in `src/mcp.rs`, which the command `tool` and the MCP server share |
+| How many runs are at work at once, and what each uses | the rule is `crates/core/src/admission.rs`, applied in `crates/core/src/queue.rs`; `src/machine.rs` reads the machine; the samples are in `usage/` of the data directory |
 | How a run is asked to end, and by whom; the proof that a pid is a run's | `Stop` and `Caller` in `crates/core/src/backend.rs`, `src/process.rs`, `src/stop.rs`, `signal_owner` in `crates/core/src/queue.rs`; why each run is a process is [ADR-0003](project/adr/0003-a-process-for-each-run-and-none-at-rest.md) |
 | The Claude Code plugin that the app carries: its tools and what it asks the person | `apps/macos/marketplace/explosive-sandbox/hooks/`; the tools' names, descriptions and schemas come from `src/mcp.rs`, printed by `explosive-sandbox tools` |
 | Where `container` is started from, that its signature is valid, and whether it is Apple's | `crates/core/src/program.rs`; `hooks/register.ts`, of the plugin released before the app, has the same two places, since it runs without the binary |
@@ -43,7 +44,7 @@ shaped for Linux and Windows later.
   which is why that backend reports `filesystem` and `network` as `best-effort`; hostile code goes to
   `apple-container`.
   A stage is built only through `Stage::create_masked` or `Stage::create_masked_on_image` (container,
-  the latter when its disk is `hard`) or `NativeBackend::stage_until` (native): `Stage::create`
+  the latter when its disk is `hard`) or `NativeBackend::stage_under` (native): `Stage::create`
   removes no masks and exists for tests, so a new entry point that calls it lets a masked file into the
   run.
 - **Policy is the user's.** Caller input — CLI flag, spec file, MCP argument — can only tighten the
@@ -93,6 +94,7 @@ shaped for Linux and Windows later.
   that `-derivedDataPath`. An uncommitted `apps/macos/Local.xcconfig` sets one's own identifier and team.
 - `EXPLOSIVE_SANDBOX_TEST_BIN=<app>/Contents/MacOS/explosive-sandbox` before `cargo test --test <name>` runs that suite
   over the command in the app.
+- `EXPLOSIVE_SANDBOX_TEST_MACHINE=<file>`, with four numbers, is a made-up machine for the rule of admission, in debug builds only: the tests over the binary give one with room, so what else the Mac does decides nothing.
 - `./scripts/check.sh` — the governance gate; needs the `vibe-ops` CLI on `PATH`.
 
 ## Agent config layout

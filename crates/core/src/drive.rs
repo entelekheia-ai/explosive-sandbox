@@ -2,11 +2,13 @@
 //! One run from its queue slot to its verdict, over any backend.
 
 use std::cell::Cell;
+use std::fs::File;
 use std::ops::Deref;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::backend::{Backend, Caller, RunReport, Stop};
+use crate::admission::{Machine, WaitsFor};
+use crate::backend::{Backend, Caller, RunReport, Stop, Used};
 use crate::context::{RunContext, Timestamp};
 use crate::data;
 use crate::policy::{Policy, Refusal, ResolvedRun};
@@ -31,8 +33,9 @@ impl From<Verdict> for Ended {
     }
 }
 
-/// Probes, queues, stages and runs; a failure before the run starts is a refused verdict. `make_stage` returns the stage
-/// and the milliseconds it spent waiting for a lock, which count as queue time. `stop` says who wants the run to end; one that
+/// Probes, queues, stages and runs; a failure before the run starts is a refused verdict. The queue asks `machine` whether there is room.
+/// `make_stage` gets the file of [`Backend::lock_first`], locked, and returns the stage and the milliseconds it spent waiting for what an
+/// earlier run left, which count as queue time. `stop` says who wants the run to end; one that
 /// ends before its command is refused, whatever else went wrong by then.
 #[allow(clippy::too_many_arguments)]
 pub fn drive<B, S>(
@@ -41,9 +44,10 @@ pub fn drive<B, S>(
     run: &ResolvedRun,
     context: &RunContext,
     data: &Path,
+    machine: fn() -> Option<Machine>,
     wait: Duration,
     stop: &dyn Fn() -> Option<Stop>,
-    make_stage: impl FnOnce(&str) -> Result<(S, u64), Refusal>,
+    make_stage: impl FnOnce(&str, Option<File>) -> Result<(S, u64), Refusal>,
 ) -> Ended
 where
     B: Backend,
@@ -58,23 +62,22 @@ where
     };
     // Before the queue and the stage: a backend that cannot run must not wait, take the native lock,
     // or clone a project.
-    if let Err(r) = backend.probe() {
-        return refused(r);
-    }
-    let queue = Queue::new(
-        data::queue_dir(data),
-        policy.queue.memory_budget_mib,
-        policy.queue.max_concurrent,
-    );
+    let first = match backend.probe().and_then(|()| backend.lock_first()) {
+        Ok(first) => first,
+        Err(r) => return refused(r),
+    };
+    let queue = Queue::new(data::queue_dir(data), &policy.queue, machine);
     let entry = QueueEntry::of_run(context, run);
     let deadline = Instant::now() + wait;
-    let (slot, queue_ms) = match queue.acquire_unless(&entry, Some(deadline), &|| stop().is_some())
-    {
+    let cancelled = || stop().is_some();
+    let entered = queue.acquire_unless(&entry, first.as_ref(), Some(deadline), &cancelled);
+    let (slot, queue_ms) = match entered {
         Ok(got) => got,
-        Err(QueueError::TimedOut) => {
+        Err(QueueError::TimedOut(what)) => {
             return refused(Refusal::unkeyed(format!(
-                "queue wait ended after {:.1} s without a free slot",
-                wait.as_secs_f64()
+                "queue wait ended after {:.1} s {}",
+                wait.as_secs_f64(),
+                missed(what)
             )));
         }
         Err(e) => return refused(stop().map_or(Refusal::unkeyed(e.to_string()), Stop::refusal)),
@@ -82,7 +85,7 @@ where
     if let Some(who) = stop() {
         return refused(who.refusal());
     }
-    let (stage, lock_ms) = match make_stage(&context.local_name) {
+    let (stage, lock_ms) = match make_stage(&context.local_name, first) {
         Ok(got) => got,
         Err(r) => return refused(said(r)),
     };
@@ -121,6 +124,25 @@ where
     }
 }
 
+/// What a run that waited for `what` did not get, as the end of a sentence.
+fn missed(what: Option<WaitsFor>) -> &'static str {
+    match what {
+        None | Some(WaitsFor::Slot) => "without a free slot",
+        Some(WaitsFor::Budget) => {
+            "without room in the policy's `queue.memoryBudgetMiB` beside the runs at work"
+        }
+        Some(WaitsFor::Memory) => {
+            "without enough memory: what the machine had available did not cover this run and what the ones at work may still take"
+        }
+        Some(WaitsFor::Pressure) => {
+            "without enough memory: the system said that the machine was short of it"
+        }
+        Some(WaitsFor::Native) => {
+            "without its turn: native runs go one at a time, and another was at work or before it"
+        }
+    }
+}
+
 /// The run in its slot, as its backend sees its caller.
 struct Holder<'a> {
     slot: &'a Slot,
@@ -140,6 +162,10 @@ impl Caller for Holder<'_> {
     fn stop(&self) -> Option<Stop> {
         (self.stop)()
     }
+
+    fn uses(&self, used: Used) {
+        self.slot.uses(used);
+    }
 }
 
 #[cfg(test)]
@@ -154,6 +180,16 @@ mod tests {
     use crate::verdict::{
         Enforced, FilesystemEnforcement, NetworkEnforcement, Strength, TreeEnforcement, VerdictKind,
     };
+
+    /// A machine with room for all that a test starts.
+    fn roomy() -> Option<Machine> {
+        Some(Machine {
+            memory_mib: 65536,
+            available_mib: 60000,
+            pressure: crate::admission::Pressure::Normal,
+            processors: 16,
+        })
+    }
 
     fn context() -> RunContext {
         RunContext::mint(crate::state::Entry::Cli, None, false)
@@ -255,9 +291,10 @@ mod tests {
             &resolved(),
             &context(),
             t.path(),
+            roomy,
             Duration::from_secs(5),
             &|| None,
-            |_| Ok((Box::new(()), 0)),
+            |_, _| Ok((Box::new(()), 0)),
         );
         let filled = ended.provenance.unwrap().filled.expect("filled");
         assert_eq!(filled.network, NetworkProfile::Offline);
@@ -274,9 +311,10 @@ mod tests {
             &resolved(),
             &context(),
             t.path(),
+            roomy,
             Duration::from_secs(1),
             &|| None,
-            |_| -> Result<(Box<()>, u64), Refusal> { panic!("a stage was built") },
+            |_, _| -> Result<(Box<()>, u64), Refusal> { panic!("a stage was built") },
         )
         .verdict;
         assert_eq!(v.verdict, VerdictKind::Refused);
@@ -306,14 +344,13 @@ mod tests {
         }
     }
 
-    fn no_stage(_: &str) -> Result<(Box<()>, u64), Refusal> {
+    fn no_stage(_: &str, _: Option<File>) -> Result<(Box<()>, u64), Refusal> {
         panic!("a stage was built for a run that never got a slot");
     }
 
     /// Holds the only slot of `dir`'s queue, as another process would.
     fn hold_only_slot(dir: &Path) -> crate::queue::Slot {
-        let policy = Policy::default();
-        let (slot, _) = Queue::new(data::queue_dir(dir), policy.queue.memory_budget_mib, 1)
+        let (slot, _) = Queue::new(data::queue_dir(dir), &Policy::default().queue, || None)
             .acquire(
                 &QueueEntry::waiting(&context(), BackendId::AppleContainer, 1),
                 None,
@@ -334,9 +371,10 @@ mod tests {
             &resolved(),
             &context,
             t.path(),
+            roomy,
             Duration::from_secs(1),
             &|| None,
-            |id| -> Result<(Box<()>, u64), Refusal> {
+            |id, _| -> Result<(Box<()>, u64), Refusal> {
                 got.replace(id.to_owned());
                 Err(Refusal::unkeyed("enough"))
             },
@@ -386,7 +424,7 @@ mod tests {
         }
     }
 
-    /// The stage of a native run waits for the per-user lock, with the slot held: the command has not started.
+    /// The stage is made with the slot held, and can take a while: the command has not started.
     #[test]
     fn a_run_has_its_start_in_the_queue_only_once_its_command_started() {
         let t = tempfile::tempdir().unwrap();
@@ -400,9 +438,10 @@ mod tests {
             &resolved(),
             &context(),
             t.path(),
+            roomy,
             Duration::from_secs(1),
             &|| None,
-            |_| {
+            |_, _| {
                 backend.look();
                 Ok((Box::new(()), 0))
             },
@@ -482,9 +521,10 @@ mod tests {
             &resolved(),
             &context(),
             t.path(),
+            roomy,
             Duration::from_secs(1),
             &|| None,
-            |_| Ok((Box::new(()), 0)),
+            |_, _| Ok((Box::new(()), 0)),
         )
         .verdict;
         let took = at.elapsed();
@@ -508,7 +548,7 @@ mod tests {
 
     fn one_slot_policy() -> Policy {
         let mut policy = Policy::default();
-        policy.queue.max_concurrent = 1;
+        policy.queue.max_concurrent = Some(1);
         policy
     }
 
@@ -523,6 +563,7 @@ mod tests {
             &resolved(),
             &context(),
             t.path(),
+            roomy,
             Duration::from_millis(300),
             &|| None,
             no_stage,
@@ -546,6 +587,7 @@ mod tests {
                     &resolved(),
                     &context(),
                     t.path(),
+                    roomy,
                     Duration::from_secs(60),
                     &|| flag.load(Ordering::Relaxed).then_some(Stop::User),
                     no_stage,
@@ -608,9 +650,10 @@ mod tests {
             &resolved(),
             &context(),
             t.path(),
+            roomy,
             Duration::from_secs(1),
             &|| flag.get(),
-            |_| -> Result<(Box<()>, u64), Refusal> {
+            |_, _| -> Result<(Box<()>, u64), Refusal> {
                 flag.set(Some(Stop::CallerGone));
                 Err(Refusal::unkeyed("the clone failed"))
             },

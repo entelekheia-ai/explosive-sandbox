@@ -7,7 +7,7 @@
 //! No process in the launchers' containers ever runs unwatched. Every process whose sandbox container
 //! is one of the launchers' belongs to the run, whatever group or parent it has. The containers are per
 //! user, so one lock per user serialises native runs, whatever data directory they use: it is taken
-//! before the stage exists ([`NativeBackend::stage_until`]) and released when the run ends. A run ends only
+//! before the run has a slot in the queue ([`Backend::lock_first`]) and released when the run ends. A run ends only
 //! after a bounded sweep and drain; a process that outlives the sweep makes it `interrupted` naming the
 //! pid (a `timeout` or an `oom` the host had already seen stands instead, and names no pid). Whatever
 //! the verdict, every later native stage sweeps first and is refused while such a survivor runs, so no
@@ -16,6 +16,7 @@
 //! before each stage is built, so nothing one run leaves there reaches the next.
 
 use std::ffi::CStr;
+use std::fs::File;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -25,7 +26,7 @@ use std::time::{Duration, Instant};
 use libproc::pid_rusage::{RUsageInfoV4, pidrusage};
 use libproc::processes::{ProcFilter, pids_by_type};
 
-use super::{Backend, Caller, RunReport, Stop};
+use super::{Backend, Caller, RunReport, Stop, USED_EVERY, Used};
 use crate::capture::{capped_reader, collect};
 use crate::data::native_root;
 use crate::policy::{Refusal, ResolvedRun};
@@ -59,8 +60,6 @@ const LOCK_PATH: &str = "Library/Caches/local.explosive-sandbox.native.lock";
 const LINKS_RECORD_PATH: &str = "Library/Caches/local.explosive-sandbox.native.links.json";
 /// How long after its `Library` a link may be born and still count as one `containermanagerd` made.
 const ORIGINAL_LINK_WINDOW_SECS: i64 = 120;
-/// How often a wait for the per-user lock tries again.
-const LOCK_POLL: Duration = Duration::from_millis(20);
 /// The entries of a container's `Data` that `containermanagerd` creates and the host leaves alone.
 const CONTAINER_OWN: [&str; 10] = [
     "Desktop",
@@ -209,8 +208,8 @@ impl NativeBackend {
         native_root(&self.data_dir)
     }
 
-    /// [`NativeBackend::stage_until`] with no deadline and no cancellation: waits for the lock for as
-    /// long as it takes.
+    /// [`NativeBackend::stage_under`] the lock, waited for as long as it takes. Asking for a second stage while holding an unrun one
+    /// blocks forever.
     #[cfg(all(test, feature = "integration"))]
     pub fn stage(
         &self,
@@ -220,40 +219,30 @@ impl NativeBackend {
         cwd: Option<&str>,
         masks: &[String],
     ) -> Result<NativeStage, Refusal> {
-        self.stage_until(run_id, project, files, cwd, masks, None, &|| false)
+        self.stage_under(take_lock(), run_id, project, files, cwd, masks)
     }
 
-    /// Builds the stage of a native run — the only way to get one [`Backend::run`] accepts. It waits
-    /// for the per-user native lock, sweeps the launchers' containers, empties them and the native root,
+    /// Builds the stage of a native run — the only way to get one [`Backend::run`] accepts — under `lock`, the
+    /// file of [`Backend::lock_first`], locked. It sweeps the launchers' containers, empties them and the native root,
     /// and only then builds the stage under [`NativeBackend::work_root`] with
     /// [`Stage::create_masked`] (same arguments). The lock stays held until `run` on this stage ends,
     /// or until the returned [`NativeStage`] is dropped unrun.
     ///
-    /// Waits while another native run of this user, in any process and any data directory, holds the
-    /// lock — including one still sweeping a survivor — and gives up at `deadline` or when
-    /// `cancelled()` is true, checked before every attempt; a lock taken is never given up for either.
-    /// Asking for a second stage with no deadline while holding an unrun one blocks forever.
-    ///
-    /// Errors: `refused` with key `setup` when the SPI is missing, the home or the lock cannot be
-    /// resolved or opened, a process in the containers survived the sweep (named, and said to be gone
-    /// or still running when the bounded drain ended), the native root cannot be made an empty plain
-    /// directory, or a container keeps what a run left in it; `refused` (no key) naming the wait when
-    /// the deadline passed or the caller cancelled; whatever [`Stage::create_masked`] refuses.
-    #[allow(clippy::too_many_arguments)]
-    pub fn stage_until(
+    /// Errors: `refused` with key `setup` when the SPI is missing, the home cannot be resolved, a process in the containers
+    /// survived the sweep (named, and said to be gone or still running when the bounded drain ended), the native root cannot be made an empty plain
+    /// directory, or a container keeps what a run left in it; whatever [`Stage::create_masked`] refuses.
+    pub fn stage_under(
         &self,
+        lock: File,
         run_id: &str,
         project: Option<&Path>,
         files: &std::collections::BTreeMap<String, String>,
         cwd: Option<&str>,
         masks: &[String],
-        deadline: Option<Instant>,
-        cancelled: &dyn Fn() -> bool,
     ) -> Result<NativeStage, Refusal> {
         static TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path_of = container_path_fn().ok_or_else(missing_spi)?;
         let ours = our_containers()?;
-        let lock = RunLock::take_until(deadline, cancelled)?;
         clear_before_stage(|| sweep_pass(path_of, &ours), SWEEP_BUDGET)?;
         clean_containers(&ours, &links_record()?)?;
         let root = self.work_root();
@@ -766,6 +755,7 @@ fn wait_watching(
     let start = Instant::now();
     let mut told = caller.started();
     let mut peak = None;
+    let mut say_at = start + USED_EVERY;
     let (mut timed_out, mut oom, mut stopped) = (false, false, None);
     loop {
         if let Some(status) = child.try_wait().transpose() {
@@ -783,6 +773,13 @@ fn wait_watching(
         } else {
             let used = footprint(&container_pids(path_of, ours));
             peak = peak.max(Some(used));
+            if Instant::now() >= say_at {
+                say_at = Instant::now() + USED_EVERY;
+                caller.uses(Used {
+                    memory: Some(used),
+                    host: used,
+                });
+            }
             if used > ceiling {
                 oom = true;
             } else if start.elapsed() >= timeout {
@@ -798,80 +795,47 @@ fn wait_watching(
     }
 }
 
-/// Holds the per-user lock that serialises native runs, for as long as it lives.
-struct RunLock {
-    _file: std::fs::File,
+/// The file at [`LOCK_PATH`] under the user's home, open and not locked: the lock on it serialises native runs, and is held for as long
+/// as the file is open. One that another process died holding is free: the kernel dropped it.
+///
+/// Errors: `refused` with key `setup` when the home or the file cannot be resolved or opened.
+fn lock_file() -> Result<File, Refusal> {
+    let home = user_home()
+        .ok_or_else(|| setup_refusal("the user's home directory cannot be resolved".to_owned()))?;
+    let path = home.join(LOCK_PATH);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| setup_refusal(format!("create {}: {e}", dir.display())))?;
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| setup_refusal(format!("open {}: {e}", path.display())))
 }
 
-impl RunLock {
-    /// Waits until no other native run of this user holds the lock at [`LOCK_PATH`] under the user's
-    /// home, then holds it.
-    #[cfg(all(test, feature = "integration"))]
-    fn take() -> Result<RunLock, Refusal> {
-        RunLock::take_until(None, &|| false)
-    }
-
-    /// Waits until no other native run of this user holds the lock at [`LOCK_PATH`] under the user's
-    /// home, then holds it; gives up when `deadline` passes or `cancelled()` is true, checked before
-    /// every attempt, mirroring `Queue::acquire_unless`. A lock another process died holding is free:
-    /// the kernel dropped it.
-    ///
-    /// Errors: `refused` with key `setup` when the home or the lock file cannot be resolved or
-    /// opened; `refused` (no key) when the deadline passed or the caller cancelled.
-    fn take_until(
-        deadline: Option<Instant>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<RunLock, Refusal> {
-        let home = user_home().ok_or_else(|| {
-            setup_refusal("the user's home directory cannot be resolved".to_owned())
-        })?;
-        let path = home.join(LOCK_PATH);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| setup_refusal(format!("create {}: {e}", dir.display())))?;
-        }
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-            .map_err(|e| setup_refusal(format!("open {}: {e}", path.display())))?;
-        loop {
-            if cancelled() {
-                return Err(Refusal::unkeyed(
-                    "cancelled while waiting for the native lock".to_owned(),
-                ));
-            }
-            match f.try_lock() {
-                Ok(()) => return Ok(RunLock { _file: f }),
-                Err(std::fs::TryLockError::WouldBlock) => {}
-                Err(std::fs::TryLockError::Error(e)) => {
-                    return Err(setup_refusal(format!("lock {}: {e}", path.display())));
-                }
-            }
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                return Err(Refusal::unkeyed(
-                    "the native lock was still held by another run when the wait ended".to_owned(),
-                ));
-            }
-            std::thread::sleep(LOCK_POLL);
-        }
-    }
+/// [`lock_file`], locked once no other native run of this user holds it.
+#[cfg(all(test, feature = "integration"))]
+fn take_lock() -> File {
+    let file = lock_file().unwrap();
+    file.lock().unwrap();
+    file
 }
 
-/// The lock a native stage holds between [`NativeBackend::stage_until`] and [`Backend::run`], and the run
+/// The lock a native stage holds between [`NativeBackend::stage_under`] and [`Backend::run`], and the run
 /// directory it was taken for. At most one exists per process: the lock is exclusive per user.
 struct Held {
-    _lock: RunLock,
+    _lock: File,
     root: PathBuf,
     /// Which [`NativeStage`] took it, so a stage dropped later never releases another's lock.
     token: u64,
 }
 
-/// A stage built by [`NativeBackend::stage_until`]. It derefs to its [`Stage`], so `&native_stage` is what
+/// A stage built by [`NativeBackend::stage_under`]. It derefs to its [`Stage`], so `&native_stage` is what
 /// [`Backend::run`] takes; dropped before its run, it releases the native lock it holds.
 #[derive(Debug)]
 pub struct NativeStage {
@@ -917,6 +881,10 @@ impl Backend for NativeBackend {
         self.check_launcher(NetworkProfile::Offline).map(|_| ())
     }
 
+    fn lock_first(&self) -> Result<Option<File>, Refusal> {
+        lock_file().map(Some)
+    }
+
     fn enforced(&self, run: &ResolvedRun) -> Enforced {
         Enforced {
             memory: Strength::Soft,
@@ -935,7 +903,7 @@ impl Backend for NativeBackend {
         }
     }
 
-    /// Runs `run` in `stage`, which must come from [`NativeBackend::stage_until`] on this backend and not have
+    /// Runs `run` in `stage`, which must come from [`NativeBackend::stage_under`] on this backend and not have
     /// run yet; otherwise `refused`. After the leader ends, the sweep goes on for the run's timeout
     /// again (at least [`SWEEP_BUDGET`]); a process still there by then makes the run `interrupted`
     /// naming it, after a drain of at most [`DRAIN_BUDGET`] with the lock held, unless the host had
@@ -955,7 +923,7 @@ impl Backend for NativeBackend {
                 || stage.root().parent() != Some(self.work_root().as_path())
             {
                 return Err(Refusal::unkeyed(
-                    "a native run needs a stage from NativeBackend::stage_until on the same backend, not yet run: only that one was built under the native lock".to_owned(),
+                    "a native run needs a stage from NativeBackend::stage_under on the same backend, not yet run: only that one was built under the native lock".to_owned(),
                 ));
             }
             h.take()
@@ -1931,7 +1899,7 @@ mod acceptance {
     /// other run is active then, so whatever is found outlived its run; and a survivor that another
     /// test's run swept first made that run `refused` "before the run", failing that test instead.
     fn survivors() -> usize {
-        let _quiet = RunLock::take().unwrap();
+        let _quiet = take_lock();
         survivors_unlocked()
     }
 
@@ -2263,7 +2231,7 @@ int main(int argc, char **argv) {
         let program = stage.dir().join("hopper").display().to_string();
         let size = heartbeat(&seen).1;
         // Under the lock no run is active: whatever is in our containers outlived its run.
-        let quiet = RunLock::take().unwrap();
+        let quiet = take_lock();
         for _ in 0..20 {
             assert_eq!(
                 survivors_unlocked(),
@@ -2456,21 +2424,6 @@ int main(int argc, char **argv) {
         );
     }
 
-    #[test]
-    fn the_lock_wait_honours_its_deadline_and_cancellation() {
-        let _held = RunLock::take().unwrap();
-        let at = Instant::now();
-        let err = RunLock::take_until(Some(at + Duration::from_millis(200)), &|| false)
-            .err()
-            .expect("the lock is held");
-        assert!(err.reason.contains("still held"), "{err:?}");
-        assert!(at.elapsed() < Duration::from_secs(5));
-        let err = RunLock::take_until(None, &|| true)
-            .err()
-            .expect("cancelled");
-        assert!(err.reason.contains("cancelled"), "{err:?}");
-    }
-
     /// Class: the workload picks what survives cleanup. Flags and ACLs it sets on its own files, in the
     /// native root and in the launchers' containers (their `Library` included), must not reach the next
     /// run.
@@ -2551,7 +2504,7 @@ int main(int argc, char **argv) {
     #[test]
     fn a_workload_does_not_outlive_a_host_that_dies() {
         let rig = rig();
-        let _quiet = RunLock::take().unwrap();
+        let _quiet = take_lock();
         let dir = rig.work.join("hostdeath");
         std::fs::create_dir_all(dir.join("home")).unwrap();
         std::fs::create_dir_all(dir.join("tmp")).unwrap();
@@ -2653,7 +2606,7 @@ int main(int argc, char **argv) {
     #[test]
     fn the_launcher_refuses_a_parent_that_is_not_the_named_host() {
         let rig = rig();
-        let _quiet = RunLock::take().unwrap();
+        let _quiet = take_lock();
         let launcher = rig.backend.launcher(NetworkProfile::Offline);
         for host in [(std::process::id() + 1).to_string(), "1".to_owned()] {
             let out = Command::new(&launcher)

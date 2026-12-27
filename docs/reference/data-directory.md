@@ -21,7 +21,8 @@ writes no default in its place.
 | `launchers/` | The launchers signed by `setup` for this machine. |
 | `work/native/`, `work/container/` | Per-run working directories. |
 | `work/trash/` | The working directories of runs that ended, until they are deleted. |
-| `queue/` | Runs waiting for the memory budget. |
+| `queue/` | The runs at work and the runs that wait; see [Queue and last runs](queue-and-status.md). |
+| `usage/` | What each run at work uses of the memory, until it ends. |
 | `journal/` | One line for each run that ended; see [Journal](journal.md). |
 
 ## What happens to a working directory
