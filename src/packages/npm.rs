@@ -223,6 +223,7 @@ impl<'a> Tree<'a> {
         let folders: HashSet<String> = folders.map(folded).collect();
         let mut bytes = MAX_LOCK;
         let (mut npms, mut pnpms) = (MAX_LOCKS, MAX_LOCKS);
+        let mut needs = MAX_ENTRIES;
         let governing = governing(look);
         let [of_npm, of_pnpm] = [LOCK, pnpm::LOCK].map(|name| lockfiles(look, name));
         // First those that govern a package: without one of these nothing can be said. Another says at most what a link leads to.
@@ -252,7 +253,9 @@ impl<'a> Tree<'a> {
                 }
             }
             for (path, is_other) in of_pnpm.iter().filter(is_next) {
-                if let Some(lock) = read(path, &mut pnpms)?.and_then(|text| pnpm::locked(&text)) {
+                if let Some(lock) =
+                    read(path, &mut pnpms)?.and_then(|text| pnpm::locked(&text, &mut needs))
+                {
                     pnpm[usize::from(*is_other)].insert(split(path).0.to_owned(), lock);
                 }
             }

@@ -108,11 +108,17 @@ pub(crate) fn start_emptying(data: &Path) {
     let trash = data::trash_dir(data);
     let names = names_in(&trash).unwrap_or_default();
     let (stuck, left): (Vec<_>, Vec<_>) = names.iter().partition(|name| name.starts_with(STUCK));
-    for name in stuck {
+    for name in &stuck {
         let path = trash.join(name);
         tell(format!(
             "what an ended run left at {} could not be deleted: remove it by hand",
             path.display()
+        ));
+    }
+    if stuck.len() >= MOST && !left.is_empty() {
+        tell(format!(
+            "{} may have more that cannot be deleted, until those are removed",
+            trash.display()
         ));
     }
     if left.is_empty() {

@@ -110,7 +110,8 @@ impl<'de> serde::Deserialize<'de> for RunArgs {
         use serde::de::Error;
         let mut all = serde_json::Map::deserialize(from)?;
         let (verify, certificate) = beside(&mut all).map_err(D::Error::custom)?;
-        let spec = serde_json::from_value(all.into()).map_err(D::Error::custom)?;
+        let spec = serde_json::Value::from(all).to_string();
+        let spec = crate::document::read_spec(&spec).map_err(D::Error::custom)?;
         Ok(RunArgs {
             spec,
             verify,

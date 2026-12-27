@@ -134,3 +134,7 @@ Gate: that of [Track 2](./056-a-process-per-run.md).
 - Ruling: a stage that cannot be deleted is renamed out of the way, four at the most, and every run says where it is — cost if wrong: up to four stages stay on
   the disk until the user removes them.
 - Ruling: what the schema says of `env` names the place and never the value — cost if wrong: a wrong type there is a little harder to see.
+- Observation: the second look, at the fixes alone, found the first class again in an older line: a key of 2 MB under `packages` was hashed for each line below
+  it, and held a run for minutes before it started. The rule now is that a key of a lockfile is hashed and copied once, and never for a line below
+  it; a test has keys of 4 MB over 200,000 lines in each section. What the lockfiles of a project need is counted over all of them.
+- Deferred minor: a cancelled run is not asked about while one lockfile is read. One of 22 MB takes 0.8 s.

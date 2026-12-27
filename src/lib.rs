@@ -165,7 +165,7 @@ enum Command {
         #[arg(long)]
         secure: bool,
         /// The user was asked and said yes to this call asking the network about the packages of this folder, a canonical path, and of no
-        /// other; empty for a run with no project. It is the word of what starts this command, and counts only while the policy's
+        /// other. It is the word of what starts this command, and counts only while the policy's
         /// `verifyNetwork` is `ask`.
         #[arg(long, value_name = "DIR")]
         network_approved: Option<PathBuf>,
