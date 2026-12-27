@@ -139,8 +139,8 @@ repository:
 }
 ```
 
-What is the same in every declaration is not in it, and the page of the folder says it once: that there is one only when the command ended with 0 and the files
-were `verified`, and that a command which prints failures and ends with 0 passes for one that passed.
+What is the same in every declaration is not in it, and the page of the folder says it once: that a pass is exit code 0 on that commit, with whose files the project's
+were compared. The reference adds that a command which prints failures and ends with 0 passes for one that passed.
 
 - `about` is a sentence of who asks: what the test is. It has a bound and no control characters.
 - `reading` is of who asks too: what was concluded from this run. It is required, and bound as `about` is, with more room. With `certificate save` it is
@@ -159,8 +159,8 @@ without following a link, the file is created new and never replaced, and nothin
 gains this one exception: two new files that whoever asked for the run asked for, the declaration and the page below.
 
 The first declaration comes with `.explosive-sandbox/README.md`, written by the same rules, when the folder has none in any letter case. One that is there is
-never replaced nor added to, since it can be the project's. It says in short what the files of `journal/` are, who writes them, that nothing signs them, what
-they do not prove, that a passed run is the only kind there is, and what each field and each step means, and has the address of the reference at the tag of the version. It names no run.
+never replaced nor added to, since it can be the project's. It says in short what the files of `journal/` are, what each tells, how a reader checks one,
+and that a pass is exit code 0 and a statement of who ran the test, and has the address of the reference at the tag of the version. What a declaration does not show, and what each step means, is in the reference. It names no run.
 
 Whoever may ask for a run may ask for this, an agent included. What it can write is one small file of a fixed form, and once a page that is always the same, in a project that
 the policy already allows. It shows in `git status`, and publishing it is a commit of the user's.
@@ -199,7 +199,7 @@ test could be checked, never that the declaration is good. Over MCP the reposito
 | someone the user shows the record to | that the record is the one declared then, and what was run | that the record is of a real run |
 | who repeats the test from the record | the outcome, by their own run | that the image and the machine are equivalent: an image built on one machine cannot be fetched by its digest |
 
-The page beside the declarations says that nothing signs them. The README and the reference say the same, and never "proof" or "certified
+The page beside the declarations calls each a statement of who ran the test. The README and the reference say that nothing signs them, and never "proof" or "certified
 by".
 
 ### ref-id as the first use
@@ -360,6 +360,11 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
   when they say something. A declaration of a run that failed, if there ever is one, brings the field of the result with it.
   Rationale: only a run that ended with 0 on `verified` files has a declaration, and the version in `by` tells the form.
   Date / Author: 2026-12-26 / the coordinating session, revertible by the maintainer
+
+- Decision: the page opens by what a declaration shows and how to check it, and what it does not show is in the reference.
+  Rationale: the maintainer read the first text and found that it justified itself by the negative and took all relevance from the project. The new one is as they approved it, with four sentences set right against the
+  code.
+  Date / Author: 2026-12-27 / Danilo Borges
 
 ## Outcomes & Retrospective
 

@@ -65,7 +65,16 @@ compared as with `--verify`, and that answer is given too. `page` is there with 
 | `enforced` | what the sandbox enforced. `soft` and `best-effort` can be passed; `open` and `none` are no limit |
 | `record` | the SHA-256 of the full record |
 
-The first declaration comes with `.explosive-sandbox/README.md`, which says to a reader what these files do not show. One that is there is left as it is.
+What vouches for a package is its step in `packages`:
+
+| Step | |
+|---|---|
+| `signed` | a signature of its registry |
+| `published` | its registry's word, on the day it was asked |
+| `git-commit` | the commit that the lockfile names |
+| `locked` | the lockfile of the tested commit alone |
+
+The first declaration comes with `.explosive-sandbox/README.md`, which tells a reader what these files are, how to check one and how to read a pass. One that is there is left as it is.
 
 A file is always a new one, written by the program after the run is over, and no link is followed. Commit it before the next run: until then it is a file that the commit does
 not have, and that run is `unconfirmed`.
@@ -116,4 +125,5 @@ record is someone else's. The `summary` tells when the file has another name tha
 | someone you give the record to | that it is the record named then, and what was run | that it is of a real run |
 | someone who repeats the test from the record | the outcome, by their own run | that the image and the machine are equivalent |
 
-Nothing signs a declaration, and none says that a project is safe.
+Nothing signs a declaration, and none says that a project is safe. A step in `packages` says whose a package is, not that it is safe. The project's own `.git` and what came with the system
+image were compared with nothing.
