@@ -659,3 +659,104 @@ fn a_disk_image_is_filled_with_test_files_only_when_the_project_has_nothing_ther
     let (contents, _) = rig.hash(&stage);
     assert_eq!(contents.tests.len(), 1);
 }
+
+/// Every path of the project of `rig` with its kind, its mode, when it was last written and what it has.
+fn everything(rig: &Rig) -> BTreeMap<PathBuf, (u32, i128, Vec<u8>)> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let mut all = BTreeMap::new();
+    let mut folders = vec![rig.project()];
+    while let Some(folder) = folders.pop() {
+        for one in std::fs::read_dir(folder).unwrap() {
+            let path = one.unwrap().path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let content = match meta.file_type() {
+                kind if kind.is_dir() => {
+                    folders.push(path.clone());
+                    Vec::new()
+                }
+                kind if kind.is_symlink() => {
+                    let target = std::fs::read_link(&path).unwrap();
+                    target.as_os_str().as_bytes().to_vec()
+                }
+                _ => std::fs::read(&path).unwrap(),
+            };
+            let written = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+            all.insert(path, (meta.mode(), written, content));
+        }
+    }
+    all
+}
+
+/// A project with a clone whose `.git` has a file that cannot be written, a command and a link.
+fn as_a_tool_leaves_it() -> Rig {
+    use crate::packages::tests::left_out::pins;
+    let rig = Rig::new(&[
+        ("resolved", &pins(&["a"])),
+        ("checkouts/a/x", "1"),
+        ("checkouts/a/.git/objects/x", "1"),
+        ("checkouts/a/.git/hooks/x", "1"),
+        ("repositories/a/x", "1"),
+        ("src/x", "1"),
+    ]);
+    let set = |path: &str, mode| {
+        let path = rig.project().join(path);
+        std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+    };
+    set("checkouts/a/.git/objects/x", 0o444);
+    set("checkouts/a/.git/objects", 0o555);
+    set("checkouts/a/.git/hooks/x", 0o755);
+    symlink("../a/x", rig.project().join("repositories/link")).unwrap();
+    rig
+}
+
+const LEFT_OUT: [&str; 2] = ["checkouts/a/.git", "repositories"];
+
+/// Class: a project that is written to as its stage is made.
+#[test]
+fn what_is_left_out_of_a_stage_stays_in_the_project_as_it_is() {
+    let _asks = crate::packages::tests::left_out::AsksCommits::new();
+    let rig = as_a_tool_leaves_it();
+    let before = everything(&rig);
+    let mut stage = rig.stage(&[]);
+    stage.masked.sort();
+    assert_eq!(stage.masked, LEFT_OUT);
+    assert!(LEFT_OUT.iter().all(|path| !stage.dir().join(path).exists()));
+    assert!(stage.dir().join("checkouts/a/x").exists());
+    assert_eq!(everything(&rig), before);
+    drop(stage);
+    assert_eq!(everything(&rig), before);
+
+    // The copy that a disk image gets, into a folder in the place of its volume.
+    let to = rig.root.join("copy");
+    std::fs::create_dir(&to).unwrap();
+    let masks = packages::left_out(Some(&rig.project()));
+    let (from, into) = (open_dir(&rig.project()).unwrap(), open_dir(&to).unwrap());
+    let mut masked = Vec::new();
+    copy_tree(&from, &into, "", &masks, 0, &mut masked).unwrap();
+    masked.sort();
+    assert_eq!(masked, LEFT_OUT);
+    assert!(LEFT_OUT.iter().all(|path| !to.join(path).exists()));
+    assert!(to.join("checkouts/a/x").exists());
+    assert_eq!(everything(&rig), before);
+}
+
+/// The same on a real image.
+#[cfg(feature = "integration")]
+#[test]
+fn what_is_left_out_of_a_disk_image_stays_in_the_project_as_it_is() {
+    let _serial = hard_disk_tests::serial();
+    let _asks = crate::packages::tests::left_out::AsksCommits::new();
+    let rig = as_a_tool_leaves_it();
+    let before = everything(&rig);
+    let (work, project) = (rig.root.join("w"), rig.project());
+    let none = BTreeMap::new();
+    let stage = Stage::create_masked_on_image(&work, "r", Some(&project), &none, None, &[], 16);
+    let mut stage = stage.unwrap();
+    stage.masked.sort();
+    assert_eq!(stage.masked, LEFT_OUT);
+    assert!(LEFT_OUT.iter().all(|path| !stage.dir().join(path).exists()));
+    assert!(stage.dir().join("checkouts/a/x").exists());
+    drop(stage);
+    assert_eq!(everything(&rig), before);
+}

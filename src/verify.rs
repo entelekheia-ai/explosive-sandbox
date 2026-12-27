@@ -117,6 +117,10 @@ pub(crate) struct Report {
     /// Left out when there are none.
     #[serde(skip_serializing_if = "Paths::is_empty")]
     pub test_files: Paths,
+    /// How many folders that a build does not need were left out of what the run had, as the record says; the project still has them. It changes no
+    /// result. Left out when there are none.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unneeded: u64,
 }
 
 /// What is known of the packages of one manager by the signatures of its host, or by what a host that signs nothing says now.
@@ -667,6 +671,8 @@ fn compare(
         named.filter(|named| ours.get(&named.path[..]) == Some(&true))
     };
     report.packages = entry.data.get("packages").cloned();
+    let unneeded = packages.values().map(|found| found.unneeded);
+    report.unneeded = unneeded.fold(0, u64::saturating_add);
     let (at, asked): (Vec<_>, Vec<_>) = to_prove.into_iter().unzip();
     // The packages whose one difference is known for what it is.
     let mut explained = BTreeSet::new();
@@ -1015,8 +1021,8 @@ fn summary(
         })
         .collect();
     let steps = steps(report);
-    // How many test files, after the word of the result, and what "every file" is then of.
-    let (beside, of) = match report.test_files.count {
+    // How many test files and how many paths that are not there, after the word of the result, and what "every file" is then of.
+    let (mut beside, of) = match report.test_files.count {
         0 => (String::new(), ""),
         n => {
             let files = if n == 1 { "file" } else { "files" };
@@ -1024,6 +1030,11 @@ fn summary(
             (beside, " of the project")
         }
     };
+    if report.unneeded > 0 {
+        let n = report.unneeded;
+        let paths = if n == 1 { "path" } else { "paths" };
+        beside += &format!(", {n} {paths} a build does not need left out");
+    }
     let result = match report.result {
         Outcome::Verified => {
             let (packages, whose) = match &steps[..] {

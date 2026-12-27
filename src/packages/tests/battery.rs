@@ -25,6 +25,7 @@ use crate::verify::{Offline, With, verify};
 
 mod commit;
 mod crates_io;
+mod left_out;
 mod locks;
 mod overlap;
 mod vendored;
@@ -357,10 +358,17 @@ impl World {
 
     /// Records a run of the folder `project`, in the place of those before it, and gives its identifier.
     fn start(&self, masks: &[&str], project: &str) -> String {
+        self.start_with(masks, project, &[])
+    }
+
+    /// The same, with the files of a spec `inline`.
+    fn start_with(&self, masks: &[&str], project: &str, inline: &[(&str, &str)]) -> String {
         let masks: Vec<_> = masks.iter().map(|m| (*m).to_owned()).collect();
-        let (none, p) = (BTreeMap::new(), self.at(project));
+        let inline = inline.iter();
+        let inline = inline.map(|(path, text)| ((*path).to_owned(), (*text).to_owned()));
+        let (inline, p) = (inline.collect(), self.at(project));
         let work = self.rig.at("w");
-        let stage = Held::create_masked(&work, "r", Some(&p), &none, None, &masks).unwrap();
+        let stage = Held::create_masked(&work, "r", Some(&p), &inline, None, &masks).unwrap();
         stage.hash(&self.managers, &|| false);
         stage
             .members(("folder", "x"), Some(&p), &|| false)

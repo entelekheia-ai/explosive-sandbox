@@ -606,6 +606,10 @@ pub struct PackagesFound {
     /// there when the manager ran.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settings: Vec<String>,
+    /// How many folders that the manager leaves with its packages, and that a build does not need, were left out of what the run had, as the
+    /// repository in a clone. The project still has them. Those that the policy's masks removed at the same places are counted too; absent when there is none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unneeded: u64,
     /// The altered ones, at most some 64 KiB with the next lists and those of the other managers; absent when the entry has `omitted`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub altered_list: Option<Vec<PackageAltered>>,
@@ -1146,7 +1150,7 @@ mod tests {
     fn a_secure_entry_has_no_list_of_any_package_manager() {
         let one = serde_json::json!({
             "intact": 1, "altered": 1, "unconfirmed": 0, "doubted": 1, "loose": 1, "linked": 1, "cut": true,
-            "settings": ["proxy"],
+            "settings": ["proxy"], "unneeded": 2,
             "alteredList": [{"path": "MARK", "published": "MARK", "integrity": "", "count": 0, "differences": []}],
             "doubtedList": [{"path": "MARK", "why": ["no-name"]}],
             "looseList": ["MARK"],
@@ -1167,6 +1171,7 @@ mod tests {
         assert!(!line.contains("MARK"), "{line}");
         let bare = serde_json::json!({
             "intact": 1, "altered": 1, "unconfirmed": 0, "doubted": 1, "loose": 1, "linked": 1, "settings": ["proxy"],
+            "unneeded": 2,
         });
         let data = serde_json::to_value(&secure.data).unwrap();
         assert_eq!(
@@ -1288,6 +1293,27 @@ mod tests {
             let got = Verification::standing(&all).map(|one| one.at.clone());
             assert_eq!(got, want, "{picked:?}");
         }
+    }
+
+    /// Class: a record of another version that is not read, or one that says nothing where something is not there.
+    #[test]
+    fn what_was_left_out_is_counted_and_absent_when_there_is_none() {
+        let none = serde_json::to_value(PackagesFound::default()).unwrap();
+        assert_eq!(none.get("unneeded"), None);
+        // As an earlier version wrote it.
+        let read: PackagesFound = serde_json::from_value(none).unwrap();
+        assert_eq!(read.unneeded, 0);
+        let two = PackagesFound {
+            unneeded: 2,
+            ..PackagesFound::default()
+        };
+        let json = serde_json::to_value(&two).unwrap();
+        assert_eq!(json["unneeded"], 2);
+        assert_eq!(serde_json::from_value::<PackagesFound>(json).unwrap(), two);
+        let schema = serde_json::to_value(schemars::schema_for!(PackagesFound)).unwrap();
+        assert_eq!(schema["properties"]["unneeded"]["type"], "integer");
+        let required = schema["required"].as_array().unwrap();
+        assert!(!required.contains(&"unneeded".into()), "{required:?}");
     }
 
     /// The count of test files is in the documents only when there are some, and the status has it only with an answer.

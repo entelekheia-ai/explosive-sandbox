@@ -20,6 +20,7 @@ mod battery;
 mod cargos;
 mod commits;
 mod crates;
+pub(crate) mod left_out;
 mod npms;
 
 type Says<T> = Box<dyn Fn() -> T + Send + Sync>;
@@ -41,6 +42,11 @@ pub(crate) struct Made {
     lock: Says<Option<Lock>>,
     /// Whether it says that its lockfile names commits.
     locks_commits: bool,
+    /// What it says that a build does not need.
+    unneeded: Vec<&'static str>,
+    /// How long it takes to say so of one folder, and of how many it was asked.
+    slow: Duration,
+    asked: AtomicUsize,
     pub(crate) host: Option<&'static dyn Host>,
     pub(crate) swap: Option<&'static Swap>,
 }
@@ -64,6 +70,9 @@ impl Made {
             from_host: true,
             lock: Box::new(|| None),
             locks_commits: false,
+            unneeded: Vec::new(),
+            slow: Duration::ZERO,
+            asked: AtomicUsize::new(0),
             host: None,
             swap: None,
         }
@@ -132,6 +141,22 @@ impl Adapter for Made {
     }
     fn host(&self) -> Option<&dyn Host> {
         self.host
+    }
+    fn unneeded(&self) -> Option<&dyn Unneeded> {
+        (!self.unneeded.is_empty()).then_some(self)
+    }
+}
+
+/// The places are right in one of its folders.
+impl Unneeded for Made {
+    fn top_of(&self, path: &str) -> Option<String> {
+        let folder = split(path).0;
+        self.tops.contains(&folder).then(|| folder.to_owned())
+    }
+    fn of(&self, _: &Look, _: &str) -> Vec<String> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(self.slow);
+        self.unneeded.iter().map(|one| (*one).to_owned()).collect()
     }
 }
 

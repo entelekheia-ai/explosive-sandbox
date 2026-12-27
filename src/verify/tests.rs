@@ -1116,6 +1116,49 @@ fn with_a_signed_one() -> (Rig, Vec<String>, serde_json::Value) {
     (rig, members.list, serde_json::to_value(packages).unwrap())
 }
 
+/// Class: a count that an older record does not have, or that no run can have, and a panic or a wrong sum of it.
+#[test]
+fn what_the_record_says_was_left_out_is_told_for_all_managers_together() {
+    let (rig, clean, packages) = with_a_signed_one();
+    let run = record_members(&rig, clean, false);
+    let told_of = |counts: [Option<u64>; 2]| {
+        let mut all = packages.clone();
+        all["later"] = said(0);
+        for (name, count) in ["npm", "later"].iter().zip(counts) {
+            if let Some(count) = count {
+                all[name]["unneeded"] = count.into();
+            }
+        }
+        say_packages(&rig, all);
+        let [report, kept] = told(&rig, &run);
+        assert_eq!(report["result"], "verified", "{report}");
+        assert_eq!(report["summary"], kept["summary"]);
+        let summary = report["summary"].as_str().unwrap().to_owned();
+        (report["unneeded"].as_u64(), summary)
+    };
+    let (count, summary) = told_of([None, None]);
+    assert_eq!(count, None);
+    assert!(!summary.contains("left out"), "{summary}");
+    for (counts, all, says) in [
+        ([Some(1), None], 1, "1 path a build does not need left out"),
+        (
+            [Some(1), Some(2)],
+            3,
+            "3 paths a build does not need left out",
+        ),
+        (
+            [Some(u64::MAX), Some(2)],
+            u64::MAX,
+            "18446744073709551615 paths a build does not need left out",
+        ),
+    ] {
+        let (count, summary) = told_of(counts);
+        assert_eq!(count, Some(all));
+        let first = format!("verified, {says}, packages: 1 npm signed: ");
+        assert!(summary.starts_with(&first), "{summary}");
+    }
+}
+
 /// Class: a package manager read in the place of another, or not at all. One that is not known here is neither proved nor asked about.
 #[test]
 fn the_packages_of_two_managers_are_told_apart() {

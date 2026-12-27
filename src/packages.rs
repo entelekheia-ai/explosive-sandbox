@@ -12,6 +12,7 @@ pub(crate) mod cache;
 pub(crate) mod cargo;
 mod commit;
 pub(crate) mod compare;
+mod left_out;
 pub(crate) mod npm;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -31,6 +32,7 @@ use address::Address;
 use archive::{Archive, Wants};
 use cache::Files;
 use compare::Installed;
+pub(crate) use left_out::left_out;
 
 /// Every package manager that is known. This is the one place that names them all.
 static ALL: &[&dyn Adapter] = &[&npm::NPM, &cargo::CARGO];
@@ -138,6 +140,21 @@ pub(crate) trait Adapter: Sync {
     fn host(&self) -> Option<&dyn Host> {
         None
     }
+    /// What the tool leaves with the packages that a build does not need; `None` when there is no such thing.
+    fn unneeded(&self) -> Option<&dyn Unneeded> {
+        None
+    }
+}
+
+/// What a tool leaves with its packages that a build does not need. A stage is made without it, and it stays in the project.
+pub(crate) trait Unneeded: Sync {
+    /// The one of [`Adapter::tops`] that such a folder at `path` would go with, there or not; `None` when that is no place for one. By the path alone:
+    /// what a mask removed there is counted by this.
+    fn top_of(&self, path: &str) -> Option<String>;
+    /// The folders that are not needed in and beside `top`, one of [`Adapter::tops`] that is in no other: only those that go with a package which its lockfile
+    /// names. It can name one that is not there. `look` is of the project itself, before a stage is made: it has the text of files and no target of
+    /// a link, and no cache.
+    fn of(&self, look: &Look, top: &str) -> Vec<String>;
 }
 
 /// What an adapter knows of the packages of one project.
@@ -409,6 +426,8 @@ pub(crate) struct Found {
     pub placed: HashSet<String>,
     /// The settings by which the tool can have been given another archive than the published one.
     pub settings: Vec<&'static str>,
+    /// How many of the paths that a mask removed, the user's or our own, are at a place of what a build does not need ([`Unneeded::top_of`]).
+    pub left_out: u64,
 }
 
 impl Found {
@@ -1063,6 +1082,16 @@ fn inspect_one(
     let files = contents_of(look, &packages, nested);
     let mut compared = compare_all(look, project, &tops, &files, &stop, cancelled)?;
     compared.extend(altered);
+    // By the place alone: the lockfile that they were left out by can be another in the stage, or not there.
+    let left_out = manager.adapter.unneeded().map_or(0, |unneeded| {
+        let is_top = |top: &String| {
+            let entry = stage.entries.get(top);
+            entry.is_some_and(|entry| entry.kind == Kind::Dir) || stage.masked.contains(top)
+        };
+        let masked = stage.masked.iter();
+        let tops = masked.filter_map(|path| unneeded.top_of(path));
+        tops.filter(is_top).count() as u64
+    });
     Ok(Found {
         manager: manager.adapter.name(),
         manifest: manager.adapter.manifest(),
@@ -1074,6 +1103,7 @@ fn inspect_one(
         linked,
         placed,
         settings: project.settings(),
+        left_out,
     })
 }
 

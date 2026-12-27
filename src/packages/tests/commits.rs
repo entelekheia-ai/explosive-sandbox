@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::battery::{Body, Release, Tool, put};
 use super::*;
@@ -17,6 +17,7 @@ use crate::signed::Answer;
 
 const TOP: &str = "checkouts";
 const LOCK: &str = "resolved";
+const REPOSITORIES: &str = "repositories";
 /// How the addresses of its host start.
 pub(super) const HOST: &str = "https://git.example/";
 
@@ -184,6 +185,103 @@ impl Adapter for Commits {
     fn host(&self) -> Option<&dyn Host> {
         Some(&Git)
     }
+    fn unneeded(&self) -> Option<&dyn Unneeded> {
+        Some(self)
+    }
+}
+
+/// As SwiftPM leaves them: the `.git` of each clone, and the bare repositories it made them from.
+impl Unneeded for Commits {
+    fn top_of(&self, path: &str) -> Option<String> {
+        let (folder, name) = split(path);
+        match name {
+            REPOSITORIES => Some(super::battery::join(folder, TOP)),
+            ".git" => Some(split(folder).0.to_owned()).filter(|top| split(top).1 == TOP),
+            _ => None,
+        }
+    }
+    fn of(&self, look: &Look, top: &str) -> Vec<String> {
+        let folders = super::battery::folders_in(look, TOP).into_iter();
+        let is_package = |folder: &String| {
+            split(folder).0 == top
+                && look.kind(folder) == Some(Kind::Dir)
+                && pin_of(look, folder)
+                    .is_some_and(|pin| pin.package().is_some() && pin.commit().is_some())
+        };
+        let packages = folders.filter(is_package);
+        let mut all: Vec<_> = packages.map(|folder| format!("{folder}/.git")).collect();
+        if !all.is_empty() {
+            all.push(super::battery::join(split(top).0, REPOSITORIES));
+        }
+        all
+    }
+}
+
+/// The lockfile. Nothing else that is in it is held.
+#[derive(Deserialize)]
+struct Pins {
+    pins: Located,
+}
+
+#[derive(Deserialize)]
+struct Pin {
+    location: Option<String>,
+    identity: Option<String>,
+    version: Option<String>,
+    revision: Option<String>,
+    #[serde(default)]
+    new: bool,
+}
+
+/// The pins with an address. A lockfile can have very many values that are none, so each is let go as it is read.
+struct Located(Vec<Pin>);
+
+impl<'de> Deserialize<'de> for Located {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Located, D::Error> {
+        struct Each;
+        impl<'de> serde::de::Visitor<'de> for Each {
+            type Value = Located;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a list of pins")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut all: A,
+            ) -> Result<Located, A::Error> {
+                let mut kept = Vec::new();
+                while let Some(pin) = all.next_element::<Pin>()? {
+                    if pin.location.is_some() {
+                        kept.push(pin);
+                    }
+                }
+                Ok(Located(kept))
+            }
+        }
+        from.deserialize_seq(Each)
+    }
+}
+
+/// What the lockfile beside `checkouts` has for the clone at `folder`, whose name is the last step of the address.
+fn pin_of(look: &Look, folder: &str) -> Option<Pin> {
+    let path = super::battery::join(split(split(folder).0).0, LOCK);
+    let all: Pins = serde_json::from_str(&look.text(&path, 1 << 20)?).ok()?;
+    let is_own = |pin: &Pin| {
+        let at = pin.location.as_deref().unwrap_or_default();
+        split(at).1 == split(folder).1
+    };
+    all.pins.0.into_iter().find(is_own)
+}
+
+impl Pin {
+    fn package(&self) -> Option<Package> {
+        Some(Package {
+            name: self.identity.clone()?,
+            version: self.version.clone()?,
+        })
+    }
+    fn commit(&self) -> Option<Id> {
+        id_of(self.revision.as_deref()?)
+    }
 }
 
 /// The project, and whether the host may be asked about what its lockfile has.
@@ -210,20 +308,8 @@ impl Project for Checkouts<'_> {
     /// The folder has the name of the last step of the address, and the version is in no manifest.
     fn claim(&self, folder: &str) -> Claim {
         let path = super::battery::join(split(split(folder).0).0, LOCK);
-        let pins = self.0.text(&path, 1 << 20);
-        let pins: Option<Value> = pins.and_then(|text| serde_json::from_str(&text).ok());
-        let pins = pins.and_then(|pins| pins["pins"].as_array().cloned());
-        let pin = pins.unwrap_or_default().into_iter().find(|pin| {
-            let at = pin["location"].as_str().unwrap_or_default();
-            split(at).1 == split(folder).1
-        });
-        let text = |of: &Value| of.as_str().map(str::to_owned);
-        let locked = pin.as_ref().and_then(|pin| {
-            Some(Package {
-                name: text(&pin["identity"])?,
-                version: text(&pin["version"])?,
-            })
-        });
+        let pin = pin_of(self.0, folder);
+        let locked = pin.as_ref().and_then(Pin::package);
         let manifest = self.0.text(&format!("{folder}/Package.swift"), 1 << 20);
         let name = manifest.and_then(|text| {
             let text = text.split_once("name: ")?.1.strip_suffix(")\n")?;
@@ -242,8 +328,8 @@ impl Project for Checkouts<'_> {
             doubts.push(PackageDoubt::OtherName);
         }
         // A pin of the same address that nothing says was asked before.
-        let is_new = pin.as_ref().is_some_and(|pin| pin["new"] == true);
-        let commit = pin.and_then(|pin| id_of(pin["revision"].as_str()?));
+        let is_new = pin.as_ref().is_some_and(|pin| pin.new);
+        let commit = pin.and_then(|pin| pin.commit());
         let named = locked.clone().zip(commit);
         Claim {
             declared,
