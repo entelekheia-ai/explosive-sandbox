@@ -11,6 +11,7 @@ use serde::Serialize;
 use crate::compose::{decode, near_tests};
 use crate::context::Timestamp;
 use crate::journal;
+use crate::packages::compare::is_by_submodules;
 use crate::packages::{Managers, Package, led_to};
 use crate::policy::Refusal;
 use crate::repo::{Mode, NoCommit, Repo, TreeEntry, hex};
@@ -36,11 +37,13 @@ const MAX_LISTED: usize = 1000;
 
 /// The steps of the scale, the highest first, by their words in [`Report::vouched`]. An altered package, and one its host signed or has another of, is
 /// [`CONTRADICTED`] whatever else vouches for it, and one with no step is [`NONE`].
-const STEPS: [&str; 4] = [SIGNED, PUBLISHED, "git-commit", LOCKED];
+const STEPS: [&str; 4] = [SIGNED, PUBLISHED, GIT_COMMIT, LOCKED];
 /// It is the archive its host signed for its name and version.
 const SIGNED: &str = "signed";
-/// It is the archive that its host, which signs nothing, says it has for its name and version, asked now.
+/// It is the archive, or the folder of the commit, that its host, which signs nothing, says it has for its name and version, asked now.
 const PUBLISHED: &str = "published";
+/// It is the folder of the commit that the lockfile of the project's commit names: what `locked` is to an archive, by the same rules.
+const GIT_COMMIT: &str = "git-commit";
 /// It is the archive that the lockfile of the commit has the hash of.
 const LOCKED: &str = "locked";
 const CONTRADICTED: &str = "contradicted";
@@ -138,15 +141,18 @@ pub(crate) struct Signatures {
     pub withdrawn: Paths,
     /// How many could not be told, by why. A lockfile can vouch for one all the same.
     pub unproven: BTreeMap<Unproven, u64>,
-    /// The folders of those.
+    /// The folders of those. One with a submodule is among them also when its host may not be asked about it.
     #[serde(rename = "unprovenPaths")]
     pub unproven_paths: Paths,
-    /// How many of those are locked all the same, by why their host did not tell. They are counted in [`Report::vouched`].
+    /// How many of those have the step of a lockfile all the same, `locked` or `git-commit`, by why their host did not tell. They are counted in [`Report::vouched`].
     #[serde(skip)]
     pub locked: BTreeMap<Unproven, u64>,
     /// Of the locked ones that their host may not be asked about, how many for a setting of the project's own, by what is said of it.
     #[serde(skip)]
     pub since: BTreeMap<&'static str, u64>,
+    /// Whether the manager's packages are folders of commits, so that no sentence may speak of archives and registries.
+    #[serde(skip)]
+    pub is_by_commit: bool,
     /// Whether the host of the manager signs nothing, so that no signature can be asked of it and no sentence may speak of one.
     #[serde(skip)]
     pub is_unsigned: bool,
@@ -207,8 +213,9 @@ impl Why {
         )
     }
 
-    /// What `count` of it are, for a sentence; the packages are those of `manager`, whose host signs nothing when `is_unsigned`.
-    fn says(self, count: u64, manager: &str, is_unsigned: bool) -> String {
+    /// What `count` of it are, for a sentence; the packages are those of `manager`, whose host signs nothing when `is_unsigned`, and which are folders of
+    /// commits when `is_by_commit`.
+    fn says(self, count: u64, manager: &str, is_unsigned: bool, is_by_commit: bool) -> String {
         let (one, more) = match self {
             Why::TrackedDiffer => ("tracked file differs", "tracked files differ"),
             Why::TrackedMissing => ("tracked file was missing", "tracked files were missing"),
@@ -237,7 +244,20 @@ impl Why {
             Why::Submodules => ("submodule is not compared", "submodules are not compared"),
         };
         let says = if count == 1 { one } else { more };
-        format!("{count} {}", says.replace("{}", manager))
+        format!(
+            "{count} {}",
+            worded(says, is_by_commit).replace("{}", manager)
+        )
+    }
+}
+
+/// `text` of ours as it is said of a manager whose packages are folders of commits, when they are: it has no archive, and its host is no registry.
+fn worded(text: &str, is_by_commit: bool) -> String {
+    match is_by_commit {
+        true => text
+            .replace("archive", "commit")
+            .replace("registry", "host"),
+        false => text.to_owned(),
     }
 }
 
@@ -290,6 +310,8 @@ struct Said {
     unconfirmed: u64,
     /// Those of a manager this version does not know, whatever else is said of them.
     unknown: u64,
+    /// Whether the manager's packages are folders of commits.
+    is_by_commit: bool,
 }
 
 /// The lockfile that names a package, as the package's member says.
@@ -318,6 +340,8 @@ struct Content {
     /// The packages that were not compared and that no host may be asked about, whose lockfile has them at their host's address, by their folder. They
     /// are among the unconfirmed ones, and what is known of their host's word speaks only against them.
     unconfirmed: BTreeMap<Vec<u8>, Asked>,
+    /// The manager of each of the unconfirmed ones, by its folder.
+    unknown: BTreeMap<Vec<u8>, &'static str>,
     /// The lockfile that names a package, by the package's folder.
     locks: BTreeMap<Vec<u8>, Named>,
     /// The files that were let through for what they are.
@@ -646,6 +670,14 @@ fn compare(
     let (at, asked): (Vec<_>, Vec<_>) = to_prove.into_iter().unzip();
     // The packages whose one difference is known for what it is.
     let mut explained = BTreeSet::new();
+    // Those that were not altered and have a submodule. It is said beside the members, and changes no step but to none.
+    let mut submodules = BTreeSet::new();
+    for (manager, found) in known() {
+        let all = found.altered_list.iter().flatten();
+        let all = all.filter(|one| is_by_submodules(one));
+        submodules.extend(all.map(|one| (&manager[..], one.path.as_bytes())));
+    }
+    let mut contradicted = BTreeSet::new();
     let proofs = signed::prove(&asked, with.managers, with.network.ok(), with.stop);
     let proved = at.iter().zip(&asked).zip(proofs);
     for ((path, one), proof) in proved {
@@ -654,6 +686,7 @@ fn compare(
             if !matches!(proof, Proved::Other | Proved::OtherInCache) {
                 continue;
             }
+            contradicted.insert(&path[..]);
             // It is counted with what differs, and no longer with what is not known.
             if let Some(said) = said.get_mut(manager) {
                 said.unconfirmed = said.unconfirmed.saturating_sub(1);
@@ -693,6 +726,10 @@ fn compare(
                 signatures.other_in_cache += 1;
             }
             Proved::Unproven(why) => {
+                let why = match submodules.contains(&(manager, &path[..])) {
+                    true => Unproven::Submodule,
+                    false => why,
+                };
                 *signatures.unproven.entry(why).or_default() += 1;
                 signatures.unproven_paths.add(path);
                 if why.leaves_lockfile() && lock_of(path).is_some_and(|named| named.is_proof) {
@@ -705,7 +742,25 @@ fn compare(
             }
         }
     }
+    // Of these nobody is asked, and the reason is known all the same.
+    for (path, manager) in &content.unknown {
+        if contradicted.contains(&path[..]) || !submodules.contains(&(*manager, &path[..])) {
+            continue;
+        }
+        if let Some(said) = said.get_mut(*manager) {
+            said.unconfirmed = said.unconfirmed.saturating_sub(1);
+        }
+        let signatures = report.signatures.entry((*manager).to_owned());
+        let signatures = signatures.or_default();
+        *signatures.unproven.entry(Unproven::Submodule).or_default() += 1;
+        signatures.unproven_paths.add(path);
+    }
+    let is_by_commit = |name: &str| {
+        let manager = with.managers.get(name);
+        manager.is_some_and(|manager| manager.adapter().locks_commits())
+    };
     for (name, signatures) in &mut report.signatures {
+        signatures.is_by_commit = is_by_commit(name);
         let manager = with.managers.get(name);
         let host = manager.and_then(|manager| manager.adapter().host());
         signatures.is_unsigned = host.is_none_or(|host| host.keys().is_empty());
@@ -717,6 +772,8 @@ fn compare(
     let (signed, published) = (of(|one| one.signed), of(|one| one.published));
     let other = of(|one| one.other.count);
     let locked = of(|one| one.locked.values().sum());
+    let (commits, locked): (Counts, Counts) =
+        locked.into_iter().partition(|(name, _)| is_by_commit(name));
     // Those in a folder that is one member are counted with that folder.
     let mut unproven = of(|one| one.unproven_paths.count - one.locked.values().sum::<u64>());
     for (name, said) in &said {
@@ -726,6 +783,7 @@ fn compare(
     for (word, counts) in [
         (SIGNED, &signed),
         (PUBLISHED, &published),
+        (GIT_COMMIT, &commits),
         (LOCKED, &locked),
         (CONTRADICTED, &altered),
         (CONTRADICTED, &other),
@@ -794,7 +852,9 @@ fn compare(
         let changed = |p: &&PackageAltered| {
             let path = p.path.as_bytes();
             let named = content.named.get(path);
-            named.is_some_and(|one| one.manager == manager) && !explained.contains(path)
+            named.is_some_and(|one| one.manager == manager)
+                && !explained.contains(path)
+                && !is_by_submodules(p)
         };
         let changed = found.altered_list.iter().flatten().filter(changed).count();
         if changed > 0 {
@@ -813,7 +873,8 @@ fn compare(
         let hosts: BTreeSet<_> = hosts.map(|one| one.manager).collect();
         for manager in hosts.into_iter().filter(has_host) {
             report.offline_because = Some(name);
-            report.summary += &format!(" {manager}'s registry was not asked, {says}.");
+            let host = worded("registry", is_by_commit(manager));
+            report.summary += &format!(" {manager}'s {host} was not asked, {says}.");
         }
     }
     Ok(report)
@@ -851,16 +912,17 @@ fn places(unknown: &BTreeMap<Vec<u8>, u64>) -> Vec<VerifyPlace> {
     places.map(at).collect()
 }
 
-/// How many packages of each manager have each step, for a sentence, and of those that are locked why their host does not vouch for them; empty when
+/// How many packages of each manager have each step, for a sentence, and of those that a lockfile vouches for why their host does not vouch for them; empty when
 /// none has a step.
 fn steps(report: &Report) -> String {
     let mut says = Vec::new();
     for (manager, words) in &report.vouched {
         for step in STEPS {
-            if let Some(count) = words.get(step) {
-                says.push(format!("{count} {manager} {step}"));
-            }
-            if step == LOCKED
+            let Some(count) = words.get(step) else {
+                continue;
+            };
+            says.push(format!("{count} {manager} {step}"));
+            if matches!(step, GIT_COMMIT | LOCKED)
                 && let Some(one) = report.signatures.get(manager)
             {
                 let mut left = one.locked.clone();
@@ -869,9 +931,10 @@ fn steps(report: &Report) -> String {
                 }
                 left.retain(|_, n| *n > 0);
                 let all = left.len() + one.since.len() == 1;
+                let host = worded("registry", one.is_by_commit);
                 says.extend(one.since.iter().map(|(why, n)| match all {
-                    true => format!("their registry not asked, since {why}"),
-                    false => format!("the registry not asked about {n}, since {why}"),
+                    true => format!("their {host} not asked, since {why}"),
+                    false => format!("the {host} not asked about {n}, since {why}"),
                 }));
                 says.extend(left.iter().filter_map(|(why, n)| {
                     let of = (!all).then_some(*n);
@@ -883,7 +946,7 @@ fn steps(report: &Report) -> String {
     says.join(", ")
 }
 
-/// Why no host vouches for locked packages, `some` of them or all; `None` when there is no host, and so nothing that was not asked. `is_unsigned`
+/// Why no host vouches for packages that a lockfile vouches for, `some` of them or all; `None` when there is no host, and so nothing that was not asked. `is_unsigned`
 /// is of a host that has no signatures to ask for.
 fn unsigned_since(why: Unproven, some: Option<u64>, is_unsigned: bool) -> Option<String> {
     let not_asked = |when: &str| match (some, is_unsigned) {
@@ -913,6 +976,7 @@ fn unsigned_since(why: Unproven, some: Option<u64>, is_unsigned: bool) -> Option
         | Unproven::TooLarge
         | Unproven::NoRoom
         | Unproven::NotRead
+        | Unproven::Submodule
         | Unproven::NoGiver => return None,
     })
 }
@@ -935,7 +999,10 @@ fn summary(
             let manager = reason.manager.as_deref().unwrap_or_default();
             let host = report.signatures.get(manager);
             let is_unsigned = host.is_some_and(|one| one.is_unsigned);
-            let mut says = reason.why.says(reason.count, manager, is_unsigned);
+            let is_by_commit = host.is_some_and(|one| one.is_by_commit);
+            let mut says = reason
+                .why
+                .says(reason.count, manager, is_unsigned, is_by_commit);
             for (n, at) in reason.at.iter().take(3).enumerate() {
                 // Quoted and cut, since the project chose it.
                 let name: String = at.path.chars().take(40).collect();
@@ -993,7 +1060,8 @@ fn summary(
         }
         if one.published > 0 {
             says += &format!(
-                " {manager} packages that are what {manager}'s registry has: {}.",
+                " {manager} packages that are what {manager}'s {} has: {}.",
+                worded("registry", one.is_by_commit),
                 one.published
             );
         }
@@ -1016,7 +1084,8 @@ fn summary(
         if !one.withdrawn.is_empty() {
             let n = one.withdrawn.count;
             says += &format!(
-                " {manager} packages whose version {manager}'s registry has withdrawn: {n}."
+                " {manager} packages whose version {manager}'s {} has withdrawn: {n}.",
+                worded("registry", one.is_by_commit)
             );
         }
     }
@@ -1026,7 +1095,8 @@ fn summary(
             let n = n - one.locked.get(why).copied().unwrap_or_default();
             if n > 0 {
                 let each = unproven.entry(manager).or_default();
-                each.push(format!("{n} {}", why.says(manager, one.is_unsigned)));
+                let why = why.says(manager, one.is_unsigned);
+                each.push(format!("{n} {}", worded(&why, one.is_by_commit)));
             }
         }
     }
@@ -1043,7 +1113,7 @@ fn summary(
         ] {
             if n > 0 {
                 let each = unproven.entry(manager).or_default();
-                each.push(format!("{n} {why}"));
+                each.push(format!("{n} {}", worded(why, said.is_by_commit)));
             }
         }
     }
@@ -1273,7 +1343,12 @@ impl Content {
             (_, None) => said.unknown += 1,
             (_, Some(manager)) => {
                 let is_unconfirmed = standing == "unconfirmed";
-                said.unconfirmed += u64::from(is_unconfirmed);
+                said.is_by_commit = manager.adapter().locks_commits();
+                if is_unconfirmed {
+                    said.unconfirmed += 1;
+                    let name = manager.adapter().name();
+                    self.unknown.insert(path.to_vec(), name);
+                }
                 if is_unconfirmed && !at_host {
                     return Some(());
                 }

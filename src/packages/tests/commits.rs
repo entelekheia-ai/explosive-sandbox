@@ -1,20 +1,154 @@
 // SPDX-License-Identifier: Apache-2.0
-//! An adapter shaped as SwiftPM's: each package is the folder of a commit, whose name a file beside the folders has and whose object is in a
-//! cache as git keeps one by itself. It is made up: it has no host.
+//! An adapter shaped as SwiftPM's: each package is a clone in `checkouts`, at the commit that a file beside that folder has for it. A cache has a bare
+//! repository for each, and a host that signs nothing says which commit a version's tag is. It is made up, and checks nothing that the engine is to check.
 
+use std::collections::HashMap;
 use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
-use super::battery::{Body, Release, Tool};
+use super::battery::{Body, Release, Tool, put};
 use super::*;
-use crate::stage::tree::folder_of;
+use crate::packages::address::{Address, Query, Url};
+use crate::signed::Answer;
 
 const TOP: &str = "checkouts";
 const LOCK: &str = "resolved";
+/// How the addresses of its host start.
+pub(super) const HOST: &str = "https://git.example/";
 
-pub(super) struct Commits;
+pub(super) struct Commits {
+    /// Whether its host may be asked about every package of the lockfile.
+    may_ask: bool,
+    /// Whether the repositories in its cache are packed.
+    is_packed: bool,
+}
+
+pub(super) static COMMITS: Commits = Commits {
+    may_ask: false,
+    is_packed: false,
+};
+pub(super) static OPEN_COMMITS: Commits = Commits {
+    may_ask: true,
+    is_packed: false,
+};
+pub(super) static PACKED_COMMITS: Commits = Commits {
+    may_ask: false,
+    is_packed: true,
+};
+
+/// Where the cache has the repository of the package `name`, which can be any text.
+pub(super) fn repository(name: &str) -> String {
+    let id = object("blob", name.as_bytes()).unwrap();
+    format!("repositories/r-{}", &hex(&id)[..8])
+}
+
+struct Git;
+
+impl Host for Git {
+    fn keys(&self) -> &[(&str, &str)] {
+        &[]
+    }
+    fn word_at(&self, package: &Package) -> Address {
+        Address {
+            host: "git.example".to_owned(),
+            path: format!("/{}/info/refs", package.name),
+            query: Some(Query::UploadPack),
+        }
+    }
+    fn archive_at(&self, _: &Package) -> Address {
+        panic!("it has no archive")
+    }
+    fn message(&self, _: &Package, _: &Hash) -> String {
+        panic!("it signs nothing")
+    }
+    /// The commit of the tag with the version's name, the peeled one of an annotated tag.
+    fn word(&self, package: &Package, answer: &str) -> Option<Word> {
+        let all = references(answer)?;
+        let tag = format!("refs/tags/{}", package.version);
+        let of = |name: &str| {
+            let mut own = all.iter().filter(|(held, _)| held == name);
+            let one = own.next().map(|(_, id)| *id);
+            one.filter(|_| own.next().is_none())
+        };
+        let commit = of(&format!("{tag}^{{}}")).or_else(|| of(&tag))?;
+        Some(Word {
+            reference: Ok(Hash::Commit(commit)),
+            signed: None,
+            withdrawn: false,
+        })
+    }
+    fn cached_word(&self, _: &Files, _: &Package) -> Option<Word> {
+        panic!("it signs nothing")
+    }
+    fn cached_archive(&self, _: &Files, package: &Package, hash: &Hash) -> Option<Place> {
+        assert!(matches!(hash, Hash::Commit(_)));
+        Some(Place::Cache(0, repository(&package.name)))
+    }
+    fn cached_as(&self, caches: &Files, package: &Package) -> Option<Hash> {
+        let tag = format!("refs/tags/{}", package.version);
+        let commit = caches.reference(0, &repository(&package.name), &tag)?;
+        Some(Hash::Commit(commit))
+    }
+}
+
+/// The references in an answer of git's: each line has its length before it, in four digits, and that of none ends a part.
+fn references(answer: &str) -> Option<Vec<(String, Id)>> {
+    let mut rest = answer.as_bytes();
+    let mut all = Vec::new();
+    while !rest.is_empty() {
+        let size = std::str::from_utf8(rest.get(..4)?).ok()?;
+        let size = usize::from_str_radix(size, 16).ok()?;
+        let line = rest.get(4..size.max(4))?;
+        rest = &rest[size.max(4)..];
+        let line = std::str::from_utf8(line).ok()?.trim_end_matches('\n');
+        let line = line.split('\0').next()?;
+        if let Some((id, name)) = line.split_once(' ')
+            && let Some(id) = id_of(id)
+        {
+            all.push((name.to_owned(), id));
+        }
+    }
+    Some(all)
+}
+
+/// What a host of git's answers about a repository with `all`.
+pub(super) fn said(all: &[(&str, &str)]) -> String {
+    let line = |text: String| format!("{:04x}{text}", text.len() + 4);
+    let mut out = line("# service=git-upload-pack\n".to_owned()) + "0000";
+    for (n, (name, id)) in all.iter().enumerate() {
+        let more = if n == 0 {
+            "\0multi_ack agent=git/2"
+        } else {
+            ""
+        };
+        out += &line(format!("{id} {name}{more}\n"));
+    }
+    out + "0000"
+}
+
+/// The answer at `url` of a host that has every tag of the repositories in `cache`.
+pub(super) fn answer(cache: &Path, url: &Url) -> Answer {
+    let name = url.as_str().strip_prefix(HOST).unwrap();
+    let name = name.strip_suffix("/info/refs?service=git-upload-pack");
+    let tags = cache.join(repository(name.unwrap())).join("refs/tags");
+    let Ok(tags) = std::fs::read_dir(tags) else {
+        return Answer::None;
+    };
+    let tags = tags.flatten().map(|tag| {
+        let name = format!("refs/tags/{}", tag.file_name().to_str().unwrap());
+        (name, std::fs::read_to_string(tag.path()).unwrap())
+    });
+    let tags: Vec<_> = tags.collect();
+    let tags: Vec<_> = tags
+        .iter()
+        .map(|(name, id)| (&name[..], id.trim()))
+        .collect();
+    Answer::Text(said(&tags))
+}
 
 impl Adapter for Commits {
     fn name(&self) -> &'static str {
@@ -33,7 +167,7 @@ impl Adapter for Commits {
         super::battery::folders_named(look, TOP)
     }
     fn project<'a>(&'a self, look: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete> {
-        Ok(Box::new(Checkouts(look)))
+        Ok(Box::new(Checkouts(look, self.may_ask)))
     }
     fn wants(&self) -> Wants {
         Wants::default()
@@ -41,9 +175,19 @@ impl Adapter for Commits {
     fn layouts<'a>(&'a self, _: &'a Archive) -> Layouts<'a> {
         unreachable!("it has no archive")
     }
+    fn lockfile(&self, name: &str) -> Option<&'static str> {
+        (folded(name) == LOCK).then_some(LOCK)
+    }
+    fn locks_commits(&self) -> bool {
+        true
+    }
+    fn host(&self) -> Option<&dyn Host> {
+        Some(&Git)
+    }
 }
 
-struct Checkouts<'a>(&'a Look<'a>);
+/// The project, and whether the host may be asked about what its lockfile has.
+struct Checkouts<'a>(&'a Look<'a>, bool);
 
 impl Project for Checkouts<'_> {
     fn packages(&self) -> Vec<String> {
@@ -51,6 +195,10 @@ impl Project for Checkouts<'_> {
     }
     fn holds(&self, path: &str) -> bool {
         split(path).1 == TOP
+    }
+    /// What git has beside the files of a clone.
+    fn nested(&self) -> Option<&'static str> {
+        Some(".git")
     }
     fn beside(
         &self,
@@ -93,24 +241,31 @@ impl Project for Checkouts<'_> {
         if declared.as_ref().map(|p| &p.name) != locked.as_ref().map(|p| &p.name) {
             doubts.push(PackageDoubt::OtherName);
         }
-        let commit = pin.and_then(|pin| text(&pin["revision"]));
-        let reference = locked.clone().zip(commit).and_then(|(package, commit)| {
-            Some(Reference::Commit {
-                package,
-                object: Place::Cache(0, object_at(&commit)),
-                name: id_of(&commit)?,
-            })
-        });
+        // A pin of the same address that nothing says was asked before.
+        let is_new = pin.as_ref().is_some_and(|pin| pin["new"] == true);
+        let commit = pin.and_then(|pin| id_of(pin["revision"].as_str()?));
+        let named = locked.clone().zip(commit);
         Claim {
             declared,
+            ask: match locked.clone().filter(|_| self.1 && !is_new) {
+                Some(package) => Ok(package),
+                None => Err(NotAsked::NoEvidence),
+            },
             lockfile: locked,
-            ask: Err(NotAsked::NoEvidence),
             ask_as_reference: None,
-            at_host: false,
+            at_host: is_new,
             doubts,
-            reference,
-            from_host: false,
-            lock: None,
+            reference: named.clone().map(|(package, name)| Reference::Commit {
+                repository: Place::Cache(0, repository(&package.name)),
+                package,
+                name,
+            }),
+            from_host: self.1,
+            lock: named.map(|(package, name)| Lock {
+                path,
+                package,
+                hash: Hash::Commit(name),
+            }),
         }
     }
 }
@@ -126,29 +281,61 @@ fn zlib(bytes: &[u8]) -> Vec<u8> {
     zlib.finish().unwrap()
 }
 
-fn commit(content: &str) -> Vec<u8> {
-    zlib(format!("commit {}\0{content}", content.len()).as_bytes())
+/// An object of git's as it keeps one by itself, with its name.
+fn loose(kind: &str, content: &[u8]) -> (String, Vec<u8>) {
+    let head = format!("{kind} {}\0", content.len());
+    let name = object(kind, content).unwrap();
+    (hex(&name), zlib(&[head.as_bytes(), content].concat()))
 }
 
-/// The hash of the folder with these files.
-pub(super) fn tree(files: &[(String, Body)]) -> String {
-    let files = files.iter().map(|(path, body)| {
-        let kind = match body {
-            Body::File(_) => Kind::File { exec: false },
-            Body::Exec(_) => Kind::File { exec: true },
-            Body::Link(_) => Kind::Link,
+/// The hash of the folder with these files, whose objects and those of all that is in it go to `out`.
+fn tree(files: &[(String, Body)], out: &mut Vec<(String, Vec<u8>)>) -> String {
+    let mut below: BTreeMap<&str, Vec<(String, Body)>> = BTreeMap::new();
+    let mut entries = Vec::new();
+    for (path, body) in files {
+        if let Some((folder, rest)) = path.split_once('/') {
+            let below = below.entry(folder).or_default();
+            below.push((rest.to_owned(), body.clone()));
+            continue;
+        }
+        let mode = match body {
+            Body::File(_) => "100644",
+            Body::Exec(_) => "100755",
+            Body::Link(_) => "120000",
         };
-        let id = object("blob", body.text().as_bytes()).unwrap();
-        (path.clone(), kind, id)
-    });
-    hex(&folder_of(files).unwrap())
+        let blob = loose("blob", body.text().as_bytes());
+        entries.push((path.clone(), mode, path.as_str(), blob.0.clone()));
+        out.push(blob);
+    }
+    for (name, files) in &below {
+        entries.push((format!("{name}/"), "40000", name, tree(files, out)));
+    }
+    entries.sort();
+    let mut content = Vec::new();
+    for (_, mode, name, id) in entries {
+        write!(content, "{mode} {name}\0").unwrap();
+        content.extend(id_of(&id).unwrap());
+    }
+    let tree = loose("tree", &content);
+    let name = tree.0.clone();
+    out.push(tree);
+    name
 }
 
 const BY: &str = "author x <x> 0 +0000\ncommitter x <x> 0 +0000\n\nx\n";
 
+type Objects = Vec<(String, Vec<u8>)>;
+
+/// What a commit needs beside itself, by its name: a repository gets it with the commit.
+static NEEDED: Mutex<Option<HashMap<String, Objects>>> = Mutex::new(None);
+
 impl Tool for Commits {
     fn adapter(&self) -> &'static dyn Adapter {
-        &Commits
+        match (self.may_ask, self.is_packed) {
+            (true, _) => &OPEN_COMMITS,
+            (false, true) => &PACKED_COMMITS,
+            (false, false) => &COMMITS,
+        }
     }
     fn top(&self) -> &'static str {
         TOP
@@ -159,8 +346,14 @@ impl Tool for Commits {
     fn manifest(&self, package: &Package) -> String {
         format!("let package = Package(name: {})\n", json!(package.name))
     }
+    /// The commit's own object.
     fn pack(&self, one: &Release) -> Vec<u8> {
-        commit(&format!("tree {}\n{BY}", tree(&one.files)))
+        let mut needed = Vec::new();
+        let tree = tree(&one.files, &mut needed);
+        let (name, bytes) = loose("commit", format!("tree {tree}\n{BY}").as_bytes());
+        let mut all = NEEDED.lock().unwrap();
+        all.get_or_insert_default().insert(name, needed);
+        bytes
     }
     /// Of all there is to read of it, as git names an object, whatever it says it is.
     fn hash(&self, bytes: &[u8]) -> String {
@@ -171,8 +364,49 @@ impl Tool for Commits {
         let name: [u8; 20] = Sha1::digest(&all).into();
         hex(&name)
     }
-    fn place(&self, _: &Package, bytes: &[u8]) -> String {
-        object_at(&self.hash(bytes))
+    fn place(&self, package: &Package, bytes: &[u8]) -> String {
+        let name = self.hash(bytes);
+        let at = match self.is_packed {
+            true => format!("objects/pack/pack-{name}.pack"),
+            false => object_at(&name),
+        };
+        format!("{}/{at}", repository(&package.name))
+    }
+    /// In the package's repository, with the tag of its version.
+    fn keep(&self, rig: &Rig, package: &Package, bytes: &[u8]) {
+        let at = repository(&package.name);
+        let name = self.hash(bytes);
+        let needed = NEEDED.lock().unwrap();
+        let needed = needed.as_ref().and_then(|all| all.get(&name).cloned());
+        let own = (name.clone(), bytes.to_vec());
+        for (name, bytes) in needed.into_iter().flatten().chain([own]) {
+            put(
+                rig,
+                Tool::name(self),
+                &format!("{at}/{}", object_at(&name)),
+                &bytes,
+            );
+        }
+        if super::battery::is_plain_name(package) {
+            let tag = format!("{at}/refs/tags/{}", package.version);
+            put(rig, Tool::name(self), &tag, format!("{name}\n").as_bytes());
+        }
+        if self.is_packed {
+            let at = rig.at(Tool::name(self)).join(at);
+            git(&at, &["init", "-q", "--bare"]);
+            git(&at, &["update-ref", "refs/heads/main", &name]);
+            git(&at, &["repack", "-adq"]);
+            git(&at, &["pack-refs", "--all"]);
+            for file in std::fs::read_dir(at.join("objects/pack")).unwrap() {
+                let file = file.unwrap().path();
+                let end = file.extension().unwrap().to_str().unwrap();
+                let to = file.with_file_name(format!("pack-{name}.{end}"));
+                std::fs::rename(&file, &to).unwrap();
+                // For who puts another in its place.
+                std::fs::set_permissions(to, PermissionsExt::from_mode(0o644)).unwrap();
+            }
+            assert!(!at.join(object_at(&name)).exists(), "it is in a pack");
+        }
     }
     fn made(&self, one: &Release, _: &[u8]) -> Vec<(String, Body)> {
         one.files.clone()
@@ -181,30 +415,48 @@ impl Tool for Commits {
         let pin = |(folder, package, name): &(&str, &Package, String)| {
             json!({
                 "identity": package.name, "version": package.version, "revision": name,
-                "location": format!("https://example.org/{}", split(folder).1),
+                "location": format!("https://git.example/{}", split(folder).1),
             })
         };
         json!({"pins": all.iter().map(pin).collect::<Vec<_>>()}).to_string()
     }
+    fn step(&self, offline: bool) -> Option<&'static str> {
+        Some(match self.may_ask && !offline {
+            true => "published",
+            false => "git-commit",
+        })
+    }
+    fn without_hash(&self, text: &str, bytes: &[u8]) -> [String; 2] {
+        let own = format!("\"{}\"", self.hash(bytes));
+        assert!(text.contains(&own));
+        let long = format!("\"{}\"", "0".repeat(64));
+        ["null", &long].map(|other| text.replace(&own, other))
+    }
     /// Each has the name the lockfile has, and the tree of `good`.
     fn hostile(&self, good: &Release) -> Vec<(&'static str, Vec<u8>)> {
-        let tree = tree(&good.files);
+        let mut needed = Vec::new();
+        let tree = tree(&good.files, &mut needed);
         let whole = format!("tree {tree}\n{BY}");
+        let commit = |content: &str| loose("commit", content.as_bytes()).1;
         let cut = commit(&whole);
-        vec![
-            ("another kind of object", {
-                zlib(format!("tag {}\0{whole}", whole.len()).as_bytes())
-            }),
+        let all = vec![
+            ("another kind of object", loose("tag", whole.as_bytes()).1),
             ("another length than it has", {
                 zlib(format!("commit {}\0{whole}", whole.len() + 1).as_bytes())
             }),
-            ("a truncated end", cut[..cut.len() - 4].to_vec()),
+            ("a truncated end", cut[..cut.len() / 2].to_vec()),
             ("a tree that is not first", {
                 commit(&format!("parent {tree}\n{whole}"))
             }),
-            ("a size over the bound", {
-                commit(&format!("{whole}{}", "x".repeat(1 << 20)))
+            ("a tree that is not there", {
+                commit(&format!("tree {}\n{BY}", "1".repeat(40)))
             }),
-        ]
+        ];
+        let mut held = NEEDED.lock().unwrap();
+        for (_, bytes) in &all {
+            let held = held.get_or_insert_default();
+            held.insert(self.hash(bytes), needed.clone());
+        }
+        all
     }
 }

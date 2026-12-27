@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The commits and trees of a project's repository, read as data.
+//! The commits and trees of a repository, read as data: that of a project, and a bare one in a cache of the user's.
 //!
 //! The repository is as hostile as the project. No `git` runs, no configuration is read, no index and no alternate
 //! store. Every object is hashed again and must be the one asked for, so what a name gives is what it names or an
 //! error; every read has a bound in bytes, and the whole a deadline. Only packs are mapped in memory, after a look
 //! that they are regular files.
 
-use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::OpenOptionsExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gix_pack::data::entry::Header;
@@ -57,7 +59,8 @@ type Pack = (gix_pack::index::File<gix_pack::MMap>, PathBuf);
 
 pub(crate) struct Repo {
     at: Checkout,
-    packs: OnceCell<Vec<Pack>>,
+    /// Looked for once, also when it failed.
+    packs: OnceLock<Got<Vec<Pack>>>,
     deadline: Instant,
 }
 
@@ -66,9 +69,28 @@ impl Repo {
     pub fn of(project: &Path, budget: Duration) -> Got<Repo> {
         Ok(Repo {
             at: checkout(project).ok_or(NoCommit::NoRepository)?,
-            packs: OnceCell::new(),
+            packs: OnceLock::new(),
             deadline: Instant::now() + budget,
         })
+    }
+
+    /// The bare repository whose folder is `path`, to be read until `deadline`. Only its objects are looked for: one that keeps its references in
+    /// reftables is refused as a project's is, and one with SHA-256 names has no object that is asked for.
+    fn bare(path: &Path, deadline: Instant) -> Got<Repo> {
+        let repo = Repo {
+            at: Checkout {
+                own: path.to_owned(),
+                common: path.to_owned(),
+                inside: String::new(),
+            },
+            packs: OnceLock::new(),
+            deadline,
+        };
+        repo.folder("objects").ok_or(NoCommit::NoRepository)?;
+        match path.join("reftable").symlink_metadata() {
+            Ok(_) => Err(NoCommit::ReftableRefs),
+            Err(_) => Ok(repo),
+        }
     }
 
     /// The folder at `path` in the repository, `None` when a link is on the way to it: what the repository holds is read,
@@ -237,6 +259,13 @@ impl Repo {
         entries(&self.object(id, "tree")?).ok_or(NoCommit::Unreadable)
     }
 
+    /// The first `most` bytes of the file `id`, which is read whole.
+    pub fn start_of(&self, id: Id, most: usize) -> Got<Vec<u8>> {
+        let mut content = self.object(id, "blob")?;
+        content.truncate(most);
+        Ok(content)
+    }
+
     /// The content of the object `id` of type `kind`, which it is by its hash.
     fn object(&self, id: Id, kind: &str) -> Got<Vec<u8>> {
         self.in_time()?;
@@ -324,6 +353,7 @@ impl Repo {
                 (Header::Commit, _) if kind == "commit" => break,
                 (Header::Tree, _) if kind == "tree" => break,
                 (Header::Tag, _) if kind == "tag" => break,
+                (Header::Blob, _) if kind == "blob" => break,
                 _ => return Ok(None),
             }
         }
@@ -351,9 +381,11 @@ impl Repo {
 
     /// The packs' indexes, and the path of the pack of each.
     fn packs(&self) -> Got<&Vec<Pack>> {
-        if let Some(packs) = self.packs.get() {
-            return Ok(packs);
-        }
+        let packs = self.packs.get_or_init(|| self.list_packs());
+        packs.as_ref().map_err(|why| *why)
+    }
+
+    fn list_packs(&self) -> Got<Vec<Pack>> {
         let mut packs = Vec::new();
         let dir = self.folder("objects/pack");
         for file in dir
@@ -378,7 +410,7 @@ impl Repo {
                 packs.push((index, path.with_extension("pack")));
             }
         }
-        Ok(self.packs.get_or_init(|| packs))
+        Ok(packs)
     }
 
     /// An error once the time is out.
@@ -387,6 +419,41 @@ impl Repo {
             return Err(NoCommit::OutOfTime);
         }
         Ok(())
+    }
+}
+
+/// The bare repositories that are read for one run or one comparison. Each is opened once, however many ask for it, and the reading of all has one
+/// deadline.
+pub(crate) struct Repos {
+    deadline: Instant,
+    open: Mutex<HashMap<PathBuf, Arc<Got<Repo>>>>,
+}
+
+impl Repos {
+    /// None is open yet, and none is read after `deadline`.
+    pub fn until(deadline: Instant) -> Repos {
+        Repos {
+            deadline,
+            open: Mutex::default(),
+        }
+    }
+
+    /// What `of` reads in the bare repository whose folder is `path`. An error when there is none that is read here, by the error of `of`, and
+    /// [`NoCommit::Unreadable`] when that panics: others' code reads the packs.
+    pub fn read<T>(&self, path: &Path, of: impl FnOnce(&Repo) -> Got<T>) -> Got<T> {
+        let repo = {
+            let mut open = self.open.lock().map_err(|_| NoCommit::Unreadable)?;
+            let repo = open.entry(path.to_owned());
+            let repo = repo.or_insert_with(|| Arc::new(Repo::bare(path, self.deadline)));
+            Arc::clone(repo)
+        };
+        let read = || of(Result::as_ref(&repo).map_err(|why| *why)?);
+        catch_unwind(AssertUnwindSafe(read)).unwrap_or(Err(NoCommit::Unreadable))
+    }
+
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.open.lock().unwrap().len()
     }
 }
 

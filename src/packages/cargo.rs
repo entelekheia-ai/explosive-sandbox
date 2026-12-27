@@ -689,7 +689,7 @@ fn hash_of(caches: &Files, path: &str, late: &dyn Fn() -> bool) -> Option<[u8; 3
 
 /// The names of the folders that cargo keeps for the archives of its registries: crates.io's first, then by name.
 fn registries(files: &Files) -> Vec<String> {
-    let home = files.0.get(HOME).and_then(Option::as_ref);
+    let home = files.caches.get(HOME).and_then(Option::as_ref);
     let all = home.and_then(|home| std::fs::read_dir(home.join("registry/cache")).ok());
     let all = all.into_iter().flatten().take(MAX_LISTED).flatten();
     let names = all.filter_map(|entry| entry.file_name().into_string().ok());

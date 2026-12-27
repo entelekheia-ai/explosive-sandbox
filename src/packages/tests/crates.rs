@@ -81,6 +81,7 @@ impl Host for Public {
         Address {
             host: "public.example".to_owned(),
             path: format!("/{}", package.name),
+            query: None,
         }
     }
     fn archive_at(&self, package: &Package) -> Address {

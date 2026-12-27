@@ -47,6 +47,12 @@ A small program with one dependency, in a container with Swift 6.4.4 and no netw
 | and without `artifacts/`, `CACHEDIR.TAG` and `.buildSystem_debug`: `checkouts/` and `workspace-state.json` alone | builds |
 | and without `workspace-state.json` | fails: it goes to fetch |
 
+The same with plain `swift build` and plain `swift test`, whole and without `repositories/` and each `.git`: they pass for three packages, one of them another's, with a test; and for `swift-syntax` 604.0.0 with a macro and a
+build plugin of the project's own, which took 28 s and 4,079 MiB of memory.
+
+Not measured: the native backend, a package that brings a compiled library, a plugin that runs git. Where a package uses `swift-syntax`, SwiftPM on a Mac also writes `prebuilts/`, for the library compiled for macOS, and
+`workspace-state.json` has a list for it. Nothing vouches for it, so such a run is `unconfirmed`; `--disable-experimental-prebuilts` leaves it out.
+
 - The `.git` of a checkout names the folder of its objects by its whole path on the machine that resolved, so in a container it is broken anyway.
 - SwiftPM's cache of this user, `~/Library/Caches/org.swift.swiftpm/repositories/`, has a bare repository for each address, `<last step of the address, without .git>-<8 hex>`, whose `config` has that
   address as `remote.origin.url`. Its objects are in packs and by themselves.
@@ -75,8 +81,11 @@ A commit of its own, before the adapter, as in Track 3. Nothing of it names Swif
 - **What a folder is**: the package of the one pin whose address ends in the folder's name, without `.git`, as SwiftPM names it. The manifest is a program and is not read. None, or two: nothing.
 - **Its name** is the host and the path of the address without `.git`, `github.com/apple/swift-collections`, and its version that of the pin. One pinned to a branch or a commit alone has no version, and nobody is
   asked about it.
-- **The `.git` in a checkout is no part of the package, and nothing recognises it**: it is a file like any other and leaves the run `unconfirmed`. A setting there can start a program as git runs in the folder. So
-  are the bare repositories, `artifacts` and whatever a build left. The user takes them out, or has the policy's `masks` do it.
+- **What a build does not need is left out of the stage**, so that a plain project can be `verified` as SwiftPM leaves it: the `.git` right in a folder of `checkouts` that is recognised as a package, and the `repositories`
+  beside that `checkouts`, by their exact paths and nothing else. They stay in the project, which nothing writes to. The record says how many were left out, and so does the first line of `verify`. A file at one of those paths that
+  the commit tracks is a file that differs.
+- **Where one is there all the same**, as in a folder that is no package's, it is a file like any other and leaves the run `unconfirmed`: a setting in it can start a program as git runs there. So do `artifacts` and
+  whatever a build left.
 - **`workspace-state.json`** is the tool's own work when it says no more than `Package.resolved` does: read whole, every key known, each dependency one of the pins with the same address, commit, version and
   folder, no artifact, no prebuilt, nothing edited. Anything else in it and it is a file like any other.
 - **The commit** is in SwiftPM's cache of this user, in the repository whose `remote.origin.url` is the pin's address to the letter.
@@ -89,18 +98,36 @@ A commit of its own, before the adapter, as in Track 3. Nothing of it names Swif
 | # | Priority | Item | Effort |
 |---|---|---|---|
 | 1 | P0 | The engine: bare repositories, folders of a commit, `git-commit`, a host's commit | M |
-| 2 | P0 | The adapter and the battery on it | M |
+| 2 | P0 | What a build does not need is left out of the stage; the adapter and the battery on it | M |
 | 3 | P0 | The trial on a public project, the security review, the documents | M |
 
 ## Implementation order
 
-- [ ] P0 — item 1
+- [x] P0 — item 1
 - [ ] P0 — item 2
 - [ ] P0 — item 3
 
 ## Surprises & Discoveries
 
 - Observation: a build of a larger project was still going after ten minutes in a container with 6 processors. The trials use a small one.
+- Ruling (the implementer of item 1): a submodule is told in the record as `esbuild` with another's file is: the package is `claimed` or `unconfirmed` in the list and never counted as altered, and `alteredList` has its folder with each submodule, whose `original` is `swh:1:rev:<commit>`. `verify` goes by that prefix — the list of a run has no word for it, a new one is a change of `src/compose.rs` and `crates/core`, and a comparison with nobody asked has no commit to look in — who reads `alteredList` finds a package that is not altered, as before with `esbuild`; where the lists had no room for it the reason is the general one. No step hangs on it.
+- Ruling (the implementer of item 1): a file or a link at the path of a submodule is a difference, and a missing folder there is none — a repository can be put in a folder alone, and git leaves an empty one or, by hand, none — none known.
+- Ruling (the implementer of item 1): a folder with another hash than the commit's tree has no answer when the trees cannot be read or are over the bounds, where it was `altered` before — it can differ by a submodule alone — an altered package is untold where the cache's repository is broken; the run is then `unconfirmed`.
+- Ruling (the implementer of item 1): the bounds of a commit's trees are 100,000 entries, 64 steps, 4,096 bytes for a path and 32 MiB for all, those of an archive; a package whose hash is right is not walked as the run starts — a stage has no deeper folder — a larger package has no step once its host names its commit.
+- Ruling (the implementer of item 1): the reading of the caches' repositories has 30 s for a run, all together, and out of time there is no list, as for the project's own — a list that depended on the time would tell the same files apart — a slow cache costs a run its list. In a comparison they have the time of the archives, and what was not read is `not-read`.
+- Ruling (the implementer of item 1): a panic of the code that reads packs is caught at each reading, and says that the commit cannot be read — a cache can be broken, and a panic would lose the list of the run or end `verify` — none.
+- Ruling (the implementer of item 1): a repository with a `reftable` in it is refused though its objects could be read, and one of SHA-256 is not looked for: no object of it has a name that is asked for — the contract says that both give nothing — a cache in the new form gives no step until it is read.
+- Ruling (the implementer of item 1): `cached_as` serves for a commit as it does for an archive: the one the cache has under the version's tag, that `Files::reference` reads. A package as that one, whose host names another now, is contradicted, also when the other is not in the cache — two commits can have one tree, and then this is a false `differs`; it is `published` when the other is in the cache. A tag that the cache does not have leaves `no-archive`.
+- Ruling (the implementer of item 1): a host that names a commit with a submodule speaks for no package, and against one that is as the cache's tag only when that one's commit differs from it elsewhere than in the submodule — else the package can be as both: git left the folder of the submodule empty, or the files were in the repository before — a tag moved between two such commits is untold.
+- Ruling (the implementer of item 1): a package with a submodule gives way to an altered package of another manager in it, as one that its host can be asked about does — nothing was compared in the submodule, and what speaks against the inner one went untold — where the inner one is in the commit's own files it is told too.
+- Ruling (the implementer of item 1): `src/packages/archive.rs`, which the brief does not name, has one more arm in the choice of a hasher: an archive has no hash that is a commit — `Hash::Commit` is matched there — none.
+- Observation: the record does not have the commit that the lockfile named. So a package as that commit, where the host names one that is not in the cache and the cache has no tag of the version, is `no-archive` and not contradicted.
+- Observation: read by this engine, the newest tag of 20 of the 21 repositories in SwiftPM's cache of this machine has the tree that git says, each in under 55 ms in a debug build; `mlx-swift` has a submodule.
+- Observation: git can write other bytes into a checkout than the commit has (`eol`, `ident`, a filter as LFS has). Such a package would be `altered`; it was not tried.
+- Ruling (the implementer of item 1): a lock whose hash is of another kind than `Adapter::locks_commits` says names nothing — the word of the step is chosen by the manager, and an archive must not be called `git-commit` — none.
+- Ruling (the implementer of item 1): the sentences of a manager of commits are those of the others with `commit` for `archive` and `host` for `registry` — it has neither — the words in the report, `no-archive` among them, are the same for all.
+- Ruling (the implementer of item 1): the body of an answer is handed on without the line end that `curl` was told to write after it, and each byte that is no UTF-8 is one `?`, where a run of them was one — a line with its length would not be found again — none for npm and cargo, whose answers are JSON.
+- Ruling (the implementer of item 1): a loose object cut in its checksum alone counts, since its content has the hash — git refuses it — none.
 
 ## Closure
 

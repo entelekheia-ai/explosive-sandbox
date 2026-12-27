@@ -928,7 +928,7 @@ fn a_candidate_is_hashed_once_for_a_project() {
     let sum = world.vendor("vendor/a", INDEX_FOLDER, &a, "1");
     world.write(LOCK, &entry("a", "1.0.0", &sum));
     let caches = [Some(world.rig.at("home"))];
-    let files = Files(&caches);
+    let files = crate::packages::tests::files(&caches);
     let other = "registry/cache/b.example-0123456789abcdef/a-1.0.0.crate";
     world.keep(other, b"x");
     let hashed = std::cell::RefCell::new(Vec::new());
@@ -1237,13 +1237,16 @@ fn a_folder_of_cargos_home_is_a_registrys_by_its_name() {
     }
     let rig = Rig::bare();
     let caches = [Some(rig.at("home"))];
-    assert!(registries(&Files(&caches)).is_empty(), "no home");
+    assert!(
+        registries(&crate::packages::tests::files(&caches)).is_empty(),
+        "no home"
+    );
     for n in 0..MAX_REGISTRIES + 4 {
         let folder = format!("home/registry/cache/x{n:02}.example-0123456789abcdef");
         std::fs::create_dir_all(rig.at(&folder)).unwrap();
     }
     std::fs::create_dir_all(rig.at("home/registry/cache").join(INDEX_FOLDER)).unwrap();
-    let all = registries(&Files(&caches));
+    let all = registries(&crate::packages::tests::files(&caches));
     assert_eq!(all.len(), MAX_REGISTRIES);
     assert_eq!(all[..2], [INDEX_FOLDER, "x00.example-0123456789abcdef"]);
 }
@@ -1308,8 +1311,13 @@ fn the_archive_of_a_package_is_found_by_its_name_and_version() {
     let caches = [Some(world.rig.at("home"))];
     let of = |name: &str, version: &str| {
         let one = package(name, version);
-        let hash = |path: &str| hash_of(&Files(&caches), path, &|| false);
-        archive_of(&Files(&caches), &one, sha256(b"y"), &hash)
+        let hash = |path: &str| hash_of(&crate::packages::tests::files(&caches), path, &|| false);
+        archive_of(
+            &crate::packages::tests::files(&caches),
+            &one,
+            sha256(b"y"),
+            &hash,
+        )
     };
     let at = |folder: &str, file: &str| format!("registry/cache/{folder}/{file}.crate");
     assert_eq!(of("a", "1.0.0"), None, "no home");
@@ -1330,16 +1338,27 @@ fn the_archive_of_a_package_is_found_by_its_name_and_version() {
     ] {
         assert_eq!(of(name, version), None, "{name} {version}");
     }
-    assert!(places_of(&Files(&[None]), &package("a", "1.0.0")).is_empty());
+    assert!(
+        places_of(
+            &crate::packages::tests::files(&[None]),
+            &package("a", "1.0.0")
+        )
+        .is_empty()
+    );
 
     // As crates.io's word is held against it: the hash of what is there, whatever it is, crates.io's before the others.
-    let as_is = |name: &str| CratesIo.cached_as(&Files(&caches), &package(name, "1.0.0"));
+    let as_is = |name: &str| {
+        CratesIo.cached_as(
+            &crate::packages::tests::files(&caches),
+            &package(name, "1.0.0"),
+        )
+    };
     assert_eq!(as_is("a"), Some(Hash::Sha256(sha256(b"y"))));
     assert_eq!(as_is("b"), None);
     let sha512 = Hash::Sha512([0; 64]);
     let one = package("a", "1.0.0");
     assert_eq!(
-        CratesIo.cached_archive(&Files(&caches), &one, &sha512),
+        CratesIo.cached_archive(&crate::packages::tests::files(&caches), &one, &sha512),
         None
     );
 }

@@ -20,12 +20,13 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use crate::repo::Repos;
 use crate::stage::tree::{Entries, Id, Kind, in_git, split};
-use crate::state::{Incomplete, PackageDoubt, PackageLinked};
+use crate::state::{Incomplete, PackageAltered, PackageDoubt, PackageLinked};
 use address::Address;
 use archive::{Archive, Wants};
 use cache::Files;
@@ -35,6 +36,8 @@ use compare::Installed;
 static ALL: &[&dyn Adapter] = &[&npm::NPM, &cargo::CARGO];
 
 const MAX_THREADS: usize = 8;
+/// How long the reading of the repositories in the caches may take for one run. What the whole reading of a stage may take is less as a rule.
+const READING: Duration = Duration::from_secs(30);
 /// The files that are let through wherever they are, by their exact name and their first bytes: they do not alter a
 /// package, nor leave a run unconfirmed. The bytes are there because the name proves nothing: a loader that requires
 /// all there is in a folder runs a `.DS_Store` that holds text as code. Each has a member of its own, so its content is
@@ -58,11 +61,12 @@ pub(crate) fn is_tolerated(
         && known.is_some_and(|(_, magic)| first().is_some_and(|first| first.starts_with(magic)))
 }
 
-/// The hash of an archive.
+/// What a package is told by: the hash of its archive, or the name of the commit whose folder it is. One of a kind is never one of another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Hash {
     Sha512([u8; 64]),
     Sha256([u8; 32]),
+    Commit(Id),
 }
 
 /// The name and the version a package's manifest declares.
@@ -115,6 +119,11 @@ pub(crate) trait Adapter: Sync {
     /// [`folded`] gives it.
     fn lockfile(&self, _name: &str) -> Option<&'static str> {
         None
+    }
+    /// Whether its lockfiles name the commit whose folder a package is, and not an archive: a package that one of them vouches for is then
+    /// `git-commit`, and else `locked`. A [`Lock`] with a hash of the other kind names nothing.
+    fn locks_commits(&self) -> bool {
+        false
     }
     /// The one file of a package that is taken from another as it is installed.
     fn swap(&self) -> Option<&'static Swap> {
@@ -184,19 +193,19 @@ pub(crate) struct Claim {
     /// Whether a cache has it that the host gave `reference` under the package's name. Only then has one that is as its reference the
     /// host's name in the record, when the host may be asked about it too.
     pub from_host: bool,
-    /// The lockfile that names the package: the one that governs its folder, when it has the hash of an archive for this package, read as the tool reads
+    /// The lockfile that names the package: the one that governs its folder, when it has the hash of an archive or a commit for this package, read as the tool reads
     /// it, and no other lockfile says otherwise. It is told from lockfiles alone. What the tool would install by them today, with the settings, the hooks and the
     /// manifests of the project, is not looked at.
     pub lock: Option<Lock>,
 }
 
-/// What a lockfile says of the package at a folder: which one it is, and which archive.
+/// What a lockfile says of the package at a folder: which one it is, and which archive or commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Lock {
     /// The path of the lockfile, which governs the folder: the nearest one above the outermost folder that holds the package.
     pub path: String,
     pub package: Package,
-    /// The hash it has for the archive. An entry that has none, or one of a kind that is not read, names nothing.
+    /// The hash it has for the archive, or the commit it names ([`Adapter::locks_commits`]). An entry that has none, or one of a kind that is not read, names nothing.
     pub hash: Hash,
 }
 
@@ -221,25 +230,25 @@ pub(crate) enum Reference {
         hash: Hash,
         integrity: String,
     },
-    /// The tree of the commit `name`, whose object is at `object`, as git keeps one by itself.
+    /// The folder of the commit `name`, of the bare repository whose folder is at `repository`, which is in a cache.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "Swift's packages are folders of a commit")
+        expect(dead_code, reason = "no adapter has folders of commits yet")
     )]
     Commit {
         package: Package,
-        object: Place,
+        repository: Place,
         name: Id,
     },
 }
 
-/// A file the engine opens.
+/// A file the engine opens, or the folder of a bare repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Place {
     /// In the stage, and in what the adapter sees of it.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "Swift keeps its commits in the project")
+        expect(dead_code, reason = "no adapter has an archive in the project")
     )]
     Stage(String),
     /// Below the nth of [`Adapter::caches`].
@@ -291,16 +300,18 @@ pub(crate) trait Host: Sync {
     /// Its word as a cache has it. It counts only by a signature, so a host with no [keys](Host::keys) is not asked for one.
     fn cached_word(&self, caches: &Files, package: &Package) -> Option<Word>;
     /// Where a cache has the archive of `package` with the hash `hash`, if it does. By that hash, or by the name and the version, where another can be
-    /// too: what is there is hashed, and counts only when it has this hash.
+    /// too: what is there is hashed, and counts only when it has this hash. For a [commit](Hash::Commit), the folder of the bare repository that would
+    /// have it: it is read there or not at all, and nothing is fetched.
     fn cached_archive(&self, caches: &Files, package: &Package, hash: &Hash) -> Option<Place>;
-    /// The hash of the archive a cache has for `package`, which can be another than the published one.
+    /// The hash of the archive a cache has for `package`, which can be another than the published one; for a host of commits, the one that a cache has
+    /// under the version's tag ([`Files::reference`]).
     fn cached_as(&self, caches: &Files, package: &Package) -> Option<Hash>;
 }
 
 /// What a host says of a version.
 #[derive(Debug, Clone)]
 pub(crate) struct Word {
-    /// The hash of the archive; for one of a kind that is not known here, what is signed of it, which proves nothing and tells a signature
+    /// The hash of the archive, or the commit; for one of a kind that is not known here, what is signed of it, which proves nothing and tells a signature
     /// that does not hold. A host with no keys signs nothing of it, and any text will do.
     pub reference: Result<Hash, String>,
     /// `None` when it signed nothing.
@@ -328,16 +339,11 @@ impl Manager {
         self.adapter
     }
 
-    /// Its caches on this machine.
-    pub(crate) fn files(&self) -> Files<'_> {
-        Files(&self.caches)
-    }
-
-    /// The file at `place` in one of its caches, of at most `most` bytes; `None` for one that is in the stage.
-    pub(crate) fn cached(&self, place: &Place, most: u64) -> Option<impl Read + use<>> {
-        match place {
-            Place::Stage(_) => None,
-            Place::Cache(nth, path) => self.files().reader(*nth, path, most),
+    /// Its caches on this machine, whose repositories are opened in `repos`.
+    pub(crate) fn files<'a>(&'a self, repos: &'a Repos) -> Files<'a> {
+        Files {
+            caches: &self.caches,
+            repos,
         }
     }
 }
@@ -508,6 +514,7 @@ pub(crate) struct Look<'a> {
     /// The packages of other adapters.
     hidden: Hidden<'a>,
     manager: &'a Manager,
+    repos: &'a Repos,
     late: &'a (dyn Fn() -> bool + Sync),
 }
 
@@ -573,7 +580,7 @@ impl<'a> Look<'a> {
 
     /// The adapter's caches.
     pub(crate) fn files(&self) -> Files<'_> {
-        self.manager.files()
+        self.manager.files(self.repos)
     }
 
     /// Whether the time is out: what is found then is thrown away.
@@ -590,7 +597,7 @@ impl<'a> Look<'a> {
     /// The file at `place`, of at most `most` bytes.
     fn at(&self, place: &Place, most: u64) -> Option<Box<dyn Read>> {
         let Place::Stage(path) = place else {
-            return Some(Box::new(self.manager.cached(place, most)?));
+            return Some(Box::new(self.files().cached(place, most)?));
         };
         let file = self.open(path)?;
         let fits = file.metadata().ok()?.len() <= most;
@@ -691,9 +698,10 @@ pub(crate) fn inspect(
     late: &(dyn Fn() -> bool + Sync),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<Found>, Incomplete> {
+    let repos = &Repos::until(Instant::now() + READING);
     let mut owners = Owners::new();
     let mut folders: Vec<Folders> = {
-        let whole = Whole::of(stage, managers, &owners, late);
+        let whole = Whole::of(stage, managers, &owners, repos, late);
         whole
             .looks()
             .iter()
@@ -705,7 +713,7 @@ pub(crate) fn inspect(
     match folders.iter().filter(|one| has_tops(one)).count() {
         // What is in the packages of the one is hidden from the others, which have none.
         0 | 1 => order.sort_by_key(|n| !has_tops(&folders[*n])),
-        _ => (owners, folders) = settled(stage, managers, folders, late, cancelled)?,
+        _ => (owners, folders) = settled(stage, managers, folders, repos, late, cancelled)?,
     }
     let mut found: Vec<Option<Found>> = managers.iter().map(|_| None).collect();
     for n in order {
@@ -714,7 +722,7 @@ pub(crate) fn inspect(
             by: &owners,
             from: n,
         };
-        let one = inspect_one(stage, &managers.0[n], own, hidden, late, cancelled)?;
+        let one = inspect_one(stage, &managers.0[n], own, hidden, repos, late, cancelled)?;
         let owner = Owner {
             place: n,
             nested: one.nested,
@@ -768,6 +776,7 @@ struct Whole<'a> {
     owners: &'a Owners,
     entries: Seen<'a>,
     lockfiles: Vec<Lockfiles<'a>>,
+    repos: &'a Repos,
     late: &'a (dyn Fn() -> bool + Sync),
 }
 
@@ -777,6 +786,7 @@ impl<'a> Whole<'a> {
         stage: &'a Stage<'a>,
         managers: &'a Managers,
         owners: &'a Owners,
+        repos: &'a Repos,
         late: &'a (dyn Fn() -> bool + Sync),
     ) -> Whole<'a> {
         let entries = seen(
@@ -793,6 +803,7 @@ impl<'a> Whole<'a> {
             owners,
             lockfiles: lockfiles.collect(),
             entries,
+            repos,
             late,
         }
     }
@@ -808,6 +819,7 @@ impl<'a> Whole<'a> {
                 from,
             },
             manager,
+            repos: self.repos,
             late: self.late,
         };
         each.map(look).collect()
@@ -818,14 +830,21 @@ impl<'a> Whole<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Known {
     Nothing,
-    /// There is nothing here to compare it with, and its host may be asked about it.
+    /// There is nothing here to compare it with, and its host may be asked about it; or all was compared but its submodules.
     ToBeAsked,
     Compared,
 }
 
 impl Known {
     fn of(one: &Installed) -> Known {
+        let is_open = |one: &&PackageAltered| compare::is_by_submodules(one);
         match one.may_be_asked {
+            // Nothing was compared in its submodule, so one that is altered there takes its place.
+            _ if one.standing.is() != compare::Compared::Altered
+                && one.altered.as_ref().filter(is_open).is_some() =>
+            {
+                Known::ToBeAsked
+            }
             _ if one.is_compared() => Known::Compared,
             true => Known::ToBeAsked,
             false => Known::Nothing,
@@ -842,13 +861,14 @@ fn settled(
     stage: &Stage,
     managers: &Managers,
     folders: Vec<Folders>,
+    repos: &Repos,
     late: &(dyn Fn() -> bool + Sync),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(Owners, Vec<Folders>), Incomplete> {
     let stop = AtomicBool::new(false);
     let late = &|| late() || stop.load(Ordering::Relaxed);
     let nobody = Owners::new();
-    let whole = Whole::of(stage, managers, &nobody, late);
+    let whole = Whole::of(stage, managers, &nobody, repos, late);
     let looks = whole.looks();
     let mut projects = Vec::new();
     let mut alone = Vec::new();
@@ -1007,6 +1027,7 @@ fn inspect_one(
     manager: &Manager,
     folders: Folders,
     hidden: Hidden,
+    repos: &Repos,
     late: &(dyn Fn() -> bool + Sync),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Found, Incomplete> {
@@ -1019,6 +1040,7 @@ fn inspect_one(
         lockfiles: &lockfiles(entries, manager.adapter),
         hidden,
         manager,
+        repos,
         late,
     };
     let project = &*manager.adapter.project(look)?;

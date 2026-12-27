@@ -165,6 +165,7 @@ pub(super) fn read(
     let hasher = match wanted {
         Hash::Sha512(_) => Hasher::Sha512(Sha512::new()),
         Hash::Sha256(_) => Hasher::Sha256(Sha256::new()),
+        Hash::Commit(_) => return None,
     };
     let mut archive = Hashed(archive.take(MAX_ARCHIVE), hasher);
     let buffered = BufReader::with_capacity(128 * 1024, &mut archive);

@@ -156,7 +156,10 @@ fn record(package: &Package, integrity: &str) -> Answer {
 pub(crate) fn honest(npm: &Path) -> impl Fn(&[Url]) -> Vec<Answer> {
     let managers = managers(Some(npm), None);
     move |urls| {
-        let files = managers.get("npm").unwrap().files();
+        let files = managers
+            .get("npm")
+            .unwrap()
+            .files(crate::packages::tests::repos());
         let answer = |p: Package| match came_as(&files, &url_of(&p)) {
             Some(Hash::Sha512(hash)) => record(&p, &format!("sha512-{}", STANDARD.encode(hash))),
             _ => Answer::None,
@@ -950,6 +953,7 @@ fn each_host_is_asked_about_its_own_packages_alone() {
             Address {
                 host: self.0.to_owned(),
                 path: format!("/{}", package.name),
+                query: None,
             }
         }
         fn archive_at(&self, package: &Package) -> Address {
@@ -1038,6 +1042,7 @@ impl<F: Fn(&Package) -> (Hash, String) + Sync> Host for Signs<F> {
         Address {
             host: "made.example".to_owned(),
             path: format!("/{}", package.name),
+            query: None,
         }
     }
     fn archive_at(&self, package: &Package) -> Address {
@@ -1184,6 +1189,7 @@ fn a_lockfile_vouches_only_where_nobody_was_asked_or_nobody_answered() {
         (TooLarge, false),
         (NoRoom, false),
         (NotRead, false),
+        (Submodule, false),
         (NoGiver, false),
     ] {
         assert_eq!(why.leaves_lockfile(), leaves, "{why:?}");
@@ -1284,6 +1290,7 @@ pub(crate) fn line(version: &str, hash: &Hash) -> String {
     match hash {
         Hash::Sha256(hash) => format!("{version} sha256 {}\n", hex(hash)),
         Hash::Sha512(hash) => format!("{version} sha512 {}\n", hex(hash)),
+        Hash::Commit(name) => format!("{version} commit {}\n", hex(name)),
     }
 }
 
@@ -1295,12 +1302,14 @@ impl Host for Index {
         Address {
             host: "index.example".to_owned(),
             path: format!("/{}", package.name),
+            query: None,
         }
     }
     fn archive_at(&self, package: &Package) -> Address {
         Address {
             host: "static.example".to_owned(),
             path: format!("/{}/{}", package.name, package.version),
+            query: None,
         }
     }
     fn message(&self, _: &Package, _: &Hash) -> String {
@@ -1318,6 +1327,7 @@ impl Host for Index {
         let hash = match words[1] {
             "sha256" => bytes(32).map(|all| Hash::Sha256(all.try_into().unwrap())),
             "sha512" => bytes(64).map(|all| Hash::Sha512(all.try_into().unwrap())),
+            "commit" => bytes(20).map(|all| Hash::Commit(all.try_into().unwrap())),
             _ => None,
         };
         Some(Word {
@@ -1335,6 +1345,7 @@ impl Host for Index {
         }
         match hash {
             Hash::Sha256(hash) => Some(Place::Cache(0, hex(hash))),
+            Hash::Commit(_) => Some(Place::Cache(0, "repository".to_owned())),
             Hash::Sha512(_) => None,
         }
     }
@@ -1473,6 +1484,74 @@ fn an_archive_the_cache_has_in_the_place_of_the_published_one_is_told() {
         let proof = world.one(world.id(&evil), Some((&of_good, fetch)));
         assert_eq!(proof, Proof::OtherInCache);
     }
+}
+
+/// A host that names a commit: that one is read in the cache, and nothing is fetched whatever comes of it. The commit has no archive of that name, and an
+/// archive no commit.
+#[test]
+fn a_commit_that_a_host_names_is_read_in_the_cache_or_not_at_all() {
+    let commit = |rig: &Rig| {
+        let head = crate::compose::tests::git(&rig.at("p"), &["rev-parse", "HEAD"]);
+        crate::repo::id_of(&head).unwrap()
+    };
+    let rig = Rig::new(&[("x", "1")]);
+    let old = commit(&rig);
+    let git = crate::compose::tests::git;
+    let id = |rig: &Rig| {
+        let tree = git(&rig.at("p"), &["rev-parse", "HEAD^{tree}"]);
+        crate::repo::id_of(&tree).unwrap()
+    };
+    let is_old = id(&rig);
+    rig.write(&[("x", "2")]);
+    rig.commit();
+    let (new, is_new) = (commit(&rig), id(&rig));
+    let name = |id: Id| line("1.0.0", &Hash::Commit(id));
+    let world = |given: Option<Hash>, has_new: bool| {
+        let world = Plain::new(Index {
+            given,
+            ..Index::default()
+        });
+        let to = world.cache().join("repository");
+        git(
+            &rig.at("p"),
+            &["clone", "-q", "--bare", ".", to.to_str().unwrap()],
+        );
+        if !has_new {
+            git(&to, &["update-ref", "refs/heads/main", &hex(&old)]);
+            git(&to, &["prune", "--expire=now"]);
+            let objects = to.join("objects/pack");
+            assert_eq!(std::fs::read_dir(objects).unwrap().count(), 0);
+        }
+        world
+    };
+    let of =
+        |world: &Plain, id: Id, named: Id| world.one(id, Some((&says(&name(named)), NO_FETCH)));
+    let no_archive = Proof::Unproven(Unproven::NoArchive);
+    let both = world(None, true);
+    assert_eq!(of(&both, is_new, new), Proof::Published);
+    assert_eq!(of(&both, is_old, new), Proof::Other);
+    assert_eq!(of(&both, is_old, [1; 20]), no_archive);
+    // By the one the cache has under the version.
+    let both = world(Some(Hash::Commit(old)), true);
+    assert_eq!(of(&both, is_old, new), Proof::OtherInCache);
+    assert_eq!(of(&both, is_new, new), Proof::Published);
+    let one = world(Some(Hash::Commit(old)), false);
+    assert_eq!(of(&one, is_old, new), Proof::OtherInCache);
+    assert_eq!(of(&one, is_new, new), no_archive);
+    assert_eq!(of(&one, is_old, old), Proof::Published);
+    // Of one that is not another nothing is known, and of an archive neither.
+    let one = world(Some(Hash::Commit(new)), false);
+    assert_eq!(of(&one, is_old, new), no_archive);
+    let one = world(Some(sha256(b"x")), false);
+    assert_eq!(of(&one, is_old, new), no_archive);
+    // Nobody is asked, so nobody speaks.
+    assert_eq!(one.one(is_old, None), Proof::Unproven(Unproven::Offline));
+    // The hash of an archive is fetched and never looked for among commits.
+    let good = file("good");
+    let of_good = says(&line("1.0.0", &sha256(&good)));
+    let given = world(Some(Hash::Commit(old)), true);
+    let proof = given.one(is_old, Some((&of_good, &gives(&good))));
+    assert_eq!(proof, Proof::Other);
 }
 
 /// Class: a host that has answered, and whose answer names no archive, passed over for the lockfile. And one that did not answer, told as if it
@@ -1847,6 +1926,35 @@ fn no_text_of_a_host_is_taken_for_the_end_of_its_answer() {
     assert_eq!(marks.len(), 50);
     let is_hex = |mark: &String| mark.len() == 32 && mark.bytes().all(|b| b.is_ascii_hexdigit());
     assert!(marks.iter().all(is_hex), "{marks:?}");
+}
+
+/// Class: an answer that says how long its parts are, cut or with a byte more. It has a NUL, digits alone on a line, bytes of no text and no line end.
+#[test]
+fn an_answer_with_lengths_is_handed_on_as_it_came() {
+    let one = |body: &[u8], status: &str| {
+        let text = [body, format!("\n{MARK} {status}\n").as_bytes()].concat();
+        match answers(&text, MARK).remove(0) {
+            Answer::Text(text) | Answer::Cut(text) => text,
+            _ => panic!("no text"),
+        }
+    };
+    let own =
+        "001e# service=git-upload-pack\n000000a0 HEAD\0multi_ack agent=x\n200\n0000\n200 0\n0000";
+    for body in [own, "", "\n", "0000", "x\n", "\n\n", "\0"] {
+        assert_eq!(one(body.as_bytes(), "200 0"), body, "{body:?}");
+        assert_eq!(one(body.as_bytes(), "200 28"), body, "{body:?}");
+    }
+    // The next one starts where this one ends.
+    let two = format!("{own}\n{MARK} 200 0\n{own}\n{MARK} 200 0\n");
+    let two = answers(two.as_bytes(), MARK);
+    assert!(
+        two.iter()
+            .all(|one| matches!(one, Answer::Text(text) if text == own))
+    );
+    assert_eq!(two.len(), 2);
+    // A name that is no UTF-8 has as many characters as it had bytes.
+    let bad = one(b"000bab\xe2\x82\xff\n0000", "200 0");
+    assert_eq!(bad, "000bab???\n0000");
 }
 
 /// Class: an answer that broke off, or that is over the bound, read as the whole of what the host has.

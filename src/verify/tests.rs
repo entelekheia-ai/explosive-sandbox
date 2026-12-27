@@ -2592,7 +2592,10 @@ fn an_esbuild_that_is_not_the_signed_one_is_not_locked_for_want_of_who_gave_its_
     let hash =
         crate::packages::npm::signatures::sha512_of(word["dist"]["integrity"].as_str().unwrap());
     let made = managers(None, None);
-    let files = made.get("npm").unwrap().files();
+    let files = made
+        .get("npm")
+        .unwrap()
+        .files(crate::packages::tests::repos());
     let at = host.cached_archive(&files, &esbuild, &hash.unwrap());
     let Some(crate::packages::Place::Cache(_, at)) = at else {
         panic!("it has the archive")

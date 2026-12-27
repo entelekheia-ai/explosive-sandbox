@@ -45,6 +45,8 @@ struct Case {
     by_name: Option<Expect>,
     /// The answer for the made-up `crates`, which looks no further than the nearest lockfile.
     of_crates: Option<Expect>,
+    /// The answer for the made-up `commits`, whose packages have no version but the lockfile's.
+    of_commits: Option<Expect>,
 }
 
 const OTHER: &str = "other-files";
@@ -80,6 +82,7 @@ const PLAIN: Case = Case {
     want: LOCKED,
     by_name: None,
     of_crates: None,
+    of_commits: None,
 };
 
 impl Sample {
@@ -324,6 +327,10 @@ fn cases() -> Vec<Case> {
                 ..NOT_NAMED
             },
             by_name: Some(NOT_NAMED),
+            of_commits: Some(Expect {
+                named: true,
+                ..NOT_NAMED
+            }),
             ..PLAIN
         },
         Case {
@@ -476,6 +483,8 @@ fn judge(tool: &'static dyn Tool, case: &Case) {
     let sample = sample(&world, tool);
     (case.make)(&world, &sample);
     let name = tool.name();
+    // The word that this tool's lockfile gives.
+    let word = tool.step(true).unwrap();
     let away = world.rig.at("git");
     if case.is_bare {
         std::fs::rename(world.at(".git"), &away).unwrap();
@@ -488,9 +497,15 @@ fn judge(tool: &'static dyn Tool, case: &Case) {
         later(&world, &sample);
     }
     let rev = (case.is_bare || case.later.is_some()).then_some("HEAD");
-    let own = case.of_crates.as_ref().filter(|_| name == "crates");
+    let own = case
+        .of_crates
+        .as_ref()
+        .filter(|_| matches!(name, "crates" | "commits"));
     let by_name = case.by_name.as_ref().filter(|_| name != "npm");
-    let want = own.or(by_name).unwrap_or(&case.want);
+    let of_commits = case.of_commits.as_ref().filter(|_| name == "commits");
+    let want = of_commits.or(own).or(by_name).unwrap_or(&case.want);
+    let is_locked = want.step == "locked";
+    let step = if is_locked { word } else { want.step };
 
     let told = world.ask(&id, case.project, rev, None);
     let what = format!(
@@ -500,17 +515,13 @@ fn judge(tool: &'static dyn Tool, case: &Case) {
     let is_named = told.line["sets"].to_string().contains(";lock=");
     assert_eq!(is_named, want.named, "{what}");
     assert_eq!(told.report["result"], want.result, "{what}");
-    assert_eq!(
-        told.report["vouched"],
-        json!({name: {want.step: 1}}),
-        "{what}"
-    );
+    assert_eq!(told.report["vouched"], json!({name: {step: 1}}), "{what}");
     let reasons = told.report["reasons"].as_array().unwrap().iter();
     let reasons = reasons.map(|one| (one["why"].as_str().unwrap(), one["count"].as_u64().unwrap()));
     assert_eq!(reasons.collect::<Vec<_>>(), want.reasons, "{what}");
     assert_eq!(told.report["outsideLockfile"], json!({}), "{what}");
     let summary = told.report["summary"].as_str().unwrap();
-    assert_eq!(summary.contains("locked"), want.step == "locked", "{what}");
+    assert_eq!(summary.contains(word), is_locked, "{what}");
     if rev.is_none() {
         told.check_status(&what);
     }
@@ -519,9 +530,8 @@ fn judge(tool: &'static dyn Tool, case: &Case) {
     let told = world.ask_signer(&world.rig.at("npm"), &id, case.project, rev);
     let what = format!("{name}, {}, asked\n{}", case.what, told.report);
     let vouched = &told.report["vouched"][name];
-    let is_locked = want.step == "locked";
     let is_signed = vouched["signed"] == 1;
-    assert_eq!(vouched["locked"] == 1, is_locked && name != "npm", "{what}");
+    assert_eq!(vouched[word] == 1, is_locked && name != "npm", "{what}");
     assert!(is_signed || !is_locked || name != "npm", "{what}");
     let outside = match is_signed && !is_locked {
         true => json!({"npm": 1}),
@@ -543,6 +553,11 @@ fn no_lockfile_of_cargos_gives_a_step_but_the_commits() {
 #[test]
 fn no_lockfile_of_an_adapter_shaped_as_cargos_gives_a_step_but_the_commits() {
     group(&CRATES);
+}
+
+#[test]
+fn no_lockfile_of_an_adapter_shaped_as_swiftpms_gives_a_step_but_the_commits() {
+    group(&COMMITS);
 }
 
 /// All that is said before the count of the commit's files: the result with its reasons, and the steps.

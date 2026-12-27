@@ -2,7 +2,8 @@
 //! Whether a package's host vouches for the content it had when it was installed: a host can sign the name, the version and the hash of the archive of
 //! each. The signature is taken from the user's cache, else asked of the host, and the archive from the cache, else from the host. Neither is
 //! trusted: what counts is a signature by a key held here, and the archive it is over. Of a host that signs nothing what counts is the hash it
-//! says, asked now over HTTPS, and never what a cache has of it. Which host that is, and how its answers
+//! says, asked now over HTTPS, and never what a cache has of it. A host can name a commit in the place of an archive: that one is read in a repository of the
+//! user's caches, and never fetched. Which host that is, and how its answers
 //! are read, an adapter says; it gives no [`Proof`], whose fields are private to this module.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -21,8 +22,9 @@ use serde::Serialize;
 
 use crate::packages::address::Url;
 use crate::packages::archive::MAX_ARCHIVE;
-use crate::packages::compare::{Given, Published};
+use crate::packages::compare::{Given, OfCommit, Published};
 use crate::packages::{Hash, Host, Manager, Managers, Package, Word};
+use crate::repo::{NoCommit, Repos};
 use crate::stage::tree::Id;
 
 /// The most packages asked about, and how long the asking and the reading of archives may each take.
@@ -107,7 +109,7 @@ pub(crate) enum Unproven {
     /// The signature is not over this name, version and hash.
     BadSignature,
     /// The hash that its host signed, or has, is known, and the cache does not have the archive, nor was it fetched. So is one of a kind that is not
-    /// read here, by a host that signs nothing.
+    /// read here, by a host that signs nothing, and a commit that no repository of the caches has, which is never fetched.
     NoArchive,
     /// Its host answered, and with more than is read ([`Answer::TooLarge`]). A project can choose how much is said of its packages, so this is not as no
     /// answer.
@@ -119,6 +121,8 @@ pub(crate) enum Unproven {
     OutOfTime,
     /// There was no time left to read what is at hand: the cache, which can have a signature, the answer of the host, or the archive it names.
     NotRead,
+    /// The commit has a submodule, and names only the commit of that one: what is in it cannot be compared.
+    Submodule,
     /// It is not as the archive of its host, by the one file it can take from another package, and of that one nothing is known.
     NoGiver,
 }
@@ -141,6 +145,7 @@ impl Unproven {
             | Unproven::TooLarge
             | Unproven::NoRoom
             | Unproven::NotRead
+            | Unproven::Submodule
             | Unproven::NoGiver => false,
         }
     }
@@ -169,6 +174,7 @@ impl Unproven {
             }
             Unproven::OutOfTime => "not asked about in the time there is",
             Unproven::NotRead => "not looked at in the time there is",
+            Unproven::Submodule => "with a submodule, whose files its commit does not name",
             Unproven::NoGiver => {
                 "with a file that can be another package's, of which nothing is known"
             }
@@ -282,6 +288,8 @@ pub(crate) fn prove(
     stop: Stop,
 ) -> Vec<Proof> {
     let end = Instant::now() + READING;
+    // What a cache is asked before its repositories are read for the commits themselves.
+    let first = Repos::until(end);
     let mut hashes: BTreeMap<_, Result<Hash, Unproven>> = BTreeMap::new();
     let mut names: Vec<&Asked> = packages.iter().collect();
     names.sort_by_key(|one| one.key());
@@ -298,7 +306,7 @@ pub(crate) fn prove(
         if Instant::now() >= end || stop() {
             return (false, None);
         }
-        let word = host.cached_word(&manager.files(), &one.package);
+        let word = host.cached_word(&manager.files(&first), &one.package);
         let is_signed = |word: &Word| {
             let signed = word.signed.as_ref();
             signed.is_some_and(|signed| !signed.signatures.is_empty())
@@ -411,12 +419,22 @@ pub(crate) fn prove(
     }
     let end = Instant::now() + READING + network.map_or(Duration::ZERO, |_| FETCHING);
     let late = || Instant::now() >= end || stop();
+    let repos = Repos::until(end);
     let fetch = network.map(|network| network.fetch);
     // The content of an archive, once for each: the same package is often installed in many places.
     let cached = |manager: &Manager, host: &dyn Host, package: &Package, hash: &Hash| {
-        let at = host.cached_archive(&manager.files(), package, hash)?;
-        let file = manager.cached(&at, MAX_ARCHIVE)?;
+        let files = manager.files(&repos);
+        let at = host.cached_archive(&files, package, hash)?;
+        let file = files.cached(&at, MAX_ARCHIVE)?;
         Published::read(manager.adapter(), file, hash, &late)
+    };
+    let of_commit = |manager: &Manager, host: &dyn Host, package: &Package, hash: &Hash| {
+        let Hash::Commit(name) = hash else {
+            return Err(NoCommit::NoSuchCommit);
+        };
+        let files = manager.files(&repos);
+        let at = host.cached_archive(&files, package, hash);
+        OfCommit::read(&files, &at.ok_or(NoCommit::NoRepository)?, *name, &late)
     };
     let archives = each(&names, |one| {
         // The hash that is signed, or that a host with no keys has.
@@ -427,8 +445,32 @@ pub(crate) fn prove(
         }
         let (manager, host) = host_of(managers, one)?;
         // The one the cache was given under the address of this version, when it is another.
-        let given = host.cached_as(&manager.files(), &one.package);
+        let given = host.cached_as(&manager.files(&repos), &one.package);
         let other = given.filter(|given| *given != wanted);
+        if matches!(wanted, Hash::Commit(_)) {
+            let now = match of_commit(manager, host, &one.package, &wanted) {
+                // It can be there, and be what the package is.
+                Err(NoCommit::OutOfTime) => return Err(Unproven::NotRead),
+                now => now.ok(),
+            };
+            let other = other.and_then(|other| of_commit(manager, host, &one.package, &other).ok());
+            let contents = now.as_ref().and_then(OfCommit::contents);
+            // One that the host names is another than that, whatever is in it; but where it has a submodule, a package can be as both.
+            let is_open = now.as_ref().filter(|_| contents.is_none());
+            let other = other.filter(|other| !is_open.is_some_and(|now| now.can_be(other)));
+            let why = match is_open {
+                Some(_) => Unproven::Submodule,
+                None => Unproven::NoArchive,
+            };
+            let other = other.and_then(|other| other.contents());
+            return Ok(Known {
+                contents,
+                why,
+                other,
+                whole: None,
+                given: None,
+            });
+        }
         let other =
             other.and_then(|other| Some(cached(manager, host, &one.package, &other)?.contents()));
         let fetched = || {
@@ -447,6 +489,7 @@ pub(crate) fn prove(
         let given = from.and_then(|swap| found.as_ref()?.to_give(swap));
         Ok(Known {
             contents: found.as_ref().map(Published::contents),
+            why: Unproven::NoArchive,
             other,
             whole: found.filter(|_| is_own),
             given,
@@ -478,7 +521,7 @@ pub(crate) fn prove(
             Ok(one) if is_it(&one.other) => Proved::OtherInCache,
             Ok(one) if one.contents.is_some() => Proved::Other,
             Ok(_) if late() => Proved::Unproven(Unproven::NotRead),
-            Ok(_) => Proved::Unproven(Unproven::NoArchive),
+            Ok(one) => Proved::Unproven(one.why),
         }
     };
     let mut proofs: Vec<_> = (0..packages.len()).map(|n| judge(n, of(n))).collect();
@@ -590,6 +633,8 @@ fn host_of<'a>(
 struct Known {
     /// The hashes the content of the one its host has can have; `None` when it could not be had.
     contents: Option<Vec<Id>>,
+    /// Why they are not known, where they are not.
+    why: Unproven,
     /// Those of the one the cache has in its place.
     other: Option<Vec<Id>>,
     /// The archive, of the package that takes a file of another.
@@ -817,13 +862,15 @@ fn answers(text: &[u8], mark: &str) -> Vec<Answer> {
         else {
             continue;
         };
+        // The end of the line before the mark is not the host's.
         let body = &text[start..before];
+        let body = body.strip_suffix(b"\n").unwrap_or(body);
         start = at;
         let said = String::from_utf8_lossy(said);
         let (status, exit) = said.trim().split_once(' ').unwrap_or_default();
         out.push(match status {
-            // By `curl` itself, or by one that does not look at what comes. The end of the line before the mark is not the host's.
-            "200" if exit == TOO_LARGE || body.len() as u64 > MAX_RECORD + 1 => Answer::TooLarge,
+            // By `curl` itself, or by one that does not look at what comes.
+            "200" if exit == TOO_LARGE || body.len() as u64 > MAX_RECORD => Answer::TooLarge,
             "200" if exit == "0" => Answer::Text(plain_text(body)),
             "200" => Answer::Cut(plain_text(body)),
             // Private and withdrawn versions are said not to be there. A refusal is an answer too, but for the two that ask to come again.
@@ -835,14 +882,12 @@ fn answers(text: &[u8], mark: &str) -> Vec<Answer> {
     out
 }
 
-/// `bytes` as a text that is no longer than they are: what is no UTF-8 is a question mark.
+/// `bytes` as a text that is as long as they are, since an answer can say how long its parts are: each byte that is of no UTF-8 is a question mark.
 fn plain_text(bytes: &[u8]) -> String {
     let mut text = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
         text.push_str(chunk.valid());
-        if !chunk.invalid().is_empty() {
-            text.push('?');
-        }
+        text.extend(chunk.invalid().iter().map(|_| '?'));
     }
     text
 }

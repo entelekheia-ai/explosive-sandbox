@@ -11,7 +11,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use super::cargos::{CARGOS, INDEXED};
-use super::commits::Commits;
+use super::commits::{COMMITS, OPEN_COMMITS, PACKED_COMMITS, repository};
 use super::crates::{CRATES, HOSTED, TOP};
 use super::npms::Npms;
 use super::*;
@@ -23,6 +23,7 @@ use crate::state::{Entry, JournalEntry, PackagesFound, Provenance};
 use crate::verdict::{Verdict, VerdictKind};
 use crate::verify::{Offline, With, verify};
 
+mod commit;
 mod crates_io;
 mod locks;
 mod overlap;
@@ -32,7 +33,7 @@ mod vendored;
 fn tools() -> Vec<&'static dyn Tool> {
     vec![
         &Npms, //
-        &CRATES, &Commits, &CARGOS,
+        &CRATES, &COMMITS, &CARGOS,
     ]
 }
 
@@ -58,16 +59,10 @@ pub(super) trait Tool: Sync {
     fn locked(&self, all: &[(&str, &Package, String)]) -> String;
     /// What cannot be read safely, of which a careless reader makes the files of `good`.
     fn hostile(&self, good: &Release) -> Vec<(&'static str, Vec<u8>)>;
-    /// The step of a package that is as published and that the commit's lockfile names, with the network and without it. A folder of a commit
-    /// has none yet: Track 4 of Plan-010 brings it.
-    fn step(&self, _offline: bool) -> Option<&'static str> {
-        None
-    }
+    /// The step of a package that is as published and that the commit's lockfile names, with the network and without it.
+    fn step(&self, offline: bool) -> Option<&'static str>;
     /// The lockfile `text`, whose one package has the archive `bytes`, with no hash of it, and with a right one of a kind that is not read.
-    /// Asked only of a tool whose lockfile gives a step.
-    fn without_hash(&self, _text: &str, _bytes: &[u8]) -> [String; 2] {
-        unreachable!("no lockfile of it gives a step")
-    }
+    fn without_hash(&self, text: &str, bytes: &[u8]) -> [String; 2];
 
     /// The answer to the case `what`, with the network and without it, where the way of this tool makes it another.
     fn answer(&self, _what: &str, _offline: bool) -> Option<Want> {
@@ -345,7 +340,8 @@ impl World {
         );
     }
 
-    /// Records a run and asks about it, with a registry of npm's that signs what the cache has, and a crates.io that says what cargo's has.
+    /// Records a run and asks about it, with a registry of npm's that signs what the cache has, and a crates.io and a git's host that say what cargo's and
+    /// the one of commits have.
     fn run(&self, masks: &[&str], offline: bool) -> Told {
         let id = self.start(masks, "");
         match offline {
@@ -381,9 +377,13 @@ impl World {
             None => Answer::None,
         };
         let honest = |urls: &[Url]| -> Vec<Answer> {
-            match urls[0].as_str().starts_with(CRATES_IO) {
-                true => urls.iter().map(index).collect(),
-                false => npms(urls),
+            match urls[0].as_str() {
+                url if url.starts_with(CRATES_IO) => urls.iter().map(index).collect(),
+                url if url.starts_with(super::commits::HOST) => {
+                    let answer = |url| super::commits::answer(&self.rig.at("commits"), url);
+                    urls.iter().map(answer).collect()
+                }
+                _ => npms(urls),
             }
         };
         let network = crate::signed::Network {
@@ -900,7 +900,19 @@ fn an_adapter_shaped_as_cargos_passes_the_battery() {
 
 #[test]
 fn an_adapter_shaped_as_swiftpms_passes_the_battery() {
-    battery(&Commits);
+    battery(&COMMITS);
+}
+
+/// With commits whose host may be asked about them.
+#[test]
+fn an_adapter_shaped_as_swiftpms_passes_the_battery_with_a_host() {
+    battery(&OPEN_COMMITS);
+}
+
+/// With what git itself makes of the repositories: packs, and the tags in one file.
+#[test]
+fn an_adapter_shaped_as_swiftpms_passes_the_battery_with_packed_repositories() {
+    battery(&PACKED_COMMITS);
 }
 
 /// Class: an archive, or a commit, that one reader takes for the package and another for something else. The lockfile has the hash of the
@@ -1153,12 +1165,14 @@ fn a_package_published_with_another_name_in_its_manifest_is_told() {
 /// The hash that the cases give a commit's folder is the one git gives it.
 #[test]
 fn the_commits_of_the_battery_are_as_git_makes_them() {
-    let one = release(&Commits, named("zebra", "1.0.0"), "1");
-    let world = World::new(&[]);
-    world.install(&Commits, "x", &one);
-    world.track("x");
-    let tree = git(&world.rig.at("p"), &["rev-parse", "HEAD:x"]);
-    assert_eq!(super::commits::tree(&one.files), tree);
+    let (world, at) = clean(&COMMITS, &[&COMMITS]);
+    world.track(&at);
+    let tree = git(&world.rig.at("p"), &["rev-parse", &format!("HEAD:{at}")]);
+    let repository = world.rig.at("commits").join(repository("zebra"));
+    git(&repository, &["init", "-q", "--bare"]);
+    git(&repository, &["fsck", "--full", "--strict"]);
+    let own = git(&repository, &["rev-parse", "refs/tags/1.0.0^{tree}"]);
+    assert_eq!(own, tree);
 }
 
 /// Class: a name of the project in what a model reads. The record has them all.
