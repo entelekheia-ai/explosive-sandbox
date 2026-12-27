@@ -32,7 +32,8 @@ process works at a time. If it is killed, or the machine is shut down, the next 
 
 There are at most four directories in the trash. While it is full a run deletes its own before it answers, and so does one whose working directory could
 not be moved, or that left a process behind. Nothing reads what is in the trash, so you can delete it at any time.
-A directory that cannot be deleted gets a name that starts with `stuck-`, four at the most, and each run says on standard error where it is.
+A directory that cannot be deleted gets a name that starts with `stuck-`, and each run says on standard error where it is. There are four of
+these at the most: past them, such a directory stays in the trash under its own name and takes the place of one that could be deleted later.
 
 ## When to run setup in Claude Code
 

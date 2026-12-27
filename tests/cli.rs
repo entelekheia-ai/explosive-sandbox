@@ -368,6 +368,8 @@ fn a_tool_that_cannot_be_called_so_says_it_without_what_it_was_given() {
         ("sandbox_other", r#"{"a":"S3CRET"}"#),
         ("sandbox_run", r#"{"argv":["true"],"verify":"S3CRET"}"#),
         ("sandbox_run", r#"{"argv":["true"],"env":{"A":["S3CRET"]}}"#),
+        ("sandbox_run", r#"[{"argv":["true"],"env":{"A":"S3CRET"}}]"#),
+        ("sandbox_run", r#""{\"env\":{\"A\":\"S3CRET\"}}""#),
         (
             "sandbox_run",
             r#"{"argv":["true"],"secure":true,"certificate":{"about":["S3CRET"]}}"#,

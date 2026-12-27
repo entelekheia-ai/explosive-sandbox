@@ -63,13 +63,16 @@ impl Lock {
     }
 }
 
-/// Reads the lockfile `text`; `None` for one of another version than those known.
-pub(crate) fn locked(text: &str) -> Option<Lock> {
+/// Reads the lockfile `text`; `None` for one of another version than those known. `room` is how many needs the lockfiles of a project may still
+/// have together, and one that has more vouches for no package.
+///
+/// A project writes it, with keys of any length. So a key is hashed and copied once, and never for a line below it.
+pub(crate) fn locked(text: &str, room: &mut usize) -> Option<Lock> {
     let version = text.lines().next()?.strip_prefix("lockfileVersion: ")?;
     if !matches!(plain(version), "9.0" | "6.0" | "6.1") {
         return None;
     }
-    Some(by_shape(text).unwrap_or_else(|| Lock {
+    Some(by_shape(text, room).unwrap_or_else(|| Lock {
         packages: by_line(text),
         ..Lock::default()
     }))
@@ -84,9 +87,9 @@ fn hash_in(resolution: &str) -> Option<String> {
 }
 
 /// Reads a lockfile as pnpm does; `None` for one with a line that pnpm does not write.
-fn by_shape<'a>(text: &'a str) -> Option<Lock> {
+fn by_shape<'a>(text: &'a str, room: &mut usize) -> Option<Lock> {
     // What an entry of `packages` has: its hash, and whether it says of itself what its key is to say.
-    let mut entries: HashMap<&str, (Option<String>, bool)> = HashMap::new();
+    let mut entries: Vec<(&str, (Option<String>, bool))> = Vec::new();
     let mut patched: HashSet<&str> = HashSet::new();
     let (mut aliases, mut version, mut is_whole) = (HashSet::new(), None, true);
     let (mut importers, mut has_importers) = (HashMap::new(), false);
@@ -104,12 +107,12 @@ fn by_shape<'a>(text: &'a str) -> Option<Lock> {
             aliases.insert((name.to_owned(), to.to_owned()));
         }
     };
-    let (mut needs, mut needed) = (Vec::<(&str, bool, Needs)>::new(), 0);
+    let mut needs: Vec<(&str, bool, Needs)> = Vec::new();
     let mut need = |holder: &'a str, is_folder: bool, name: &str, to: &str| {
-        needed += 1;
-        if needed > MAX_ENTRIES {
+        let Some(left) = room.checked_sub(1) else {
             return false;
-        }
+        };
+        *room = left;
         let to = package(to);
         let full = match to.rfind('@').is_some_and(|at| at > 0) {
             true => to.to_owned(),
@@ -153,14 +156,14 @@ fn by_shape<'a>(text: &'a str) -> Option<Lock> {
         (["patchedDependencies", key], _) => {
             patched.insert(name_of(key));
         }
-        (["packages", key, ..], _)
-            if entries.len() >= MAX_ENTRIES && !entries.contains_key(key) =>
-        {
-            is_whole = false;
-        }
-        (["packages", key], _) => _ = entries.insert(key, (None, false)),
-        (["packages", key, field], value) => {
-            let entry = entries.entry(key).or_default();
+        (["packages", _], _) if entries.len() >= MAX_ENTRIES => is_whole = false,
+        // No map has a key twice, so each is a new one.
+        (["packages", key], _) => entries.push((key, (None, false))),
+        (["packages", _, field], value) => {
+            // Its key was the last one met.
+            let Some((_, entry)) = entries.last_mut() else {
+                return;
+            };
             match (*field, value) {
                 ("resolution", Value::Inline(text)) => entry.0 = hash_in(text),
                 ("name" | "version" | "id", _) => entry.1 = true,
@@ -245,7 +248,8 @@ fn by_line(text: &str) -> HashMap<String, String> {
             && key == "resolution"
             && let Some(hash) = hash_in(value)
         {
-            packages.insert(package(of).to_owned(), hash);
+            // The first one counts.
+            packages.insert(package(std::mem::take(&mut of)).to_owned(), hash);
         }
     }
     packages
