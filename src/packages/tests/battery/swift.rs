@@ -28,6 +28,11 @@ fn leave(world: &World, project: &str, all: &[(&str, &str)]) {
     for (name, text) in FILES {
         world.write(&format!("{project}.build/{name}"), &Body::File(text.into()));
     }
+    // The number of its last process, one of any length.
+    world.write(
+        &format!("{project}.build/.lock"),
+        &Body::File("45665".into()),
+    );
     std::fs::create_dir_all(world.at(&format!("{project}.build/artifacts"))).unwrap();
     for (name, _) in all {
         let git = format!("{project}.build/checkouts/{name}/.git/config");
@@ -113,7 +118,7 @@ fn what_else_is_in_the_folder_of_swift_is_a_file_like_any_other() {
         move |world: &World| world.write(path, &Body::File(text.into()))
     };
     type Spoils = Box<dyn Fn(&World)>;
-    let all: [(&str, Spoils); 14] = [
+    let all: [(&str, Spoils); 18] = [
         ("a tag of another", {
             Box::new(more(
                 ".build/CACHEDIR.TAG",
@@ -138,7 +143,18 @@ fn what_else_is_in_the_folder_of_swift_is_a_file_like_any_other() {
         ("a library", Box::new(more(".build/artifacts/x/x.a", "1"))),
         ("a compiled one", Box::new(more(".build/prebuilts/x", "1"))),
         ("a build", Box::new(more(".build/debug/x", "1"))),
-        ("a lock", Box::new(more(".build/.lock", "1"))),
+        ("a lock of none", Box::new(more(".build/.lock", ""))),
+        ("a lock with a line end", {
+            Box::new(more(".build/.lock", "45665\n"))
+        }),
+        (
+            "a lock with a sign",
+            Box::new(more(".build/.lock", "+45665")),
+        ),
+        ("a lock of no process", Box::new(more(".build/.lock", "0"))),
+        ("a lock with a command", {
+            Box::new(more(".build/.lock", "45665;x"))
+        }),
         (
             "a state",
             Box::new(more(".build/workspace-state.json", "{}")),
@@ -228,7 +244,7 @@ fn an_address_that_swift_has_not_used_is_asked_about_by_no_path() {
     let address = format!("{HOST}zebra");
     let configs = [
         ("none", None),
-        ("another address", Some(config(&format!("{HOST}zebra.git")))),
+        ("another address", Some(config(&format!("{HOST}y/zebra")))),
         ("another host", Some(config("https://x.example/zebra"))),
         (
             "a second one",
@@ -287,18 +303,20 @@ fn an_address_that_swift_has_not_used_is_asked_about_by_no_path() {
     }
 }
 
-/// Class: a host asked at another address than SwiftPM asked, which can have no answer there.
+/// Class: a host asked at another address than SwiftPM asked, which can have no answer there, or a package with no proof since the one repository that
+/// SwiftPM keeps for the two forms of an address was made from the other.
 #[test]
 fn a_host_is_asked_at_the_address_that_swift_used() {
-    for end in ["", ".git"] {
+    for (end, pinned) in [("", ""), (".git", ".git"), ("", ".git"), (".git", "")] {
         let (world, commit) = resolved();
         let address = format!("{HOST}zebra{end}");
+        let pinned = format!("{HOST}zebra{pinned}");
         let config = config(&address);
         let at = world.rig.at("swift").join(place_of("zebra")).join("config");
         std::fs::write(at, config).unwrap();
         for path in [LOCK, ".build/workspace-state.json"] {
             let text = std::fs::read_to_string(world.at(path)).unwrap();
-            let text = text.replace(&format!("{HOST}zebra"), &address);
+            let text = text.replace(&format!("{HOST}zebra"), &pinned);
             world.write(path, &Body::File(text));
         }
         world.track(LOCK);

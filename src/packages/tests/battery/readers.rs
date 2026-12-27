@@ -2,10 +2,10 @@
 //! What each file that a project, a cache or a host can write costs who reads it. A key is read once and copied once, and a line costs what it is long, whatever
 //! came before it.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::super::cargos::INDEX;
-use super::super::left_out::peak_of;
+use super::super::left_out::cost_of;
 use super::super::swifts::{HOST, SWIFTS, place_of};
 use super::*;
 use crate::packages::swift::tests::config;
@@ -43,9 +43,7 @@ fn one_project_is_read() {
 }
 
 fn costs_little(what: &str, at: &Path) {
-    let started = Instant::now();
-    let peak = peak_of("battery::readers::one_project_is_read", READ, at);
-    let took = started.elapsed();
+    let (peak, took) = cost_of("battery::readers::one_project_is_read", READ, at);
     assert!(peak < MOST, "{what}: {} MiB", peak >> 20);
     assert!(took < LONGEST, "{what}: {took:?}");
 }

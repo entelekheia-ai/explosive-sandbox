@@ -88,7 +88,7 @@ A commit of its own, before the adapter, as in Track 3. Nothing of it names Swif
   whatever a build left.
 - **`workspace-state.json`** is the tool's own work when it says no more than `Package.resolved` does: read whole, every key known, each dependency one of the pins with the same address, commit, version and
   folder, no artifact, no prebuilt, nothing edited. Anything else in it and it is a file like any other.
-- **The commit** is in SwiftPM's cache of this user, in the repository whose `remote.origin.url` is the pin's address to the letter.
+- **The commit** is in SwiftPM's cache of this user, in the repository whose `remote.origin.url` is the pin's address, with `.git` at the end or without.
 - **Who may be asked**: the host of that address, over HTTPS, and only when that repository is there: SwiftPM asked it before. An address with a port, a user or another scheme is not asked.
 - **The word**: the commit of the version's tag, `1.2.3` or `v1.2.3`, or `1.2` for `1.2.0`, the peeled one of an annotated tag; SwiftPM takes the most specific and the one without `v` first, and so does this. Another answer, or one
   with that reference twice, names nothing.
@@ -171,6 +171,8 @@ A commit of its own, before the adapter, as in Track 3. Nothing of it names Swif
 - Ruling (the implementer of item 2, phase B): the sentences of a manager of commits speak of the hosts of its packages — each address has its own — none.
 - Observation: a crate's list of cargo's in `.build/artifacts/x` made that folder look empty to the adapter of Swift, and a file in it went untold in a run that was `verified`. It was found in a review of this phase before it was handed over, and has a test in both orders.
 - Observation: read by this adapter, a real answer of GitHub's for `swift-collections`, with 805 references, has for each of the 37 tags in SwiftPM's cache the commit that git says.
+- Ruling: `.build/.lock` is SwiftPM's own when it is the number of a process and nothing else — the first trial on a public project had one, which SwiftPM 6.4.4 writes when a command of its works there, and was `unconfirmed` by it alone — none: the number is not told.
+- Ruling: the repository in the cache can be of the pin's address with `.git` or without — SwiftPM keeps one for both, and in the second public project one package of 25 had the other form and no proof by that alone. The host is asked at the address SwiftPM used — where a host has two repositories by the two forms, it is the one SwiftPM took the files from.
 
 ## Closure
 

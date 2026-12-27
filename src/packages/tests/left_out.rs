@@ -336,13 +336,14 @@ fn the_look_at_one_project() {
     }
 }
 
-/// The most memory that the test `name` of the tests of packages takes in a process of its own, with `at` in the variable `variable`.
-pub(super) fn peak_of(name: &str, variable: &str, at: &Path) -> u64 {
+/// The most memory and the time of the processor that the test `name` of the tests of packages takes in a process of its own, with `at` in the variable `variable`.
+pub(super) fn cost_of(name: &str, variable: &str, at: &Path) -> (u64, Duration) {
     let out = std::process::Command::new("/usr/bin/time")
         .arg("-l")
         .arg(std::env::current_exe().unwrap())
         .args(["--exact", &format!("packages::tests::{name}")])
         .env(variable, at)
+        .env("LC_ALL", "C")
         .output()
         .unwrap();
     assert!(out.status.success(), "{}: {out:?}", at.display());
@@ -352,7 +353,17 @@ pub(super) fn peak_of(name: &str, variable: &str, at: &Path) -> u64 {
         let line = line.trim().strip_suffix("peak memory footprint")?;
         line.trim().parse().ok()
     });
-    peak.expect("the system says it")
+    // The time of the processor: what else the machine does is no cost of this.
+    let of = |name: &str| -> Option<f64> {
+        let words: Vec<&str> = said.lines().next()?.split_whitespace().collect();
+        words[..words.iter().position(|word| *word == name)?]
+            .last()?
+            .parse()
+            .ok()
+    };
+    let took = of("user").zip(of("sys")).map(|(user, sys)| user + sys);
+    let took = Duration::from_secs_f64(took.expect("the system says it"));
+    (peak.expect("the system says it"), took)
 }
 
 /// Class: a small project that takes the memory of the host. A lockfile of 1 MiB can have 150,000 values that are no pins, and what holds each as it is
@@ -392,7 +403,7 @@ fn the_look_at_a_hostile_project_takes_little_memory() {
         assert!(lock.len() <= 1 << 20, "{what}");
         rig.write(&[("resolved", &lock)]);
         folders(&rig, count, path);
-        let peak = peak_of("left_out::the_look_at_one_project", LOOK_AT, &rig.at("p"));
+        let (peak, _) = cost_of("left_out::the_look_at_one_project", LOOK_AT, &rig.at("p"));
         assert!(peak < MOST, "{what}: {} MiB", peak >> 20);
     }
 }

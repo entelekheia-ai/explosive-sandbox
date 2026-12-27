@@ -42,6 +42,8 @@ const FIXED: [(&str, &str); 2] = [
     ),
     (".buildSystem_debug", "swiftbuild"),
 ];
+/// What the last SwiftPM that worked there left: the number of its process, and nothing else.
+const LAST: &str = ".lock";
 /// The most bytes read of all lockfiles, and of what SwiftPM knows of its folder. A pin has some 300 bytes.
 const MAX_LOCK: u64 = 8 << 20;
 const MAX_STATE: u64 = 8 << 20;
@@ -148,6 +150,12 @@ impl Unneeded for Swift {
     }
 }
 
+/// Whether `text` is the number of a process as SwiftPM writes one.
+fn is_process(text: &str) -> bool {
+    text.parse::<i32>()
+        .is_ok_and(|n| n > 0 && n.to_string() == text)
+}
+
 fn in_top(top: &str, name: &str) -> String {
     format!("{top}/{name}")
 }
@@ -227,10 +235,10 @@ impl<'a> Tree<'a> {
         Some((path, self.pins.get(path)?.as_ref()))
     }
 
-    /// The folder in SwiftPM's cache that has the repository of `pin`, when SwiftPM made it from this address, to the letter.
+    /// The folder in SwiftPM's cache that has the repository of `pin`, when SwiftPM made it from this address, with `.git` at its end or without: it keeps
+    /// one repository for the two, made from the one that it met first.
     fn repository_of(&self, pin: &Pin) -> Option<String> {
-        let (at, address) = host::cached(&self.look.files(), &pin.name)?;
-        (address == pin.address).then_some(at)
+        host::cached(&self.look.files(), &pin.name).map(|(at, _)| at)
     }
 
     /// Whether what SwiftPM knows of `top` is no more than its lockfile says.
@@ -284,6 +292,15 @@ impl Project for Tree<'_> {
                 if is_plain(&path) && has().as_deref() == Some(text) {
                     beside.placed.insert(path);
                 }
+            }
+            let last = in_top(top, LAST);
+            if is_plain(&last)
+                && self
+                    .look
+                    .text(&last, 10)
+                    .is_some_and(|text| is_process(&text))
+            {
+                beside.placed.insert(last);
             }
             let state = in_top(top, STATE);
             if is_plain(&state) && self.is_state(top) {
