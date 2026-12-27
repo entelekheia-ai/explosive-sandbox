@@ -678,7 +678,7 @@ impl Drop for Stopper<'_> {
     }
 }
 
-/// Whether `container image ls` lists `image` (`name[:tag]`, tag `latest` by default; a digest
+/// Whether what `container image ls -q` printed has `image` (`name[:tag]`, tag `latest` by default; a digest
 /// reference is never found).
 fn image_listed(listing: &str, image: &str) -> bool {
     let image = image
@@ -689,10 +689,16 @@ fn image_listed(listing: &str, image: &str) -> bool {
         Some((n, t)) if !t.contains('/') => (n, t),
         _ => (image, "latest"),
     };
-    listing.lines().skip(1).any(|l| {
-        let mut c = l.split_whitespace();
-        c.next() == Some(name) && c.next() == Some(tag)
-    })
+    let full = format!("{name}:{tag}");
+    listing.lines().any(|line| line.trim() == full)
+}
+
+/// Whether `image` is present locally. `Err` when `container` could not say.
+fn has_image(image: &str) -> Result<bool, Refusal> {
+    let args = ["container", "image", "ls", "-q"].map(String::from);
+    let images = ctl(&args, Duration::from_secs(20))
+        .map_err(|e| setup_refusal(format!("listing images: {e}")))?;
+    Ok(images.status.success() && image_listed(&images.stdout, image))
 }
 
 /// How long one question for the digest of an image may take.
@@ -1179,8 +1185,8 @@ fn disk_baseline_refusal(usage: Usage, limit_mib: u64) -> Refusal {
 }
 
 impl ContainerBackend {
-    /// A backend whose `probe` expects `image` to be present locally. `run` checks the run's own
-    /// image again: it may be another of the policy's allowed images. A stopped container system is
+    /// A backend whose `probe` expects `image` to be present locally. `run` looks for the run's own
+    /// image again: it may be another of the policy's allowed images, or gone by then. A stopped container system is
     /// refused; see [`ContainerBackend::with_service`].
     pub fn new(image: impl Into<String>) -> ContainerBackend {
         ContainerBackend {
@@ -1238,12 +1244,7 @@ impl ContainerBackend {
                 return Err(missing_kernel_refusal());
             }
         }
-        let images = ctl(
-            &args(&["container", "image", "ls"]),
-            Duration::from_secs(20),
-        )
-        .map_err(|e| setup_refusal(format!("listing images: {e}")))?;
-        if !images.status.success() || !image_listed(&images.stdout, image) {
+        if !has_image(image)? {
             return Err(setup_refusal(format!(
                 "image {image} is not present locally: pull it with `container image pull {image}`"
             )));
@@ -1667,7 +1668,10 @@ impl ContainerBackend {
         inv: &[Vec<String>],
         caller: &dyn Caller,
     ) -> Result<RunReport, Refusal> {
-        if let Some(image) = &run.image {
+        // `container run` fetches an image that is not there, so it is looked for again; the rest is asked when it is gone, for why.
+        if let Some(image) = &run.image
+            && !has_image(image)?
+        {
             ContainerBackend::check(image, self.service)?;
         }
         let disk_limit = run.limits.disk_mib.saturating_mul(1 << 20);
@@ -2351,8 +2355,7 @@ mod tests {
 
     #[test]
     fn the_image_must_be_listed_by_name_and_tag() {
-        let ls =
-            "NAME    TAG     DIGEST\nalpine  latest  694479177966\nnode    alpine  0b8e30cad395\n";
+        let ls = "alpine:latest\nnode:alpine\n";
         assert!(image_listed(ls, "alpine"));
         assert!(image_listed(ls, "alpine:latest"));
         assert!(image_listed(ls, "docker.io/library/alpine"));
@@ -2360,7 +2363,7 @@ mod tests {
         assert!(!image_listed(ls, "alpine:3.20"));
         assert!(!image_listed(ls, "node"));
         assert!(!image_listed(ls, "alpine@sha256:abc"));
-        assert!(!image_listed("NAME TAG DIGEST\n", "alpine"));
+        assert!(!image_listed("", "alpine"));
     }
 
     #[test]

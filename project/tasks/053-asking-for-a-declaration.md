@@ -137,3 +137,5 @@ The three texts of `src/main.rs` that Plan-010 left wrong go in with this: `run 
   `.explosive-sandbox/README.md` alone; `check` gave 0 there and 3 with another data directory. The rest of it is in `tests/certificate.rs`, over both entrances.
 - Observation: in the whole binary suite, `container_a_gigabyte_into_work…` and `container_a_deleted_but_open_file…` fail now and then with "free space fell": they wait for each other and not for the other
   container tests, which write 100 to 300 MiB each at the same time. Run one at a time, every acceptance test of both backends passes. They predate this track.
+- Observation: the approved text of the page said "with limits on memory, processes, disk and network", and `macos-native` has none on processes and disk; that the record always has the test files, and `save` without the spec has
+  none; that the check runs at once, and the record's folder has to be put in `certificates/` first; and "record" both for the public file and the private one. These four sentences were changed.

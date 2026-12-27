@@ -13,12 +13,13 @@ use crate::journal;
 use crate::policy::Refusal;
 use crate::process;
 use crate::spec::RunSpec;
+use crate::stage::trash;
 use crate::state::Entry;
 use crate::verdict::Verdict;
 use crate::verify::{self, Asker, Offline};
 
 /// What is asked beside the spec.
-pub struct Asked {
+pub struct Asked<'a> {
     pub entry: Entry,
     /// Keep no text of the run.
     pub secure: bool,
@@ -28,8 +29,8 @@ pub struct Asked {
     pub certificate: Option<Request>,
     /// Ask no registry.
     pub offline: bool,
-    /// On whose word the comparison may use the network.
-    pub asker: Asker,
+    /// On whose word the comparison of the project it is given may use the network.
+    pub asker: &'a dyn Fn(&Path) -> Asker,
     /// The policy file; the user's when `None`.
     pub policy: Option<PathBuf>,
     /// End the run when the process that started this one ends.
@@ -45,7 +46,8 @@ pub struct Answers {
 }
 
 /// Carries out the run of the spec `text`, and records it. `told` gets the verdict as soon as the run has ended, before a comparison, which
-/// can take minutes. A signal to this process is from here on a request to end the run, or what follows it: call it once in a process.
+/// can take minutes; what is in the trash, the run's own stage too, is then left to a process that deletes it. A signal to this process is
+/// from here on a request to end the run, or what follows it: call it once in a process.
 pub fn carry_out(
     text: Result<String, Refusal>,
     asked: &Asked,
@@ -90,6 +92,10 @@ pub fn carry_out(
     // Before it is told, so a reader that has closed the pipe still leaves a line.
     journal::record_ended(&context, parsed.as_ref(), &ended.verdict, ended.provenance);
     told(&ended.verdict);
+    // After the answer, whatever is still to be compared: nobody waits for the deletion.
+    if let Ok(data) = data::data_dir() {
+        trash::start_emptying(&data::canonical(&data));
+    }
 
     // The run has ended, and let go of its slot. One with no project has no commit either, which the answer says.
     let project = parsed.as_ref().and_then(|spec| spec.project.as_deref());
@@ -99,7 +105,7 @@ pub fn carry_out(
         && !cancelled()
         && certificate::may_have(&context.local_name);
     let compared = (asked.verify || for_certificate).then(|| {
-        let offline = kept_offline(asked.offline, policy(), asked.asker);
+        let offline = kept_offline(asked.offline, policy(), (asked.asker)(project));
         verify::of_user(&context.local_name, project, None, offline, &cancelled)
     });
     let declared = asked.certificate.as_ref().map(|request| {

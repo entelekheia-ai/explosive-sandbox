@@ -21,7 +21,7 @@ const SECRET: &str = "S3CRET-IN-THE-COMMAND";
 const FAKE: &str = r#"#!/bin/sh
 case "$1 $2" in
 "system status") echo "status running" ;;
-"image ls") printf 'NAME TAG DIGEST\nalpine latest abc\n' ;;
+"image ls") echo alpine:latest ;;
 "run -d")
   : > "$ES_FAKE_RIG/up"
   until [ -e "$ES_FAKE_RIG/gate" ] || [ ! -d "$ES_FAKE_RIG" ]; do sleep 0.02; done

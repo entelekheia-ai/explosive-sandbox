@@ -4,14 +4,14 @@
 mod shape;
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use sha2::{Digest, Sha256};
 
 use crate::spec::passes_tests;
 
-use super::signatures::REGISTRY;
+use super::signatures::{REGISTRY, is_version};
 use super::{MAX_ENTRIES, Package, folded};
 use shape::Value;
 
@@ -34,6 +34,21 @@ pub(crate) struct Lock {
     pub archives: Option<HashMap<String, Option<String>>>,
     /// The folders it is the lockfile of, from its own, which is `.`: each [`folded`], and as it is written.
     pub importers: HashMap<String, String>,
+    /// What each folder and each package has under a name: every package, as `name@version`, that some entry of it has there, as one with
+    /// other peers can have another. An empty one stands for what is no version, as a folder, of which nothing can be told.
+    pub needs: HashMap<Holder, Needs>,
+}
+
+/// What one holder has, by the name it has it under. Its key is held once, however much it needs: a lockfile can give it any length.
+pub(crate) type Needs = HashMap<String, BTreeSet<String>>;
+
+/// Who has a package installed for it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Holder {
+    /// A folder of the lockfile, as it writes it.
+    Folder(String),
+    /// A package, as its folder in pnpm's store starts ([`holder_in`]).
+    Package(String),
 }
 
 impl Lock {
@@ -48,13 +63,16 @@ impl Lock {
     }
 }
 
-/// Reads the lockfile `text`; `None` for one of another version than those known.
-pub(crate) fn locked(text: &str) -> Option<Lock> {
+/// Reads the lockfile `text`; `None` for one of another version than those known. `room` is how many needs the lockfiles of a project may still
+/// have together, and one that has more vouches for no package.
+///
+/// A project writes it, with keys of any length. So a key is hashed and copied once, and never for a line below it.
+pub(crate) fn locked(text: &str, room: &mut usize) -> Option<Lock> {
     let version = text.lines().next()?.strip_prefix("lockfileVersion: ")?;
     if !matches!(plain(version), "9.0" | "6.0" | "6.1") {
         return None;
     }
-    Some(by_shape(text).unwrap_or_else(|| Lock {
+    Some(by_shape(text, room).unwrap_or_else(|| Lock {
         packages: by_line(text),
         ..Lock::default()
     }))
@@ -69,9 +87,9 @@ fn hash_in(resolution: &str) -> Option<String> {
 }
 
 /// Reads a lockfile as pnpm does; `None` for one with a line that pnpm does not write.
-fn by_shape(text: &str) -> Option<Lock> {
+fn by_shape<'a>(text: &'a str, room: &mut usize) -> Option<Lock> {
     // What an entry of `packages` has: its hash, and whether it says of itself what its key is to say.
-    let mut entries: HashMap<&str, (Option<String>, bool)> = HashMap::new();
+    let mut entries: Vec<(&str, (Option<String>, bool))> = Vec::new();
     let mut patched: HashSet<&str> = HashSet::new();
     let (mut aliases, mut version, mut is_whole) = (HashSet::new(), None, true);
     let (mut importers, mut has_importers) = (HashMap::new(), false);
@@ -89,7 +107,41 @@ fn by_shape(text: &str) -> Option<Lock> {
             aliases.insert((name.to_owned(), to.to_owned()));
         }
     };
+    let mut needs: Vec<(&str, bool, Needs)> = Vec::new();
+    let mut need = |holder: &'a str, is_folder: bool, name: &str, to: &str| {
+        let Some(left) = room.checked_sub(1) else {
+            return false;
+        };
+        *room = left;
+        let to = package(to);
+        let full = match to.rfind('@').is_some_and(|at| at > 0) {
+            true => to.to_owned(),
+            false => format!("{name}@{to}"),
+        };
+        let is_plain = { full.rsplit_once('@') }.is_some_and(|(_, version)| is_version(version));
+        let full = if is_plain { full } else { String::new() };
+        // The lines of one holder come together, and are told by where its key is in the text: to read it for each would cost its length.
+        if !{ needs.last() }.is_some_and(|(last, ..)| std::ptr::eq(*last, holder)) {
+            needs.push((holder, is_folder, Needs::new()));
+        }
+        let of = needs.last_mut().map(|(.., of)| of);
+        of.into_iter()
+            .for_each(|of| _ = of.entry(name.to_owned()).or_default().insert(full.clone()));
+        true
+    };
+    // Notes what a line says is needed, and whether there is room for it.
+    let mut fits = |path: &[&'a str], value: Value| match (path, value) {
+        (["importers", folder, group, name, "version"], Value::Word(to)) if is_group(group) => {
+            need(folder, true, name, to)
+        }
+        ([group, name, "version"], Value::Word(to)) if is_group(group) => need(".", true, name, to),
+        (["snapshots" | "packages", key, group, name], Value::Word(to)) if is_group(group) => {
+            need(key, false, name, to)
+        }
+        _ => true,
+    };
     shape::read(text, &mut |path, value| match (path, value) {
+        _ if !fits(path, value) => is_whole = false,
         (["lockfileVersion"], Value::Word(word)) => version = Some(word),
         // A section on one line has nothing in it.
         ([section @ ("packages" | "importers" | "snapshots" | "patchedDependencies")], value) => {
@@ -104,14 +156,14 @@ fn by_shape(text: &str) -> Option<Lock> {
         (["patchedDependencies", key], _) => {
             patched.insert(name_of(key));
         }
-        (["packages", key, ..], _)
-            if entries.len() >= MAX_ENTRIES && !entries.contains_key(key) =>
-        {
-            is_whole = false;
-        }
-        (["packages", key], _) => _ = entries.insert(key, (None, false)),
-        (["packages", key, field], value) => {
-            let entry = entries.entry(key).or_default();
+        (["packages", _], _) if entries.len() >= MAX_ENTRIES => is_whole = false,
+        // No map has a key twice, so each is a new one.
+        (["packages", key], _) => entries.push((key, (None, false))),
+        (["packages", _, field], value) => {
+            // Its key was the last one met.
+            let Some((_, entry)) = entries.last_mut() else {
+                return;
+            };
             match (*field, value) {
                 ("resolution", Value::Inline(text)) => entry.0 = hash_in(text),
                 ("name" | "version" | "id", _) => entry.1 = true,
@@ -154,12 +206,24 @@ fn by_shape(text: &str) -> Option<Lock> {
             hash.filter(|_| is_key && is_installed && !is_told && !is_patched),
         );
     }
+    let mut held: HashMap<Holder, Needs> = HashMap::new();
+    for (key, is_folder, of) in needs {
+        let holder = match is_folder {
+            true => Holder::Folder(key.to_owned()),
+            false => Holder::Package(package(key).replace('/', "+")),
+        };
+        let all = held.entry(holder).or_default();
+        for (name, to) in of {
+            all.entry(name).or_default().extend(to);
+        }
+    }
     let known = packages.into_iter();
     Some(Lock {
         packages: known.filter_map(|(of, hash)| Some((of, hash?))).collect(),
         aliases,
         archives: Some(archives),
         importers,
+        needs: held,
     })
 }
 
@@ -184,7 +248,8 @@ fn by_line(text: &str) -> HashMap<String, String> {
             && key == "resolution"
             && let Some(hash) = hash_in(value)
         {
-            packages.insert(package(of).to_owned(), hash);
+            // The first one counts.
+            packages.insert(package(std::mem::take(&mut of)).to_owned(), hash);
         }
     }
     packages
@@ -216,6 +281,17 @@ pub(crate) fn is_kept_in(step: &str, package: &Package) -> bool {
     rest.is_some_and(|rest| {
         rest.is_empty() || rest.starts_with('_') && !rest.contains("_patch_hash=")
     })
+}
+
+/// The package that `step`, a folder of pnpm's store, is of, with each slash as a plus. One whose name was cut is of none that a lockfile has.
+pub(crate) fn holder_in(step: &str) -> &str {
+    let mut signs = step.match_indices('@').filter(|(at, _)| *at > 0);
+    let Some((sign, _)) = signs.next() else {
+        return step;
+    };
+    // No version has an underscore, and a name can.
+    let end = step[sign..].find('_').map_or(step.len(), |at| sign + at);
+    &step[..end]
 }
 
 /// The registries pnpm installed from, as its versions to 11.22 keep them.

@@ -3,9 +3,9 @@
 //! two files: `runs.jsonl` and the one before it, `runs.1.jsonl`. Beside them, in files of the same kind, one line per
 //! [`Verification`]: a run's own line is never written again.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileExt};
 use std::path::Path;
@@ -37,6 +37,10 @@ const MAX_LINES: u64 = 1000;
 
 /// The size a journal file does not pass, unless a single line does.
 const MAX_BYTES: u64 = 64 << 20;
+
+/// The most bytes of a line, its newline not counted: none longer is written, and a reader passes over one. Under the default policy the
+/// longest has three texts of 8 MiB, each byte of them as six (`\u0000`), and the 16 MiB of a spec, which is 160 MiB with what is bounded.
+const MAX_LINE: u64 = 256 << 20;
 
 /// How long to wait for another process that holds the journal: a record takes milliseconds, and a
 /// process stopped in the middle of one must not withhold everybody's verdicts.
@@ -75,30 +79,57 @@ pub fn unreadable_asks_for_secure(text: &str) -> bool {
 
 /// Records that `run` ended with `verdict` in the journal of this process's data directory; `spec` is
 /// `None` when it could not be read, and `provenance` when the run ended before it had a stage. For a [`secure`](RunContext::secure) run sizes are kept in place of
-/// text ([`JournalEntry::ended_without_text`]). Never fails: why a run was not recorded goes to
-/// standard error. Waits at most [`LOCK_WAIT`] while another process records.
+/// text ([`JournalEntry::ended_without_text`]), and for one whose line would pass [`MAX_LINE`] too, which is said on standard error. Never
+/// fails: why a run was not recorded goes to standard error. Waits at most [`LOCK_WAIT`] while another process records.
 pub fn record_ended(
     run: &RunContext,
     spec: Option<&RunSpec>,
     verdict: &Verdict,
     provenance: Option<Provenance>,
 ) {
-    let mut entry = if run.secure {
-        JournalEntry::ended_without_text(run, spec, verdict)
-    } else {
-        JournalEntry::ended(run, spec, verdict.clone())
-    };
-    if let Some(provenance) = provenance {
-        entry = entry.with_provenance(provenance);
-    }
     let recorded = data::data_dir()
         .map_err(|refusal| refusal.reason)
         .and_then(|dir| {
-            record_within(&dir, &entry, MAX_LINES, MAX_BYTES).map_err(|e| e.to_string())
+            record_fitting(&dir, run, spec, verdict, provenance, MAX_LINE)
+                .map_err(|e| e.to_string())
         });
-    if let Err(why) = recorded {
-        report(&why);
+    match recorded {
+        Ok(true) => {}
+        Ok(false) => tell(format!(
+            "journal: the run is recorded without its text, which takes more than {} MiB",
+            MAX_LINE >> 20
+        )),
+        Err(why) => report(&why),
     }
+}
+
+/// [`record_ended`] in the journal under `data`, for lines of at most `max_line` bytes. `false` when the text was left out for that alone.
+fn record_fitting(
+    data: &Path,
+    run: &RunContext,
+    spec: Option<&RunSpec>,
+    verdict: &Verdict,
+    provenance: Option<Provenance>,
+    max_line: u64,
+) -> io::Result<bool> {
+    let line_of = |entry: JournalEntry| {
+        let entry = match provenance.clone() {
+            Some(provenance) => entry.with_provenance(provenance),
+            None => entry,
+        };
+        entry.to_line().map_err(io::Error::other)
+    };
+    let full = (!run.secure).then(|| line_of(JournalEntry::ended(run, spec, verdict.clone())));
+    let fits = full
+        .transpose()?
+        .filter(|line| line.len() as u64 <= max_line);
+    let is_whole = run.secure || fits.is_some();
+    let line = match fits {
+        Some(line) => line,
+        None => line_of(JournalEntry::ended_without_text(run, spec, verdict))?,
+    };
+    append(data, RUNS, &line, MAX_LINES, MAX_BYTES)?;
+    Ok(is_whole)
 }
 
 /// Writes why a run is not recorded to standard error, once per reason and for a bounded number of
@@ -158,20 +189,6 @@ fn open_journal(dir: &Path) -> io::Result<OwnedFd> {
     })
 }
 
-/// Appends `entry` to the journal under `data`, rotating first when the file holds `max_lines` lines
-/// or the line would take it past `max_bytes`. Errors, writing nothing, when the data directory or
-/// the journal is one another user can change, a part of the journal is a link, or another process holds
-/// the journal for over [`LOCK_WAIT`]. A write that fails leaves the file as it was.
-fn record_within(
-    data: &Path,
-    entry: &JournalEntry,
-    max_lines: u64,
-    max_bytes: u64,
-) -> io::Result<()> {
-    let line = entry.to_line().map_err(io::Error::other)?;
-    append(data, RUNS, &line, max_lines, max_bytes)
-}
-
 /// Keeps `one` beside the journal under `data`. The run keeps its line as it is, and earlier answers theirs. Errors as a record of a
 /// run does.
 pub fn record_verification(data: &Path, one: &Verification) -> io::Result<()> {
@@ -179,6 +196,10 @@ pub fn record_verification(data: &Path, one: &Verification) -> io::Result<()> {
     append(data, VERIFICATIONS, &line, MAX_LINES, MAX_BYTES)
 }
 
+/// Appends `line` to the journal under `data`, rotating first when the file holds `max_lines` lines
+/// or the line would take it past `max_bytes`. Errors, writing nothing, when the data directory or
+/// the journal is one another user can change, a part of the journal is a link, or another process holds
+/// the journal for over [`LOCK_WAIT`]. A write that fails leaves the file as it was.
 fn append(
     data: &Path,
     [name, previous]: Names,
@@ -265,18 +286,18 @@ fn absent_is_none<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 /// Errors when the journal directory is not private to the user, or a file of it cannot be read.
 pub fn recent(data: &Path, n: usize) -> io::Result<Vec<StoredEntry>> {
     let mut found = Vec::new();
-    for file in files(data, RUNS)? {
-        let wanted = n - found.len();
-        if wanted == 0 {
-            break;
+    for mut lines in files(data, RUNS)? {
+        while found.len() < n
+            && let Some(line) = lines.before()?
+        {
+            found.extend(serde_json::from_slice::<StoredEntry>(line));
         }
-        found.extend(last_entries(file, wanted)?.into_iter().rev());
     }
     Ok(found)
 }
 
 /// The entry of the journal under `data` for the run `name`: its `data.localName`, or its identifier with or without the
-/// `over=` the entry added to it. From either file, holding one
+/// `over=` the entry added to it. From either file, the newest first, holding one
 /// line at a time; `None` when there is none, as for a run that was rotated out. A line that is not an
 /// envelope is passed over. Creates nothing, and errors as [`recent`] does.
 pub fn find(data: &Path, name: &str) -> io::Result<Option<StoredEntry>> {
@@ -291,21 +312,18 @@ pub fn find(data: &Path, name: &str) -> io::Result<Option<StoredEntry>> {
     struct LocalName {
         local_name: String,
     }
-    for file in files(data, RUNS)? {
-        let mut reader = BufReader::new(file);
-        let mut line = Vec::new();
-        while reader.read_until(b'\n', &mut line)? > 0 {
+    for mut lines in files(data, RUNS)? {
+        while let Some(line) = lines.before()? {
             let is_it = |n: Named| {
                 let rest = n.id.strip_prefix(name);
                 n.data.local_name == name
                     || rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(";over="))
             };
-            if serde_json::from_slice::<Named>(&line).is_ok_and(is_it)
-                && let Ok(entry) = serde_json::from_slice(&line)
+            if serde_json::from_slice::<Named>(line).is_ok_and(is_it)
+                && let Ok(entry) = serde_json::from_slice(line)
             {
                 return Ok(Some(entry));
             }
-            line.clear();
         }
     }
     Ok(None)
@@ -318,12 +336,9 @@ pub fn verifications(data: &Path, runs: &[&str]) -> io::Result<HashMap<String, V
     if runs.is_empty() {
         return Ok(found);
     }
-    // The previous file first, so what is met later is newer.
-    for file in files(data, VERIFICATIONS)?.into_iter().rev() {
-        let mut reader = BufReader::new(file);
-        let mut line = Vec::new();
-        while reader.read_until(b'\n', &mut line)? > 0 {
-            let one = serde_json::from_slice::<Verification>(&line).ok();
+    for mut lines in files(data, VERIFICATIONS)? {
+        while let Some(line) = lines.before()? {
+            let one = serde_json::from_slice::<Verification>(line).ok();
             if let Some(mut one) = one.filter(|one| runs.contains(&one.run.as_str())) {
                 if one.format_version > VERIFICATION_VERSION {
                     // Its words can have another meaning.
@@ -332,15 +347,13 @@ pub fn verifications(data: &Path, runs: &[&str]) -> io::Result<HashMap<String, V
                 }
                 found.entry(one.run.clone()).or_default().push(one);
             }
-            line.clear();
         }
     }
-    found.values_mut().for_each(|all| all.reverse());
     Ok(found)
 }
 
 /// The files of the journal under `data`, the current one first; none when there is no journal.
-fn files(data: &Path, [name, previous]: Names) -> io::Result<Vec<File>> {
+fn files(data: &Path, [name, previous]: Names) -> io::Result<Vec<Lines>> {
     let Some(dir) = absent_is_none(open_journal(&data::journal_dir(data)))? else {
         return Ok(Vec::new());
     };
@@ -353,24 +366,87 @@ fn files(data: &Path, [name, previous]: Names) -> io::Result<Vec<File>> {
         absent_is_none(queue::open(&dir, name, false))?,
         absent_is_none(queue::open(&dir, previous, false))?,
     ];
-    Ok(files.into_iter().flatten().collect())
+    // Still under the lock: no writer has a part of a line in a file, nor takes one back.
+    let lines = files.into_iter().flatten();
+    lines.map(|file| Lines::of(file, MAX_LINE)).collect()
 }
 
-/// The last `n` envelopes of `file`, oldest first, holding one line and `n` entries at a time.
-fn last_entries(file: File, n: usize) -> io::Result<VecDeque<StoredEntry>> {
-    let mut reader = BufReader::new(file);
-    let mut line = Vec::new();
-    let mut last = VecDeque::new();
-    while reader.read_until(b'\n', &mut line)? > 0 {
-        if let Ok(entry) = serde_json::from_slice(&line) {
-            if last.len() == n {
-                last.pop_front();
-            }
-            last.push_back(entry);
+/// How much of a file is read at once.
+const CHUNK: usize = 64 * 1024;
+
+/// The lines of a file from its end, as it was when this was made.
+struct Lines {
+    file: File,
+    max_line: u64,
+    /// The end of the next line to give, before its newline; `None` when all were given.
+    end: Option<u64>,
+    /// What was read last, and where it is in the file.
+    chunk: Vec<u8>,
+    at: u64,
+    /// The last line that is not whole in a chunk.
+    line: Vec<u8>,
+}
+
+impl Lines {
+    fn of(file: File, max_line: u64) -> io::Result<Lines> {
+        let len = file.metadata()?.len();
+        let mut last = [0];
+        if len > 0 {
+            file.read_exact_at(&mut last, len - 1)?;
         }
-        line.clear();
+        Ok(Lines {
+            file,
+            max_line,
+            end: (len > 0).then(|| len - u64::from(last == [b'\n'])),
+            chunk: Vec::new(),
+            at: len,
+            line: Vec::new(),
+        })
     }
-    Ok(last)
+
+    /// The line before the last one given, without its newline; `None` at the start of the file. One longer than `max_line` is passed over, and
+    /// never held.
+    fn before(&mut self) -> io::Result<Option<&[u8]>> {
+        while let Some(end) = self.end {
+            let start = self.start_of(end)?;
+            self.end = start.checked_sub(1);
+            if end - start > self.max_line {
+                continue;
+            }
+            // The chunk is another by now when the line goes on past one.
+            if start >= self.at && end <= self.at + self.chunk.len() as u64 {
+                return Ok(Some(
+                    &self.chunk[(start - self.at) as usize..(end - self.at) as usize],
+                ));
+            }
+            self.line.resize((end - start) as usize, 0);
+            self.file.read_exact_at(&mut self.line, start)?;
+            return Ok(Some(&self.line));
+        }
+        Ok(None)
+    }
+
+    /// Where the line that ends at `end` starts. The chunk is then the one that has the newline before it.
+    fn start_of(&mut self, end: u64) -> io::Result<u64> {
+        let mut to = end;
+        loop {
+            if to <= self.at && self.at > 0 {
+                self.at = to.saturating_sub(CHUNK as u64);
+                self.chunk.resize((to - self.at) as usize, 0);
+                self.file.read_exact_at(&mut self.chunk, self.at)?;
+            }
+            let newline = self.chunk[..(to - self.at) as usize]
+                .iter()
+                .rposition(|b| *b == b'\n');
+            if let Some(newline) = newline {
+                return Ok(self.at + newline as u64 + 1);
+            }
+            if self.at == 0 {
+                return Ok(0);
+            }
+            to = self.at;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -434,6 +510,16 @@ mod tests {
     fn entry(name: &str) -> JournalEntry {
         let run = RunContext::mint(Entry::Cli, None, false);
         JournalEntry::ended(&run, Some(&spec(name)), finished("", "", Vec::new()))
+    }
+
+    fn record_within(
+        data: &Path,
+        entry: &JournalEntry,
+        max_lines: u64,
+        max_bytes: u64,
+    ) -> io::Result<()> {
+        let line = entry.to_line().map_err(io::Error::other)?;
+        super::append(data, RUNS, &line, max_lines, max_bytes)
     }
 
     fn line_bytes(entry: &JournalEntry) -> u64 {
@@ -760,6 +846,49 @@ mod tests {
         assert_eq!(kept.data.verdict.enforced, None);
     }
 
+    /// Class: a reader that goes from the end and one that goes from the start tell the lines apart in different places.
+    #[test]
+    fn the_lines_from_the_end_are_those_from_the_start() {
+        let sizes = [0, 1, CHUNK - 1, 0, CHUNK, 7, CHUNK + 1, 3 * CHUNK, 2, 0];
+        for (last, bound) in [("", CHUNK + 1), ("\n", CHUNK + 1), ("\n", 1)] {
+            let lines = sizes.iter().enumerate();
+            let lines: Vec<_> = lines
+                .map(|(n, size)| char::from(b'a' + n as u8).to_string().repeat(*size))
+                .collect();
+            let t = tempfile::tempfile().unwrap();
+            let text = lines.join("\n") + last;
+            t.write_all_at(text.as_bytes(), 0).unwrap();
+            let mut read = Lines::of(t, bound as u64).unwrap();
+            let mut found = Vec::new();
+            while let Some(line) = read.before().unwrap() {
+                found.push(String::from_utf8(line.to_vec()).unwrap());
+            }
+            assert!(read.line.capacity() <= bound, "one past the bound was held");
+            let want = text.lines().rev().filter(|line| line.len() <= bound);
+            // `lines` gives no empty line after the last newline, and this does not either.
+            let want: Vec<_> = want.map(str::to_owned).collect();
+            assert!(found == want, "bound {bound}, ends with {last:?}");
+        }
+        let empty = Lines::of(tempfile::tempfile().unwrap(), 9);
+        assert!(empty.unwrap().before().unwrap().is_none());
+    }
+
+    /// Class: a line that no reader would take, by the policy of a user who lets a run print more than most do.
+    #[test]
+    fn a_run_whose_line_no_reader_would_take_is_recorded_without_its_text() {
+        let (_t, data) = data();
+        let verdict = finished(&"x".repeat(5000), "", Vec::new());
+        for (max_line, is_whole) in [(MAX_LINE, true), (5000, false)] {
+            let run = RunContext::mint(Entry::Cli, None, false);
+            let kept = record_fitting(&data, &run, Some(&spec("sh")), &verdict, None, max_line);
+            assert_eq!(kept.unwrap(), is_whole);
+            let entry = find(&data, &run.local_name).unwrap().unwrap().data;
+            assert_eq!(entry["argv"].is_array(), is_whole);
+            assert_eq!(entry["omitted"]["stdoutBytes"] == 5000, !is_whole);
+            assert_eq!(entry["verdict"]["verdict"], "ok");
+        }
+    }
+
     /// The size of a line when each of `stdout`, `stderr` and the changed files is at the output cap,
     /// filled with one byte value. Plain text costs one byte a byte, a NUL costs six (`\u0000`).
     #[test]
@@ -783,6 +912,8 @@ mod tests {
                 let line = line_bytes(&JournalEntry::ended(&run, Some(&spec("sh")), verdict));
                 let texts = (3 * cap - 1) as u64 * cost;
                 assert!(line >= texts && line < texts + 2048, "{cap} {cost}: {line}");
+                // With the largest spec, which its command or a refusal can repeat.
+                assert!(line + (16 << 20) < MAX_LINE, "a reader would pass over it");
             }
         }
     }

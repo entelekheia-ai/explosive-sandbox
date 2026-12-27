@@ -20,8 +20,20 @@ writes no default in its place.
 | `release/<version>/` | The verified release the shim downloaded: the binary and the unsigned launchers. |
 | `launchers/` | The launchers signed by `setup` for this machine. |
 | `work/native/`, `work/container/` | Per-run working directories. |
+| `work/trash/` | The working directories of runs that ended, until they are deleted. |
 | `queue/` | Runs waiting for the memory budget. |
 | `journal/` | One line for each run that ended; see [Journal](journal.md). |
+
+## What happens to a working directory
+
+A run answers before its working directory is deleted. When the run has ended, the directory is renamed into `work/trash/`, and once the verdict was
+printed a process of the lowest priority empties that folder and ends. It deletes one directory after another, follows no link, and only one such
+process works at a time. If it is killed, or the machine is shut down, the next run starts another.
+
+There are at most four directories in the trash. While it is full a run deletes its own before it answers, and so does one whose working directory could
+not be moved, or that left a process behind. Nothing reads what is in the trash, so you can delete it at any time.
+A directory that cannot be deleted gets a name that starts with `stuck-`, and each run says on standard error where it is. There are four of
+these at the most: past them, such a directory stays in the trash under its own name and takes the place of one that could be deleted later.
 
 ## When to run setup in Claude Code
 

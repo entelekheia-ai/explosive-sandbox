@@ -82,6 +82,43 @@ fn a_cli_run_refused_for_its_spec_adds_one_line() {
     assert!(data.get("omitted").is_none());
 }
 
+/// Class: a journal whose size sets the memory of whoever reads it, by one line that has no end.
+#[test]
+fn a_line_longer_than_any_run_leaves_is_passed_over_and_never_held() {
+    let rig = Rig::new();
+    rig.write_policy(&common::policy(&rig.root, &[], "alpine"));
+    let spec = refused_spec("MARK").to_string();
+    printed(&run_text(&rig.data, &[], &spec));
+    let path = rig.data.join("journal/runs.jsonl");
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    // A hole, which takes no room on the disk.
+    let hole = 300 << 20;
+    file.set_len(file.metadata().unwrap().len() + hole).unwrap();
+    file.write_all(b"\n").unwrap();
+    printed(&run_text(&rig.data, &[], &spec));
+
+    let out = std::process::Command::new("/usr/bin/time")
+        .arg("-l")
+        .arg(bin().get_program())
+        .args(["status", "--recent", "5"])
+        .env("EXPLOSIVE_SANDBOX_DATA", &rig.data)
+        .output()
+        .unwrap();
+    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let recent = status["recent"].as_array();
+    assert_eq!(recent.map(Vec::len), Some(2), "{status}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    let peak = said
+        .lines()
+        .find(|l| l.contains("maximum resident set size"));
+    let peak = peak.and_then(|l| l.split_whitespace().next()?.parse::<u64>().ok());
+    let peak = peak.unwrap_or_else(|| panic!("{said}"));
+    assert!(peak < 64 << 20, "{} MiB were held", peak >> 20);
+}
+
 #[test]
 fn a_spec_that_cannot_be_read_adds_one_line_without_a_command() {
     let rig = Rig::new();

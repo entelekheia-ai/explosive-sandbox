@@ -38,7 +38,7 @@ We will write, when it is asked for and the run passed, one small public file in
 - **There is one only** for a run whose command ended with 0 on files that `verify` finds to be the commit's. In any other case nothing is written, and the answer says why.
 - **It has** the commit, the day, what who asked wrote of the test (`about`) and of the result (`reading`), counts of packages and of files, what the sandbox enforced, the program's version
   and the hash of the record. It has no command, image, output, environment, nor the path or name of any file. The folder of the project in its repository is the one exception.
-- **What is the same in every one is not in it.** A `README.md` in `.explosive-sandbox/` says it once: that nothing signs the files, and what they do not show. It is made with the first
+- **What is the same in every one is not in it.** A `README.md` in `.explosive-sandbox/` says it once: what the files are, how to check one, and that a pass is exit code 0 and the statement of who ran the test. The reference that it leads to says what they do not show. It is made with the first
   declaration and never changed.
 - `reading` is written by a person or an agent. Nothing here takes it from what the tested program printed, and whoever writes it is told not to.
 - **The hash covers the declaration too,** and 16 random bytes. So a declaration with one word changed names no record, and a short command cannot be guessed from the hash.
@@ -58,7 +58,7 @@ We will write, when it is asked for and the run passed, one small public file in
 
 - A stranger can check that the commit exists, and who added the file when that commit is signed. That the test ran, and how it ended, they have to believe.
 - Who is shown the record can check that it is the one that was named then. That it is of a real run they have to believe too, or repeat the test.
-- The file alone, away from its folder, does not say that nothing signs it.
+- Neither the file nor the page says in so many words that nothing signs it: the page calls it a statement of who ran the test, and the reference says it plainly.
 - `about`, `reading` and the folder's name are public text that nobody checks. They can say too much of the method, or claim more than the run showed.
 - A command that prints failures and ends with 0 passes. The script of a test has to turn a finding into a failure.
 - The form cannot change without a new version of the program, and each released form has to be read from then on.

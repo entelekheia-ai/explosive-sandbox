@@ -10,6 +10,7 @@ pub(crate) mod signatures;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -24,7 +25,7 @@ use super::{
 use crate::spec::passes_tests;
 use crate::stage::tree::{Kind, split};
 use crate::state::{Incomplete, PackageDoubt, PackageLinked};
-use pnpm::Registries;
+use pnpm::{Holder, Registries};
 use signatures::{
     KEYS, REGISTRY, Registry, came_as, content, integrity_of, is_name, is_version, sha512_of,
     url_of,
@@ -205,6 +206,8 @@ struct Tree<'a> {
     settings: Vec<Setting>,
     /// Whether the project sends npm to another registry, or can: the lockfile can then have the public address for a package of that one.
     npm_elsewhere: bool,
+    /// The links to each folder of a package. Made when the first package is asked about.
+    links: OnceLock<HashMap<String, Vec<&'a str>>>,
 }
 
 impl<'a> Tree<'a> {
@@ -220,6 +223,7 @@ impl<'a> Tree<'a> {
         let folders: HashSet<String> = folders.map(folded).collect();
         let mut bytes = MAX_LOCK;
         let (mut npms, mut pnpms) = (MAX_LOCKS, MAX_LOCKS);
+        let mut needs = MAX_ENTRIES;
         let governing = governing(look);
         let [of_npm, of_pnpm] = [LOCK, pnpm::LOCK].map(|name| lockfiles(look, name));
         // First those that govern a package: without one of these nothing can be said. Another says at most what a link leads to.
@@ -249,7 +253,9 @@ impl<'a> Tree<'a> {
                 }
             }
             for (path, is_other) in of_pnpm.iter().filter(is_next) {
-                if let Some(lock) = read(path, &mut pnpms)?.and_then(|text| pnpm::locked(&text)) {
+                if let Some(lock) =
+                    read(path, &mut pnpms)?.and_then(|text| pnpm::locked(&text, &mut needs))
+                {
                     pnpm[usize::from(*is_other)].insert(split(path).0.to_owned(), lock);
                 }
             }
@@ -269,7 +275,79 @@ impl<'a> Tree<'a> {
             registries: registries(look),
             npm_elsewhere: settings.iter().any(is_elsewhere),
             settings,
+            links: OnceLock::new(),
         })
+    }
+
+    /// The links in the folders of packages to the folder of one, by that folder.
+    fn links(&self) -> &HashMap<String, Vec<&'a str>> {
+        self.links.get_or_init(|| {
+            let mut links: HashMap<String, Vec<&str>> = HashMap::new();
+            let all = self
+                .look
+                .entries()
+                .filter(|(path, kind)| *kind == Kind::Link && owner(path) == Some(path));
+            for (path, _) in all {
+                // What was not looked at then is in no record: one that is late has none.
+                if self.look.is_late() {
+                    break;
+                }
+                let to = self
+                    .look
+                    .target(path)
+                    .and_then(|target| led_to(path, &target));
+                if let Some(to) = to.filter(|to| owner(to) == Some(to)) {
+                    links.entry(to).or_default().push(path);
+                }
+            }
+            links
+        })
+    }
+
+    /// What does not agree when the link at `link` leads to `package`: the lockfile has another there. `None` when it has this one, and when
+    /// it has none there or one that has no version.
+    fn astray(&self, link: &str, package: &Package) -> Option<PackageDoubt> {
+        let by_npms = || {
+            let locks = [&self.npm, &self.npm_in_other_letters];
+            let mut locks = locks.iter().filter_map(|locks| lock_of(locks, link));
+            let own = locks.find_map(|(at, lock)| lock.packages.get(key_in(at, link)))?;
+            Some(BTreeSet::from([own.package(link)?.to_string()]))
+        };
+        let by_npms = by_npms();
+        let wanted = by_npms.as_ref().or_else(|| self.needed_by_pnpms(link))?;
+        if wanted.contains("") || wanted.contains(&package.to_string()) {
+            return None;
+        }
+        let of_name = format!("{}@", package.name);
+        let has_name = |first: &String| first.starts_with(&of_name);
+        if wanted.range(of_name.clone()..).next().is_some_and(has_name) {
+            return Some(PackageDoubt::OtherVersion);
+        }
+        // Under a name that is not its own, a link to it is told as what it is.
+        (named_by(link) == Some(&package.name)).then_some(PackageDoubt::OtherName)
+    }
+
+    /// What pnpm's lockfile has at `link`: for a folder of the project, or for the package whose folder in pnpm's store it is in.
+    fn needed_by_pnpms(&self, link: &str) -> Option<&BTreeSet<String>> {
+        let locks = [&self.pnpm, &self.pnpm_in_other_letters];
+        let (at, lock) = locks.iter().find_map(|locks| lock_of(locks, link))?;
+        let (holder, name) = match in_store(link) {
+            Some(rest) => {
+                let (step, name) = rest.split_once("/node_modules/")?;
+                (Holder::Package(pnpm::holder_in(step).to_owned()), name)
+            }
+            None => {
+                let top = outermost(link)?;
+                let folder = split(top).0;
+                let folder = if folder == at {
+                    "."
+                } else {
+                    key_in(at, folder)
+                };
+                (Holder::Folder(folder.to_owned()), key_in(top, link))
+            }
+        };
+        lock.needs.get(&holder)?.get(name)
     }
 
     /// Whether pnpm's lockfile has `package`, which is at `folder`, from the public registry.
@@ -458,13 +536,21 @@ impl Project for Tree<'_> {
         let lock = own.filter(has).or_else(other).or(own);
         let locked = lock.and_then(|(at, lock)| lock.packages.get(key_in(at, folder)));
         let source = locked.and_then(|locked| Source::of(folder, locked));
-        let doubts = doubts(
+        let mut doubts = doubts(
             folder,
             declared.as_ref(),
             lock.is_some(),
             locked,
             source.as_ref(),
         );
+        // A link is no package, so what it leads to has the doubt.
+        let links = self.links().get(folder).into_iter().flatten();
+        let astray = |link: &&str| self.astray(link, declared.as_ref()?);
+        for why in links.filter_map(astray) {
+            if !doubts.contains(&why) {
+                doubts.push(why);
+            }
+        }
         let is_elsewhere = source.as_ref().is_some_and(|s| !s.from_registry) || self.npm_elsewhere;
         let from_registry = source.as_ref().filter(|s| s.from_registry);
         let public = from_registry

@@ -461,6 +461,36 @@ fn names_that_do_not_agree_are_told_whatever_the_files_are() {
     assert_eq!(doubts(&other), (2, vec![OtherName]));
 }
 
+/// Class: a package that is as it was published, where the lockfile has another version of it. Nothing of the folder it is in says so.
+#[test]
+fn a_link_to_another_version_than_the_lockfiles_leaves_a_doubt() {
+    for (version, why) in [
+        ("1.0.0", None),
+        ("2.0.0", Some(vec![PackageDoubt::OtherVersion])),
+    ] {
+        let rig = Rig::bare();
+        let npm = Npm::new(&rig);
+        npm.install("node_modules/b", "b", "1.0.0", &index(), true);
+        npm.install(
+            "node_modules/b/node_modules/a",
+            "a",
+            version,
+            &index(),
+            true,
+        );
+        std::os::unix::fs::symlink("b/node_modules/a", rig.at("p/node_modules/a")).unwrap();
+        let entry = serde_json::json!({"version": "1.0.0", "resolved": url("a", "1.0.0")});
+        npm.locked("node_modules/a", entry);
+        let found = npm.found();
+        assert_eq!((found.intact, found.loose), (2, 0));
+        let doubted = found.doubted_list.unwrap();
+        assert_eq!(found.doubted, doubted.len() as u64);
+        let doubted = doubted.into_iter().map(|one| (one.path, one.why)).next();
+        let at = "node_modules/b/node_modules/a".to_owned();
+        assert_eq!(doubted, why.map(|why| (at, why)), "{version}");
+    }
+}
+
 /// A checkout inside the project has a lockfile of its own, which speaks for its packages and for no other's.
 #[test]
 fn the_nearest_lockfile_speaks_for_a_package() {

@@ -7,6 +7,10 @@ use super::*;
 use crate::compose::tests::Rig;
 use crate::packages::npm::tests::{Npm, integrity, pnpm_lock};
 
+fn locked(text: &str) -> Option<Lock> {
+    super::locked(text, &mut MAX_ENTRIES.clone())
+}
+
 #[test]
 fn a_lockfile_gives_the_packages_that_have_no_address_of_their_own() {
     let nine = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    x@0: y\n\npackages:\n\n  '@s/a@1.0.0':\n    \
@@ -252,15 +256,54 @@ fn a_lockfile_with_more_packages_than_are_told_apart_vouches_for_nothing() {
     for (count, is_read) in [(MAX_ENTRIES, true), (MAX_ENTRIES + 1, false)] {
         let all: String = (0..count).map(|n| format!("  a@{n}:\n")).collect();
         let small = "packages:\n  a@1:\n";
+        let needs: String = (0..count).map(|n| format!("      a{n}: 1\n")).collect();
         for text in [
             format!("patchedDependencies:\n{all}packages:\n{all}"),
             format!("{small}snapshots:\n{all}"),
             format!("importers:\n{all}{small}"),
+            format!("{small}snapshots:\n  b@1:\n    dependencies:\n{needs}"),
         ] {
             let lock = locked(&format!("lockfileVersion: '9.0'\n{text}")).unwrap();
             assert_eq!(lock.archives.is_some(), is_read, "{count}, {}", &text[..20]);
         }
     }
+}
+
+/// Class: a key of any length whose every line below it is remembered. The holder's key is held once, and read once.
+#[test]
+fn what_a_long_key_needs_costs_no_more_than_its_lines() {
+    let (key, count) = ("k".repeat(4 << 20), 200_000);
+    let needs: String = (0..count).map(|n| format!("      a{n}: 1.0.0\n")).collect();
+    let start = std::time::Instant::now();
+    for (above, group) in [("snapshots", "dependencies"), ("importers", "dependencies")] {
+        let needs = match above {
+            "importers" => needs.replace(": 1.0.0\n", ":\n        version: 1.0.0\n"),
+            _ => needs.clone(),
+        };
+        let text =
+            format!("lockfileVersion: '9.0'\n{above}:\n  {key}@1.0.0:\n    {group}:\n{needs}");
+        let lock = locked(&text).unwrap();
+        assert_eq!(lock.needs.len(), 1, "{above}");
+        assert_eq!(lock.needs.values().next().unwrap().len(), count);
+    }
+    let fields: String = (0..count).map(|n| format!("    f{n}: 1\n")).collect();
+    let hashes = "    resolution: {integrity: sha512-a}\n".repeat(count);
+    for (under, has_archives) in [(fields, true), (hashes, false)] {
+        let text = format!("lockfileVersion: '9.0'\npackages:\n  {key}@1.0.0:\n{under}");
+        assert_eq!(locked(&text).unwrap().archives.is_some(), has_archives);
+    }
+    // One read of the key for each line is 800 GB in each.
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+/// Class: many lockfiles that each have as much as one may.
+#[test]
+fn the_lockfiles_of_a_project_share_what_they_may_need() {
+    let text = "lockfileVersion: '9.0'\nsnapshots:\n  a@1.0.0:\n    dependencies:\n      b: 1.0.0\n      c: 1.0.0\n";
+    let mut room = 3;
+    let mut read = || super::locked(text, &mut room).unwrap().archives.is_some();
+    assert!(read());
+    assert!(!read());
 }
 
 /// Class: a package without the patch that the lockfile asks for, called the one it asks for.
@@ -528,6 +571,84 @@ fn the_packages_are_known_where_pnpm_keeps_them_and_the_links_to_them_have_one_m
     assert_eq!(state().1, 1);
     rig.write(&[("pnpm-lock.yaml", &lock.replace("a@1.0.0", "a@1.0.1"))]);
     assert_eq!(state().1, 0);
+}
+
+/// Class: a link that leads to a package of the lockfile, and to another than the lockfile has there: for a folder of the project, and for a
+/// package that needs one.
+#[test]
+fn a_link_in_or_to_pnpms_store_to_another_version_leaves_a_doubt() {
+    let of = integrity(b"any");
+    let nine = |b_needs: &str| {
+        let kept = |name: &str| format!("  {name}:\n    resolution: {{integrity: {of}}}\n\n");
+        let needs = |version: &str| format!("    dependencies:\n      a: {version}\n");
+        format!(
+            "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      a:\n        specifier: ^2.0.0\n        \
+             version: 2.0.0\n\n  in/w:\n    devDependencies:\n      a:\n        specifier: ^1.0.0\n        version: 1.0.0(b@1.0.0)\n\n\
+             packages:\n\n{}{}{}snapshots:\n\n  a@1.0.0: {{}}\n\n  a@2.0.0: {{}}\n\n  b@1.0.0(c@1.0.0):\n{}\n  b@1.0.0(c@2.0.0):\n{}",
+            kept("a@1.0.0"),
+            kept("a@2.0.0"),
+            kept("b@1.0.0"),
+            needs(b_needs),
+            needs("1.0.0"),
+        )
+    };
+    let six = "lockfileVersion: '6.0'\n\ndependencies:\n  a:\n    specifier: ^2.0.0\n    version: 2.0.0\n\npackages:\n\n  \
+               /b@1.0.0(c@1.0.0):\n    resolution: {integrity: sha512-aa==}\n    dependencies:\n      a: 1.0.0\n";
+    // Where the folder of `b` is, and the versions the links of the project, of its folder `in/w` and of `b` lead to.
+    let doubted = |lock: &str, versions: [&str; 3]| -> Vec<String> {
+        let rig = Rig::bare();
+        let npm = Npm::new(&rig);
+        let store = "node_modules/.pnpm";
+        for (name, version, step) in [
+            ("a", "1.0.0", "a@1.0.0"),
+            ("a", "2.0.0", "a@2.0.0"),
+            ("b", "1.0.0", "b@1.0.0_c@1.0.0"),
+        ] {
+            let at = format!("{store}/{step}/node_modules/{name}");
+            let manifest = format!(r#"{{"name":"{name}","version":"{version}"}}"#);
+            npm.install_files(&at, name, version, &[("package.json", &manifest)]);
+        }
+        rig.write(&[("pnpm-lock.yaml", lock)]);
+        let [own, inner, of_b] = versions.map(|v| format!("a@{v}/node_modules/a"));
+        for (to, path) in [
+            (format!(".pnpm/{own}"), "node_modules/a".to_owned()),
+            (
+                format!("../../../node_modules/.pnpm/{inner}"),
+                "in/w/node_modules/a".to_owned(),
+            ),
+            (
+                format!("../../{of_b}"),
+                format!("{store}/b@1.0.0_c@1.0.0/node_modules/a"),
+            ),
+        ] {
+            let path = rig.at("p").join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            symlink(to, path).unwrap();
+        }
+        let found = rig.composed(&rig.at("p"), &[]).1.unwrap()["npm"].clone();
+        assert_eq!(found.loose, 0, "{:?}", found.loose_list);
+        let doubted = found.doubted_list.unwrap();
+        let is_so = |one: &crate::state::PackageDoubted| {
+            one.why == [crate::state::PackageDoubt::OtherVersion]
+        };
+        assert!(doubted.iter().all(is_so), "{doubted:?}");
+        let claims = doubted.into_iter().map(|one| one.claims.unwrap());
+        claims.collect()
+    };
+    let lock = nine("1.0.0");
+    assert_eq!(doubted(&lock, ["2.0.0", "1.0.0", "1.0.0"]), [""; 0]);
+    assert_eq!(doubted(&lock, ["1.0.0", "1.0.0", "1.0.0"]), ["a@1.0.0"]);
+    assert_eq!(doubted(&lock, ["2.0.0", "2.0.0", "1.0.0"]), ["a@2.0.0"]);
+    assert_eq!(doubted(&lock, ["2.0.0", "1.0.0", "2.0.0"]), ["a@2.0.0"]);
+    // With other peers it has the other one, and the folder's name does not tell the two apart for good.
+    let either = nine("2.0.0");
+    assert_eq!(doubted(&either, ["2.0.0", "1.0.0", "2.0.0"]), [""; 0]);
+    // Of what has no version nothing is told, nor of a folder the lockfile does not have.
+    let linked = lock.replace("version: 1.0.0(b@1.0.0)", "version: link:../../a");
+    assert_eq!(doubted(&linked, ["2.0.0", "2.0.0", "1.0.0"]), [""; 0]);
+    assert_eq!(doubted(six, ["2.0.0", "2.0.0", "1.0.0"]), [""; 0]);
+    assert_eq!(doubted(six, ["1.0.0", "1.0.0", "1.0.0"]), ["a@1.0.0"]);
+    assert_eq!(doubted(six, ["2.0.0", "1.0.0", "2.0.0"]), ["a@2.0.0"]);
 }
 
 /// Class: a script that makes a package's command look among the test files, which no answer compares.

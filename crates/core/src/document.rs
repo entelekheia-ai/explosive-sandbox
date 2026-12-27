@@ -51,7 +51,14 @@ pub fn schema_errors(schema: &serde_json::Value, instance: &serde_json::Value) -
     let validator = jsonschema::validator_for(schema).expect("a generated schema compiles");
     validator
         .iter_errors(instance)
-        .map(|e| format!("{}: {e}", e.instance_path()))
+        .map(|e| {
+            let path = e.instance_path().to_string();
+            // A value there can be a secret, and what is said goes to a model and into the journal.
+            match path.is_empty() || path.starts_with("/env") {
+                true => format!("{path}: {}", e.masked()),
+                false => format!("{path}: {e}"),
+            }
+        })
         .collect()
 }
 
@@ -81,7 +88,6 @@ fn read_text<T: DeserializeOwned>(document: Document, name: &str, text: &str) ->
     let instance = match serde_json::from_str::<serde_json::Value>(text) {
         Ok(instance) => instance,
         Err(e) => {
-            let e = read.err().unwrap_or(e);
             return Err(format!("{name} is not valid JSON: {e}"));
         }
     };
@@ -95,6 +101,11 @@ fn read_text<T: DeserializeOwned>(document: Document, name: &str, text: &str) ->
     read.map_err(|e| format!("{name} cannot be read: {e}"))
 }
 
+/// The run spec that `text` holds, or why it is none, without the value of any variable.
+pub fn read_spec(text: &str) -> Result<RunSpec, String> {
+    read_text(Document::RunSpec, "spec", text)
+}
+
 /// Reads spec text, then `check()`s and `resolve()`s it against the policy; returns the policy too,
 /// because a run needs its masks and queue budget. A repeated key in the text is refused, and what does not
 /// match the schema is named by its path.
@@ -102,7 +113,7 @@ pub fn validate_text(
     text: &str,
     policy_path: &Path,
 ) -> Result<(Policy, policy::ResolvedRun), Refusal> {
-    let spec: RunSpec = read_text(Document::RunSpec, "spec", text).map_err(Refusal::unkeyed)?;
+    let spec = read_spec(text).map_err(Refusal::unkeyed)?;
     spec.check()?;
     let policy = Policy::load(policy_path)?;
     // Refused here, with the malformed policy, so `run`, `validate` and every MCP call refuse an

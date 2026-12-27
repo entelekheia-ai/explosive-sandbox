@@ -27,7 +27,7 @@ function engine(on: any, verdicts: object[], asks: string[] | undefined, answers
       seen.started.push([...e.argv])
       return answer('')
     }
-    if (e.argv[1] === 'validate') return answer(asks === undefined ? '' : JSON.stringify({ ok: true, resolved: {}, asks }))
+    if (e.argv[1] === 'validate') return answer(asks === undefined ? '' : JSON.stringify({ ok: true, resolved: { project: JSON.parse(e.init.stdin).project?.replace('/link', '/real') }, asks }))
     return answer(JSON.stringify({ ran: e.argv.slice(1) }))
   })
   on('tool.call', { tool: 'AskUserQuestion' }, (_: unknown, e: any) => {
@@ -63,32 +63,33 @@ test('a run gets the arguments the model gave, and the ones of the plugin', asyn
 })
 
 test('secure and an approval are the plugin\'s to pass', async () => {
-  const of = (o: object) => callArguments({ tool: 'x', isSecure: false, isApproved: false, ...o })
+  const of = (o: object) => callArguments({ tool: 'x', isSecure: false, ...o })
   expect(of({})).toEqual(['tool', 'x'])
-  expect(of({ isSecure: true, isApproved: true })).toEqual(['tool', 'x', '--secure', '--network-approved'])
+  expect(of({ isSecure: true, approved: '/a' })).toEqual(['tool', 'x', '--secure', '--network-approved=/a'])
 })
 
 /** Whatever the model calls the approval, it stays in the spec, which the program refuses for a field it does not know. */
 test('a model cannot approve itself', async ($, on) => {
   const seen = engine(on, [ok], ['verifyNetwork'], [OFFLINE])
   const claims = { networkApproved: true, 'network-approved': true, verifyApproved: true, isApproved: true }
-  await call($, RUN, { argv: ['true'], verify: true, ...claims })
-  expect(seen.runs[0]!.args.includes('--network-approved')).toBe(false)
-  expect(seen.runs[0]!.spec).toEqual({ argv: ['true'], verify: true, ...claims })
+  await call($, RUN, { argv: ['true'], project: '/a', verify: true, ...claims })
+  expect(seen.questions.length).toBe(1)
+  expect(seen.runs[0]!.args).toEqual(['tool', 'sandbox_run'])
+  expect(seen.runs[0]!.spec).toEqual({ argv: ['true'], project: '/a', verify: true, ...claims })
 })
 
 test('the network is asked for before the run, and only a yes approves it', async ($, on) => {
   const seen = engine(on, [ok, ok, ok], ['verifyNetwork', 'containerService'], [ALLOW, OFFLINE])
   const approved = async () => {
-    const got = await call($, RUN, { argv: ['true'], verify: true })
+    const got = await call($, RUN, { argv: ['true'], project: '/a', verify: true })
     expect(got.verification).toEqual({ result: 'verified' })
-    return seen.runs.at(-1)!.args.includes('--network-approved')
+    return seen.runs.at(-1)!.args.includes('--network-approved=/a')
   }
   expect(await approved()).toBe(true)
   expect(await approved()).toBe(false)
   // Nobody there.
   expect(await approved()).toBe(false)
-  const question = networkQuestion(undefined)
+  const question = networkQuestion('/a')
   expect(seen.questions).toEqual([question, question, question])
 })
 
@@ -96,14 +97,25 @@ test('nothing is asked that the policy decides, and all is when it cannot be tol
   const seen = engine(on, [ok, ok], [])
   await call($, RUN, { argv: ['true'], verify: true })
   expect(seen.questions).toEqual([])
-  expect(seen.runs[0]!.args.includes('--network-approved')).toBe(false)
+  expect(seen.runs[0]!.args).toEqual(['tool', 'sandbox_run'])
 })
 
-test('a policy that cannot be told is asked about', async ($, on) => {
+/** Class: a path of the model that reads as another folder than the one it leads to. */
+test('the question names the folder the program found, and one that cannot be shown whole is not asked about', async ($, on) => {
+  const seen = engine(on, [ok, ok, ok, ok], ['verifyNetwork'], [ALLOW])
+  const ask = (project?: string) => call($, RUN, { argv: ['true'], verify: true, ...(project && { project }) })
+  await ask('/work/link')
+  expect(seen.questions).toEqual([networkQuestion('/work/real')])
+  expect(seen.runs[0]!.args.at(-1)).toBe('--network-approved=/work/real')
+  for (const odd of [`/work/${'a'.repeat(400)}`, '/work/private\u202e', undefined]) await ask(odd)
+  expect(seen.questions.length).toBe(1)
+  expect(seen.runs.slice(1).map(run => run.args.length)).toEqual([2, 2, 2])
+})
+
+test('a policy that cannot be told leaves the network alone', async ($, on) => {
   const seen = engine(on, [ok], undefined, [ALLOW])
-  await call($, RUN, { argv: ['true'], verify: true, project: '/work/private\u202e\n' })
-  expect(seen.questions).toEqual([networkQuestion('/work/private')])
-  expect(seen.questions[0]).toContain('/work/private with the registries')
+  await call($, RUN, { argv: ['true'], verify: true, project: '/a' })
+  expect(seen.questions).toEqual([])
 })
 
 test('a stopped system is started on a yes without the kernel, which is a question of its own', async ($, on) => {
@@ -138,9 +150,9 @@ test('a run whose process gives no verdict is an error that says so', async ($, 
 test('a certificate is asked for as it came, and rests on a comparison', async ($, on) => {
   const seen = engine(on, [ok], ['verifyNetwork'], [ALLOW])
   const certificate = { about: '--secure\u0000', reading: 'r' }
-  await call($, RUN, { argv: ['true'], certificate })
+  await call($, RUN, { argv: ['true'], project: '/a', certificate })
   expect(seen.questions.length).toBe(1)
-  expect(seen.runs).toEqual([{ args: ['tool', 'sandbox_run', '--network-approved'], spec: { argv: ['true'], certificate } }])
+  expect(seen.runs).toEqual([{ args: ['tool', 'sandbox_run', '--network-approved=/a'], spec: { argv: ['true'], project: '/a', certificate } }])
 })
 
 for (const [tool, name, asks] of [
@@ -152,7 +164,7 @@ for (const [tool, name, asks] of [
     const seen = engine(on, [{ result: 'x' }], ['verifyNetwork'], [ALLOW])
     expect(await call($, tool, { repo: '/work/a' })).toEqual({ result: 'x' })
     expect(seen.questions).toEqual(asks ? [networkQuestion('/work/a')] : [])
-    expect(seen.runs).toEqual([{ args: ['tool', name, ...(asks ? ['--network-approved'] : [])], spec: { repo: '/work/a' } }])
+    expect(seen.runs).toEqual([{ args: ['tool', name, ...(asks ? ['--network-approved=/work/a'] : [])], spec: { repo: '/work/a' } }])
   })
 }
 
