@@ -202,7 +202,7 @@ fn the_git_folder_of_what_is_no_package_stays_and_is_told() {
     tells(
         &world,
         &told,
-        "unconfirmed, 2 paths a build does not need left out: ",
+        "unconfirmed, 2 paths a build does not need left out, 1 path a build does not need was not left out, since no lockfile names the package in a form that is read here: nothing differs, ",
         2,
     );
 }
@@ -218,7 +218,7 @@ fn a_file_written_there_afterwards_is_a_file_more() {
         tells(
             &world,
             &told,
-            "unconfirmed, 2 paths a build does not need left out: ",
+            "unconfirmed, 2 paths a build does not need left out, 1 path a build does not need was not left out, since perhaps it is no plain folder, or a file of the run's own is there: ",
             2,
         );
         // The project's own is not what the run had.
@@ -244,5 +244,61 @@ fn what_was_left_out_is_told_whatever_the_lockfile_of_the_run_is() {
         &told,
         "differs, 2 paths a build does not need left out: ",
         2,
+    );
+}
+
+/// Class: a count that is dropped with a manager that has no package left. The user's own mask takes out the folder of them.
+#[test]
+fn what_was_left_out_is_told_where_no_package_is_left() {
+    let (world, _asks) = as_left();
+    let told = world.run(&["checkouts"], true);
+    let first = "verified, 1 path a build does not need left out: every file is the commit's. ";
+    tells(&world, &told, first, 1);
+}
+
+/// Class: a fault looked for in the project, where what a build does not need was in the run for a bound of ours; and a folder of another kind told as that.
+#[test]
+fn what_was_not_left_out_is_told_with_what_is_known_of_why() {
+    let (world, asks) = as_left();
+    drop(asks);
+    let (places, time) = crate::packages::limits();
+    let bounds = format!(
+        "perhaps the project has over {places} of them, takes over {} s to look through or cannot be read whole",
+        time.as_secs()
+    );
+    let told = world.run(&[], true);
+    told.check("not looked at", &COMMITS, Want::CleanBeside(1, 2));
+    let first = format!(
+        "unconfirmed, 2 paths a build does not need were not left out, since {bounds}: nothing differs, and 2 paths are "
+    );
+    tells(&world, &told, &first, 0);
+    // An altered package was compared with what the lockfile names.
+    world.write(&format!("{AT}/lib/okapi"), &Body::File("2".into()));
+    let told = world.run(&[], true);
+    let first =
+        format!("differs, 2 paths a build does not need were not left out, since {bounds}: ");
+    tells(&world, &told, &first, 0);
+    world.write(&format!("{AT}/lib/okapi"), &Body::File("1".into()));
+    world.write("checkouts/quagga/.git/config", &Body::File("x".into()));
+    let told = world.run(&[], true);
+    let first = format!(
+        "unconfirmed, 3 paths a build does not need were not left out, since no lockfile names the package in a form that is read here for 1, and {bounds}: "
+    );
+    tells(&world, &told, &first, 0);
+    // None of a lockfile that is not there.
+    world.write("resolved", &Body::File("{}".into()));
+    let told = world.run(&[], true);
+    let first = "differs, 3 paths a build does not need were not left out, since no lockfile names the package in a form that is read here: ";
+    tells(&world, &told, first, 0);
+
+    // Beside no package there is no such folder, whatever it is called.
+    let world = World::new(&[&Npms, &COMMITS]);
+    world.write("src/repositories/x", &Body::File("x".into()));
+    world.write("src/checkouts/x.swift", &Body::File("x".into()));
+    let told = world.run(&[], true);
+    let summary = told.report["summary"].as_str().unwrap();
+    assert!(
+        summary.starts_with("unconfirmed: nothing differs, "),
+        "{summary}"
     );
 }

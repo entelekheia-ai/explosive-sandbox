@@ -321,8 +321,8 @@ pub(crate) fn prove(
         let hash = hash.and_then(Result::ok);
         let at = || {
             one.may_ask.then_some(()).ok_or(Unproven::Unasked)?;
-            let (_, host) = host_of(managers, one)?;
-            let url = host.word_at(&one.package).url();
+            let (manager, host) = host_of(managers, one)?;
+            let url = host.word_at(&manager.files(&first), &one.package).url();
             Ok((*one, host, url.ok_or(Unproven::Unasked)?))
         };
         let why = match (hash, at()) {

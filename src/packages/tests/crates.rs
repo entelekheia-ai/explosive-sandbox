@@ -77,7 +77,7 @@ impl Host for Public {
     fn keys(&self) -> &[(&str, &str)] {
         &[]
     }
-    fn word_at(&self, package: &Package) -> Address {
+    fn word_at(&self, _: &Files, package: &Package) -> Address {
         Address {
             host: "public.example".to_owned(),
             path: format!("/{}", package.name),
@@ -85,7 +85,7 @@ impl Host for Public {
         }
     }
     fn archive_at(&self, package: &Package) -> Address {
-        self.word_at(package)
+        self.word_at(&files(&[]), package)
     }
     fn message(&self, package: &Package, _: &Hash) -> String {
         package.to_string()

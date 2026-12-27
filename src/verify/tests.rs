@@ -1512,7 +1512,7 @@ fn the_sentence_says_whose_the_packages_are_when_there_are_several_managers() {
             signatures,
             ..Default::default()
         };
-        summary(&report, 0, "", said, 0, false)
+        summary(&report, 0, "", said, 0, false, "")
     };
     let none = BTreeMap::new();
     for (names, whose) in [
@@ -1551,7 +1551,10 @@ fn word_on_a(cache: &Path) -> String {
     let a = package_of("a@1.0.0").unwrap();
     let manager = managers(None, None);
     let host = manager.get("npm").unwrap().adapter().host().unwrap();
-    let url = host.word_at(&a).url().unwrap();
+    let url = host
+        .word_at(&crate::packages::tests::files(&[]), &a)
+        .url()
+        .unwrap();
     match crate::signed::tests::honest(cache)(&[url]).remove(0) {
         signed::Answer::Text(text) => text,
         _ => panic!("it has the archive"),
@@ -2490,7 +2493,7 @@ fn the_steps_of_the_packages_are_the_first_thing_that_is_said() {
             report.vouched.insert(name.to_owned(), words);
             report.signatures.insert(name.to_owned(), signatures);
         }
-        summary(&report, 0, excepted, &BTreeMap::new(), 0, false)
+        summary(&report, 0, excepted, &BTreeMap::new(), 0, false, "")
     };
     let both = || {
         let npm = locked(&[(Unproven::Offline, 25)], false);
@@ -2626,7 +2629,10 @@ fn an_esbuild_that_is_not_the_signed_one_is_not_locked_for_want_of_who_gave_its_
     other.install_files("node_modules/esbuild", "esbuild", "1.0.0", &of("script"));
     let host = managers(None, None);
     let host = host.get("npm").unwrap().adapter().host().unwrap();
-    let url = host.word_at(&esbuild).url().unwrap();
+    let url = host
+        .word_at(&crate::packages::tests::files(&[]), &esbuild)
+        .url()
+        .unwrap();
     let word = crate::signed::tests::honest(&elsewhere.at("npm"))(&[url]).remove(0);
     let signed::Answer::Text(word) = word else {
         panic!("it has the archive")

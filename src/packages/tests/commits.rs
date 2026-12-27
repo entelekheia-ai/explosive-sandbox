@@ -53,7 +53,7 @@ impl Host for Git {
     fn keys(&self) -> &[(&str, &str)] {
         &[]
     }
-    fn word_at(&self, package: &Package) -> Address {
+    fn word_at(&self, _: &Files, package: &Package) -> Address {
         Address {
             host: "git.example".to_owned(),
             path: format!("/{}/info/refs", package.name),
@@ -135,7 +135,12 @@ pub(super) fn said(all: &[(&str, &str)]) -> String {
 pub(super) fn answer(cache: &Path, url: &Url) -> Answer {
     let name = url.as_str().strip_prefix(HOST).unwrap();
     let name = name.strip_suffix("/info/refs?service=git-upload-pack");
-    let tags = cache.join(repository(name.unwrap())).join("refs/tags");
+    answer_of(&cache.join(repository(name.unwrap())))
+}
+
+/// The answer of a host that has every tag of the repository at `repository`.
+pub(super) fn answer_of(repository: &Path) -> Answer {
+    let tags = repository.join("refs/tags");
     let Ok(tags) = std::fs::read_dir(tags) else {
         return Answer::None;
     };
@@ -356,7 +361,7 @@ impl Project for Checkouts<'_> {
     }
 }
 
-fn object_at(name: &str) -> String {
+pub(super) fn object_at(name: &str) -> String {
     let (first, rest) = name.split_at_checked(2).unwrap_or_default();
     format!("objects/{first}/{rest}")
 }
@@ -410,10 +415,18 @@ fn tree(files: &[(String, Body)], out: &mut Vec<(String, Vec<u8>)>) -> String {
 
 const BY: &str = "author x <x> 0 +0000\ncommitter x <x> 0 +0000\n\nx\n";
 
-type Objects = Vec<(String, Vec<u8>)>;
+pub(super) type Objects = Vec<(String, Vec<u8>)>;
 
 /// What a commit needs beside itself, by its name: a repository gets it with the commit.
 static NEEDED: Mutex<Option<HashMap<String, Objects>>> = Mutex::new(None);
+
+/// What a repository has with the commit `name`, whose object is `bytes`, and that object.
+pub(super) fn objects_of(name: &str, bytes: &[u8]) -> Objects {
+    let needed = NEEDED.lock().unwrap();
+    let needed = needed.as_ref().and_then(|all| all.get(name).cloned());
+    let own = (name.to_owned(), bytes.to_vec());
+    needed.into_iter().flatten().chain([own]).collect()
+}
 
 impl Tool for Commits {
     fn adapter(&self) -> &'static dyn Adapter {
@@ -462,10 +475,7 @@ impl Tool for Commits {
     fn keep(&self, rig: &Rig, package: &Package, bytes: &[u8]) {
         let at = repository(&package.name);
         let name = self.hash(bytes);
-        let needed = NEEDED.lock().unwrap();
-        let needed = needed.as_ref().and_then(|all| all.get(&name).cloned());
-        let own = (name.clone(), bytes.to_vec());
-        for (name, bytes) in needed.into_iter().flatten().chain([own]) {
+        for (name, bytes) in objects_of(&name, bytes) {
             put(
                 rig,
                 Tool::name(self),

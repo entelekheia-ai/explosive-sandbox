@@ -31,7 +31,7 @@ impl Host for CratesIo {
         &[]
     }
 
-    fn word_at(&self, package: &Package) -> Address {
+    fn word_at(&self, _: &Files, package: &Package) -> Address {
         Address {
             host: INDEX.to_owned(),
             path: format!("/{}", path_of(&package.name).unwrap_or_default()),

@@ -22,6 +22,7 @@ mod commits;
 mod crates;
 pub(crate) mod left_out;
 mod npms;
+pub(crate) mod swifts;
 
 type Says<T> = Box<dyn Fn() -> T + Send + Sync>;
 

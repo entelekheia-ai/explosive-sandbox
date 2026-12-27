@@ -336,6 +336,25 @@ fn the_look_at_one_project() {
     }
 }
 
+/// The most memory that the test `name` of the tests of packages takes in a process of its own, with `at` in the variable `variable`.
+pub(super) fn peak_of(name: &str, variable: &str, at: &Path) -> u64 {
+    let out = std::process::Command::new("/usr/bin/time")
+        .arg("-l")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("packages::tests::{name}")])
+        .env(variable, at)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}: {out:?}", at.display());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    let said = String::from_utf8(out.stderr).unwrap();
+    let peak = said.lines().find_map(|line| {
+        let line = line.trim().strip_suffix("peak memory footprint")?;
+        line.trim().parse().ok()
+    });
+    peak.expect("the system says it")
+}
+
 /// Class: a small project that takes the memory of the host. A lockfile of 1 MiB can have 150,000 values that are no pins, and what holds each as it is
 /// takes 400 times its bytes.
 #[test]
@@ -373,24 +392,7 @@ fn the_look_at_a_hostile_project_takes_little_memory() {
         assert!(lock.len() <= 1 << 20, "{what}");
         rig.write(&[("resolved", &lock)]);
         folders(&rig, count, path);
-        let out = std::process::Command::new("/usr/bin/time")
-            .arg("-l")
-            .arg(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "packages::tests::left_out::the_look_at_one_project",
-            ])
-            .env(LOOK_AT, rig.at("p"))
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{what}: {out:?}");
-        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
-        let said = String::from_utf8(out.stderr).unwrap();
-        let peak = said.lines().find_map(|line| {
-            let line = line.trim().strip_suffix("peak memory footprint")?;
-            line.trim().parse::<u64>().ok()
-        });
-        let peak = peak.expect("the system says it");
+        let peak = peak_of("left_out::the_look_at_one_project", LOOK_AT, &rig.at("p"));
         assert!(peak < MOST, "{what}: {} MiB", peak >> 20);
     }
 }

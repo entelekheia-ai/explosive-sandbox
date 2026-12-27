@@ -819,7 +819,10 @@ fn the_addresses_of_crates_io() {
     let at = |name: &str, version: &str| {
         let one = package(name, version);
         let url = |at: crate::packages::address::Address| at.url().unwrap().as_str().to_owned();
-        (url(CratesIo.word_at(&one)), url(CratesIo.archive_at(&one)))
+        (
+            url(CratesIo.word_at(&crate::packages::tests::files(&[]), &one)),
+            url(CratesIo.archive_at(&one)),
+        )
     };
     for (name, path) in [
         ("a", "1/a"),
@@ -842,7 +845,12 @@ fn the_addresses_of_crates_io() {
     );
     for name in ["", "\u{e9}", "\u{212a}elvin"] {
         assert_eq!(path_of(name), None);
-        assert_eq!(CratesIo.word_at(&package(name, "1.0.0")).url(), None);
+        assert_eq!(
+            CratesIo
+                .word_at(&crate::packages::tests::files(&[]), &package(name, "1.0.0"))
+                .url(),
+            None
+        );
     }
 }
 

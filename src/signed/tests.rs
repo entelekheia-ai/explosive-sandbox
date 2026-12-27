@@ -368,7 +368,10 @@ fn no_name_that_is_none_is_asked_about() {
         let proof = prove(&[(one, [0; 20])], None, Some(only(&ask)), &|| false);
         assert_eq!(proof, [Proof::Unproven(Unproven::Unasked)]);
     }
-    let at = NPM.host().unwrap().word_at(&package("@s/a", "1.0.0+b"));
+    let at = NPM.host().unwrap().word_at(
+        &crate::packages::tests::files(&[]),
+        &package("@s/a", "1.0.0+b"),
+    );
     let config = config(&[at.url().unwrap()]);
     assert_eq!(
         config,
@@ -949,7 +952,7 @@ fn each_host_is_asked_about_its_own_packages_alone() {
         fn keys(&self) -> &[(&str, &str)] {
             &[]
         }
-        fn word_at(&self, package: &Package) -> Address {
+        fn word_at(&self, _: &Files, package: &Package) -> Address {
             Address {
                 host: self.0.to_owned(),
                 path: format!("/{}", package.name),
@@ -957,7 +960,7 @@ fn each_host_is_asked_about_its_own_packages_alone() {
             }
         }
         fn archive_at(&self, package: &Package) -> Address {
-            self.word_at(package)
+            self.word_at(&crate::packages::tests::files(&[]), package)
         }
         fn message(&self, package: &Package, _: &Hash) -> String {
             package.to_string()
@@ -1038,7 +1041,7 @@ impl<F: Fn(&Package) -> (Hash, String) + Sync> Host for Signs<F> {
     fn keys(&self) -> &[(&str, &str)] {
         keys()
     }
-    fn word_at(&self, package: &Package) -> Address {
+    fn word_at(&self, _: &Files, package: &Package) -> Address {
         Address {
             host: "made.example".to_owned(),
             path: format!("/{}", package.name),
@@ -1046,7 +1049,7 @@ impl<F: Fn(&Package) -> (Hash, String) + Sync> Host for Signs<F> {
         }
     }
     fn archive_at(&self, package: &Package) -> Address {
-        self.word_at(package)
+        self.word_at(&crate::packages::tests::files(&[]), package)
     }
     fn message(&self, package: &Package, hash: &Hash) -> String {
         NPM.host().unwrap().message(package, hash)
@@ -1298,7 +1301,7 @@ impl Host for Index {
     fn keys(&self) -> &[(&str, &str)] {
         &[]
     }
-    fn word_at(&self, package: &Package) -> Address {
+    fn word_at(&self, _: &Files, package: &Package) -> Address {
         Address {
             host: "index.example".to_owned(),
             path: format!("/{}", package.name),
@@ -1819,8 +1822,8 @@ fn an_answer_is_read_for_no_more_versions_when_it_was_stopped() {
         fn keys(&self) -> &[(&str, &str)] {
             &[]
         }
-        fn word_at(&self, package: &Package) -> Address {
-            Index::default().word_at(package)
+        fn word_at(&self, _: &Files, package: &Package) -> Address {
+            Index::default().word_at(&crate::packages::tests::files(&[]), package)
         }
         fn archive_at(&self, package: &Package) -> Address {
             Index::default().archive_at(package)
@@ -2040,7 +2043,12 @@ fn what_curl_writes_after_an_answer_is_read_as_its_end() {
     // One that came and had no room, though others have given some back since: nothing more is asked, and each has its place. Nobody says that the host
     // gave no answer.
     let urls = [plain("a", "1.0.0", [0; 20]), plain("ab", "1.0.0", [0; 20])];
-    let urls = urls.map(|one| Index::default().word_at(&one.package).url().unwrap());
+    let urls = urls.map(|one| {
+        Index::default()
+            .word_at(&crate::packages::tests::files(&[]), &one.package)
+            .url()
+            .unwrap()
+    });
     let over = Room::new(9);
     over.is_over.store(true, Ordering::Relaxed);
     let all = ask_some(&urls, end, &|| panic!("a run was started"), &over);

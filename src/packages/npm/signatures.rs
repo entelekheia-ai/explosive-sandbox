@@ -46,7 +46,7 @@ impl Host for Registry {
         self.keys
     }
 
-    fn word_at(&self, package: &Package) -> Address {
+    fn word_at(&self, _: &Files, package: &Package) -> Address {
         let name = package.name.replace('/', "%2f");
         let version = package.version.replace('+', "%2b");
         address(format!("/{name}/{version}"))

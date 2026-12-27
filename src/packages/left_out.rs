@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::{ALL, Adapter, Managers, Owners, Stage, Whole, above, tops};
+use super::{ALL, Adapter, Managers, Owners, Stage, Whole, above, tops, up_from};
 use crate::dirs::{list_names, open_dir, own};
 use crate::repo::Repos;
 use crate::stage::tree::{Entries, Entry, Kind, Stat, in_git, split};
@@ -37,6 +37,11 @@ pub(super) const BOUNDS: Bounds = Bounds {
     places: 256,
     time: Duration::from_secs(5),
 };
+
+/// The most paths that are left out, and how long the look at a project may take, for a sentence.
+pub(crate) fn limits() -> (usize, Duration) {
+    (BOUNDS.places, BOUNDS.time)
+}
 
 /// The deepest folder that masks are applied to. A stage with a mask is refused where there is one below it, and one with none is not.
 const MAX_DEPTH: usize = 64;
@@ -122,7 +127,8 @@ pub(super) fn found(
             // A folder that is there: one that is a link, or below one, is not among the entries as that. Of one that cannot be taken out of the copy a stage
             // would be refused.
             let is_one = |path: &String| {
-                unneeded.top_of(path).as_ref() == Some(top)
+                let with = unneeded.top_of(path);
+                with.is_some_and(|with| up_from(&with).any(|up| up == top))
                     && !in_git(path)
                     && look.kind(path) == Some(Kind::Dir)
                     && !shut.contains(split(path).0)

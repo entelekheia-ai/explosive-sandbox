@@ -14,6 +14,7 @@ use super::cargos::{CARGOS, INDEXED};
 use super::commits::{COMMITS, OPEN_COMMITS, PACKED_COMMITS, repository};
 use super::crates::{CRATES, HOSTED, TOP};
 use super::npms::Npms;
+use super::swifts::SWIFTS;
 use super::*;
 use crate::context::RunContext;
 use crate::packages::address::Url;
@@ -28,6 +29,8 @@ mod crates_io;
 mod left_out;
 mod locks;
 mod overlap;
+mod readers;
+mod swift;
 mod vendored;
 
 /// The package managers that the cases run over, one line for each.
@@ -36,6 +39,20 @@ fn tools() -> Vec<&'static dyn Tool> {
         &Npms, //
         &CRATES, &COMMITS, &CARGOS,
     ]
+}
+
+/// The same with Swift, for the cases where a package has the folder that its address gives. It is in the place of the one that is shaped as SwiftPM's, whose
+/// folders are also named `checkouts`.
+fn with_swift() -> Vec<&'static dyn Tool> {
+    vec![&Npms, &CRATES, &SWIFTS, &CARGOS]
+}
+
+/// Those that can be in one project with `tool`.
+fn beside(tool: &dyn Tool) -> Vec<&'static dyn Tool> {
+    match tool.name() {
+        "swift" => with_swift(),
+        _ => tools(),
+    }
 }
 
 /// What a package manager does, as far as the cases need it.
@@ -387,6 +404,10 @@ impl World {
         let honest = |urls: &[Url]| -> Vec<Answer> {
             match urls[0].as_str() {
                 url if url.starts_with(CRATES_IO) => urls.iter().map(index).collect(),
+                url if url.starts_with(super::swifts::HOST) => {
+                    let answer = |url| super::swifts::answer(&self.rig.at("swift"), url);
+                    urls.iter().map(answer).collect()
+                }
                 url if url.starts_with(super::commits::HOST) => {
                     let answer = |url| super::commits::answer(&self.rig.at("commits"), url);
                     urls.iter().map(answer).collect()
@@ -844,7 +865,7 @@ fn hostile_names() -> Vec<Package> {
 /// answered alike, but for what vouches for a clean one.
 fn battery(tool: &'static dyn Tool) {
     // In the place of the one with its name.
-    let mut all = tools();
+    let mut all = beside(tool);
     all.retain(|one| one.name() != tool.name());
     all.push(tool);
     let next = AtomicUsize::new(0);
@@ -911,6 +932,11 @@ fn an_adapter_shaped_as_swiftpms_passes_the_battery() {
     battery(&COMMITS);
 }
 
+#[test]
+fn swift_passes_the_battery() {
+    battery(&SWIFTS);
+}
+
 /// With commits whose host may be asked about them.
 #[test]
 fn an_adapter_shaped_as_swiftpms_passes_the_battery_with_a_host() {
@@ -927,8 +953,8 @@ fn an_adapter_shaped_as_swiftpms_passes_the_battery_with_packed_repositories() {
 /// hostile one, and what is installed is what a careless reader makes of it.
 #[test]
 fn a_reference_that_can_be_read_two_ways_confirms_nothing() {
-    for tool in tools() {
-        let world = World::new(&tools());
+    for tool in with_swift().into_iter().chain([&COMMITS as &dyn Tool]) {
+        let world = World::new(&beside(tool));
         let mut all = Vec::new();
         let count = tool
             .hostile(&release(tool, named("zebra", "1.0.0"), "1"))
@@ -1058,9 +1084,11 @@ fn an_altered_crate_is_told_whatever_lists_the_commit_has() {
 /// own manager say.
 #[test]
 fn what_is_in_a_package_of_another_manager_is_that_packages() {
-    for outer in tools() {
-        for inner in tools() {
-            if outer.name() == inner.name() {
+    for outer in with_swift().into_iter().chain([&COMMITS as &dyn Tool]) {
+        for inner in with_swift().into_iter().chain([&COMMITS as &dyn Tool]) {
+            // Both have folders named `checkouts`.
+            let is_swift = |one: &dyn Tool| matches!(one.name(), "swift" | "commits");
+            if outer.name() == inner.name() || is_swift(outer) && is_swift(inner) {
                 continue;
             }
             for order in [vec![outer, inner], vec![inner, outer]] {
@@ -1186,13 +1214,13 @@ fn the_commits_of_the_battery_are_as_git_makes_them() {
 /// Class: a name of the project in what a model reads. The record has them all.
 #[test]
 fn the_status_of_three_managers_has_their_counts_and_no_name() {
-    let world = World::new(&tools());
+    let world = World::new(&with_swift());
     world.write(
         ".npmrc",
         &Body::File("proxy=http://gnu.example/\n".to_owned()),
     );
     world.track(".npmrc");
-    for tool in tools() {
+    for tool in with_swift() {
         let mut all = Vec::new();
         for name in ["zebra", "quagga"] {
             let one = release(tool, named(name, "1.0.0"), "1");
@@ -1218,7 +1246,7 @@ fn the_status_of_three_managers_has_their_counts_and_no_name() {
     world.write("stork", &Body::File("1".to_owned()));
     let told = world.run(&[], false);
     let shown = &told.status["recent"][0];
-    for tool in tools() {
+    for tool in with_swift() {
         let vouched = match tool.step(false) {
             Some(step) => json!({"contradicted": 1, "none": 1, step: 1}),
             None => json!({"contradicted": 1, "none": 2}),
@@ -1235,7 +1263,7 @@ fn the_status_of_three_managers_has_their_counts_and_no_name() {
         assert_eq!(packages, &want, "{name}");
     }
     let vouched = shown["verification"]["vouched"].as_object().unwrap();
-    assert_eq!(vouched.len(), tools().len());
+    assert_eq!(vouched.len(), with_swift().len());
     assert_eq!(told.report["result"], "differs");
     told.check_status("three managers");
     // The lists are known to be left out, and so they do not make the view one that is not whole.

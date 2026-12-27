@@ -726,7 +726,7 @@ fn is_name(name: &str) -> bool {
 }
 
 /// Whether `version` is three numbers, and what can follow them.
-fn is_version(version: &str) -> bool {
+pub(super) fn is_version(version: &str) -> bool {
     let is_number = |text: &str| {
         let is_plain = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
         is_plain && (text == "0" || !text.starts_with('0'))

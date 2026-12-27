@@ -589,7 +589,12 @@ fn installed(world: &World, tool: &dyn Tool, names: &[&str]) {
 
 /// Leaves in npm's cache of `world` the word on `package` of a registry that signs what the cache at `signer` has.
 fn keep_word(world: &World, signer: &Path, package: &Package) {
-    let url = Npms.adapter().host().unwrap().word_at(package).url();
+    let url = Npms
+        .adapter()
+        .host()
+        .unwrap()
+        .word_at(&files(&[]), package)
+        .url();
     let answer = crate::signed::tests::honest(signer)(&[url.unwrap()]).remove(0);
     let Answer::Text(text) = answer else {
         panic!("it has no archive of {package}")

@@ -12,7 +12,7 @@ use crate::compose::{decode, near_tests};
 use crate::context::Timestamp;
 use crate::journal;
 use crate::packages::compare::is_by_submodules;
-use crate::packages::{Managers, Package, led_to};
+use crate::packages::{Managers, Package, above, led_to, limits};
 use crate::policy::Refusal;
 use crate::repo::{Mode, NoCommit, Repo, TreeEntry, hex};
 use crate::signed::{self, Asked, Proved, Unproven};
@@ -255,10 +255,16 @@ impl Why {
     }
 }
 
-/// `text` of ours as it is said of a manager whose packages are folders of commits, when they are: it has no archive, and its host is no registry.
+/// `text` of ours as it is said of a manager whose packages are folders of commits, when they are: it has no archive, and each package has a host of its own,
+/// which is no registry.
 fn worded(text: &str, is_by_commit: bool) -> String {
     match is_by_commit {
         true => text
+            .replace("the public registry", "the host of their address")
+            .replace("their registry", "their hosts")
+            .replace("their host ", "their hosts ")
+            .replace("the host not", "the hosts not")
+            .replace("the host gave", "the hosts gave")
             .replace("archive", "commit")
             .replace("registry", "host"),
         false => text.to_owned(),
@@ -348,6 +354,8 @@ struct Content {
     unknown: BTreeMap<Vec<u8>, &'static str>,
     /// The lockfile that names a package, by the package's folder.
     locks: BTreeMap<Vec<u8>, Named>,
+    /// The folders of the packages that were altered: each was compared with what a lockfile names.
+    altered: BTreeSet<Vec<u8>>,
     /// The files that were let through for what they are.
     tolerated: BTreeSet<Vec<u8>>,
     /// What replaces the commit's, or is all there is, by path.
@@ -621,9 +629,11 @@ fn compare(
         .and_then(|n| n.as_u64())
         .unwrap_or_default();
     let mut unknown = BTreeMap::new();
+    let mut kept = BTreeSet::new();
     let mut to_prove = Vec::new();
     let mut compare = Compare {
         unknown: &mut unknown,
+        kept: &mut kept,
         linked: &linked,
         to_prove: &mut to_prove,
         repo: &repo,
@@ -853,6 +863,7 @@ fn compare(
         &said,
         doubted.fold(0, u64::saturating_add),
         coarse,
+        &kept_since(&kept, &content, with.managers, report.unneeded),
     );
     for (manager, found) in &packages {
         let changed = |p: &&PackageAltered| {
@@ -879,8 +890,10 @@ fn compare(
         let hosts: BTreeSet<_> = hosts.map(|one| one.manager).collect();
         for manager in hosts.into_iter().filter(has_host) {
             report.offline_because = Some(name);
-            let host = worded("registry", is_by_commit(manager));
-            report.summary += &format!(" {manager}'s {host} was not asked, {says}.");
+            report.summary += &match is_by_commit(manager) {
+                true => format!(" The hosts of {manager} packages were not asked, {says}."),
+                false => format!(" {manager}'s registry was not asked, {says}."),
+            };
         }
     }
     Ok(report)
@@ -944,7 +957,8 @@ fn steps(report: &Report) -> String {
                 }));
                 says.extend(left.iter().filter_map(|(why, n)| {
                     let of = (!all).then_some(*n);
-                    unsigned_since(*why, of, one.is_unsigned)
+                    let why = unsigned_since(*why, of, one.is_unsigned)?;
+                    Some(worded(&why, one.is_by_commit))
                 }));
             }
         }
@@ -989,7 +1003,7 @@ fn unsigned_since(why: Unproven, some: Option<u64>, is_unsigned: bool) -> Option
 
 /// The sentence of `report`, whose result, counts and reasons are set. A run that is verified has the [`steps`] of its packages first; any other
 /// has the reasons first, and then the steps. Of the `all` places three are named.
-/// `said` is what the members say of packages, and `doubted` how many have something that does not agree.
+/// `said` is what the members say of packages, `doubted` how many have something that does not agree, and `kept` is of [`kept_since`].
 fn summary(
     report: &Report,
     all: usize,
@@ -997,6 +1011,7 @@ fn summary(
     said: &BTreeMap<String, Said>,
     doubted: u64,
     coarse: bool,
+    kept: &str,
 ) -> String {
     let because: Vec<String> = report
         .reasons
@@ -1035,6 +1050,7 @@ fn summary(
         let paths = if n == 1 { "path" } else { "paths" };
         beside += &format!(", {n} {paths} a build does not need left out");
     }
+    beside += kept;
     let result = match report.result {
         Outcome::Verified => {
             let (packages, whose) = match &steps[..] {
@@ -1070,9 +1086,12 @@ fn summary(
             );
         }
         if one.published > 0 {
+            let whose = match one.is_by_commit {
+                true => "their hosts have".to_owned(),
+                false => format!("{manager}'s registry has"),
+            };
             says += &format!(
-                " {manager} packages that are what {manager}'s {} has: {}.",
-                worded("registry", one.is_by_commit),
+                " {manager} packages that are what {whose}: {}.",
                 one.published
             );
         }
@@ -1350,7 +1369,10 @@ impl Content {
         }
         let said = self.said.entry(manager.to_owned()).or_default();
         match (standing, managers.get(manager)) {
-            ("altered", _) => said.altered += 1,
+            ("altered", _) => {
+                said.altered += 1;
+                self.altered.insert(path.to_vec());
+            }
             (_, None) => said.unknown += 1,
             (_, Some(manager)) => {
                 let is_unconfirmed = standing == "unconfirmed";
@@ -1519,6 +1541,72 @@ fn is_own_list(managers: &Managers, path: &[u8], mode: Mode) -> bool {
     std::str::from_utf8(path).is_ok_and(|path| managers.is_own_list(path, kind))
 }
 
+/// The place of what a build does not need that `path` is, or is below.
+fn place_of(managers: &Managers, path: &[u8]) -> Option<String> {
+    let path = std::str::from_utf8(path).ok()?;
+    let mut all = managers.iter().filter_map(|one| one.adapter().unneeded());
+    all.find_map(|unneeded| {
+        let mut ups = above(path).chain([path]);
+        ups.find(|up| unneeded.top_of(up).is_some())
+    })
+    .map(str::to_owned)
+}
+
+/// Why `kept`, places of what a build does not need, were not left out of the run, for a sentence; empty for none. The record has the reason of none. Known is only
+/// whether a lockfile names the package that a place goes with: where none does, nothing is left out; and that no bound was met where `left_out` others were. A place with no
+/// package is a folder as any other.
+fn kept_since(
+    kept: &BTreeSet<String>,
+    content: &Content,
+    managers: &Managers,
+    left_out: u64,
+) -> String {
+    let is_named =
+        |package: &[u8]| content.locks.contains_key(package) || content.altered.contains(package);
+    // Whether a package that goes with the place is named; `None` when there is none.
+    let of = |place: &String| -> Option<bool> {
+        let mut all = managers.iter().filter_map(|one| one.adapter().unneeded());
+        let below = all.find_map(|unneeded| unneeded.top_of(place))? + "/";
+        let is_package = |path: &[u8]| matches!(content.at.get(path), Some(Had::Package(_)));
+        if place.starts_with(&below) {
+            let own = split(place).0.as_bytes();
+            return is_package(own).then(|| is_named(own));
+        }
+        let from = content.at.range(below.clone().into_bytes()..);
+        let from = from.map(|(path, _)| &path[..]);
+        let packages = from
+            .take_while(|path| path.starts_with(below.as_bytes()))
+            .filter(|path| is_package(path));
+        packages
+            .map(is_named)
+            .reduce(|any, is_named| any || is_named)
+    };
+    let known: Vec<bool> = kept.iter().filter_map(of).collect();
+    let (all, named) = (known.len(), known.iter().filter(|is| **is).count());
+    if all == 0 {
+        return String::new();
+    }
+    let (paths, was) = match all {
+        1 => ("path", "was"),
+        _ => ("paths", "were"),
+    };
+    let (places, time) = limits();
+    let unnamed = "no lockfile names the package in a form that is read here";
+    let bounds = match left_out {
+        0 => format!(
+            "perhaps the project has over {places} of them, takes over {} s to look through or cannot be read whole",
+            time.as_secs()
+        ),
+        _ => "perhaps it is no plain folder, or a file of the run's own is there".to_owned(),
+    };
+    let why = match (named, all - named) {
+        (0, _) => unnamed.to_owned(),
+        (_, 0) => bounds,
+        (_, rest) => format!("{unnamed} for {rest}, and {bounds}"),
+    };
+    format!(", {all} {paths} a build does not need {was} not left out, since {why}")
+}
+
 struct Compare<'a> {
     repo: &'a Repo,
     content: &'a Content,
@@ -1527,6 +1615,8 @@ struct Compare<'a> {
     /// How many of the untracked are not known to be anyone's, neither a published package nor a package manager's own, by the first
     /// step of their path.
     unknown: &'a mut BTreeMap<Vec<u8>, u64>,
+    /// The places of what a build does not need where something nobody is known to vouch for was all the same.
+    kept: &'a mut BTreeSet<String>,
     /// The links the run took for ones to a workspace.
     linked: &'a BTreeSet<Vec<u8>>,
     /// The packages that are not the commit's own, by their folder.
@@ -1640,6 +1730,7 @@ impl Compare<'_> {
                     } else if !self.is_linked(&path, mode) {
                         let top = path.split(|b| *b == b'/').next().unwrap_or(&path);
                         *self.unknown.entry(top.to_vec()).or_default() += 1;
+                        self.kept.extend(place_of(self.managers, &path));
                     }
                 }
                 (Some((Mode::Submodule, _)), _) => self.report.submodules.add(&path),

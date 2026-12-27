@@ -60,9 +60,9 @@ fn a_package_that_the_lockfile_has_the_commit_of_is_told_as_that() {
     let told = world.run(&[], true);
     starts(
         &told,
-        &format!("verified, packages: 1 commits git-commit, their host not asked: {WHOSE}"),
+        &format!("verified, packages: 1 commits git-commit, their hosts not asked: {WHOSE}"),
     );
-    let says = " commits's host was not asked, as `--offline` says.";
+    let says = " The hosts of commits packages were not asked, as `--offline` says.";
     assert!(summary(&told).contains(says), "{}", summary(&told));
     let silent = Network {
         ask: &|urls| urls.iter().map(|_| Answer::Unreachable).collect(),
@@ -72,7 +72,7 @@ fn a_package_that_the_lockfile_has_the_commit_of_is_told_as_that() {
     told.check("no answer", &COMMITS, Want::Clean(1));
     starts(
         &told,
-        &format!("verified, packages: 1 commits git-commit, their host gave no answer: {WHOSE}"),
+        &format!("verified, packages: 1 commits git-commit, their hosts gave no answer: {WHOSE}"),
     );
 }
 
@@ -103,7 +103,7 @@ fn a_package_is_held_against_the_commit_that_its_host_names_now() {
         &told,
         &format!("verified, packages: 1 commits published: {WHOSE}"),
     );
-    let says = " commits packages that are what commits's host has: 1.";
+    let says = " commits packages that are what their hosts have: 1.";
     assert!(summary(&told).contains(says), "{}", summary(&told));
 
     // An annotated tag is an object of its own, and what it is of comes after it.

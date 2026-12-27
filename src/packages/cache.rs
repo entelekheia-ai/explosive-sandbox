@@ -49,10 +49,6 @@ impl Files<'_> {
 
     /// The commit that the reference `name`, a full one, has in the bare repository at `path` in the cache `nth`, that of an annotated tag being the one it
     /// is of. `None` when there is none, when `name` does not start with `refs/`, and for what is no such repository.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no adapter has repositories in its cache yet")
-    )]
     pub(crate) fn reference(&self, nth: usize, path: &str, name: &str) -> Option<Id> {
         let resolve = |repo: &Repo| match name.starts_with("refs/") {
             true => repo.resolve(name),

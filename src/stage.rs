@@ -167,6 +167,7 @@ impl Changes {
 fn packages_found(found: &[packages::Found]) -> Option<Packages> {
     let is_any = |one: &&packages::Found| {
         !(one.packages.is_empty() && one.loose.is_empty() && one.linked.is_empty())
+            || one.left_out > 0
     };
     let mut all: Vec<_> = found
         .iter()

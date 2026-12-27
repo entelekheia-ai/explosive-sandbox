@@ -18,10 +18,6 @@ pub(crate) struct Address {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Query {
     /// `service=git-upload-pack`: at `info/refs` of a repository, for its references.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no adapter has packages at git's hosts yet")
-    )]
     UploadPack,
 }
 

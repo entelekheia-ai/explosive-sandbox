@@ -14,10 +14,12 @@ mod commit;
 pub(crate) mod compare;
 mod left_out;
 pub(crate) mod npm;
+pub(crate) mod swift;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
+use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
@@ -32,10 +34,10 @@ use address::Address;
 use archive::{Archive, Wants};
 use cache::Files;
 use compare::Installed;
-pub(crate) use left_out::left_out;
+pub(crate) use left_out::{left_out, limits};
 
 /// Every package manager that is known. This is the one place that names them all.
-static ALL: &[&dyn Adapter] = &[&npm::NPM, &cargo::CARGO];
+static ALL: &[&dyn Adapter] = &[&npm::NPM, &cargo::CARGO, &swift::SWIFT];
 
 const MAX_THREADS: usize = 8;
 /// How long the reading of the repositories in the caches may take for one run. What the whole reading of a stage may take is less as a rule.
@@ -148,8 +150,8 @@ pub(crate) trait Adapter: Sync {
 
 /// What a tool leaves with its packages that a build does not need. A stage is made without it, and it stays in the project.
 pub(crate) trait Unneeded: Sync {
-    /// The one of [`Adapter::tops`] that such a folder at `path` would go with, there or not; `None` when that is no place for one. By the path alone:
-    /// what a mask removed there is counted by this.
+    /// The folder of packages that such a folder at `path` would go with, there or not: one of [`Adapter::tops`], or in one. `None` when that is no place for
+    /// one. By the path alone: what a mask removed there is counted by this.
     fn top_of(&self, path: &str) -> Option<String>;
     /// The folders that are not needed in and beside `top`, one of [`Adapter::tops`] that is in no other: only those that go with a package which its lockfile
     /// names. It can name one that is not there. `look` is of the project itself, before a stage is made: it has the text of files and no target of
@@ -248,10 +250,6 @@ pub(crate) enum Reference {
         integrity: String,
     },
     /// The folder of the commit `name`, of the bare repository whose folder is at `repository`, which is in a cache.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no adapter has folders of commits yet")
-    )]
     Commit {
         package: Package,
         repository: Place,
@@ -304,8 +302,8 @@ pub(crate) struct Beside {
 pub(crate) trait Host: Sync {
     /// The keys it signs with, by their identifier; none for a host that does not sign.
     fn keys(&self) -> &[(&str, &str)];
-    /// Where its word on a package is.
-    fn word_at(&self, package: &Package) -> Address;
+    /// Where its word on a package is. A cache can have the address that the tool asked, where there is more than one.
+    fn word_at(&self, caches: &Files, package: &Package) -> Address;
     /// Where the archive is.
     fn archive_at(&self, package: &Package) -> Address;
     /// What it signs of a version, when it has [keys](Host::keys), for the archive with the hash `hash`: all of `package` and of `hash` is in it, or a signature over another
@@ -580,6 +578,24 @@ impl<'a> Look<'a> {
         let all = self.lockfiles.get(folder).into_iter().flatten();
         all.filter(move |(of, _)| *of == kind)
             .map(|(_, path)| *path)
+    }
+
+    /// Every entry below `folder`.
+    pub(crate) fn below(&self, folder: &str) -> impl Iterator<Item = (&'a str, Kind)> + use<'a> {
+        let below = format!("{folder}/");
+        let from = (Bound::Included(&below[..]), Bound::Unbounded);
+        let all = self.entries.range::<str, _>(from);
+        let all = all.map(|(path, kind)| (*path, *kind));
+        all.take_while(move |(path, _)| path.starts_with(&below))
+    }
+
+    /// Whether at `path` is a folder with nothing in it, by the whole stage: what is hidden here, as another manager's package, is something too.
+    pub(crate) fn is_empty_folder(&self, path: &str) -> bool {
+        let below = format!("{path}/");
+        let from = (Bound::Included(&below[..]), Bound::Unbounded);
+        let next = self.stage.entries.range::<str, _>(from).next();
+        self.kind(path) == Some(Kind::Dir)
+            && !next.is_some_and(|(next, _)| next.starts_with(&below))
     }
 
     /// The text of the target of the link at `path`.
@@ -1085,8 +1101,8 @@ fn inspect_one(
     // By the place alone: the lockfile that they were left out by can be another in the stage, or not there.
     let left_out = manager.adapter.unneeded().map_or(0, |unneeded| {
         let is_top = |top: &String| {
-            let entry = stage.entries.get(top);
-            entry.is_some_and(|entry| entry.kind == Kind::Dir) || stage.masked.contains(top)
+            let is_there = look.kind(top) == Some(Kind::Dir);
+            is_there && up_from(top).any(|up| tops.contains(up)) || stage.masked.contains(top)
         };
         let masked = stage.masked.iter();
         let tops = masked.filter_map(|path| unneeded.top_of(path));
@@ -1163,7 +1179,7 @@ fn compare_all(
     })
 }
 
-/// What of `beside` can be so. What is taken for the tool's own work has no member of its own, so it is a file or a link below one of
+/// What of `beside` can be so. What is taken for the tool's own work has no member of its own, so it is a file, a link or an empty folder below one of
 /// `tops`, and none of a package's own; what is loose can be anywhere that is seen.
 fn checked(
     mut beside: Beside,
@@ -1183,7 +1199,7 @@ fn checked(
     let is_file = |path: &str| look.kind(path).is_some_and(|kind| kind != Kind::Dir);
     beside
         .placed
-        .retain(|path| is_file(path) && is_beside(path));
+        .retain(|path| (is_file(path) || look.is_empty_folder(path)) && is_beside(path));
     beside
         .linked
         .retain(|link| look.kind(&link.path) == Some(Kind::Link) && is_beside(&link.path));
