@@ -401,7 +401,7 @@ fn a_tool_that_cannot_be_called_so_says_it_without_what_it_was_given() {
 #[test]
 fn the_help_of_verify_names_what_vouches_for_a_package() {
     for (args, needle) in [
-        (&["run", "--help"][..], "hashes of the commit's lockfile"),
+        (&["run", "--help"][..], "hosts of Swift packages"),
         (
             &["verify", "--help"],
             "of a package that something vouches for",

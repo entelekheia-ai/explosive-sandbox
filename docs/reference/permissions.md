@@ -9,7 +9,8 @@ Two things need a person's word before an agent's run does them. Each has three 
 | Start the container system, `containerService` | no key, or `refuse` | `start` | `never` |
 
 - **Check packages on the network.** Comparing a run with the published packages sends the names and versions of its npm packages to
-  `registry.npmjs.org`, and those of its vendored crates to `crates.io`, and downloads missing archives from there. Under "Ask me" Claude Code asks before
+  `registry.npmjs.org`, those of its vendored crates to `crates.io`, and the address of each Swift package's repository to its own host, and downloads missing
+  archives. Under "Ask me" Claude Code asks before
   each check. Where nobody can answer, the check stays offline and says so. A person who types the command has asked already, so on the command line only
   "Never" keeps it offline. See [Verifying a run](verify.md).
 - **Start the container system.** Under "Ask me" Claude Code asks when a run finds it stopped. Where nobody can answer, the run is refused. No choice downloads

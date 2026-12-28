@@ -560,8 +560,8 @@ extension PolicyPermission {
     switch self {
     case .verifyNetwork:
       return "Comparing a run with the published packages sends the names and versions of its npm packages to "
-        + "registry.npmjs.org, and those of its vendored crates to crates.io. Archives that are missing here are downloaded "
-        + "from there."
+        + "registry.npmjs.org, those of its vendored crates to crates.io, and the address of each Swift package's repository to "
+        + "its own host. Archives that are missing here are downloaded."
     case .containerService:
       return "Apple's container system stops at every logout, and no run works in a container until it is started. A Linux "
         + "kernel is never downloaded for a run. The Start button of this app works whatever you choose."
@@ -597,8 +597,8 @@ extension PolicyLoosening {
     case .unmasked(let words): return "No longer left out: \(list(words))"
     case .startsContainers: return "A run may start the container system, and you are not asked"
     case .asksToStart: return "You may be asked to let a run start the container system"
-    case .asksRegistry: return "Checking a run may ask npm's registry and crates.io about its packages. For an agent you are asked first"
-    case .usesRegistry: return "Checking a run may ask npm's registry and crates.io about its packages, and you are not asked"
+    case .asksRegistry: return "Checking a run may ask npm's registry, crates.io and the git hosts of Swift packages about its packages. For an agent you are asked first"
+    case .usesRegistry: return "Checking a run may ask npm's registry, crates.io and the git hosts of Swift packages about its packages, and you are not asked"
     case .softDisk: return "The limit of the disk may be a soft one"
     case .usualBackend(let word): return "Used when a run names no backend: \(word.shown), with weaker isolation"
     case .opensNative(let folders): return "macos-native can now work in: \(list(folders))"

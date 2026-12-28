@@ -93,7 +93,8 @@ enum Command {
         #[arg(long)]
         secure: bool,
         /// When the run has ended, compare what it started from with its own commit, and its packages with npm's signatures,
-        /// what crates.io says and the hashes of the commit's lockfile, print the answer as a second line, as `verify` does, and keep it.
+        /// what crates.io and the hosts of Swift packages say, and the hashes and commits of the commit's
+        /// lockfile, print the answer as a second line, as `verify` does, and keep it.
         /// Neither the verdict nor the exit code changes.
         #[arg(long)]
         verify: bool,
@@ -106,7 +107,7 @@ enum Command {
         /// out how the test was made and any flaw that is not mended.
         #[arg(long, requires = "certificate")]
         reading: Option<String>,
-        /// With `--verify` or `--certificate`, ask no registry.
+        /// With `--verify` or `--certificate`, ask no registry and no host.
         #[arg(long, requires = "asks")]
         offline: bool,
         /// End the run when the process that started this one ends.
@@ -127,9 +128,9 @@ enum Command {
     },
     /// Compare the files a recorded run started from with a git commit, running no git, and print a report as JSON. The
     /// exit code is 0 when it is verified, 1 when something differs, 2 when there is no answer, and 3 when nothing differs
-    /// but something is not known to be the commit's, or of a package that something vouches for. Asks npm's public registry and
-    /// crates.io about the packages known to come from there, for signatures, hashes and the archives that this machine does not have;
-    /// the archives are read and thrown away.
+    /// but something is not known to be the commit's, or of a package that something vouches for. Asks npm's public registry,
+    /// crates.io and the git host of each Swift package about the packages known to come from there, for signatures, hashes, commits
+    /// and the archives that this machine does not have; no commit is fetched, and the archives are read and thrown away.
     Verify {
         /// The run: its local name, as `status` shows it, or its identifier.
         #[arg(long)]
@@ -141,7 +142,7 @@ enum Command {
         /// from.
         #[arg(long)]
         commit: Option<String>,
-        /// Ask no registry: the names of the packages stay on this machine. A package is then vouched for by a signature
+        /// Ask no registry and no host: the names of the packages stay on this machine. A package is then vouched for by a signature
         /// in npm's cache, or by the hash in the commit's lockfile when the cache of its package manager has the archive.
         #[arg(long)]
         offline: bool,
@@ -231,7 +232,7 @@ enum CertificateAction {
         /// Another folder for the declaration than the repository's root. It gets the same `.explosive-sandbox/journal/` in it.
         #[arg(long, value_name = "DIR")]
         to: Option<PathBuf>,
-        /// Ask no registry.
+        /// Ask no registry and no host.
         #[arg(long)]
         offline: bool,
         /// Policy file; default `$EXPLOSIVE_SANDBOX_DATA/policy.json`, else the Application Support one.

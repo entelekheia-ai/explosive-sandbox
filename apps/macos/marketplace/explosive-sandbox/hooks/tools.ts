@@ -38,9 +38,9 @@ export const NOT_NOW = 'Not now'
 /** The question names the folder as the program resolved it, whole: what the model wrote can be a link, or too long to be read. */
 export function networkQuestion(project: string): string {
   return (
-    `Claude asks to check the packages of ${project} with the registries they come from. That sends the names and ` +
-    'versions of npm packages to registry.npmjs.org, and of vendored crates to crates.io, and downloads from there the archives that are ' +
-    'missing here. Allow it?'
+    `Claude asks to check the packages of ${project} with the places they come from. That sends the names and ` +
+    'versions of npm packages to registry.npmjs.org, those of vendored crates to crates.io, and the address of each Swift package\'s repository ' +
+    'to its own host, and downloads the archives that are missing here. Allow it?'
   )
 }
 export const START_QUESTION = "Apple's container system is stopped, so the sandbox refused the run. Start it and run again?"
