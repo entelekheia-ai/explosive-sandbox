@@ -203,9 +203,13 @@ Each clone is held against the commit that `Package.resolved` names, read in Swi
   take the rest out.
 
 **Two things are left out of what the run has**, since a build does not need them and settings in them can start programs: the `.git` of each clone, and `.build/repositories`. They stay in your project,
-and `verified` says nothing of them. The first line says how many: `verified, 2 paths a build does not need left out, packages: 1 swift git-commit, …`, and the run's record has it as `unneeded`. This is for
-a clone that `Package.resolved` names. In a project with more than 256 such paths, one that takes over 5 seconds to look through, or one with a folder that cannot be read, all of them stay, the run is
-`unconfirmed`, and the first line says why that can be.
+and `verified` says nothing of them. The first line says how many: `verified, 2 paths a build does not need left out, packages: 1 swift git-commit, …`, and the run's record has it as `unneeded`. Each of the
+two goes whole or not at all. The `.git` folders go when every folder of `checkouts` that has one is a clone that `Package.resolved` names, and `repositories` when it has nothing but the bare repositories
+that SwiftPM keeps there. Both stay in a project that takes over 5 seconds to look through, in one with a folder that cannot be read, and in one with so many files and so many `.build` folders that to
+compare them all would hold up the run; fewer than four `.build` folders are never too many. Where something stays the run is `unconfirmed`, and the first line says what can be the reason.
+
+A folder is SwiftPM's when it is the `.build` right beside a `Package.swift`, or when its `checkouts` has a package that `Package.resolved` names, whatever its own name is. In any other, files with the
+names of SwiftPM's are files like any other.
 
 Checked with Swift 6.4 in Linux containers, for packages of source, macros and build plugins. Not checked: the native backend, packages that bring a compiled library, and plugins that run `git`.
 

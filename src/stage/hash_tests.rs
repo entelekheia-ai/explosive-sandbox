@@ -741,6 +741,55 @@ fn what_is_left_out_of_a_stage_stays_in_the_project_as_it_is() {
     assert_eq!(everything(&rig), before);
 }
 
+/// Class: a glob that takes in a stage what it was not seen to take as the project was looked at.
+#[test]
+fn a_stage_takes_by_a_mask_what_it_was_seen_to_take() {
+    assert_eq!(packages::OWN_MASK_OPTIONS, MASK_OPTIONS);
+    let rig = Rig::new(&[]);
+    for path in [
+        "In/checkouts/a/.git/x",
+        "In/checkouts/a/lib/.git/x",
+        "In/checkouts/a/git/x",
+        "In/checkouts/.b/.GIT/x",
+        "In/checkouts/a[1]\n*/.git",
+        "In/checkouts/\u{e9}/.Git/x",
+        "In/checkouts/.git/.git/x",
+        "In/repositories/repositories/x",
+        "In/more/repositories/x",
+        "checkouts/a/.git/x",
+        "I[n]/checkouts/a/.git/x",
+        "I[n]/Repositories",
+        "\u{c9}/checkouts/a/.git/x",
+    ] {
+        rig.write(path, "1");
+    }
+    symlink("x", rig.project().join("In/checkouts/a/b")).unwrap();
+    std::fs::create_dir(rig.project().join("In/checkouts/c")).unwrap();
+    symlink("x", rig.project().join("In/checkouts/c/.git")).unwrap();
+    let (entries, _) = tree::list(&open_dir(&rig.project()).unwrap());
+    let mut taken = 0;
+    for above in ["in", "In", "I[n]", "", "\u{e9}", "\u{c9}", "In/checkouts"] {
+        for below in ["checkouts/*/.git", "repositories", "*/.git", ".git", "*"] {
+            let mask = packages::Mask {
+                above: above.to_owned(),
+                below,
+                folders: Vec::new(),
+            };
+            let glob = mask.pattern().unwrap().as_str().to_owned();
+            let seen: Vec<_> = mask.takes(&entries).map(|(path, _)| path).collect();
+            let (work, project) = (rig.root.join("w"), rig.project());
+            let none = BTreeMap::new();
+            let masks = std::slice::from_ref(&glob);
+            let stage = Stage::create_masked(&work, "m", Some(&project), &none, None, masks);
+            let mut stage = stage.unwrap();
+            stage.masked.sort();
+            assert_eq!(stage.masked, seen, "{glob}");
+            taken += seen.len();
+        }
+    }
+    assert!(taken > 20, "{taken}");
+}
+
 /// The same on a real image.
 #[cfg(feature = "integration")]
 #[test]

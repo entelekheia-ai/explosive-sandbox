@@ -205,7 +205,7 @@ impl Unneeded for Commits {
             _ => None,
         }
     }
-    fn of(&self, look: &Look, top: &str) -> Vec<String> {
+    fn of(&self, look: &Look, top: &str) -> Vec<Mask> {
         let folders = super::battery::folders_in(look, TOP).into_iter();
         let is_package = |folder: &String| {
             split(folder).0 == top
@@ -214,11 +214,21 @@ impl Unneeded for Commits {
                     .is_some_and(|pin| pin.package().is_some() && pin.commit().is_some())
         };
         let packages = folders.filter(is_package);
-        let mut all: Vec<_> = packages.map(|folder| format!("{folder}/.git")).collect();
-        if !all.is_empty() {
-            all.push(super::battery::join(split(top).0, REPOSITORIES));
+        let clones: Vec<_> = packages.map(|folder| format!("{folder}/.git")).collect();
+        let above = split(top).0;
+        let mask = |below, folders| Mask {
+            above: above.to_owned(),
+            below,
+            folders,
+        };
+        let repositories = vec![super::battery::join(above, REPOSITORIES)];
+        match clones.is_empty() {
+            true => Vec::new(),
+            false => vec![
+                mask("checkouts/*/.git", clones),
+                mask(REPOSITORIES, repositories),
+            ],
         }
-        all
     }
 }
 

@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::marker::PhantomData;
 
-use serde::de::{SeqAccess, Visitor};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use super::host::Repository;
@@ -40,15 +41,15 @@ impl Pins {
         struct File {
             version: u64,
             pins: Option<Kept<Latest>>,
-            object: Option<Object>,
+            object: Option<Map<Object>>,
         }
         #[derive(Deserialize)]
         struct Object {
             pins: Kept<First>,
         }
-        let file: File = serde_json::from_str(text).ok()?;
+        let Map(file) = serde_json::from_str::<Map<File>>(text).ok()?;
         match file.version {
-            1 => Some(file.object?.pins.0),
+            1 => Some(file.object?.0.pins.0),
             2 | 3 => Some(file.pins?.0),
             _ => None,
         }
@@ -88,7 +89,7 @@ struct Latest {
     identity: String,
     kind: String,
     location: String,
-    state: State,
+    state: Map<State>,
 }
 
 /// Of the version 1.
@@ -97,7 +98,7 @@ struct Latest {
 struct First {
     #[serde(rename = "repositoryURL")]
     repository_url: String,
-    state: State,
+    state: Map<State>,
 }
 
 #[derive(Deserialize)]
@@ -109,7 +110,7 @@ struct State {
 
 impl Written for Latest {
     fn add_to(self, pins: &mut Pins) {
-        let pin = pin_of(&self.location, &self.state).filter(|pin| {
+        let pin = pin_of(&self.location, &self.state.0).filter(|pin| {
             self.kind == REMOTE && self.identity.eq_ignore_ascii_case(split(&pin.name).1)
         });
         pins.add(&self.location, pin);
@@ -120,7 +121,7 @@ impl Written for First {
     fn add_to(self, pins: &mut Pins) {
         pins.add(
             &self.repository_url,
-            pin_of(&self.repository_url, &self.state),
+            pin_of(&self.repository_url, &self.state.0),
         );
     }
 }
@@ -141,6 +142,25 @@ fn pin_of(address: &str, state: &State) -> Option<Pin> {
     })
 }
 
+/// What JSON has as an object. By itself a struct can be read of a list too, its fields by their place, and SwiftPM writes and reads none so.
+struct Map<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Map<T> {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Map<T>, D::Error> {
+        struct Fields<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+            type Value = T;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, all: A) -> Result<T, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(all))
+            }
+        }
+        from.deserialize_map(Fields(PhantomData)).map(Map)
+    }
+}
+
 /// The pins of a list, whose elements are let go one by one.
 struct Kept<T>(Pins, PhantomData<T>);
 
@@ -154,7 +174,7 @@ impl<'de, T: Written + Deserialize<'de>> Deserialize<'de> for Kept<T> {
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut all: A) -> Result<Pins, A::Error> {
                 let mut pins = Pins::default();
-                while let Some(one) = all.next_element::<T>()? {
+                while let Some(Map(one)) = all.next_element::<Map<T>>()? {
                     one.add_to(&mut pins);
                 }
                 Ok(pins)
@@ -166,19 +186,19 @@ impl<'de, T: Written + Deserialize<'de>> Deserialize<'de> for Kept<T> {
 }
 
 /// Whether `text`, what SwiftPM knows of its folder, says no more than `pins`: each package one of these, with the same address, commit and version or branch, in the
-/// folder of that address, each once, and nothing edited, downloaded or compiled before. Every key is known, or it says more. The versions 5 to 7, which
+/// folder of that address, each once, and nothing edited, downloaded or compiled before. Each object is one, and no list of its values; every key is known, or it says more. The versions 5 to 7, which
 /// differ only in what else than packages there can be.
 pub(super) fn is_state(text: &str, pins: &Pins) -> bool {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct File {
         version: u64,
-        object: Object,
+        object: Map<Object>,
     }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Object {
-        dependencies: Vec<Dependency>,
+        dependencies: Vec<Map<Dependency>>,
         #[expect(dead_code, reason = "it is only there to be empty")]
         artifacts: [(); 0],
         #[serde(default, deserialize_with = "some")]
@@ -190,8 +210,8 @@ pub(super) fn is_state(text: &str, pins: &Pins) -> bool {
         /// What an edited package was made from; null for any other.
         #[expect(dead_code, reason = "it is only there to be null")]
         based_on: (),
-        package_ref: Reference,
-        state: Checkout,
+        package_ref: Map<Reference>,
+        state: Map<Checkout>,
         subpath: String,
     }
     #[derive(Deserialize)]
@@ -206,7 +226,7 @@ pub(super) fn is_state(text: &str, pins: &Pins) -> bool {
     #[serde(deny_unknown_fields, rename_all = "camelCase")]
     struct Checkout {
         name: String,
-        checkout_state: Commit,
+        checkout_state: Map<Commit>,
     }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -219,9 +239,10 @@ pub(super) fn is_state(text: &str, pins: &Pins) -> bool {
     fn some<'de, D: Deserializer<'de>>(from: D) -> Result<Option<[(); 0]>, D::Error> {
         Deserialize::deserialize(from).map(Some)
     }
-    let Ok(File { version, object }) = serde_json::from_str(text) else {
+    let Ok(Map(file)) = serde_json::from_str::<Map<File>>(text) else {
         return false;
     };
+    let (version, Map(object)) = (file.version, file.object);
     let is_known = match version {
         5 | 6 => object.prebuilts.is_none(),
         7 => object.prebuilts.is_some(),
@@ -229,7 +250,8 @@ pub(super) fn is_state(text: &str, pins: &Pins) -> bool {
     };
     let mut met = std::collections::HashSet::new();
     let is_pinned = |one: &Dependency| {
-        let (package, commit) = (&one.package_ref, &one.state.checkout_state);
+        let (package, state) = (&one.package_ref.0, &one.state.0);
+        let commit = &state.checkout_state.0;
         let is_it = |pin: &Pin| {
             package.location == pin.address
                 && id_of(&commit.revision) == Some(pin.commit)
@@ -237,11 +259,11 @@ pub(super) fn is_state(text: &str, pins: &Pins) -> bool {
         };
         let is_named = |name: &str| name.eq_ignore_ascii_case(&one.subpath);
         package.kind == REMOTE
-            && one.state.name == "sourceControlCheckout"
+            && state.name == "sourceControlCheckout"
             && is_named(&package.identity)
             && is_named(&package.name)
             && pins.get(&one.subpath).is_some_and(is_it)
     };
     is_known && { object.dependencies.iter() }
-        .all(|one| is_pinned(one) && met.insert(&one.subpath[..]))
+        .all(|Map(one)| is_pinned(one) && met.insert(&one.subpath[..]))
 }

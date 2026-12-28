@@ -154,10 +154,16 @@ impl Unneeded for Made {
         let folder = split(path).0;
         self.tops.contains(&folder).then(|| folder.to_owned())
     }
-    fn of(&self, _: &Look, _: &str) -> Vec<String> {
+    /// Each by a glob of its own.
+    fn of(&self, _: &Look, _: &str) -> Vec<Mask> {
         self.asked.fetch_add(1, Ordering::Relaxed);
         std::thread::sleep(self.slow);
-        self.unneeded.iter().map(|one| (*one).to_owned()).collect()
+        let mask = |one: &&'static str| Mask {
+            above: String::new(),
+            below: one,
+            folders: vec![(*one).to_owned()],
+        };
+        self.unneeded.iter().map(mask).collect()
     }
 }
 

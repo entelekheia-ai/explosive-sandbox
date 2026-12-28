@@ -325,6 +325,62 @@ fn a_state_is_swifts_own_only_when_it_says_what_the_lockfile_says() {
     }
 }
 
+/// Class: a file in a form that SwiftPM does not write, let through as its own or read as its lockfile: a list of the values in the place of an object.
+#[test]
+fn an_object_is_no_list_of_its_values() {
+    let commit = "8a4260f7373493435bd21194585c95b72bfdd401";
+    let good: Value = serde_json::from_str(&state(&[(EXTRAS, commit)], "1.4.3")).unwrap();
+    let written: Value = serde_json::from_str(WRITTEN).unwrap();
+    let first = json!({"version": 1, "object": {"pins": [{
+        "repositoryURL": EXTRAS, "state": {"revision": commit, "version": "1.4.3"},
+    }]}});
+    // The same with the object at `path` as a list of its `keys`, in the order in which it is read.
+    let as_list = |all: &Value, path: &str, keys: &[&str]| {
+        let mut all = all.clone();
+        let object = all.pointer_mut(path).unwrap();
+        *object = keys.iter().map(|key| object[key].clone()).collect();
+        all.to_string()
+    };
+    let own = pins(WRITTEN);
+    assert!(is_state(&good.to_string(), &own));
+    let one = "/object/dependencies/0";
+    for (path, keys) in [
+        ("", &["version", "object"][..]),
+        ("/object", &["dependencies", "artifacts", "prebuilts"]),
+        (one, &["basedOn", "packageRef", "state", "subpath"]),
+        (
+            &format!("{one}/packageRef"),
+            &["identity", "kind", "location", "name"],
+        ),
+        (&format!("{one}/state"), &["name", "checkoutState"]),
+        (
+            &format!("{one}/state/checkoutState"),
+            &["revision", "branch", "version"],
+        ),
+    ] {
+        let text = as_list(&good, path, keys);
+        assert!(!is_state(&text, &own), "{text}");
+    }
+    let state = &["revision", "branch", "version"][..];
+    for (all, path, keys) in [
+        (&written, "", &["version", "pins", "object"][..]),
+        (
+            &written,
+            "/pins/0",
+            &["identity", "kind", "location", "state"],
+        ),
+        (&written, "/pins/0/state", state),
+        (&first, "", &["version", "pins", "object"]),
+        (&first, "/object", &["pins"]),
+        (&first, "/object/pins/0", &["repositoryURL", "state"]),
+        (&first, "/object/pins/0/state", state),
+    ] {
+        assert!(Pins::read(&all.to_string()).is_some());
+        let text = as_list(all, path, keys);
+        assert_eq!(Pins::read(&text), None, "{text}");
+    }
+}
+
 /// What a host of git's answers about a repository with `all`.
 fn said(all: &[(&str, &str)]) -> String {
     let line = |text: String| format!("{:04x}{text}", text.len() + 4);

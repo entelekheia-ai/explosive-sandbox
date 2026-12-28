@@ -899,6 +899,11 @@ fn battery(tool: &'static dyn Tool) {
 /// A world with the good `zebra` of `tool`, and its folder.
 fn clean(tool: &'static dyn Tool, all: &[&'static dyn Tool]) -> (World, String) {
     let world = World::new(all);
+    if tool.name() == "swift" {
+        // `.build` is SwiftPM's beside this one, whatever is in it.
+        world.write("Package.swift", &Body::File("x".into()));
+        world.track("Package.swift");
+    }
     let at = format!("{}/zebra", tool.top());
     let good = release(tool, named("zebra", "1.0.0"), "1");
     let hash = world.publish(tool, &good.package, &tool.pack(&good));

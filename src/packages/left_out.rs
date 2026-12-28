@@ -3,6 +3,9 @@
 //!
 //! The project is looked at before anything is copied, and is only read. No link is followed. Where something is not sure, nothing is left out: the run
 //! has then a file that nothing vouches for, and its answer says so.
+//!
+//! A stage holds each of its masks against every path, letter by letter. So what is left out goes by few globs, however many packages there are, and each is
+//! held here against every path of the project first: it counts only when it takes the folders that are meant, and nothing else.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString};
@@ -12,7 +15,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::{ALL, Adapter, Managers, Owners, Stage, Whole, above, tops, up_from};
+use super::{ALL, Adapter, Managers, Mask, Owners, Stage, Whole, above, tops, up_from};
 use crate::dirs::{list_names, open_dir, own};
 use crate::repo::Repos;
 use crate::stage::tree::{Entries, Entry, Kind, Stat, in_git, split};
@@ -25,8 +28,8 @@ pub(super) struct Bounds {
     pub paths: usize,
     /// The bytes of all the files that are read, one that is read twice counted twice.
     pub read: u64,
-    /// The paths that are left out. Each is held against every path of the stage.
-    pub places: usize,
+    /// The globs, times the bytes of all paths: what a stage has to compare to hold each against every path.
+    pub work: usize,
     pub time: Duration,
 }
 
@@ -34,14 +37,16 @@ pub(super) const BOUNDS: Bounds = Bounds {
     entries: 1_000_000,
     paths: 64 << 20,
     read: 64 << 20,
-    places: 256,
+    work: 384 << 20,
     time: Duration::from_secs(5),
 };
 
-/// The most paths that are left out, and how long the look at a project may take, for a sentence.
-pub(crate) fn limits() -> (usize, Duration) {
-    (BOUNDS.places, BOUNDS.time)
-}
+/// How a stage matches its masks, which is private to it. A test there holds the two to the same.
+pub(crate) const MASK_OPTIONS: glob::MatchOptions = glob::MatchOptions {
+    case_sensitive: false,
+    require_literal_separator: true,
+    require_literal_leading_dot: false,
+};
 
 /// The deepest folder that masks are applied to. A stage with a mask is refused where there is one below it, and one with none is not.
 const MAX_DEPTH: usize = 64;
@@ -60,22 +65,67 @@ fn adapters() -> Vec<&'static dyn Adapter> {
     all.collect()
 }
 
-/// The paths of `project` that a build does not need, each as a mask that is that path alone. They are matched as every mask is, without regard to the
-/// case of ASCII letters. Empty when there are none, and when the project cannot be looked at whole and within the bounds: it is never why a run is
-/// refused. Nothing is written.
+/// The masks that take out of `project` what a build does not need. They are matched as every mask is, without regard to the case of ASCII letters, and in
+/// the project as it is now each takes folders that are not needed and nothing else. Empty when there are none, and when the project cannot be looked at
+/// whole and within the bounds. A project that is as it was looked at is never refused for them. Nothing is written.
 pub(crate) fn left_out(project: Option<&Path>) -> Vec<glob::Pattern> {
-    let paths = project.and_then(|project| found(project, &adapters(), BOUNDS));
-    let masks = paths.unwrap_or_default();
-    let mask = |path: &String| glob::Pattern::new(&glob::Pattern::escape(path)).ok();
-    masks.iter().filter_map(mask).collect()
+    let masks = project.and_then(|project| found(project, &adapters(), BOUNDS));
+    let masks = masks.unwrap_or_default();
+    masks.iter().filter_map(Mask::pattern).collect()
 }
 
-/// The paths themselves, in order, by what `adapters` say; `None` when a bound was met or not every folder could be read.
+impl Mask {
+    /// The glob that a stage is given.
+    pub(crate) fn pattern(&self) -> Option<glob::Pattern> {
+        let above = glob::Pattern::escape(&self.above);
+        let glob = match &above[..] {
+            "" => self.below.to_owned(),
+            _ => format!("{above}/{}", self.below),
+        };
+        glob::Pattern::new(&glob).ok()
+    }
+
+    /// Those of `entries` that a stage takes out by this mask, with what each is.
+    pub(crate) fn takes<'a>(
+        &'a self,
+        entries: &'a Entries,
+    ) -> impl Iterator<Item = (&'a str, Kind)> {
+        let pattern = self.pattern();
+        let last = split(self.below).1;
+        let is_plain = !last.contains(['*', '?', '[']);
+        // Most paths have another end or another start, and to see that takes a small part of the time.
+        let can_be = move |path: &str| {
+            let start = path.as_bytes().get(..self.above.len());
+            (!is_plain || split(path).1.eq_ignore_ascii_case(last))
+                && start.is_some_and(|start| start.eq_ignore_ascii_case(self.above.as_bytes()))
+        };
+        let is_taken = move |path: &str| {
+            let pattern = pattern.as_ref();
+            can_be(path) && pattern.is_some_and(|one| one.matches_with(path, MASK_OPTIONS))
+        };
+        let taken = entries.iter().filter(move |(path, _)| is_taken(path));
+        taken.map(|(path, entry)| (&path[..], entry.kind))
+    }
+
+    /// Whether what it takes of `entries` is all of its folders, each a folder that can be taken out of the one it is in, and nothing else. On a disk that tells
+    /// the case of letters apart another name can go with one of them.
+    pub(super) fn is_exact(&self, entries: &Entries, shut: &HashSet<String>) -> bool {
+        let meant: HashSet<&str> = self.folders.iter().map(String::as_str).collect();
+        let mut taken = 0;
+        let is_meant = |(path, kind): (&str, Kind)| {
+            taken += 1;
+            kind == Kind::Dir && meant.contains(path) && !shut.contains(split(path).0)
+        };
+        self.takes(entries).all(is_meant) && taken == meant.len()
+    }
+}
+
+/// The masks themselves by what `adapters` say, each with the folders that it takes, in order; `None` when a bound was met or not every folder could be read.
 pub(super) fn found(
     project: &Path,
     adapters: &[&'static dyn Adapter],
     bounds: Bounds,
-) -> Option<Vec<String>> {
+) -> Option<Vec<Mask>> {
     if adapters.iter().all(|one| one.unneeded().is_none()) {
         return Some(Vec::new());
     }
@@ -95,6 +145,7 @@ pub(super) fn found(
         walk.shut.insert(String::new());
     }
     walk.folder(&root, "", 0)?;
+    let bytes = bounds.paths - walk.left.1;
     let (entries, shut) = (walk.entries, walk.shut);
 
     let left = Mutex::new(Some(bounds.read));
@@ -112,7 +163,8 @@ pub(super) fn found(
     let whole = Whole::of(&stage, &managers, &nobody, &repos, &late);
     let looks = whole.looks();
     let all: Vec<BTreeSet<String>> = looks.iter().map(tops).collect();
-    let mut paths = BTreeSet::new();
+    let mut masks: Vec<Mask> = Vec::new();
+    let mut named = 0_usize;
     for (n, look) in looks.iter().enumerate() {
         let Some(unneeded) = look.manager.adapter.unneeded() else {
             continue;
@@ -123,40 +175,35 @@ pub(super) fn found(
             others.any(|(_, tops)| above(top).any(|up| tops.contains(up)))
         };
         for top in all[n].iter().filter(|top| !is_in_others(top)) {
-            let of = unneeded.of(look, top).into_iter();
-            // A folder that is there: one that is a link, or below one, is not among the entries as that. Of one that cannot be taken out of the copy a stage
-            // would be refused.
-            let is_one = |path: &String| {
+            // One that goes with these folders.
+            let is_place = |path: &String| {
                 let with = unneeded.top_of(path);
-                with.is_some_and(|with| up_from(&with).any(|up| up == top))
-                    && !in_git(path)
-                    && look.kind(path) == Some(Kind::Dir)
-                    && !shut.contains(split(path).0)
+                with.is_some_and(|with| up_from(&with).any(|up| up == top)) && !in_git(path)
             };
-            paths.extend(of.filter(is_one));
+            for mut mask in unneeded.of(look, top) {
+                named += 1;
+                mask.folders.retain(|path| entries.contains_key(path));
+                if !mask.folders.is_empty() && mask.folders.iter().all(is_place) {
+                    masks.push(mask);
+                }
+            }
             // There can be as many of these folders as entries.
-            if paths.len() > bounds.places || late() {
+            if named.saturating_mul(bytes) > bounds.work || late() {
                 return None;
             }
         }
     }
-    let paths = alone(paths, &entries);
-    let is_read = left.lock().is_ok_and(|left| left.is_some());
-    (is_read && !late()).then_some(paths)
-}
-
-/// Those of `paths` that a mask cannot take for another of `entries`: on a disk that tells the case of letters apart, one that was not looked at would go
-/// with it.
-pub(super) fn alone(paths: BTreeSet<String>, entries: &Entries) -> Vec<String> {
-    if paths.is_empty() {
-        return Vec::new();
+    let mut exact = Vec::new();
+    for mask in masks {
+        if late() {
+            return None;
+        }
+        if mask.is_exact(&entries, &shut) {
+            exact.push(mask);
+        }
     }
-    let folded: HashSet<String> = paths.iter().map(|path| path.to_ascii_lowercase()).collect();
-    let others = entries.keys().filter(|path| !paths.contains(*path));
-    let others = others.map(|path| path.to_ascii_lowercase());
-    let taken: HashSet<String> = others.filter(|path| folded.contains(path)).collect();
-    let is_alone = |path: &String| !taken.contains(&path.to_ascii_lowercase());
-    paths.into_iter().filter(is_alone).collect()
+    let is_read = left.lock().is_ok_and(|left| left.is_some());
+    (is_read && !late()).then_some(exact)
 }
 
 /// Lists a project. Each step is `None` when a bound is met, and when there is a folder that masks could not be applied to: with one path to leave out
@@ -191,8 +238,8 @@ impl Walk<'_> {
                 libc::S_IFREG => Kind::File {
                     exec: st.st_mode & 0o100 != 0,
                 },
-                // A pipe or a socket has nothing to read.
-                _ => continue,
+                // A pipe or a socket is as a link here, neither a file nor a folder. A mask takes it as it takes any other.
+                _ => Kind::Link,
             };
             if kind == Kind::Dir {
                 // What is on another disk is not in a clone, and is in a copy.

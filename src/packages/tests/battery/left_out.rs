@@ -5,6 +5,8 @@ use super::super::left_out::AsksCommits;
 use super::*;
 
 const AT: &str = "checkouts/zebra";
+/// What is said of a path that stays though a lockfile names its package.
+const OTHER: &str = "the project is too large or too slow to look through, or something there is not as its package manager leaves it";
 
 /// A project with the good `zebra`, its `.git` and the `repositories` beside `checkouts`.
 fn as_left() -> (World, AsksCommits) {
@@ -198,13 +200,12 @@ fn the_git_folder_of_what_is_no_package_stays_and_is_told() {
     assert_eq!(told.report["result"], "unconfirmed", "{}", told.report);
     let sets = told.line["sets"].to_string();
     assert!(sets.contains("#checkouts/quagga/.git;kind=dir"), "{sets}");
-    assert!(!sets.contains(&format!("#{AT}/.git")), "{sets}");
-    tells(
-        &world,
-        &told,
-        "unconfirmed, 2 paths a build does not need left out, 1 path a build does not need was not left out, since no lockfile names the package in a form that is read here: nothing differs, ",
-        2,
+    // One glob takes those of all clones, so that of the good one stays with it.
+    assert!(sets.contains(&format!("#{AT}/.git;kind=dir")), "{sets}");
+    let first = format!(
+        "unconfirmed, 1 path a build does not need left out, 2 paths a build does not need were not left out, since no lockfile names the package in a form that is read here for 1, and {OTHER}: nothing differs, "
     );
+    tells(&world, &told, &first, 1);
 }
 
 /// Class: a file of the spec let through, since it is where something was taken out.
@@ -215,12 +216,10 @@ fn a_file_written_there_afterwards_is_a_file_more() {
         let id = world.start_with(&[], "", &[(&path, "x")]);
         let told = world.ask(&id, "", None, None);
         told.check(&path, &COMMITS, Want::CleanBeside(1, 1));
-        tells(
-            &world,
-            &told,
-            "unconfirmed, 2 paths a build does not need left out, 1 path a build does not need was not left out, since perhaps it is no plain folder, or a file of the run's own is there: ",
-            2,
+        let first = format!(
+            "unconfirmed, 2 paths a build does not need left out, 1 path a build does not need was not left out, since {OTHER}: "
         );
+        tells(&world, &told, &first, 2);
         // The project's own is not what the run had.
         assert!(!told.line["sets"].to_string().contains("zebra-1"));
     }
@@ -261,28 +260,23 @@ fn what_was_left_out_is_told_where_no_package_is_left() {
 fn what_was_not_left_out_is_told_with_what_is_known_of_why() {
     let (world, asks) = as_left();
     drop(asks);
-    let (places, time) = crate::packages::limits();
-    let bounds = format!(
-        "perhaps the project has over {places} of them, takes over {} s to look through or cannot be read whole",
-        time.as_secs()
-    );
     let told = world.run(&[], true);
     told.check("not looked at", &COMMITS, Want::CleanBeside(1, 2));
     let first = format!(
-        "unconfirmed, 2 paths a build does not need were not left out, since {bounds}: nothing differs, and 2 paths are "
+        "unconfirmed, 2 paths a build does not need were not left out, since {OTHER}: nothing differs, and 2 paths are "
     );
     tells(&world, &told, &first, 0);
     // An altered package was compared with what the lockfile names.
     world.write(&format!("{AT}/lib/okapi"), &Body::File("2".into()));
     let told = world.run(&[], true);
     let first =
-        format!("differs, 2 paths a build does not need were not left out, since {bounds}: ");
+        format!("differs, 2 paths a build does not need were not left out, since {OTHER}: ");
     tells(&world, &told, &first, 0);
     world.write(&format!("{AT}/lib/okapi"), &Body::File("1".into()));
     world.write("checkouts/quagga/.git/config", &Body::File("x".into()));
     let told = world.run(&[], true);
     let first = format!(
-        "unconfirmed, 3 paths a build does not need were not left out, since no lockfile names the package in a form that is read here for 1, and {bounds}: "
+        "unconfirmed, 3 paths a build does not need were not left out, since no lockfile names the package in a form that is read here for 1, and {OTHER}: "
     );
     tells(&world, &told, &first, 0);
     // None of a lockfile that is not there.

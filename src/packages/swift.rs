@@ -12,8 +12,8 @@ use std::path::PathBuf;
 
 use super::archive::{Archive, Wants};
 use super::{
-    Adapter, Beside, Claim, Hash, Host, Layouts, Lock, Look, NotAsked, Package, Place, Project,
-    Reference, Unneeded, above, folded,
+    Adapter, Beside, Claim, Hash, Host, Layouts, Lock, Look, Mask, NotAsked, Package, Place,
+    Project, Reference, Unneeded, above, folded,
 };
 use crate::repo::{hex, id_of};
 use crate::stage::tree::{Kind, split};
@@ -25,8 +25,11 @@ const LOCK: &str = "Package.resolved";
 const MANIFEST: &str = "Package.swift";
 /// What SwiftPM has in its folder: the clones, the repositories that they are made from, and what it knows of both.
 const CHECKOUTS: &str = "checkouts";
+const IN_CHECKOUTS: &str = "/checkouts/";
 const REPOSITORIES: &str = "repositories";
 const STATE: &str = "workspace-state.json";
+/// The `.git` of every clone, in the folder that has `checkouts`.
+const GIT_OF_CLONES: &str = "checkouts/*/.git";
 /// The folders that SwiftPM makes for every project, where one of them has nothing in it.
 const EMPTY: [&str; 3] = [CHECKOUTS, REPOSITORIES, "artifacts"];
 /// The name of that folder, unless another was asked for.
@@ -79,17 +82,12 @@ impl Adapter for Swift {
             && (super::cargo::is_version(version) || id_of(version).is_some())
     }
 
-    /// The folder that has `checkouts`: one named `.build`, or one that SwiftPM's own list of them is in. The project's own folder is none.
+    /// The folder that has `checkouts`, when a package in that is one that its lockfile names, or when it is the `.build` right beside a `Package.swift`: any
+    /// other with these names is the project's own. One in the `checkouts` of another is of a package.
     fn tops(&self, look: &Look) -> Vec<String> {
-        let folders = look
-            .entries()
-            .filter(|(path, kind)| *kind == Kind::Dir && split(path).1 == CHECKOUTS);
-        let tops = folders.map(|(path, _)| split(path).0);
-        let is_top = |top: &&str| {
-            let has_state = || matches!(look.kind(&in_top(top, STATE)), Some(Kind::File { .. }));
-            !top.is_empty() && (split(top).1 == BUILD || has_state())
-        };
-        tops.filter(is_top).map(str::to_owned).collect()
+        // Past a bound `project`, which is always asked, fails by the same one, and there is no list of the run.
+        let tree = Tree::read(look).ok();
+        tree.map_or_else(Vec::new, |tree| tree.tops.into_keys().collect())
     }
 
     fn project<'a>(&'a self, look: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete> {
@@ -135,19 +133,49 @@ impl Unneeded for Swift {
         }
     }
 
-    fn of(&self, look: &Look, top: &str) -> Vec<String> {
+    fn of(&self, look: &Look, top: &str) -> Vec<Mask> {
         let (mut bytes, mut files) = (MAX_LOCK, MAX_LOCKS);
         let Ok(Some((_, Some(pins)))) = lock_of(look, top, &mut bytes, &mut files) else {
             return Vec::new();
         };
         let packages = folders_in(look, &in_top(top, CHECKOUTS));
         let packages = packages.filter(|folder| pins.get(split(folder).1).is_some());
-        let mut all: Vec<_> = packages.map(|folder| in_top(folder, ".git")).collect();
-        if !all.is_empty() {
-            all.push(in_top(top, REPOSITORIES));
+        let clones: Vec<_> = packages.map(|folder| in_top(folder, ".git")).collect();
+        if clones.is_empty() {
+            return Vec::new();
         }
-        all
+        let mask = |below, folders| Mask {
+            above: top.to_owned(),
+            below,
+            folders,
+        };
+        let repositories = in_top(top, REPOSITORIES);
+        let is_swifts = are_repositories(look, &repositories);
+        let repositories = is_swifts.then(|| mask(REPOSITORIES, vec![repositories]));
+        let clones = mask(GIT_OF_CLONES, clones);
+        [clones].into_iter().chain(repositories).collect()
     }
+}
+
+/// Whether all that is right in `folder` is what SwiftPM has there: bare repositories, each in a folder with the name of the package and eight digits of a hash.
+fn are_repositories(look: &Look, folder: &str) -> bool {
+    let depth = folder.len() + 1;
+    let is_file = |path: String| matches!(look.kind(&path), Some(Kind::File { .. }));
+    let is_one = |(path, kind): (&str, Kind)| {
+        let named = path[depth..].rsplit_once('-');
+        let is_named = named.is_some_and(|(name, hash)| {
+            let is_digit = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+            !name.is_empty() && hash.len() == 8 && hash.bytes().all(is_digit)
+        });
+        is_named
+            && kind == Kind::Dir
+            && is_file(in_top(path, "config"))
+            && is_file(in_top(path, "HEAD"))
+            && look.kind(&in_top(path, "objects")) == Some(Kind::Dir)
+    };
+    let below = look.below(folder);
+    let mut right_in = below.filter(|(path, _)| !path[depth..].contains('/'));
+    right_in.all(is_one)
 }
 
 /// Whether `text` is the number of a process as SwiftPM writes one.
@@ -158,6 +186,28 @@ fn is_process(text: &str) -> bool {
 
 fn in_top(top: &str, name: &str) -> String {
     format!("{top}/{name}")
+}
+
+/// The folders that have one named `checkouts`, but for the project's own.
+fn with_checkouts(look: &Look) -> Vec<String> {
+    let folders = look
+        .entries()
+        .filter(|(path, kind)| *kind == Kind::Dir && split(path).1 == CHECKOUTS);
+    let above = folders.map(|(path, _)| split(path).0);
+    above
+        .filter(|top| !top.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether `top` is the folder that SwiftPM makes beside a package's manifest.
+fn is_beside_manifest(look: &Look, top: &str) -> bool {
+    let (folder, name) = split(top);
+    let manifest = match folder {
+        "" => MANIFEST.to_owned(),
+        _ => in_top(folder, MANIFEST),
+    };
+    name == BUILD && matches!(look.kind(&manifest), Some(Kind::File { .. }))
 }
 
 /// The folders right in `folder`.
@@ -195,7 +245,7 @@ fn lock_of<'a>(
 /// What is known of the packages of a project.
 struct Tree<'a> {
     look: &'a Look<'a>,
-    /// The folders that hold `checkouts`, none in another, each with the path of its lockfile.
+    /// The folders that hold `checkouts`, none in the `checkouts` of another, each with the path of its lockfile.
     tops: BTreeMap<String, Option<&'a str>>,
     /// What each lockfile says, by its path.
     pins: BTreeMap<&'a str, Option<Pins>>,
@@ -203,7 +253,13 @@ struct Tree<'a> {
 
 impl<'a> Tree<'a> {
     fn read(look: &'a Look<'a>) -> Result<Tree<'a>, Incomplete> {
-        let mut named = SWIFT.tops(look);
+        let mut named = with_checkouts(look);
+        // Listed once: one `checkouts` can be in another, and what is below them all would be gone through for each.
+        let folders = look.entries().filter(|(_, kind)| *kind == Kind::Dir);
+        let folders = folders.map(|(path, _)| split(path));
+        let mut clones: Vec<(&str, &str)> =
+            { folders.filter(|(at, _)| split(at).1 == CHECKOUTS) }.collect();
+        clones.sort_unstable();
         // A folder comes before those in it.
         named.sort_unstable();
         let (mut tops, mut pins) = (BTreeMap::new(), BTreeMap::new());
@@ -212,7 +268,9 @@ impl<'a> Tree<'a> {
             if look.is_late() {
                 return Err(Incomplete::OutOfTime);
             }
-            if above(&top).any(|up| tops.contains_key(up)) {
+            // Beside the `checkouts` of another it is one of its own, whose packages are compared.
+            let is_in = |up: &str| top[up.len()..].starts_with(IN_CHECKOUTS);
+            if above(&top).any(|up| tops.contains_key(up) && is_in(up)) {
                 continue;
             }
             // One that governs many is read once.
@@ -224,7 +282,16 @@ impl<'a> Tree<'a> {
             {
                 pins.insert(path, read);
             }
-            tops.insert(top, nearest);
+            let pins = nearest.and_then(|path| pins.get(path)?.as_ref());
+            let names_one = |pins: &Pins| {
+                let checkouts = in_top(&top, CHECKOUTS);
+                let from = clones.partition_point(|(at, _)| *at < &checkouts[..]);
+                let mut own = clones[from..].iter().take_while(|(at, _)| *at == checkouts);
+                own.any(|(_, name)| pins.get(name).is_some())
+            };
+            if is_beside_manifest(look, &top) || pins.is_some_and(names_one) {
+                tops.insert(top, nearest);
+            }
         }
         Ok(Tree { look, tops, pins })
     }

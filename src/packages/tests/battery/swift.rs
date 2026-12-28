@@ -37,8 +37,10 @@ fn leave(world: &World, project: &str, all: &[(&str, &str)]) {
     for (name, _) in all {
         let git = format!("{project}.build/checkouts/{name}/.git/config");
         world.write(&git, &Body::File("[core]\n\tfsmonitor = touch /x\n".into()));
-        let bare = format!("{project}.build/repositories/{name}-1/config");
-        world.write(&bare, &Body::File("x".into()));
+        let bare = format!("{project}.build/repositories/{name}-0a1b2c3d");
+        for file in ["config", "HEAD", "objects/pack/x"] {
+            world.write(&format!("{bare}/{file}"), &Body::File("x".into()));
+        }
     }
     let all: Vec<_> = all
         .iter()
@@ -477,16 +479,351 @@ fn each_project_goes_by_its_own_lockfile() {
 
 /// Class: a folder of another name that SwiftPM was told to use, and a folder of the project that only has the name.
 #[test]
-fn the_folder_can_have_another_name_when_swift_has_its_state_there() {
+fn the_folder_can_have_another_name_when_the_lockfile_names_a_package_in_it() {
     let (world, _) = resolved();
     std::fs::rename(world.at(".build"), world.at("out")).unwrap();
     world
         .run(&[], true)
         .check("another name", &SWIFTS, Want::Clean(1));
+    // It is no other folder without the file that a build needs: what was altered is told all the same.
     std::fs::remove_file(world.at("out/workspace-state.json")).unwrap();
+    world
+        .run(&[], true)
+        .check("no state", &SWIFTS, Want::Clean(1));
+    world.write("out/checkouts/zebra/lib/okapi", &Body::File("2".into()));
+    world
+        .run(&[], true)
+        .check("altered", &SWIFTS, Want::Altered);
+}
+
+/// Class: a folder of the project's own taken for one of SwiftPM's by the names of what is in it, so that files in it are let through untold.
+#[test]
+fn a_folder_is_swifts_by_its_lockfile_or_its_manifest_and_not_by_its_files() {
+    for (names, has_manifest, folder, is_swifts) in [
+        (true, false, ".build", true),
+        (true, false, "out", true),
+        (true, false, "in/.build", true),
+        (false, true, ".build", true),
+        (false, true, "out", false),
+        // Its manifest is the one right beside it.
+        (false, true, "in/.build", false),
+        (false, false, ".build", false),
+        (false, false, "out", false),
+    ] {
+        let (world, _) = resolved();
+        if !names {
+            world.write(LOCK, &Body::File(SWIFTS.locked(&[])));
+            world.track(LOCK);
+        }
+        if !has_manifest {
+            git(&world.rig.at("p"), &["rm", "-q", "Package.swift"]);
+            git(&world.rig.at("p"), &["commit", "-qm", "x"]);
+        }
+        if folder.starts_with("in/") {
+            world.write("in/x", &Body::File("1".into()));
+            world.track("in/x");
+        }
+        std::fs::rename(world.at(".build"), world.at("moved")).unwrap();
+        std::fs::rename(world.at("moved"), world.at(folder)).unwrap();
+        let told = world.run(&[], true);
+        let what = format!("{names} {has_manifest} {folder}: {}", told.report);
+        let packages = told.line["data"]["packages"].get("swift");
+        assert_eq!(packages.is_some(), is_swifts, "{what}");
+        let result = if names { "verified" } else { "unconfirmed" };
+        assert_eq!(told.report["result"], result, "{what}");
+        // A clone that nothing names is told as a package, and in a folder of another's as files.
+        let vouched = &told.report["vouched"];
+        assert_eq!(*vouched == json!({}), !is_swifts, "{what}");
+    }
+    // Nor is one by the clones of the folder beside it.
+    let (world, _) = resolved();
+    world.write(".a/checkouts/quagga/x", &Body::File("1".into()));
+    world
+        .run(&[], true)
+        .check("beside", &SWIFTS, Want::CleanBeside(1, 1));
+}
+
+/// Class: an altered package untold, since a folder around it was taken for the one that holds packages.
+#[test]
+fn an_altered_package_is_told_whatever_is_in_the_folders_above_it() {
+    let empty = |world: &World| {
+        std::fs::create_dir_all(world.at("apps/checkouts")).unwrap();
+        let state = Body::File(state(&[], "1.0.0"));
+        world.write("apps/workspace-state.json", &state);
+    };
+    // One that is SwiftPM's too, with a good clone.
+    let good = |at: &'static str| {
+        move |world: &World| {
+            let good = release(&SWIFTS, named("zebra", "1.0.0"), "1");
+            world.install(&SWIFTS, at, &good);
+        }
+    };
+    let nothing = |_: &World| {};
+    type Around<'a> = &'a dyn Fn(&World);
+    let all: [(&str, Around, u64); 5] = [
+        ("apps/ios", &nothing, 0),
+        ("apps/ios", &empty, 0),
+        ("apps/ios", &good("apps/checkouts/zebra"), 1),
+        ("apps/repositories", &good("apps/checkouts/zebra"), 1),
+        ("apps/checkouts-2/x", &good("apps/checkouts/zebra"), 1),
+    ];
+    for (at, around, beside) in all {
+        let (world, _) = resolved();
+        around(&world);
+        std::fs::create_dir_all(world.at(at)).unwrap();
+        std::fs::rename(world.at(".build"), world.at(&format!("{at}/.build"))).unwrap();
+        world.write(&format!("{at}/{AT}/lib/evil"), &Body::File("1".into()));
+        let told = world.run(&[], true);
+        assert_eq!(told.report["result"], "differs", "{at}: {}", told.report);
+        let mut want = json!({"swift": {"contradicted": 1}});
+        if beside > 0 {
+            want["swift"]["git-commit"] = json!(beside);
+        }
+        assert_eq!(told.report["vouched"], want, "{at}");
+    }
+    // One in the `checkouts` of another is of the package that it is in.
+    let (world, _) = resolved();
+    let inner = release(&SWIFTS, named("zebra", "1.0.0"), "1");
+    world.install(&SWIFTS, &format!("{AT}/{AT}"), &inner);
+    world
+        .run(&[], true)
+        .check("in a package", &SWIFTS, Want::Altered);
+}
+
+/// The globs that are given to a stage of `world`.
+fn globs(world: &World) -> Vec<String> {
+    let all = crate::packages::left_out(Some(&world.at("")));
+    all.iter().map(|one| one.as_str().to_owned()).collect()
+}
+
+/// Class: time that grows with the packages, or a project left as it is for how many it has: each mask of a stage is held against every path.
+#[test]
+fn what_is_left_out_goes_by_two_globs_however_many_packages_there_are() {
+    let (world, commit) = resolved();
+    let two = [".build/checkouts/*/.git", ".build/repositories"];
+    assert_eq!(globs(&world), two);
+    let names: Vec<_> = (0..300).map(|n| format!("p{n}")).collect();
+    let packages: Vec<_> = names.iter().map(|name| named(name, "1.0.0")).collect();
+    let all: Vec<_> = { packages.iter() }
+        .map(|package| (AT, package, commit.clone()))
+        .collect();
+    world.write(LOCK, &Body::File(SWIFTS.locked(&all)));
+    std::fs::remove_dir_all(world.at(AT)).unwrap();
+    for name in &names {
+        let git = format!(".build/checkouts/{name}/.git/config");
+        world.write(&git, &Body::File("x".into()));
+    }
+    assert_eq!(globs(&world), two);
     let told = world.run(&[], true);
-    assert_eq!(told.report["result"], "unconfirmed");
-    assert_eq!(told.report["vouched"], json!({}));
+    assert_eq!(told.report["unneeded"], 301, "each folder is counted");
+    // The name of the folder can read as a glob.
+    std::fs::rename(world.at(".build"), world.at("o[u]t*")).unwrap();
+    let escaped = ["o[[]u[]]t[*]/checkouts/*/.git", "o[[]u[]]t[*]/repositories"];
+    assert_eq!(globs(&world), escaped);
+}
+
+/// Class: a folder of the project's own, or a file in one of SwiftPM's, gone untold for a name: `repositories` is what SwiftPM has there to the last entry.
+#[test]
+fn a_folder_of_repositories_is_left_out_only_when_it_has_nothing_else() {
+    let at = ".build/repositories";
+    let one = |name: &str| format!("{at}/{name}");
+    let whole = |world: &World, name: &str| {
+        for file in ["config", "HEAD", "objects/pack/x"] {
+            world.write(&one(&format!("{name}/{file}")), &Body::File("x".into()));
+        }
+    };
+    let own = "zebra-0a1b2c3d";
+    type Spoils<'a> = &'a dyn Fn(&World);
+    let spoils: [(&str, Spoils); 13] = [
+        ("a file", &|w| {
+            w.write(&one("a.swift"), &Body::File("1".into()));
+        }),
+        ("a file with such a name", &|w| {
+            w.write(&one("a-0a1b2c3d"), &Body::File("1".into()));
+        }),
+        ("a link", &|w| {
+            w.write(&one("a-0a1b2c3d"), &Body::Link(own.into()));
+        }),
+        ("a pipe", &|w| {
+            let made = std::process::Command::new("mkfifo")
+                .arg(w.at(&one("a-0a1b2c3d")))
+                .status();
+            assert!(made.unwrap().success());
+        }),
+        ("an empty folder", &|w| {
+            std::fs::create_dir(w.at(&one("a-0a1b2c3d"))).unwrap();
+        }),
+        ("no hash", &|w| whole(w, "quagga")),
+        ("a short hash", &|w| whole(w, "quagga-0a1b2c3")),
+        ("a long hash", &|w| whole(w, "quagga-0a1b2c3d4")),
+        ("capitals", &|w| whole(w, "quagga-0A1B2C3D")),
+        ("no name", &|w| whole(w, "-0a1b2c3d")),
+        ("no settings", &|w| w.remove(&one(&format!("{own}/config")))),
+        ("no head", &|w| w.remove(&one(&format!("{own}/HEAD")))),
+        ("no objects", &|w| {
+            std::fs::remove_dir_all(w.at(&one(&format!("{own}/objects")))).unwrap();
+        }),
+    ];
+    for (what, spoil) in spoils {
+        let (world, _) = resolved();
+        spoil(&world);
+        assert_eq!(globs(&world), [".build/checkouts/*/.git"], "{what}");
+    }
+    let (world, _) = resolved();
+    whole(&world, "quagga-kit-01234567");
+    assert_eq!(globs(&world).len(), 2);
+    // The project's own, beside a good clone.
+    std::fs::remove_dir_all(world.at(at)).unwrap();
+    world.write(&one("a.swift"), &Body::File("1".into()));
+    let told = world.run(&[], true);
+    told.check("its own", &SWIFTS, Want::CleanBeside(1, 1));
+    starts(
+        &told,
+        "unconfirmed, 1 path a build does not need left out, 1 path a build does not need was not left out, since the project is too large or too slow to look through, or something there is not as its package manager leaves it: ",
+    );
+}
+
+/// Class: what was left out untold, since the lockfile that it was left out by is not in the run or is another there.
+#[test]
+fn what_was_left_out_is_told_or_the_run_is_not_verified() {
+    let (world, _) = resolved();
+    let lock = SWIFTS.locked(&[]);
+    let without = world.run(&[LOCK], true);
+    let id = world.start_with(&[], "", &[(LOCK, &lock)]);
+    let another = world.ask(&id, "", None, None);
+    for told in [without, another] {
+        assert_eq!(told.report["result"], "differs", "{}", told.report);
+        assert_eq!(told.report["unneeded"], 2);
+    }
+    // A lockfile that the commit does not have.
+    for folder in [".build", "out"] {
+        let (world, _) = resolved();
+        git(&world.rig.at("p"), &["rm", "-q", "--cached", LOCK]);
+        git(&world.rig.at("p"), &["commit", "-qm", "x"]);
+        if folder != ".build" {
+            std::fs::rename(world.at(".build"), world.at(folder)).unwrap();
+        }
+        let checkouts = format!("{folder}/checkouts");
+        let without = world.run(&[LOCK], true);
+        let id = world.start_with(&[], "", &[(LOCK, &lock)]);
+        let another = world.ask(&id, "", None, None);
+        let none = world.run(&[LOCK, &checkouts], true);
+        for told in [&without, &another, &none] {
+            assert_eq!(told.report["result"], "unconfirmed", "{folder}");
+        }
+        assert_eq!(without.report["unneeded"], 2, "{folder}");
+        assert_eq!(none.report["unneeded"], 1, "{folder}: {}", none.report);
+    }
+    // All that is left is the commit's, and still it is told.
+    let (world, _) = resolved();
+    std::fs::rename(world.at(".build"), world.at("out")).unwrap();
+    std::fs::remove_dir_all(world.at("out/repositories")).unwrap();
+    std::fs::remove_dir(world.at("out/artifacts")).unwrap();
+    std::fs::rename(world.at("out/checkouts/zebra/.git"), world.at("kept")).unwrap();
+    world.track("out");
+    std::fs::rename(world.at("kept"), world.at("out/checkouts/zebra/.git")).unwrap();
+    git(&world.rig.at("p"), &["rm", "-q", "--cached", LOCK]);
+    git(&world.rig.at("p"), &["commit", "-qm", "x"]);
+    let told = world.run(&[LOCK], true);
+    starts(
+        &told,
+        "verified, 1 path a build does not need left out: every file is the commit's. ",
+    );
+}
+
+/// Class: an altered package untold, since what names it was too large to read: there is no list of the run then, and none is missed where no folder can have packages.
+#[test]
+fn a_lockfile_past_a_bound_is_not_passed_over() {
+    let (world, _) = resolved();
+    git(&world.rig.at("p"), &["rm", "-q", "Package.swift"]);
+    std::fs::rename(world.at(".build"), world.at("out")).unwrap();
+    let lock = std::fs::read_to_string(world.at(LOCK)).unwrap();
+    let gap = |spaces: usize| {
+        world.write(LOCK, &Body::File(lock.clone() + &" ".repeat(spaces)));
+        let (work, none) = (world.rig.at("w"), BTreeMap::new());
+        let stage = Held::create(&work, "r", Some(&world.at("")), &none, None).unwrap();
+        stage.hash(&world.managers, &|| false).gap
+    };
+    assert_eq!(gap(0), None);
+    assert_eq!(gap(8 << 20), Some(Incomplete::TooMany));
+    std::fs::remove_dir_all(world.at("out/checkouts")).unwrap();
+    assert_eq!(gap(8 << 20), None);
+}
+
+/// Class: a rule of SwiftPM's that a project with no Swift is to feel, though files in it have the names of SwiftPM's.
+#[test]
+fn a_project_with_no_swift_is_answered_as_without_the_adapter_of_swift() {
+    let plant = |world: &World, at: &str| {
+        for (name, text) in FILES {
+            world.write(&format!("{at}/{name}"), &Body::File(text.into()));
+        }
+        world.write(&format!("{at}/.lock"), &Body::File("12".into()));
+        let none = Body::File(state(&[], "1.0.0"));
+        world.write(&format!("{at}/workspace-state.json"), &none);
+        for folder in ["checkouts/x/.git", "repositories/x", "artifacts"] {
+            std::fs::create_dir_all(world.at(&format!("{at}/{folder}"))).unwrap();
+        }
+        world.write(
+            &format!("{at}/checkouts/x/a.swift"),
+            &Body::File("1".into()),
+        );
+        world.write(&format!("{at}/repositories/a"), &Body::File("1".into()));
+    };
+    let empty = |world: &World, at: &str| {
+        for folder in ["checkouts", "repositories", "artifacts"] {
+            std::fs::create_dir_all(world.at(&format!("{at}/{folder}"))).unwrap();
+        }
+    };
+    let all_masks: [&[&str]; 3] = [&[], &["**/.git"], &["**/checkouts", "**/repositories"]];
+    for tool in [&Npms as &'static dyn Tool, &CARGOS] {
+        for (what, folders) in [
+            ("none", &[][..]),
+            ("its own", &["src"]),
+            ("a hidden one", &[".build"]),
+            ("among packages", &[tool.top()]),
+            ("in a package", &[""]),
+        ] {
+            for is_altered in [false, true] {
+                let (mut world, at) = clean(tool, &[&Npms, &CARGOS]);
+                for folder in folders {
+                    let folder = if folder.is_empty() { &at } else { *folder };
+                    plant(&world, folder);
+                    empty(&world, "more");
+                }
+                if is_altered {
+                    world.write(&format!("{at}/evil"), &Body::File("1".into()));
+                }
+                for (n, masks) in all_masks.into_iter().enumerate() {
+                    // With a lockfile, whatever it has, folders that the user's own masks took out with these names are counted.
+                    if n == 0 && !folders.is_empty() {
+                        world.write("src/Package.resolved", &Body::File("{}".into()));
+                    } else if n == 2 {
+                        let _ = std::fs::remove_file(world.at("src/Package.resolved"));
+                    }
+                    let mut run = |tools: &[&'static dyn Tool]| {
+                        let caches = |one: &&'static dyn Tool| {
+                            (one.adapter(), vec![Some(world.rig.at(one.name()))])
+                        };
+                        let managers = Managers::new(tools.iter().map(caches).collect::<Vec<_>>());
+                        world.managers = managers;
+                        let mut told = world.run(masks, true);
+                        told.report["run"] = Value::Null;
+                        [
+                            told.report.to_string(),
+                            told.line["data"]["packages"].to_string(),
+                            told.line["sets"].to_string(),
+                        ]
+                    };
+                    let without = run(&[&Npms, &CARGOS]);
+                    let with = run(&[&Npms, &CARGOS, &SWIFTS]);
+                    let name = tool.name();
+                    assert_eq!(with, without, "{name}, {what}, {is_altered}, {masks:?}");
+                }
+                // The adapter is always asked for these.
+                assert_eq!(globs(&world), [""; 0], "{what}");
+            }
+        }
+    }
 }
 
 /// Class: packages of two managers in one project, told as one, or one untold.
@@ -625,6 +962,8 @@ fn a_package_at_an_address_of_another_form_is_told_as_from_elsewhere() {
 #[test]
 fn a_project_with_no_package_is_verified() {
     let world = World::new(&[&Npms, &CARGOS, &SWIFTS]);
+    world.write("Package.swift", &Body::File("x".into()));
+    world.track("Package.swift");
     leave(&world, "", &[]);
     for folder in ["checkouts", "repositories"] {
         std::fs::create_dir_all(world.at(&format!(".build/{folder}"))).unwrap();

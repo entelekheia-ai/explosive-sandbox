@@ -12,7 +12,7 @@ use crate::compose::{decode, near_tests};
 use crate::context::Timestamp;
 use crate::journal;
 use crate::packages::compare::is_by_submodules;
-use crate::packages::{Managers, Package, above, led_to, limits};
+use crate::packages::{Managers, Package, above, led_to};
 use crate::policy::Refusal;
 use crate::repo::{Mode, NoCommit, Repo, TreeEntry, hex};
 use crate::signed::{self, Asked, Proved, Unproven};
@@ -863,7 +863,7 @@ fn compare(
         &said,
         doubted.fold(0, u64::saturating_add),
         coarse,
-        &kept_since(&kept, &content, with.managers, report.unneeded),
+        &kept_since(&kept, &content, with.managers),
     );
     for (manager, found) in &packages {
         let changed = |p: &&PackageAltered| {
@@ -1555,14 +1555,9 @@ fn place_of(managers: &Managers, path: &[u8]) -> Option<String> {
 }
 
 /// Why `kept`, places of what a build does not need, were not left out of the run, for a sentence; empty for none. The record has the reason of none. Known is only
-/// whether a lockfile names the package that a place goes with: where none does, nothing is left out; and that no bound was met where `left_out` others were. A place with no
-/// package is a folder as any other.
-fn kept_since(
-    kept: &BTreeSet<String>,
-    content: &Content,
-    managers: &Managers,
-    left_out: u64,
-) -> String {
+/// whether a lockfile names the package that a place goes with: where none does, nothing is left out. Of the others the sentence says what there can be, and claims
+/// none of it. A place with no package is a folder as any other.
+fn kept_since(kept: &BTreeSet<String>, content: &Content, managers: &Managers) -> String {
     let is_named =
         |package: &[u8]| content.locks.contains_key(package) || content.altered.contains(package);
     // Whether a package that goes with the place is named; `None` when there is none.
@@ -1592,19 +1587,12 @@ fn kept_since(
         1 => ("path", "was"),
         _ => ("paths", "were"),
     };
-    let (places, time) = limits();
     let unnamed = "no lockfile names the package in a form that is read here";
-    let bounds = match left_out {
-        0 => format!(
-            "perhaps the project has over {places} of them, takes over {} s to look through or cannot be read whole",
-            time.as_secs()
-        ),
-        _ => "perhaps it is no plain folder, or a file of the run's own is there".to_owned(),
-    };
+    let other = "the project is too large or too slow to look through, or something there is not as its package manager leaves it";
     let why = match (named, all - named) {
         (0, _) => unnamed.to_owned(),
-        (_, 0) => bounds,
-        (_, rest) => format!("{unnamed} for {rest}, and {bounds}"),
+        (_, 0) => other.to_owned(),
+        (_, rest) => format!("{unnamed} for {rest}, and {other}"),
     };
     format!(", {all} {paths} a build does not need {was} not left out, since {why}")
 }

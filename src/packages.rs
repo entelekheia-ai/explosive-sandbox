@@ -34,7 +34,9 @@ use address::Address;
 use archive::{Archive, Wants};
 use cache::Files;
 use compare::Installed;
-pub(crate) use left_out::{left_out, limits};
+#[cfg(test)]
+pub(crate) use left_out::MASK_OPTIONS as OWN_MASK_OPTIONS;
+pub(crate) use left_out::left_out;
 
 /// Every package manager that is known. This is the one place that names them all.
 static ALL: &[&dyn Adapter] = &[&npm::NPM, &cargo::CARGO, &swift::SWIFT];
@@ -154,9 +156,20 @@ pub(crate) trait Unneeded: Sync {
     /// one. By the path alone: what a mask removed there is counted by this.
     fn top_of(&self, path: &str) -> Option<String>;
     /// The folders that are not needed in and beside `top`, one of [`Adapter::tops`] that is in no other: only those that go with a package which its lockfile
-    /// names. It can name one that is not there. `look` is of the project itself, before a stage is made: it has the text of files and no target of
-    /// a link, and no cache.
-    fn of(&self, look: &Look, top: &str) -> Vec<String>;
+    /// names, by few masks, whatever the number of the packages: each is held against every path of the stage. `look` is of the project itself, before a
+    /// stage is made: it has the text of files and no target of a link, and no cache. What is neither a file nor a folder is a link in it.
+    fn of(&self, look: &Look, top: &str) -> Vec<Mask>;
+}
+
+/// Folders that are left out of a stage by one glob, and none where that glob takes anything else than these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Mask {
+    /// The folder that they are below, to the letter; empty for the project.
+    pub above: String,
+    /// The rest of their paths, as a glob: `*` is any one step.
+    pub below: &'static str,
+    /// Each folder that is meant. It can name one that is not there.
+    pub folders: Vec<String>,
 }
 
 /// What an adapter knows of the packages of one project.
@@ -1100,9 +1113,19 @@ fn inspect_one(
     compared.extend(altered);
     // By the place alone: the lockfile that they were left out by can be another in the stage, or not there.
     let left_out = manager.adapter.unneeded().map_or(0, |unneeded| {
+        let masked: HashSet<&str> = stage.masked.iter().map(String::as_str).collect();
+        // The folders that a mask took a lockfile of the manager's out of. What is a folder of packages by one alone is none in the stage.
+        let removed = masked.iter().map(|path| split(path));
+        let removed = removed.filter(|(_, name)| manager.adapter.lockfile(name).is_some());
+        let unlocked: HashSet<&str> = removed.map(|(folder, _)| folder).collect();
         let is_top = |top: &String| {
             let is_there = look.kind(top) == Some(Kind::Dir);
-            is_there && up_from(top).any(|up| tops.contains(up)) || stage.masked.contains(top)
+            let is_removed = masked.contains(&top[..]);
+            let ups = || above(top).chain([""]);
+            is_there && up_from(top).any(|up| tops.contains(up))
+                || (is_there || is_removed) && ups().any(|up| unlocked.contains(up))
+                // With no lockfile nothing of ours is left out.
+                || is_removed && ups().any(|up| look.lockfiles.contains_key(up))
         };
         let masked = stage.masked.iter();
         let tops = masked.filter_map(|path| unneeded.top_of(path));

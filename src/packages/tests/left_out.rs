@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! What of a project is left out of its stage: the exact paths, and nothing at all wherever something is not sure.
+//! What of a project is left out of its stage: exactly the folders that are meant, and nothing at all wherever something is not sure.
 
 use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -7,7 +7,7 @@ use serde_json::json;
 
 use super::commits::COMMITS;
 use super::*;
-use crate::packages::left_out::{ALSO, BOUNDS, Bounds, alone, found};
+use crate::packages::left_out::{ALSO, BOUNDS, Bounds, found};
 
 /// Has [`left_out`] ask the adapter shaped as SwiftPM's too, for the stages this thread makes until it is dropped.
 pub(crate) struct AsksCommits(());
@@ -38,7 +38,14 @@ pub(crate) fn pins(names: &[&str]) -> String {
 
 /// The paths that are left out of the project of `rig`, within `bounds`; `None` when nothing is for a doubt about the whole of it.
 fn within(rig: &Rig, bounds: Bounds) -> Option<Vec<String>> {
-    found(&rig.at("p"), &[&NPM, &COMMITS], bounds)
+    let masks = found(&rig.at("p"), &[&NPM, &COMMITS], bounds)?;
+    Some(folders_of(masks))
+}
+
+fn folders_of(masks: Vec<Mask>) -> Vec<String> {
+    let mut all: Vec<_> = masks.into_iter().flat_map(|mask| mask.folders).collect();
+    all.sort_unstable();
+    all
 }
 
 fn paths(rig: &Rig) -> Vec<String> {
@@ -74,18 +81,60 @@ fn only_the_exact_folders_that_go_with_a_package_are_left_out() {
     let deeper = ALL.map(|path| format!("in/there/{path}"));
     assert_eq!(paths(&project("in/there/")), deeper);
 
-    // Of a folder that the lockfile does not have, or has with no commit, nothing.
-    let rig = project("");
+    // One glob takes the `.git` of every clone, so with one that the lockfile does not have, or has with no commit, none goes.
     let half = pins(&["a", "b"]).replacen(&"1".repeat(40), "main", 1);
-    for (lock, left) in [
-        (pins(&["b"]), &ALL[1..]),
-        (half, &ALL[1..]),
-        (pins(&["c"]), &[]),
-        (pins(&[]), &[]),
+    for (lock, left, without_a) in [
+        (pins(&["b"]), &ALL[2..], &ALL[1..]),
+        (half, &ALL[2..], &ALL[1..]),
+        (pins(&["c"]), &[], &[]),
+        (pins(&[]), &[], &[]),
     ] {
+        let rig = project("");
         rig.write(&[("resolved", &lock)]);
         assert_eq!(paths(&rig), left, "{lock}");
+        std::fs::remove_dir_all(rig.at("p/checkouts/a/.git")).unwrap();
+        assert_eq!(paths(&rig), without_a, "{lock}");
     }
+}
+
+/// Class: something that nobody looked at gone with what is not needed, since one glob takes it too. Then the glob takes nothing.
+#[test]
+fn what_a_glob_takes_that_is_not_meant_keeps_all_of_it() {
+    let pipe = |rig: &Rig, path: &str| {
+        let path = rig.at("p").join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(path).status();
+        assert!(made.unwrap().success());
+    };
+    for (what, path) in [
+        ("a clone that nothing names", "checkouts/more/.git/config"),
+        ("one with a hidden name", "checkouts/.more/.git/config"),
+        ("one with other letters", "checkouts/more/.GIT/config"),
+        ("a file", "checkouts/more/.git"),
+        ("one in one", "checkouts/.git/.git/config"),
+    ] {
+        let rig = project("");
+        rig.write(&[(path, "1")]);
+        assert_eq!(paths(&rig), ALL[2..], "{what}");
+    }
+    let rig = project("");
+    pipe(&rig, "checkouts/more/.git");
+    assert_eq!(paths(&rig), ALL[2..], "a pipe");
+    let rig = project("");
+    symlink("x", rig.at("p/checkouts/.git")).unwrap();
+    std::fs::create_dir(rig.at("p/checkouts/more")).unwrap();
+    symlink("x", rig.at("p/checkouts/more/.git")).unwrap();
+    assert_eq!(paths(&rig), ALL[2..], "a link");
+    // What the glob does not take changes nothing.
+    let rig = project("");
+    rig.write(&[
+        ("checkouts/more/x", "1"),
+        ("checkouts/.git/config", "1"),
+        ("checkouts/more/lib/.git/config", "1"),
+        ("more/checkouts/a/.git/config", "1"),
+    ]);
+    pipe(&rig, "checkouts/more/git");
+    assert_eq!(paths(&rig), ALL);
 }
 
 /// Class: something left out of a project that has nothing of the kind, or a run with no project.
@@ -111,7 +160,7 @@ fn an_adapter_names_nothing_unless_it_says_so() {
     let rig = project("");
     assert_eq!(left_out(Some(&rig.at("p"))), []);
     let _asks = AsksCommits::new();
-    assert_eq!(left_out(Some(&rig.at("p"))).len(), 3);
+    assert_eq!(left_out(Some(&rig.at("p"))).len(), 2);
 }
 
 /// Class: the word of an adapter taken as it is. What it names is looked at again: a folder that is there, at a place that it has for one.
@@ -125,7 +174,7 @@ fn what_an_adapter_names_is_looked_at_again() {
         ..Made::new("made", &["top"], &[])
     }));
     let left = found(&rig.at("p"), &[made], BOUNDS);
-    assert_eq!(left.unwrap(), ["top/a"]);
+    assert_eq!(folders_of(left.unwrap()), ["top/a"]);
 }
 
 /// Class: a link followed out of the project, or taken for the folder it is in the place of.
@@ -140,7 +189,7 @@ fn a_link_in_a_place_is_neither_followed_nor_left_out() {
     for (path, left) in [
         ("checkouts", &[][..]),
         ("checkouts/a", &ALL[1..]),
-        ("checkouts/a/.git", &ALL[1..]),
+        ("checkouts/a/.git", &ALL[2..]),
         ("repositories", &ALL[..2]),
         ("resolved", &[]),
     ] {
@@ -153,12 +202,12 @@ fn a_link_in_a_place_is_neither_followed_nor_left_out() {
     std::fs::remove_dir_all(rig.at("p/checkouts/a/.git")).unwrap();
     std::fs::remove_dir_all(rig.at("p/repositories")).unwrap();
     rig.write(&[("checkouts/a/.git", "gitdir: /x\n"), ("repositories", "x")]);
-    assert_eq!(paths(&rig), ALL[1..2]);
+    assert_eq!(paths(&rig), [""; 0]);
     // The project itself can be given as a link, as a stage takes it.
     let rig = project("");
     symlink(rig.at("p"), rig.at("link")).unwrap();
     let _asks = AsksCommits::new();
-    assert_eq!(left_out(Some(&rig.at("link"))).len(), 3);
+    assert_eq!(left_out(Some(&rig.at("link"))).len(), 2);
 }
 
 /// Class: a name that is read as a pattern, and takes another folder with it or not its own.
@@ -167,24 +216,34 @@ fn a_name_that_reads_as_a_pattern_is_that_name_alone() {
     let _asks = AsksCommits::new();
     let names = ["a[bc]", "a*", "a?", "[!x]", "a]", "**"];
     let rig = Rig::bare();
-    rig.write(&[("resolved", &pins(&names))]);
     let others = ["ab", "abc", "a", "ax", "y"];
-    for name in names.iter().chain(&others) {
-        rig.write(&[
-            (&format!("checkouts/{name}/x"), "1"),
-            (&format!("checkouts/{name}/.git/config"), "1"),
-        ]);
+    for (names, clone) in [(&names[..], "c"), (&others, "none")] {
+        for name in names {
+            // The name of a clone can read as a pattern too.
+            rig.write(&[
+                (&format!("{name}/resolved"), &pins(&["c", name])),
+                (&format!("{name}/checkouts/{clone}/x"), "1"),
+                (&format!("{name}/checkouts/{clone}/.git/config"), "1"),
+                (&format!("{name}/repositories/x"), "1"),
+            ]);
+        }
+    }
+    for name in names {
+        rig.write(&[(&format!("{name}/checkouts/{name}/.git/config"), "1")]);
     }
     let none = BTreeMap::new();
     let stage = Held::create_masked(&rig.at("w"), "r", Some(&rig.at("p")), &none, None, &[]);
     let stage = stage.unwrap();
-    let has = |name: &str| stage.dir().join(format!("checkouts/{name}/.git")).exists();
+    let has = |path: String| stage.dir().join(path).exists();
     for name in names {
-        assert!(!has(name), "{name}");
-        assert!(stage.dir().join(format!("checkouts/{name}/x")).exists());
+        assert!(!has(format!("{name}/checkouts/c/.git")), "{name}");
+        assert!(!has(format!("{name}/checkouts/{name}/.git")), "{name}");
+        assert!(!has(format!("{name}/repositories")), "{name}");
+        assert!(has(format!("{name}/checkouts/c/x")), "{name}");
     }
     for name in others {
-        assert!(has(name), "{name}");
+        assert!(has(format!("{name}/checkouts/none/.git")), "{name}");
+        assert!(has(format!("{name}/repositories")), "{name}");
     }
 }
 
@@ -224,7 +283,7 @@ fn a_lockfile_that_does_not_read_leaves_everything_there() {
 #[test]
 fn past_a_bound_nothing_is_left_out() {
     let rig = project("");
-    // What the project is, to the last one of each: 21 entries, of which 3 are named.
+    // What the project is, to the last one of each: 21 entries, and two globs to hold against them.
     let mut entries = 0;
     let mut bytes = 0;
     let mut folders = vec![rig.at("p")];
@@ -249,7 +308,7 @@ fn past_a_bound_nothing_is_left_out() {
         entries,
         paths: bytes,
         read,
-        places: 3,
+        work: 2 * bytes,
         ..BOUNDS
     };
     assert_eq!(within(&rig, exact).unwrap(), ALL);
@@ -268,7 +327,13 @@ fn past_a_bound_nothing_is_left_out() {
                 ..exact
             },
         ),
-        ("places", Bounds { places: 2, ..exact }),
+        (
+            "work",
+            Bounds {
+                work: 2 * bytes - 1,
+                ..exact
+            },
+        ),
         (
             "time",
             Bounds {
@@ -312,8 +377,9 @@ fn past_a_bound_no_more_folders_are_asked_about() {
         )
     };
     assert_eq!(asked(Duration::ZERO, BOUNDS), (Some(10), 10));
+    // Each folder is answered with ten, and the project has 90 bytes of paths.
     let few = Bounds {
-        places: 2,
+        work: 2 * 10 * 90,
         ..BOUNDS
     };
     assert_eq!(asked(Duration::ZERO, few), (None, 3));
@@ -535,32 +601,76 @@ fn what_is_in_a_package_is_that_packages() {
     assert_eq!(paths(&rig), [&beside[..], &ALL].concat());
 }
 
-/// Class: a path that a mask takes out by another's name. Masks are matched without regard to the case of ASCII letters. On a disk that tells `.git` from `.GIT` one
-/// path would so take out two, of which one was looked at: then neither is.
+/// Class: a path that a mask takes out by another's name. Masks are matched without regard to the case of ASCII letters, and a disk can tell `.git` from `.GIT`: one
+/// of the two was not looked at.
 #[test]
 fn a_path_that_another_can_be_taken_for_is_not_left_out() {
-    let entry = |path: &str| {
-        let stat = crate::stage::tree::Stat::NONE;
-        let kind = Kind::Dir;
-        (path.to_owned(), crate::stage::tree::Entry { kind, stat })
+    let entries = |paths: &[&str]| -> Entries {
+        let entry = |path: &&str| {
+            let stat = crate::stage::tree::Stat::NONE;
+            let kind = Kind::Dir;
+            ((*path).to_owned(), crate::stage::tree::Entry { kind, stat })
+        };
+        paths.iter().map(entry).collect()
     };
-    let entries: Entries = [
+    let mask = Mask {
+        above: "in".to_owned(),
+        below: "checkouts/*/.git",
+        folders: ["in/checkouts/a/.git", "in/checkouts/\u{e9}/.git"]
+            .map(str::to_owned)
+            .into(),
+    };
+    let own = ["in/checkouts/a/.git", "in/checkouts/\u{e9}/.git"];
+    let is_exact = |paths: &[&str], shut: &[&str]| {
+        let shut = shut.iter().map(|path| (*path).to_owned()).collect();
+        mask.is_exact(&entries(paths), &shut)
+    };
+    assert!(is_exact(&own, &[]));
+    assert!(is_exact(&own, &["in/checkouts/b", "in/checkouts/a/.git"]));
+    for other in [
+        "in/checkouts/a/.GIT",
+        "in/checkouts/A/.git",
+        "in/Checkouts/a/.git",
+        "IN/checkouts/a/.git",
+        "in/checkouts/\u{c9}/.git",
+    ] {
+        assert!(!is_exact(&[&own[..], &[other]].concat(), &[]), "{other}");
+    }
+    for other in [
+        "in/checkouts/a/b/.git",
+        "in/checkouts/.git",
+        "\u{131}n/checkouts/a/.git",
+        "in/in/checkouts/a/.git",
         "checkouts/a/.git",
-        "checkouts/b/.git",
-        "Checkouts/B/.GIT",
-        "checkouts/\u{e9}/.git",
-        "checkouts/\u{c9}/.git",
-    ]
-    .map(entry)
-    .into();
-    let named = [
-        "checkouts/a/.git",
-        "checkouts/b/.git",
-        "checkouts/\u{e9}/.git",
-    ];
-    let left = alone(named.map(str::to_owned).into(), &entries);
-    assert_eq!(left, ["checkouts/a/.git", "checkouts/\u{e9}/.git"]);
-    // Both of two that are named go, each by its own name.
-    let both = ["Checkouts/B/.GIT", "checkouts/b/.git"].map(str::to_owned);
-    assert_eq!(alone(both.clone().into(), &entries), both);
+    ] {
+        assert!(is_exact(&[&own[..], &[other]].concat(), &[]), "{other}");
+    }
+    // One that is meant and stays, and one that cannot be taken out.
+    assert!(!is_exact(&own[..1], &[]));
+    assert!(!is_exact(&[own[0], "in/checkouts/b/.git"], &[]), "as many");
+    assert!(!is_exact(&own, &["in/checkouts/a"]));
+}
+
+/// Class: time that grows with the square of what masks removed: a policy with `**/.git` can remove one of every folder.
+#[test]
+fn what_masks_removed_is_counted_in_little_time() {
+    let count = 100_000;
+    let entries = Entries::new();
+    let masked: Vec<_> = (0..count)
+        .map(|n| format!("{n:06}/checkouts/x/.git"))
+        .collect();
+    let stage = Stage {
+        entries: &entries,
+        ids: &HashMap::new(),
+        masked: &masked,
+        tolerated: &HashSet::new(),
+        open: &|_| None,
+        target: &|_| None,
+    };
+    let managers = Managers::new([(&COMMITS as &dyn Adapter, Vec::new())]);
+    let start = Instant::now();
+    let found = inspect(&stage, &managers, &|| false, &|| false).unwrap();
+    assert_eq!(found[0].left_out, 0);
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
 }
