@@ -31,10 +31,11 @@ impl Host for CratesIo {
         &[]
     }
 
-    fn word_at(&self, package: &Package) -> Address {
+    fn word_at(&self, _: &Files, package: &Package) -> Address {
         Address {
             host: INDEX.to_owned(),
             path: format!("/{}", path_of(&package.name).unwrap_or_default()),
+            query: None,
         }
     }
 
@@ -45,6 +46,7 @@ impl Host for CratesIo {
         Address {
             host: ARCHIVES.to_owned(),
             path: format!("/crates/{name}/{name}-{version}.crate"),
+            query: None,
         }
     }
 
@@ -52,7 +54,7 @@ impl Host for CratesIo {
     fn message(&self, package: &Package, hash: &Hash) -> String {
         match hash {
             Hash::Sha256(hash) => format!("{package}:{}", hex_of(hash)),
-            Hash::Sha512(_) => package.to_string(),
+            Hash::Sha512(_) | Hash::Commit(_) => package.to_string(),
         }
     }
 

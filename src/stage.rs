@@ -167,6 +167,7 @@ impl Changes {
 fn packages_found(found: &[packages::Found]) -> Option<Packages> {
     let is_any = |one: &&packages::Found| {
         !(one.packages.is_empty() && one.loose.is_empty() && one.linked.is_empty())
+            || one.left_out > 0
     };
     let mut all: Vec<_> = found
         .iter()
@@ -232,6 +233,7 @@ fn counted(one: &packages::Found) -> PackagesFound {
         loose: one.loose.len() as u64,
         linked: one.linked.len() as u64,
         settings: one.settings.iter().map(|word| (*word).to_owned()).collect(),
+        unneeded: one.left_out,
         ..Default::default()
     }
 }
@@ -295,7 +297,8 @@ impl Stage {
         cwd: Option<&str>,
         masks: &[String],
     ) -> Result<Stage, Refusal> {
-        let masks = mask_matcher(masks)?;
+        let mut masks = mask_matcher(masks)?;
+        masks.extend(packages::left_out(project));
         let mut stage = Stage::open_run(work_root, run_id, &["project"])?;
         stage.fill(project, files, cwd, &masks)?;
         stage.built = stage.begun.elapsed();
@@ -372,7 +375,8 @@ impl Stage {
         masks: &[String],
         disk_mib: u64,
     ) -> Result<Stage, Refusal> {
-        let masks = mask_matcher(masks)?;
+        let mut masks = mask_matcher(masks)?;
+        masks.extend(packages::left_out(project));
         let mut stage = Stage::open_run(work_root, run_id, &[image::MOUNT_DIR, "project"])?;
         stage.fill_on_image(project, files, cwd, &masks, disk_mib)?;
         stage.built = stage.begun.elapsed();

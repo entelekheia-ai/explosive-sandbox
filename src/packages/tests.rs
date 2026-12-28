@@ -14,12 +14,15 @@ use crate::compose::tests::{Rig, git};
 use crate::repo::{hex, id_of};
 use crate::stage::Stage as Held;
 use crate::stage::tree::object;
+use crate::state::PathDifference;
 
 mod battery;
 mod cargos;
 mod commits;
 mod crates;
+pub(crate) mod left_out;
 mod npms;
+pub(crate) mod swifts;
 
 type Says<T> = Box<dyn Fn() -> T + Send + Sync>;
 
@@ -38,6 +41,13 @@ pub(crate) struct Made {
     reference: Says<Option<Reference>>,
     from_host: bool,
     lock: Says<Option<Lock>>,
+    /// Whether it says that its lockfile names commits.
+    locks_commits: bool,
+    /// What it says that a build does not need.
+    unneeded: Vec<&'static str>,
+    /// How long it takes to say so of one folder, and of how many it was asked.
+    slow: Duration,
+    asked: AtomicUsize,
     pub(crate) host: Option<&'static dyn Host>,
     pub(crate) swap: Option<&'static Swap>,
 }
@@ -60,6 +70,10 @@ impl Made {
             reference: Box::new(|| None),
             from_host: true,
             lock: Box::new(|| None),
+            locks_commits: false,
+            unneeded: Vec::new(),
+            slow: Duration::ZERO,
+            asked: AtomicUsize::new(0),
             host: None,
             swap: None,
         }
@@ -86,8 +100,8 @@ impl Adapter for Made {
     fn is_package(&self, package: &Package) -> bool {
         package.name.starts_with('a')
     }
-    fn tops(&self, _: &Look) -> Vec<String> {
-        self.tops.iter().map(|top| (*top).to_owned()).collect()
+    fn tops(&self, _: &Look) -> Result<Vec<String>, Incomplete> {
+        Ok(self.tops.iter().map(|top| (*top).to_owned()).collect())
     }
     fn project<'a>(&'a self, _: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete> {
         Ok(Box::new(self))
@@ -120,11 +134,36 @@ impl Adapter for Made {
         let all = ["lock", "link", "src-"];
         all.into_iter().find(|one| folded(name) == *one)
     }
+    fn locks_commits(&self) -> bool {
+        self.locks_commits
+    }
     fn swap(&self) -> Option<&'static Swap> {
         self.swap
     }
     fn host(&self) -> Option<&dyn Host> {
         self.host
+    }
+    fn unneeded(&self) -> Option<&dyn Unneeded> {
+        (!self.unneeded.is_empty()).then_some(self)
+    }
+}
+
+/// The places are right in one of its folders.
+impl Unneeded for Made {
+    fn top_of(&self, path: &str) -> Option<String> {
+        let folder = split(path).0;
+        self.tops.contains(&folder).then(|| folder.to_owned())
+    }
+    /// Each by a glob of its own.
+    fn of(&self, _: &Look, _: &str) -> Vec<Mask> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(self.slow);
+        let mask = |one: &&'static str| Mask {
+            above: String::new(),
+            below: one,
+            folders: vec![(*one).to_owned()],
+        };
+        self.unneeded.iter().map(mask).collect()
     }
 }
 
@@ -156,6 +195,20 @@ impl Project for &Made {
     }
 }
 
+/// The files of `caches`, whose repositories have a minute to be read.
+pub(crate) fn files(caches: &[Option<PathBuf>]) -> Files<'_> {
+    Files {
+        caches,
+        repos: repos(),
+    }
+}
+
+pub(crate) fn repos() -> &'static Repos {
+    Box::leak(Box::new(Repos::until(
+        Instant::now() + Duration::from_secs(60),
+    )))
+}
+
 /// What is found in the project of `rig` by `all`, each with one cache.
 fn found(rig: &Rig, all: Vec<Made>) -> Vec<Found> {
     let all = all.into_iter().map(|one| {
@@ -182,7 +235,8 @@ fn names(found: &Found) -> Vec<&str> {
 fn an_address_is_a_plain_host_and_a_plain_path_or_none() {
     let url = |host: &str, path: &str| {
         let (host, path) = (host.to_owned(), path.to_owned());
-        Address { host, path }.url()
+        let query = None;
+        Address { host, path, query }.url()
     };
     let good = url("a-b.example.org", "/@s%2fa/1.0.0%2bb~_").unwrap();
     assert_eq!(good.as_str(), "https://a-b.example.org/@s%2fa/1.0.0%2bb~_");
@@ -232,6 +286,20 @@ fn an_address_is_a_plain_host_and_a_plain_path_or_none() {
         assert_eq!(url("a.org", path), None, "{path:?}");
     }
     assert_eq!(url("a.org", &format!("/{}", "x".repeat(5000))), None);
+    // The one query is a value of its own, and no text of an adapter's is one.
+    let with = |host: &str, path: &str| {
+        let (host, path) = (host.to_owned(), path.to_owned());
+        let query = Some(address::Query::UploadPack);
+        Address { host, path, query }.url()
+    };
+    let own = "/x/info/refs?service=git-upload-pack";
+    let good = with("a.org", "/x/info/refs").unwrap();
+    assert_eq!(good.as_str(), format!("https://a.org{own}"));
+    assert_eq!(url("a.org", own), None);
+    for bad in ["", "/", "/x?y", "/x#", "/x/..", own] {
+        assert_eq!(with("a.org", bad), None, "{bad:?}");
+    }
+    assert_eq!(with("a.org:80", "/x"), None);
 }
 
 /// Class: a place that is not in the cache it is said to be in.
@@ -246,7 +314,7 @@ fn a_place_is_below_its_cache_or_not_opened() {
     write("out");
     std::os::unix::fs::symlink(rig.at("out"), rig.at("cache/link")).unwrap();
     let caches = [None, Some(rig.at("cache"))];
-    let files = Files(&caches);
+    let files = files(&caches);
     assert_eq!(files.read(1, "a/b", 1).as_deref(), Some(&b"x"[..]));
     assert_eq!(files.read(1, "a/b", 0), None);
     let out = rig.at("out");
@@ -417,120 +485,712 @@ fn a_package_is_of_the_outermost_folder_that_holds_it() {
     assert!(names(&all[1]).is_empty() && all[1].loose.is_empty());
 }
 
-/// A package that is a folder of a commit, and what is not that commit's.
-#[test]
-fn a_commit_is_hashed_again_and_its_tree_is_the_package() {
-    let rig = Rig::new(&[("x", "1"), ("lib/y", "2")]);
+/// Leaves a bare clone of the project's repository in the cache, and gives the name of its commit. The project is no repository any more.
+fn keep_bare(rig: &Rig) -> Id {
     let head = git(&rig.at("p"), &["rev-parse", "HEAD"]);
-    let name = id_of(&head).unwrap();
-    let kept = rig.at("p/.git/objects").join(&head[..2]).join(&head[2..]);
     std::fs::create_dir_all(rig.at("cache")).unwrap();
-    let keep =
-        |from: &Path| std::fs::write(rig.at("cache/commit"), std::fs::read(from).unwrap()).unwrap();
-    keep(&kept);
-    std::fs::remove_dir_all(rig.at("p/.git")).unwrap();
-    rig.write(&[("top/a/x", "1"), ("top/a/lib/y", "2")]);
-    let judge_as = |package: Package| {
-        let made = Made {
-            reference: Box::new(move || {
-                Some(Reference::Commit {
-                    package: package.clone(),
-                    object: Place::Cache(0, "commit".to_owned()),
-                    name,
-                })
-            }),
-            ..Made::new("made", &["top"], &["top/a"])
-        };
-        found(&rig, vec![made])
-            .remove(0)
-            .packages
-            .remove("top/a")
-            .unwrap()
-    };
-    let judge = || judge_as(package());
-    assert_eq!(judge().standing.is(), Compared::Intact);
-    let other = Package {
-        name: "not a".to_owned(),
-        ..package()
-    };
-    assert_eq!(judge_as(other).standing.is(), Compared::Unconfirmed);
-    let differs = |what: &str| {
-        let one = judge();
-        assert_eq!(one.standing.is(), Compared::Altered, "{what}");
-        let altered = one.altered.unwrap();
-        let paths: Vec<_> = altered.differences.iter().map(|d| &d.path[..]).collect();
-        assert_eq!((altered.count, paths), (1, vec!["."]), "{what}");
-        assert_eq!(altered.integrity, format!("git:{}", hex(&name)));
-    };
-    std::fs::create_dir(rig.at("p/top/a/empty")).unwrap();
-    differs("an empty folder");
-    std::fs::remove_dir(rig.at("p/top/a/empty")).unwrap();
-    rig.write(&[("top/a/more", "1")]);
-    differs("a file more");
-    std::fs::remove_file(rig.at("p/top/a/more")).unwrap();
-    rig.write(&[("top/a/x", "evil")]);
-    differs("another file");
-    // The commit of what is there, under the name of the one it was to be.
-    let tree = object("tree", b"").unwrap();
-    for (kind, content) in [
-        ("commit", format!("tree {}\n", hex(&tree))),
-        ("tree", String::new()),
-    ] {
-        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-        std::io::Write::write_all(
-            &mut zlib,
-            format!("{kind} {}\0{content}", content.len()).as_bytes(),
-        )
-        .unwrap();
-        std::fs::write(rig.at("cache/commit"), zlib.finish().unwrap()).unwrap();
-        assert_eq!(judge().standing.is(), Compared::Unconfirmed, "{kind}");
-    }
-    std::fs::remove_file(rig.at("cache/commit")).unwrap();
-    assert_eq!(judge().standing.is(), Compared::Unconfirmed);
+    git(&rig.at("cache"), &["clone", "-q", "--bare", "../p", "r"]);
+    std::fs::remove_dir_all(rig.at("p")).unwrap();
+    std::fs::create_dir(rig.at("p")).unwrap();
+    id_of(&head).unwrap()
 }
 
-/// A commit can have a file that is let through wherever it is, and then the package has it as it was published.
+/// An adapter that says that `top/a` is the folder of the commit `name` of the repository at `at` in the cache.
+fn by_commit(at: &'static str, name: Id) -> Made {
+    Made {
+        reference: Box::new(move || {
+            Some(Reference::Commit {
+                package: package(),
+                repository: Place::Cache(0, at.to_owned()),
+                name,
+            })
+        }),
+        ..Made::new("made", &["top"], &["top/a"])
+    }
+}
+
+/// What is found of that package.
+fn judge_at(rig: &Rig, at: &'static str, name: Id) -> Installed {
+    let mut one = found(rig, vec![by_commit(at, name)]).remove(0).packages;
+    one.remove("top/a").unwrap()
+}
+
+/// The hash that the list of a run has for that package.
+fn listed_at(rig: &Rig, at: &'static str, name: Id) -> Id {
+    let made: &'static dyn Adapter = Box::leak(Box::new(by_commit(at, name)));
+    let managers = Managers::new([(made, vec![Some(rig.at("cache"))])]);
+    let none = BTreeMap::new();
+    let stage = Held::create(&rig.at("w"), "r", Some(&rig.at("p")), &none, None).unwrap();
+    stage.hash(&managers, &|| false);
+    let members = stage.members(("folder", "x"), None, &|| false).unwrap();
+    let own = |one: &&String| one.contains("#top/a;");
+    let member = members.list.iter().find(own).unwrap();
+    let hash = member.split("swh:1:dir:").nth(1).unwrap();
+    id_of(&hash[..40]).unwrap()
+}
+
+/// How the package differs, by the path and the kind.
+fn differing(one: &Installed) -> Vec<(&str, PathDifference)> {
+    let altered = one.altered.as_ref().unwrap();
+    assert_eq!(altered.count, altered.differences.len() as u64);
+    let each = altered.differences.iter();
+    each.map(|one| (&one.path[..], one.kind)).collect()
+}
+
+/// A package that is the folder of a commit, from a repository as a clone leaves it and from one that is packed, and each way to be another.
 #[test]
-fn a_file_that_is_let_through_is_the_commits_or_none() {
+fn a_folder_of_a_commit_is_compared_file_by_file() {
+    use PathDifference::{Added, Missing, Modified};
+    for is_packed in [false, true] {
+        let rig = Rig::bare();
+        let p = rig.at("p");
+        git(&p, &["init", "-q", "-b", "main"]);
+        let own = [("lib/y", "2"), ("x", "1"), ("lib/z/w", "x")];
+        rig.write(&own);
+        std::os::unix::fs::symlink("x", rig.at("p/link")).unwrap();
+        rig.commit();
+        // So that a pack has deltas.
+        rig.write(&[("lib/y", "3")]);
+        rig.commit();
+        rig.write(&own);
+        rig.commit();
+        let name = keep_bare(&rig);
+        let bare = rig.at("cache/r");
+        if is_packed {
+            git(&bare, &["repack", "-adq"]);
+            assert!(!bare.join("objects").join(&hex(&name)[..2]).exists());
+        }
+        let a = rig.at("p/top/a");
+        let fill = || {
+            let _ = std::fs::remove_dir_all(&a);
+            rig.write(
+                &own.map(|(path, text)| (["top/a/", path].concat(), text))
+                    .each_ref()
+                    .map(|(path, text)| (&path[..], *text)),
+            );
+            std::os::unix::fs::symlink("x", a.join("link")).unwrap();
+        };
+        let judge = || judge_at(&rig, "r", name);
+        fill();
+        assert_eq!(judge().standing.is(), Compared::Intact);
+        type Spoil = fn(&Path);
+        let cases: &[(Spoil, &[(&str, PathDifference)])] = &[
+            (
+                |a| std::fs::create_dir(a.join("empty")).unwrap(),
+                &[("empty", Added)],
+            ),
+            (
+                |a| std::fs::write(a.join("lib/more"), "1").unwrap(),
+                &[("lib/more", Added)],
+            ),
+            (
+                |a| std::fs::write(a.join("x"), "evil").unwrap(),
+                &[("x", Modified)],
+            ),
+            (
+                |a| std::fs::remove_file(a.join("x")).unwrap(),
+                &[("x", Missing)],
+            ),
+            (
+                |a| std::fs::remove_dir_all(a.join("lib/z")).unwrap(),
+                &[("lib/z/w", Missing)],
+            ),
+            (
+                |a| {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(a.join("x"), PermissionsExt::from_mode(0o755))
+                        .unwrap();
+                },
+                &[("x", Modified)],
+            ),
+            (
+                |a| {
+                    std::fs::remove_file(a.join("link")).unwrap();
+                    std::fs::write(a.join("link"), "x").unwrap();
+                },
+                &[("link", Modified)],
+            ),
+            (
+                |a| {
+                    std::fs::remove_file(a.join("lib/z/w")).unwrap();
+                    std::os::unix::fs::symlink("x", a.join("lib/z/w")).unwrap();
+                    std::fs::write(a.join("b"), "1").unwrap();
+                },
+                &[("b", Added), ("lib/z/w", Modified)],
+            ),
+        ];
+        for (n, (spoil, want)) in cases.iter().enumerate() {
+            fill();
+            spoil(&a);
+            let one = judge();
+            assert_eq!(one.standing.is(), Compared::Altered, "{n}");
+            assert_eq!(differing(&one), *want, "{n}");
+            let altered = one.altered.unwrap();
+            assert_eq!(altered.integrity, format!("git:{}", hex(&name)));
+        }
+    }
+}
+
+/// Class: a package that nobody can tell anything of, called altered or as published, for a repository that is another than it says or that cannot be read.
+#[test]
+fn a_repository_that_cannot_be_read_says_nothing() {
+    let new = |args: &[&str]| {
+        let rig = Rig::bare();
+        git(
+            &rig.at("p"),
+            &[&["init", "-q", "-b", "main"], args].concat(),
+        );
+        rig.write(&[("x", "1"), ("lib/y", "2")]);
+        rig.commit();
+        rig
+    };
+    let fill = |rig: &Rig, x: &str| rig.write(&[("top/a/x", x), ("top/a/lib/y", "2")]);
+    let nothing = |rig: &Rig, at, name, what: &str| {
+        for x in ["1", "evil"] {
+            fill(rig, x);
+            let one = judge_at(rig, at, name);
+            assert_eq!(one.standing.is(), Compared::Unconfirmed, "{what}, {x}");
+            assert!(one.altered.is_none(), "{what}, {x}");
+        }
+    };
+    let packed = || {
+        let rig = new(&[]);
+        let name = keep_bare(&rig);
+        git(&rig.at("cache/r"), &["repack", "-adq"]);
+        let of = |end: &str| -> PathBuf {
+            let packs = std::fs::read_dir(rig.at("cache/r/objects/pack")).unwrap();
+            let mut all = packs.map(|file| file.unwrap().path());
+            all.find(|path| path.extension().unwrap() == end).unwrap()
+        };
+        let (pack, index) = (of("pack"), of("idx"));
+        fill(&rig, "1");
+        assert_eq!(judge_at(&rig, "r", name).standing.is(), Compared::Intact);
+        (rig, name, pack, index)
+    };
+    let replace = |path: &Path, bytes: &[u8]| {
+        // git leaves them read-only.
+        std::fs::remove_file(path).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    };
+
+    // A link in the place of a pack, of its index, of the repository, and on the way to it.
+    for is_index in [false, true] {
+        let (rig, name, pack, index) = packed();
+        let one = if is_index { index } else { pack };
+        std::fs::rename(&one, rig.at("away")).unwrap();
+        std::os::unix::fs::symlink(rig.at("away"), &one).unwrap();
+        nothing(&rig, "r", name, "a link in the place of a pack");
+    }
+    let (rig, name, ..) = packed();
+    std::os::unix::fs::symlink("r", rig.at("cache/link")).unwrap();
+    std::os::unix::fs::symlink(".", rig.at("cache/way")).unwrap();
+    for at in ["link", "way/r", "../cache/r", "r/", "/r", "r/.", "none", ""] {
+        nothing(&rig, at, name, at);
+    }
+    std::fs::rename(rig.at("cache/r/objects"), rig.at("objects")).unwrap();
+    nothing(&rig, "r", name, "no objects");
+    std::os::unix::fs::symlink(rig.at("objects"), rig.at("cache/r/objects")).unwrap();
+    nothing(&rig, "r", name, "its objects are a link");
+    std::fs::remove_file(rig.at("cache/r/objects")).unwrap();
+    // Another store that has them, by a file that git follows.
+    std::fs::create_dir_all(rig.at("cache/r/objects/info")).unwrap();
+    let store = rig.at("objects");
+    std::fs::write(
+        rig.at("cache/r/objects/info/alternates"),
+        store.to_str().unwrap(),
+    )
+    .unwrap();
+    git(&rig.at("cache/r"), &["cat-file", "-e", &hex(&name)]);
+    nothing(&rig, "r", name, "alternates");
+
+    // Broken in every way that a cut or another byte gives.
+    for is_index in [false, true] {
+        let (rig, name, pack, index) = packed();
+        let one = if is_index { index } else { pack };
+        let whole = std::fs::read(&one).unwrap();
+        for cut in [0, 1, 7, 8, 12, 40, 1031, 1032, 1040, whole.len() / 2] {
+            // What is before the cut in a pack can be all that is asked for, and has its hash.
+            if cut < if is_index { whole.len() } else { 41 } {
+                replace(&one, &whole[..cut]);
+                nothing(&rig, "r", name, &format!("cut at {cut}, {is_index}"));
+            }
+        }
+        replace(&one, &vec![0xff; whole.len()]);
+        nothing(&rig, "r", name, "all ones");
+        if is_index {
+            // Counts and offsets that lead out of the files.
+            for from in [8, 1032] {
+                let mut bytes = whole.clone();
+                bytes[from..].fill(0xff);
+                replace(&one, &bytes);
+                nothing(&rig, "r", name, "offsets");
+            }
+        }
+    }
+
+    // The commit is there and a tree is not: the folder can be right but for a submodule, and nobody can tell.
+    let rig = new(&[]);
+    let below = git(&rig.at("p"), &["rev-parse", "HEAD:lib"]);
+    let top = git(&rig.at("p"), &["rev-parse", "HEAD^{tree}"]);
+    let name = keep_bare(&rig);
+    let object = |id: &str| rig.at("cache/r/objects").join(&id[..2]).join(&id[2..]);
+    let commit = std::fs::read(object(&hex(&name))).unwrap();
+    for id in [below, top] {
+        std::fs::remove_file(object(&id)).unwrap();
+        // The hash of the folder is enough for one that is the commit's.
+        fill(&rig, "1");
+        assert_eq!(judge_at(&rig, "r", name).standing.is(), Compared::Intact);
+        fill(&rig, "evil");
+        assert_eq!(
+            judge_at(&rig, "r", name).standing.is(),
+            Compared::Unconfirmed
+        );
+    }
+    // Another commit under the name of the one it was to be.
+    let other = hex(&name).replace(|c| c != '0', "1");
+    std::fs::create_dir_all(object(&other).parent().unwrap()).unwrap();
+    std::fs::write(object(&other), commit).unwrap();
+    nothing(&rig, "r", id_of(&other).unwrap(), "another commit");
+
+    // Forms that are not read. In the second all its objects could be.
+    let rig = new(&["--object-format=sha256"]);
+    let head = git(&rig.at("p"), &["rev-parse", "HEAD"]);
+    std::fs::create_dir(rig.at("cache")).unwrap();
+    git(&rig.at("cache"), &["clone", "-q", "--bare", "../p", "r"]);
+    let short = id_of(&head[..40]).unwrap();
+    nothing(&rig, "r", short, "SHA-256");
+    git(&rig.at("cache/r"), &["repack", "-adq"]);
+    nothing(&rig, "r", short, "SHA-256, packed");
+    let rig = new(&["--ref-format=reftable"]);
+    let head = git(&rig.at("p"), &["rev-parse", "HEAD"]);
+    std::fs::create_dir(rig.at("cache")).unwrap();
+    std::fs::rename(rig.at("p/.git"), rig.at("cache/r")).unwrap();
+    let name = id_of(&head).unwrap();
+    nothing(&rig, "r", name, "reftables");
+    std::fs::remove_dir_all(rig.at("cache/r/reftable")).unwrap();
+    fill(&rig, "1");
+    assert_eq!(judge_at(&rig, "r", name).standing.is(), Compared::Intact);
+}
+
+/// Class: a setting of a repository that is obeyed. git would run the first of these as it reads.
+#[test]
+fn nothing_that_a_repository_of_a_cache_configures_is_run_or_obeyed() {
+    let rig = Rig::new(&[("x", "1")]);
+    let name = keep_bare(&rig);
+    let ran = rig.at("ran");
+    let config = format!(
+        "[core]\n\tbare = false\n\trepositoryformatversion = 99\n\tfsmonitor = touch {0}\n\tworktree = /\n[include]\n\tpath = {0}\n",
+        ran.display()
+    );
+    std::fs::write(rig.at("cache/r/config"), config).unwrap();
+    rig.write(&[("top/a/x", "1")]);
+    assert_eq!(judge_at(&rig, "r", name).standing.is(), Compared::Intact);
+    assert!(!ran.exists());
+}
+
+/// Class: more read or held than there may be of the trees of one commit.
+#[test]
+fn a_commit_over_the_bounds_says_nothing() {
+    let rig = Rig::new(&[("x", "1")]);
+    rig.write(&[("top/a/x", "1")]);
+    let at = rig.at("cache/r/objects");
+    let keep = |kind: &str, content: &[u8]| -> Id {
+        let id = object(kind, content).unwrap();
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        let head = format!("{kind} {}\0", content.len());
+        std::io::Write::write_all(&mut zlib, &[head.as_bytes(), content].concat()).unwrap();
+        let to = at.join(&hex(&id)[..2]);
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(to.join(&hex(&id)[2..]), zlib.finish().unwrap()).unwrap();
+        id
+    };
+    let commit = |tree: Id| keep("commit", format!("tree {}\n\nx\n", hex(&tree)).as_bytes());
+    let entry =
+        |mode: &str, name: &str, id: Id| [format!("{mode} {name}\0").as_bytes(), &id].concat();
+    let nested = |depth: usize, name: &str| {
+        let blob = object("blob", b"1").unwrap();
+        let mut tree = keep("tree", &entry("100644", "x", blob));
+        for _ in 1..depth {
+            tree = keep("tree", &entry("40000", name, tree));
+        }
+        commit(tree)
+    };
+    let is = |name: Id| judge_at(&rig, "r", name).standing.is();
+    let blob = object("blob", b"1").unwrap();
+    // In two folders: a tree has a bound in bytes too.
+    let files = |count: usize| -> Id {
+        let half = |all: std::ops::Range<usize>| {
+            let each = all.map(|n| entry("100644", &format!("{n:06}"), blob));
+            keep("tree", &each.collect::<Vec<_>>().concat())
+        };
+        let (a, b) = (half(0..count / 2), half(count / 2..count));
+        commit(keep(
+            "tree",
+            &[entry("40000", "a", a), entry("40000", "b", b)].concat(),
+        ))
+    };
+    assert_eq!(is(nested(64, "d")), Compared::Altered);
+    assert_eq!(is(nested(65, "d")), Compared::Unconfirmed, "depth");
+    assert_eq!(is(nested(2, &"d".repeat(4094))), Compared::Altered);
+    assert_eq!(
+        is(nested(2, &"d".repeat(4095))),
+        Compared::Unconfirmed,
+        "path"
+    );
+    let one = judge_at(&rig, "r", files(99_998));
+    let altered = one.altered.unwrap();
+    // One more and all of them missing, of which the first are told.
+    assert_eq!((altered.count, altered.differences.len()), (99_999, 50));
+    assert_eq!(altered.differences[49].path, "a/000049");
+    assert_eq!(is(files(99_999)), Compared::Unconfirmed, "entries");
+    // A name that is no text can be in no stage, and is none that can be told.
+    let bad = [&b"100644 \xff\0"[..], &blob].concat();
+    assert_eq!(is(commit(keep("tree", &bad))), Compared::Unconfirmed);
+    // A commit over the bound of an object.
+    let long = format!(
+        "tree {}\n\n{}",
+        hex(&keep("tree", b"")),
+        "x".repeat(2 << 20)
+    );
+    assert_eq!(is(keep("commit", long.as_bytes())), Compared::Unconfirmed);
+    let long = &long[..2 << 20];
+    assert_eq!(is(keep("commit", long.as_bytes())), Compared::Altered);
+}
+
+/// Class: files that nothing vouches for, called the commit's, or the package called altered for them: a commit has of a submodule only the name.
+#[test]
+fn a_package_with_a_submodule_is_neither_as_its_commit_nor_altered() {
+    let rig = Rig::new(&[("x", "1")]);
+    git(&rig.at("p"), &["clone", "-q", ".", "../other"]);
+    git(
+        &rig.at("p"),
+        &["submodule", "add", "-q", "../other", "deps/sub"],
+    );
+    rig.commit();
+    let of = git(&rig.at("p"), &["rev-parse", "HEAD:deps/sub"]);
+    let modules = std::fs::read_to_string(rig.at("p/.gitmodules")).unwrap();
+    let name = keep_bare(&rig);
+    let fill = || {
+        let _ = std::fs::remove_dir_all(rig.at("p/top"));
+        rig.write(&[("top/a/x", "1"), ("top/a/.gitmodules", &modules)]);
+        std::fs::create_dir_all(rig.at("p/top/a/deps/sub")).unwrap();
+    };
+    let judge = || judge_at(&rig, "r", name);
+    let is_open = |what: &str, kind| {
+        let one = judge();
+        assert_eq!(one.standing.is(), Compared::Unconfirmed, "{what}");
+        assert_eq!(differing(&one), [("deps/sub", kind)], "{what}");
+        assert_eq!(one.lock, None);
+        let altered = one.altered.unwrap();
+        assert!(compare::is_by_submodules(&altered));
+        let original = altered.differences[0].original.as_deref();
+        assert_eq!(original, Some(&format!("swh:1:rev:{of}")[..]));
+    };
+    fill();
+    is_open("as git leaves it", PathDifference::Modified);
+    rig.write(&[("top/a/deps/sub/x", "any"), ("top/a/deps/sub/in/y", "any")]);
+    is_open("filled", PathDifference::Modified);
+    std::fs::remove_dir_all(rig.at("p/top/a/deps")).unwrap();
+    is_open("none", PathDifference::Missing);
+
+    let is_altered = |want: &[(&str, PathDifference)]| {
+        let one = judge();
+        assert_eq!(one.standing.is(), Compared::Altered);
+        assert_eq!(differing(&one), want);
+    };
+    fill();
+    rig.write(&[("top/a/deps/more", "1")]);
+    is_altered(&[("deps/more", PathDifference::Added)]);
+    // A name that only starts as the submodule's is not in it.
+    fill();
+    rig.write(&[("top/a/deps/sub-/x", "1")]);
+    is_altered(&[("deps/sub-/x", PathDifference::Added)]);
+    // What is at its path has to be a folder: a link leads elsewhere.
+    fill();
+    std::fs::remove_dir(rig.at("p/top/a/deps/sub")).unwrap();
+    std::os::unix::fs::symlink("../x", rig.at("p/top/a/deps/sub")).unwrap();
+    is_altered(&[("deps/sub", PathDifference::Modified)]);
+}
+
+/// A commit can have a file that is let through wherever it is, by any content. Finder writes over it, and leaves others beside.
+#[test]
+fn a_file_that_is_let_through_leaves_a_folder_the_commits() {
     let finder = super::npm::tests::FINDER;
-    for tracked in [true, false] {
+    let later = format!("{finder}later");
+    for tracked in [None, Some(finder), Some("text")] {
         let rig = Rig::new(&[("x", "1")]);
-        if tracked {
-            rig.write(&[("only/.DS_Store", finder)]);
+        if let Some(text) = tracked {
+            rig.write(&[("only/.DS_Store", text), ("lib/.DS_Store", finder)]);
             rig.commit();
         }
-        let head = git(&rig.at("p"), &["rev-parse", "HEAD"]);
-        let name = id_of(&head).unwrap();
-        let kept = rig.at("p/.git/objects").join(&head[..2]).join(&head[2..]);
-        std::fs::create_dir_all(rig.at("cache")).unwrap();
-        std::fs::copy(kept, rig.at("cache/commit")).unwrap();
-        std::fs::remove_dir_all(rig.at("p/.git")).unwrap();
-        let judge = || {
-            let made = Made {
-                reference: Box::new(move || {
-                    Some(Reference::Commit {
-                        package: package(),
-                        object: Place::Cache(0, "commit".to_owned()),
-                        name,
-                    })
-                }),
-                ..Made::new("made", &["top"], &["top/a"])
-            };
-            let mut one = found(&rig, vec![made]).remove(0).packages;
-            one.remove("top/a").unwrap().standing.is()
-        };
+        let name = keep_bare(&rig);
         rig.write(&[("top/a/x", "1")]);
-        if tracked {
-            rig.write(&[("top/a/only/.DS_Store", finder)]);
+        if let Some(text) = tracked {
+            rig.write(&[
+                ("top/a/only/.DS_Store", text),
+                ("top/a/lib/.DS_Store", finder),
+            ]);
         }
-        assert_eq!(judge(), Compared::Intact, "{tracked}");
-        rig.write(&[("top/a/.DS_Store", finder)]);
-        let want = match tracked {
-            // It is let through beside the commit's files, and not beside another that the commit has.
-            true => Compared::Altered,
-            false => Compared::Intact,
+        let judge = || judge_at(&rig, "r", name).standing.is();
+        // The hash that the composition has for the package is one of those that a comparison later goes by.
+        let known = || {
+            let caches = [Some(rig.at("cache"))];
+            let place = Place::Cache(0, "r".to_owned());
+            let of = compare::OfCommit::read(&files(&caches), &place, name, &|| false);
+            let ids = of.ok().unwrap().contents().unwrap();
+            ids.contains(&listed_at(&rig, "r", name))
         };
-        assert_eq!(judge(), want, "{tracked}, and one more");
+        assert_eq!((judge(), known()), (Compared::Intact, true), "{tracked:?}");
+        rig.write(&[("top/a/.DS_Store", finder)]);
+        assert_eq!(
+            (judge(), known()),
+            (Compared::Intact, true),
+            "{tracked:?}, one more"
+        );
+        if tracked.is_some() {
+            rig.write(&[("top/a/only/.DS_Store", &later)]);
+            assert_eq!(
+                (judge(), known()),
+                (Compared::Intact, true),
+                "{tracked:?}, written over"
+            );
+            rig.write(&[("top/a/only/.DS_Store", "code")]);
+            assert_eq!(
+                (judge(), known()),
+                (Compared::Altered, false),
+                "{tracked:?}, not Finder's"
+            );
+        }
+    }
+}
+
+/// One repository is opened once for all that ask, and past the deadline there is no list, which another time would be another one.
+#[test]
+fn the_repositories_of_a_run_are_opened_once_and_have_one_deadline() {
+    let rig = Rig::new(&[("x", "1")]);
+    let name = keep_bare(&rig);
+    let caches = [Some(rig.at("cache"))];
+    let place = Place::Cache(0, "r".to_owned());
+    let of = |repos: &Repos| {
+        let files = Files {
+            caches: &caches,
+            repos,
+        };
+        compare::OfCommit::read(&files, &place, name, &|| false)
+    };
+    let repos = repos();
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| assert!(of(repos).is_ok()));
+        }
+    });
+    assert_eq!(repos.count(), 1);
+    let late = of(&Repos::until(Instant::now()));
+    assert!(matches!(late, Err(crate::repo::NoCommit::OutOfTime)));
+    // A panic of who reads it is none of who asks.
+    let panics = repos.read::<()>(&rig.at("cache/r"), |_| panic!("as others' code can"));
+    assert_eq!(panics, Err(crate::repo::NoCommit::Unreadable));
+
+    rig.write(&[("top/a/x", "1")]);
+    let manager = Manager {
+        adapter: Box::leak(Box::new(by_commit("r", name))),
+        caches: caches.to_vec(),
+    };
+    let none = BTreeMap::new();
+    let held = Held::create(&rig.at("w"), "r", Some(&rig.at("p")), &none, None).unwrap();
+    let contents = held.hash(&Managers::new([]), &|| false);
+    let entry = |(path, kind): (&str, Kind)| {
+        let stat = crate::stage::tree::Stat::NONE;
+        (path.to_owned(), crate::stage::tree::Entry { kind, stat })
+    };
+    let file = Kind::File { exec: false };
+    let all = [("top", Kind::Dir), ("top/a", Kind::Dir), ("top/a/x", file)];
+    let entries: Entries = all.map(entry).into();
+    let stage = Stage {
+        entries: &entries,
+        ids: &contents.ids,
+        masked: &[],
+        tolerated: &HashSet::new(),
+        open: &|_| None,
+        target: &|_| None,
+    };
+    let nobody = Owners::new();
+    let one = |repos: &Repos| {
+        let folders = Folders::Tops(BTreeSet::from(["top".to_owned()]));
+        let hidden = Hidden {
+            by: &nobody,
+            from: 0,
+        };
+        inspect_one(&stage, &manager, folders, hidden, repos, &|| false, &|| {
+            false
+        })
+    };
+    assert_eq!(one(repos).unwrap().packages.len(), 1);
+    let late = one(&Repos::until(Instant::now()));
+    assert_eq!(late.err(), Some(Incomplete::OutOfTime));
+}
+
+/// Class: a time that is the product of two counts, of the files that are missing and of the paths a mask took out; and a path told as masked for how it starts.
+#[test]
+fn a_missing_file_is_masked_by_its_path_or_a_folder_above_it_and_many_take_little_time() {
+    let rig = Rig::new(&[("masked", "1"), ("in/a/x", "1"), ("inner", "1")]);
+    for n in 0..200 {
+        let each = (0..200).map(|m| (format!("more/{n}/{m}"), "1"));
+        let each: Vec<_> = each.collect();
+        rig.write(&each.iter().map(|(at, x)| (&at[..], *x)).collect::<Vec<_>>());
+    }
+    git(&rig.at("p"), &["add", "-A"]);
+    git(&rig.at("p"), &["commit", "-qm", "x"]);
+    let name = keep_bare(&rig);
+    let made = by_commit("r", name);
+    let manager = Manager {
+        adapter: Box::leak(Box::new(made)),
+        caches: vec![Some(rig.at("cache"))],
+    };
+    let entry = |(path, kind): (&str, Kind)| {
+        let stat = crate::stage::tree::Stat::NONE;
+        (path.to_owned(), crate::stage::tree::Entry { kind, stat })
+    };
+    let file = Kind::File { exec: false };
+    let all = [("top", Kind::Dir), ("top/a", Kind::Dir), ("top/a/x", file)];
+    let entries: Entries = all.map(entry).into();
+    let own = [
+        "top/a/masked",
+        "top/a/in",
+        "top/a/mor",
+        "top/a/more/0/1",
+        "x",
+    ];
+    let own = own.map(str::to_owned).into_iter();
+    let masked: Vec<_> = { (0..20_000).map(|n| format!("s/{n}/.env")) }
+        .chain(own)
+        .collect();
+    let stage = Stage {
+        entries: &entries,
+        ids: &HashMap::from([("top/a/x".to_owned(), [1; 20])]),
+        masked: &masked,
+        tolerated: &HashSet::new(),
+        open: &|_| None,
+        target: &|_| None,
+    };
+    let nobody = Owners::new();
+    let repos = Repos::until(Instant::now() + READING);
+    let folders = Folders::Tops(BTreeSet::from(["top".to_owned()]));
+    let hidden = Hidden {
+        by: &nobody,
+        from: 0,
+    };
+    let start = Instant::now();
+    let found = inspect_one(
+        &stage,
+        &manager,
+        folders,
+        hidden,
+        &repos,
+        &|| false,
+        &|| false,
+    );
+    let took = start.elapsed();
+    let one = found.unwrap().packages.remove("top/a").unwrap();
+    let altered = one.altered.unwrap();
+    assert!(altered.count > 40_000, "{}", altered.count);
+    let kinds: Vec<_> = { altered.differences.iter() }
+        .filter(|one| !one.path.starts_with("more/"))
+        .map(|one| (&one.path[..], one.kind))
+        .collect();
+    use PathDifference::{Masked, Missing};
+    let want = [("in/a/x", Masked), ("inner", Missing), ("masked", Masked)];
+    assert_eq!(kinds, want);
+    let more = altered.differences.iter();
+    let more = more.filter(|one| one.path.starts_with("more/"));
+    for one in more {
+        assert_eq!(one.kind == Masked, one.path == "more/0/1", "{}", one.path);
+    }
+    println!("{took:?}");
+    assert!(took < Duration::from_secs(4), "{took:?}");
+}
+
+/// Class: a word of the scale that a lockfile does not give: a hash of one kind taken for one of another, or a commit for another.
+#[test]
+fn a_lockfile_vouches_for_the_commit_that_it_names_and_for_no_archive() {
+    let rig = Rig::new(&[("x", "1")]);
+    let name = keep_bare(&rig);
+    rig.write(&[("lock", "1"), ("top/a/x", "1")]);
+    let mut long = [0; 32];
+    long[..20].copy_from_slice(&name);
+    let judge = |hash: Hash, locks_commits: bool| {
+        let lock = move || {
+            Some(Lock {
+                path: "lock".to_owned(),
+                package: package(),
+                hash,
+            })
+        };
+        let made = Made {
+            lock: Box::new(lock),
+            locks_commits,
+            ..by_commit("r", name)
+        };
+        let one = found(&rig, vec![made]).remove(0).packages.remove("top/a");
+        let one = one.unwrap();
+        assert_eq!(one.standing.is(), Compared::Intact);
+        one.lock.is_some()
+    };
+    assert!(judge(Hash::Commit(name), true));
+    assert!(
+        !judge(Hash::Commit(name), false),
+        "it is said to name archives"
+    );
+    assert!(!judge(Hash::Commit([0; 20]), true), "another commit");
+    for is_commits in [true, false] {
+        assert!(!judge(Hash::Sha256(long), is_commits), "{is_commits}");
+    }
+    let (rig, reference) = kept();
+    let Reference::Archive { hash, .. } = reference(package()) else {
+        unreachable!()
+    };
+    rig.write(&[("lock", "1")]);
+    for locks_commits in [false, true] {
+        let made = Made {
+            lock: Box::new(move || {
+                Some(Lock {
+                    path: "lock".to_owned(),
+                    package: package(),
+                    hash,
+                })
+            }),
+            locks_commits,
+            reference: Box::new(move || Some(reference(package()))),
+            ..Made::new("made", &["top"], &["top/a"])
+        };
+        let one = found(&rig, vec![made]).remove(0).packages.remove("top/a");
+        assert_eq!(one.unwrap().lock.is_some(), !locks_commits);
+    }
+}
+
+/// The commit of a tag, as a cache has it: loose or packed, annotated or not.
+#[test]
+fn a_reference_of_a_repository_leads_to_its_commit() {
+    let rig = Rig::new(&[("x", "1")]);
+    git(&rig.at("p"), &["tag", "1.0.0"]);
+    git(&rig.at("p"), &["tag", "-a", "-m", "x", "1.1.0"]);
+    let name = keep_bare(&rig);
+    let caches = [Some(rig.at("cache"))];
+    let of = |name: &str| files(&caches).reference(0, "r", &[name.to_owned()]);
+    for _ in 0..2 {
+        assert_eq!(of("refs/tags/1.0.0"), Some(name));
+        assert_eq!(of("refs/tags/1.1.0"), Some(name));
+        for bad in [
+            "refs/tags/1",
+            "1.0.0",
+            "HEAD",
+            &hex(&name),
+            "refs/../HEAD",
+            "",
+        ] {
+            assert_eq!(of(bad), None, "{bad}");
+        }
+        git(&rig.at("cache/r"), &["pack-refs", "--all"]);
     }
 }
 
@@ -645,16 +1305,11 @@ fn kept() -> (Rig, impl Fn(Package) -> Reference + Copy + Send + Sync) {
 #[test]
 fn the_engine_bounds_the_name_of_a_package() {
     let rig = Rig::new(&[("x", "1")]);
-    let head = git(&rig.at("p"), &["rev-parse", "HEAD"]);
-    let name = id_of(&head).unwrap();
-    let kept_at = rig.at("p/.git/objects").join(&head[..2]).join(&head[2..]);
-    std::fs::create_dir_all(rig.at("cache")).unwrap();
-    std::fs::copy(kept_at, rig.at("cache/commit")).unwrap();
-    std::fs::remove_dir_all(rig.at("p/.git")).unwrap();
+    let name = keep_bare(&rig);
     rig.write(&[("top/a/x", "1")]);
-    let by_commit = move |package| Reference::Commit {
+    let of_commit = move |package| Reference::Commit {
         package,
-        object: Place::Cache(0, "commit".to_owned()),
+        repository: Place::Cache(0, "r".to_owned()),
         name,
     };
     let (by_archive, reference) = kept();
@@ -676,7 +1331,7 @@ fn the_engine_bounds_the_name_of_a_package() {
     for good in [package(), longest] {
         let none = Err(NotAsked::NoEvidence);
         for (rig, reference) in [
-            (&rig, by_commit(good.clone())),
+            (&rig, of_commit(good.clone())),
             (&by_archive, reference(good.clone())),
         ] {
             let one = judge(rig, none.clone(), Some(reference));
@@ -694,7 +1349,7 @@ fn the_engine_bounds_the_name_of_a_package() {
     ] {
         let none = Err(NotAsked::NoEvidence);
         let all = [
-            judge(&rig, none.clone(), Some(by_commit(bad.clone()))),
+            judge(&rig, none.clone(), Some(of_commit(bad.clone()))),
             judge(&by_archive, none, Some(reference(bad.clone()))),
             judge(&rig, Ok(bad), None),
         ];

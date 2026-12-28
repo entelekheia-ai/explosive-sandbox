@@ -264,7 +264,7 @@ impl<'a> Tree<'a> {
         out: &mut Vec<Difference>,
     ) -> Result<(), NoCommit> {
         let mut tracked = HashSet::new();
-        for entry in repo.tree(tree)? {
+        for entry in repo.tree_within(tree, *left)? {
             let len = path.len() + 1 + entry.name.len();
             let rest = left.0.checked_sub(1).zip(left.1.checked_sub(len));
             *left = rest

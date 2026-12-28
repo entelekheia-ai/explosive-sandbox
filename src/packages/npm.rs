@@ -89,11 +89,11 @@ impl Adapter for Npm {
         is_name(&package.name) && is_version(&package.version)
     }
 
-    fn tops(&self, look: &Look) -> Vec<String> {
+    fn tops(&self, look: &Look) -> Result<Vec<String>, Incomplete> {
         let folders = look.entries().filter(|(path, kind)| {
             *kind == Kind::Dir && split(path).1 == MODULES && outermost(path) == Some(path)
         });
-        folders.map(|(path, _)| path.to_owned()).collect()
+        Ok(folders.map(|(path, _)| path.to_owned()).collect())
     }
 
     fn project<'a>(&'a self, look: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete> {

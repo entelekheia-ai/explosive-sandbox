@@ -2,16 +2,18 @@
 //! Comparing a package with what it should be. [`Standing`] is made here alone: its field is private to this module, so no adapter can
 //! give one.
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
 
 use super::archive::{self, Archive, MAX_ARCHIVE};
-use super::cache::is_plain;
-use super::commit::tree_of;
+use super::cache::{Files, is_plain};
+use super::commit::{Folder, Tracked};
 use super::{
-    Adapter, Hash, Layout, Lock, Look, Package, Project, Reference, Swap, TOLERATED, above,
+    Adapter, Hash, Layout, Lock, Look, Package, Place, Project, Reference, Swap, TOLERATED, above,
     is_tolerated, up_from,
 };
+use crate::repo::{NoCommit, Repo, hex};
 use crate::stage::swhid;
 use crate::stage::tree::{Id, Kind, folder_of, split};
 use crate::state::{Incomplete, PackageAltered, PackageDifference, PackageDoubted, PathDifference};
@@ -112,13 +114,15 @@ pub(super) fn installed(
     let ask = claim.ask.ok().filter(is_package);
     let ask_as_reference = claim.ask_as_reference.filter(is_package);
     let lock = claim.lock;
-    let lock = lock.filter(|lock| governs(look, tops, &lock.path, folder));
+    let is_kind = |lock: &Lock| matches!(lock.hash, Hash::Commit(_)) == adapter.locks_commits();
+    let lock = lock.filter(|lock| is_kind(lock) && governs(look, tops, &lock.path, folder));
     let compared_with = match &claim.reference {
         Some(Reference::Archive { hash, .. }) => Some(*hash),
-        _ => None,
+        Some(Reference::Commit { name, .. }) => Some(Hash::Commit(*name)),
+        None => None,
     };
     let of = |standing, ask: &Option<Package>, package: Option<Package>, altered| {
-        // What an adapter says of the two goes for nothing: the archive that it was compared with is the one the lockfile has.
+        // What an adapter says of the two goes for nothing: the archive or the commit that it was compared with is the one the lockfile has.
         let names = |lock: &&Lock| match standing {
             Compared::Intact => compared_with == Some(lock.hash),
             Compared::Claimed | Compared::Unconfirmed => true,
@@ -146,6 +150,7 @@ pub(super) fn installed(
         Some(package) => of(Compared::Claimed, &ask, Some(package.clone()), None),
         None => of(Compared::Unconfirmed, &ask, declared.clone(), None),
     };
+    let mut submodules = None;
     let (package, integrity, differences) = match claim.reference {
         Some(Reference::Archive {
             package,
@@ -170,24 +175,30 @@ pub(super) fn installed(
         }
         Some(Reference::Commit {
             package,
-            object,
+            repository: Place::Cache(nth, repository),
             name,
         }) if is_package(&package) => {
-            let tree = look
-                .at(&object, MAX_ARCHIVE)
-                .and_then(|file| tree_of(file, &name));
-            let Some(tree) = tree else {
-                return Ok(unknown());
+            let read = |repo: &Repo| by_commit(look, folder, files, repo, name);
+            let read = look.files().in_repository(nth, &repository, read);
+            let differences = match read {
+                // A list that depended on the time would tell the same files apart.
+                Err(NoCommit::OutOfTime) => return Err(Incomplete::OutOfTime),
+                Err(_) => return Ok(unknown()),
+                Ok((differences, at)) => {
+                    submodules = (at.count > 0 && differences.count == 0).then_some(at);
+                    differences
+                }
             };
-            let integrity = format!("git:{}", crate::repo::hex(&name));
-            (package, integrity, by_folder(look, files, &tree))
+            (package, format!("git:{}", hex(&name)), differences)
         }
         _ => return Ok(unknown()),
     };
     let ask = ask_as_reference.or_else(|| ask.clone());
-    if differences.count == 0 {
+    if differences.count == 0 && submodules.is_none() {
         return Ok(of(Compared::Intact, &ask, Some(package), None));
     }
+    let has_submodule = submodules.is_some();
+    let differences = submodules.unwrap_or(differences);
     // Whether the file is that of the signed package it is taken from is for `verify` to tell.
     let is_swap = adapter.swap().is_some_and(|swap| {
         package.name == swap.name && is_swapped(look, project, folder, swap, &differences)
@@ -200,12 +211,12 @@ pub(super) fn installed(
         count: differences.count,
         differences: differences.first.into_values().collect(),
     };
-    // What differs is told all the same.
-    Ok(match is_swap {
+    // What differs, or could not be compared, is told all the same.
+    Ok(match is_swap || has_submodule {
         true if ask.as_ref() == Some(&package) => {
             of(Compared::Claimed, &ask, Some(package), Some(altered))
         }
-        // Nobody can tell.
+        // Nobody can tell, or be asked.
         true => of(Compared::Unconfirmed, &ask, declared.clone(), Some(altered)),
         false => of(Compared::Altered, &ask, declared.clone(), Some(altered)),
     })
@@ -228,12 +239,46 @@ fn by_any(look: &Look, folder: &str, files: &[(&str, &str)], published: &Publish
     nearest.unwrap_or_default()
 }
 
+/// A file that a package should have.
+trait Wanted {
+    fn kind(&self) -> Kind;
+    fn id(&self) -> Id;
+    /// Its first bytes, as many as [`is_tolerated`] looks at, when it has the name of one that is let through.
+    fn first(&self) -> &[u8];
+}
+
+impl Wanted for archive::File {
+    fn kind(&self) -> Kind {
+        Kind::File {
+            exec: self.is_exec(),
+        }
+    }
+    fn id(&self) -> Id {
+        archive::File::id(self)
+    }
+    fn first(&self) -> &[u8] {
+        archive::File::first(self)
+    }
+}
+
+impl Wanted for Tracked {
+    fn kind(&self) -> Kind {
+        self.kind
+    }
+    fn id(&self) -> Id {
+        self.id
+    }
+    fn first(&self) -> &[u8] {
+        &self.first
+    }
+}
+
 /// How `files` differ from `wanted`, in the folders `folders` and those the files are in.
-fn by_file(
+fn by_file<W: Wanted>(
     look: &Look,
     folder: &str,
     files: &[(&str, &str)],
-    wanted: &BTreeMap<String, archive::File>,
+    wanted: &BTreeMap<String, W>,
     folders: &HashSet<String>,
 ) -> Differences {
     let stage = look.stage;
@@ -257,13 +302,7 @@ fn by_file(
             continue;
         }
         let want = wanted.get(*rest);
-        let same = want.is_some_and(|want| {
-            Some(&want.id()) == id
-                && kind
-                    == Kind::File {
-                        exec: want.is_exec(),
-                    }
-        });
+        let same = want.is_some_and(|want| Some(&want.id()) == id && kind == want.kind());
         if !same {
             differences.add(PackageDifference {
                 path: (*rest).to_owned(),
@@ -276,16 +315,15 @@ fn by_file(
             });
         }
     }
+    // Made for the first that is missing, since of most packages none is.
+    let masked =
+        LazyCell::new(|| -> HashSet<&str> { stage.masked.iter().map(|m| &m[..]).collect() });
     for (rest, want) in wanted {
         if !seen.contains(rest.as_str()) {
             let path = format!("{folder}/{rest}");
-            let masked = |m: &String| {
-                path.strip_prefix(m.as_str())
-                    .is_some_and(|end| end.is_empty() || end.starts_with('/'))
-            };
             differences.add(PackageDifference {
                 path: rest.clone(),
-                kind: match stage.masked.iter().any(masked) {
+                kind: match up_from(&path).any(|up| masked.contains(up)) {
                     true => PathDifference::Masked,
                     false => PathDifference::Missing,
                 },
@@ -297,9 +335,80 @@ fn by_file(
     differences
 }
 
-/// How `files` differ from the folder whose hash is `tree`: by one difference, at the package itself. git has no empty folder, so one is a
-/// difference. The files that are let through are all the commit's, or none is.
-fn by_folder(look: &Look, files: &[(&str, &str)], tree: &Id) -> Differences {
+/// How the hash of a submodule starts, which is a commit's and no file's.
+const SUBMODULE: &str = "swh:1:rev:";
+
+/// Whether what is listed of a package that was not altered is its submodules, which could not be compared.
+pub(crate) fn is_by_submodules(altered: &PackageAltered) -> bool {
+    let is_one = |one: &PackageDifference| {
+        let original = one.original.as_ref();
+        original.is_some_and(|original| original.starts_with(SUBMODULE))
+    };
+    !altered.differences.is_empty() && altered.differences.iter().all(is_one)
+}
+
+/// How `files` differ from the folder of the commit `name` of `repo`, and the submodules in it. A submodule is a folder of which only the commit of
+/// another repository is known: nothing below it is compared, and it can be missing. [`NoCommit::OutOfTime`] when the time is out, and another error when
+/// the commit cannot be read whole and the hash of the folder is not that of its tree.
+fn by_commit(
+    look: &Look,
+    folder: &str,
+    files: &[(&str, &str)],
+    repo: &Repo,
+    name: Id,
+) -> Result<(Differences, Differences), NoCommit> {
+    let tree = repo.tree_of(name)?;
+    if is_folder(look, files, &tree) {
+        return Ok(Default::default());
+    }
+    let commit = Folder::read(repo, tree, look.late)?;
+    let mut differences = Differences::default();
+    let mut submodules = Differences::default();
+    let mut met = HashSet::new();
+    let mut own = Vec::new();
+    for (path, rest) in files {
+        let mut ups = up_from(rest);
+        let up = ups.find_map(|up| commit.submodules.get_key_value(up));
+        let Some((at, id)) = up else {
+            own.push((*path, *rest));
+            continue;
+        };
+        if at != rest {
+            continue;
+        }
+        met.insert(*rest);
+        let kind = look.kind(path);
+        let one = PackageDifference {
+            path: at.clone(),
+            kind: PathDifference::Modified,
+            state: kind
+                .zip(look.stage.ids.get(*path))
+                .map(|(kind, id)| swhid(kind, id)),
+            original: Some(format!("{SUBMODULE}{}", hex(id))),
+        };
+        // A file, or a link that leads elsewhere, is nothing that a repository can be put in.
+        match kind {
+            Some(Kind::Dir) => submodules.add(one),
+            _ => differences.add(one),
+        }
+    }
+    for (at, id) in &commit.submodules {
+        if !met.contains(&at[..]) {
+            submodules.add(PackageDifference {
+                path: at.clone(),
+                kind: PathDifference::Missing,
+                state: None,
+                original: Some(format!("{SUBMODULE}{}", hex(id))),
+            });
+        }
+    }
+    differences.join(by_file(look, folder, &own, &commit.files, &commit.folders));
+    Ok((differences, submodules))
+}
+
+/// Whether `files` are the folder whose hash is `tree`. git has no empty folder, so with one they are not. The files that are let through are all
+/// taken in, or none is: where that is not enough, the files have to be compared one by one.
+fn is_folder(look: &Look, files: &[(&str, &str)], tree: &Id) -> bool {
     let is_let = |path: &str| look.stage.tolerated.contains(path);
     let of = |with_let: bool| {
         let all = files.iter().filter(|(path, _)| with_let || !is_let(path));
@@ -314,17 +423,47 @@ fn by_folder(look: &Look, files: &[(&str, &str)], tree: &Id) -> Differences {
         }
         folder_of(own.into_iter())
     };
-    let state = of(false);
-    let mut differences = Differences::default();
-    if state != Some(*tree) && of(true) != Some(*tree) {
-        differences.add(PackageDifference {
-            path: ".".to_owned(),
-            kind: PathDifference::Modified,
-            state: state.map(|id| swhid(Kind::Dir, &id)),
-            original: Some(swhid(Kind::Dir, tree)),
-        });
+    of(false) == Some(*tree) || of(true) == Some(*tree)
+}
+
+/// What a commit has, as far as a package is held against it by its hash alone.
+pub(crate) struct OfCommit(Folder);
+
+impl OfCommit {
+    /// The commit `name` of the bare repository at `place` in one of the caches `files`. [`NoCommit::OutOfTime`] when `late()`, and another error when it
+    /// is not there, cannot be read or is over the bounds.
+    pub(crate) fn read(
+        files: &Files,
+        place: &Place,
+        name: Id,
+        late: &dyn Fn() -> bool,
+    ) -> Result<OfCommit, NoCommit> {
+        let Place::Cache(nth, path) = place else {
+            return Err(NoCommit::NoRepository);
+        };
+        let read = |repo: &Repo| Folder::read(repo, repo.tree_of(name)?, late);
+        files.in_repository(*nth, path, read).map(OfCommit)
     }
-    differences
+
+    /// The hashes that the folder of a package can have as the composition gives them when it is this commit's, as [`Published::contents`] of an archive.
+    /// `None` when it has a submodule: what is in that one, the hash is of too.
+    pub(crate) fn contents(&self) -> Option<Vec<Id>> {
+        let is_whole = self.0.submodules.is_empty();
+        is_whole.then(|| OfCommit::ids(&self.0.files))
+    }
+
+    /// Whether a package with the files of `other` can be this commit's: they differ at most in what is below the paths of its
+    /// submodules. A file or a link at such a path is no submodule.
+    pub(crate) fn can_be(&self, other: &OfCommit) -> bool {
+        let mut files = other.0.files.clone();
+        files.retain(|path, _| !above(path).any(|up| self.0.submodules.contains_key(up)));
+        let own = OfCommit::ids(&self.0.files);
+        OfCommit::ids(&files).iter().any(|id| own.contains(id))
+    }
+
+    fn ids(files: &BTreeMap<String, Tracked>) -> Vec<Id> {
+        contents_of(files).into_iter().flatten().collect()
+    }
 }
 
 /// Whether the one difference of the package at `folder` is the file `swap` says, and that file is as it is in a folder that has the name of
@@ -365,6 +504,13 @@ impl Differences {
         if self.first.len() > MAX_DIFFERENCES {
             self.first.pop_last();
         }
+    }
+
+    /// Adds those of `other`, which are at other paths.
+    fn join(&mut self, other: Differences) {
+        let more = other.count - other.first.len() as u64;
+        other.first.into_values().for_each(|one| self.add(one));
+        self.count += more;
     }
 }
 
@@ -440,12 +586,9 @@ impl Published {
 
 /// The hashes of a folder with `files`: without those let through wherever they are, and without any other of such a name,
 /// which Finder writes over.
-fn contents_of(files: &BTreeMap<String, archive::File>) -> [Option<Id>; 2] {
+fn contents_of<W: Wanted>(files: &BTreeMap<String, W>) -> [Option<Id>; 2] {
     let of = |any: bool| {
         let own = files.iter().filter(|(path, file)| {
-            let kind = Kind::File {
-                exec: file.is_exec(),
-            };
             let first = || {
                 let named = TOLERATED.iter().find(|(name, _)| *name == split(path).1);
                 Some(match named.filter(|_| any) {
@@ -453,9 +596,9 @@ fn contents_of(files: &BTreeMap<String, archive::File>) -> [Option<Id>; 2] {
                     None => file.first().to_vec(),
                 })
             };
-            !is_tolerated(path, kind, first)
+            !is_tolerated(path, file.kind(), first)
         });
-        folder_of(own.map(|(path, f)| (path.clone(), Kind::File { exec: f.is_exec() }, f.id())))
+        folder_of(own.map(|(path, f)| (path.clone(), f.kind(), f.id())))
     };
     [of(false), of(true)]
 }

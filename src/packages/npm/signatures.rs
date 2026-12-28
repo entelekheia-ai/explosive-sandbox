@@ -46,7 +46,7 @@ impl Host for Registry {
         self.keys
     }
 
-    fn word_at(&self, package: &Package) -> Address {
+    fn word_at(&self, _: &Files, package: &Package) -> Address {
         let name = package.name.replace('/', "%2f");
         let version = package.version.replace('+', "%2b");
         address(format!("/{name}/{version}"))
@@ -84,6 +84,7 @@ fn address(path: String) -> Address {
     Address {
         host: HOST.to_owned(),
         path,
+        query: None,
     }
 }
 
@@ -224,7 +225,7 @@ pub(crate) fn is_version(version: &str) -> bool {
 pub(super) fn content(hash: &Hash) -> Option<String> {
     match hash {
         Hash::Sha512(hash) => Some(sharded("content-v2/sha512", hash)),
-        Hash::Sha256(_) => None,
+        Hash::Sha256(_) | Hash::Commit(_) => None,
     }
 }
 
@@ -271,6 +272,8 @@ pub(super) fn integrity_of(hash: &Hash) -> String {
     match hash {
         Hash::Sha512(hash) => format!("sha512-{}", text(hash)),
         Hash::Sha256(hash) => format!("sha256-{}", text(hash)),
+        // None of npm's is one.
+        Hash::Commit(name) => format!("git:{}", crate::repo::hex(name)),
     }
 }
 

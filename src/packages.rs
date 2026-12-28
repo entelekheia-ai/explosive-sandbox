@@ -12,29 +12,38 @@ pub(crate) mod cache;
 pub(crate) mod cargo;
 mod commit;
 pub(crate) mod compare;
+mod left_out;
 pub(crate) mod npm;
+pub(crate) mod swift;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
+use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use crate::repo::Repos;
 use crate::stage::tree::{Entries, Id, Kind, in_git, split};
-use crate::state::{Incomplete, PackageDoubt, PackageLinked};
+use crate::state::{Incomplete, PackageAltered, PackageDoubt, PackageLinked};
 use address::Address;
 use archive::{Archive, Wants};
 use cache::Files;
 use compare::Installed;
+#[cfg(test)]
+pub(crate) use left_out::MASK_OPTIONS as OWN_MASK_OPTIONS;
+pub(crate) use left_out::left_out;
 
 /// Every package manager that is known. This is the one place that names them all.
-static ALL: &[&dyn Adapter] = &[&npm::NPM, &cargo::CARGO];
+static ALL: &[&dyn Adapter] = &[&npm::NPM, &cargo::CARGO, &swift::SWIFT];
 
 const MAX_THREADS: usize = 8;
+/// How long the reading of the repositories in the caches may take for one run. What the whole reading of a stage may take is less as a rule.
+const READING: Duration = Duration::from_secs(30);
 /// The files that are let through wherever they are, by their exact name and their first bytes: they do not alter a
 /// package, nor leave a run unconfirmed. The bytes are there because the name proves nothing: a loader that requires
 /// all there is in a folder runs a `.DS_Store` that holds text as code. Each has a member of its own, so its content is
@@ -58,11 +67,12 @@ pub(crate) fn is_tolerated(
         && known.is_some_and(|(_, magic)| first().is_some_and(|first| first.starts_with(magic)))
 }
 
-/// The hash of an archive.
+/// What a package is told by: the hash of its archive, or the name of the commit whose folder it is. One of a kind is never one of another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Hash {
     Sha512([u8; 64]),
     Sha256([u8; 32]),
+    Commit(Id),
 }
 
 /// The name and the version a package's manifest declares.
@@ -90,8 +100,9 @@ pub(crate) trait Adapter: Sync {
     fn caches(&self) -> Vec<Option<PathBuf>>;
     /// Whether this can be the name and the version of a package: what is not is never put in an address or a sentence.
     fn is_package(&self, package: &Package) -> bool;
-    /// The outermost folders that hold packages. Another adapter can have the same ones: only a package is of one adapter alone.
-    fn tops(&self, look: &Look) -> Vec<String>;
+    /// The outermost folders that hold packages. Another adapter can have the same ones: only a package is of one adapter alone. An error when a lockfile is
+    /// past a bound, where it takes one to know them: with no folder in its place nobody would be told of what is in them.
+    fn tops(&self, look: &Look) -> Result<Vec<String>, Incomplete>;
     /// What is known of the packages in them. `look` has nothing that is in a package of another adapter's. It can be read twice, the first time with
     /// what is in those too. An error when a lockfile above one of the folders that hold packages is past a bound ([`Look::lockfile`]).
     fn project<'a>(&'a self, look: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete>;
@@ -116,6 +127,11 @@ pub(crate) trait Adapter: Sync {
     fn lockfile(&self, _name: &str) -> Option<&'static str> {
         None
     }
+    /// Whether its lockfiles name the commit whose folder a package is, and not an archive: a package that one of them vouches for is then
+    /// `git-commit`, and else `locked`. A [`Lock`] with a hash of the other kind names nothing.
+    fn locks_commits(&self) -> bool {
+        false
+    }
     /// The one file of a package that is taken from another as it is installed.
     fn swap(&self) -> Option<&'static Swap> {
         None
@@ -129,6 +145,32 @@ pub(crate) trait Adapter: Sync {
     fn host(&self) -> Option<&dyn Host> {
         None
     }
+    /// What the tool leaves with the packages that a build does not need; `None` when there is no such thing.
+    fn unneeded(&self) -> Option<&dyn Unneeded> {
+        None
+    }
+}
+
+/// What a tool leaves with its packages that a build does not need. A stage is made without it, and it stays in the project.
+pub(crate) trait Unneeded: Sync {
+    /// The folder of packages that such a folder at `path` would go with, there or not: one of [`Adapter::tops`], or in one. `None` when that is no place for
+    /// one. By the path alone: what a mask removed there is counted by this.
+    fn top_of(&self, path: &str) -> Option<String>;
+    /// The folders that are not needed in and beside `top`, one of [`Adapter::tops`] that is in no other: only those that go with a package which its lockfile
+    /// names, by few masks, whatever the number of the packages: each is held against every path of the stage. `look` is of the project itself, before a
+    /// stage is made: it has the text of files and no target of a link, and no cache. What is neither a file nor a folder is a link in it.
+    fn of(&self, look: &Look, top: &str) -> Vec<Mask>;
+}
+
+/// Folders that are left out of a stage by one glob, and none where that glob takes anything else than these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Mask {
+    /// The folder that they are below, to the letter; empty for the project.
+    pub above: String,
+    /// The rest of their paths, as a glob: `*` is any one step.
+    pub below: &'static str,
+    /// Each folder that is meant. It can name one that is not there.
+    pub folders: Vec<String>,
 }
 
 /// What an adapter knows of the packages of one project.
@@ -184,19 +226,19 @@ pub(crate) struct Claim {
     /// Whether a cache has it that the host gave `reference` under the package's name. Only then has one that is as its reference the
     /// host's name in the record, when the host may be asked about it too.
     pub from_host: bool,
-    /// The lockfile that names the package: the one that governs its folder, when it has the hash of an archive for this package, read as the tool reads
+    /// The lockfile that names the package: the one that governs its folder, when it has the hash of an archive or a commit for this package, read as the tool reads
     /// it, and no other lockfile says otherwise. It is told from lockfiles alone. What the tool would install by them today, with the settings, the hooks and the
     /// manifests of the project, is not looked at.
     pub lock: Option<Lock>,
 }
 
-/// What a lockfile says of the package at a folder: which one it is, and which archive.
+/// What a lockfile says of the package at a folder: which one it is, and which archive or commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Lock {
     /// The path of the lockfile, which governs the folder: the nearest one above the outermost folder that holds the package.
     pub path: String,
     pub package: Package,
-    /// The hash it has for the archive. An entry that has none, or one of a kind that is not read, names nothing.
+    /// The hash it has for the archive, or the commit it names ([`Adapter::locks_commits`]). An entry that has none, or one of a kind that is not read, names nothing.
     pub hash: Hash,
 }
 
@@ -221,25 +263,21 @@ pub(crate) enum Reference {
         hash: Hash,
         integrity: String,
     },
-    /// The tree of the commit `name`, whose object is at `object`, as git keeps one by itself.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Swift's packages are folders of a commit")
-    )]
+    /// The folder of the commit `name`, of the bare repository whose folder is at `repository`, which is in a cache.
     Commit {
         package: Package,
-        object: Place,
+        repository: Place,
         name: Id,
     },
 }
 
-/// A file the engine opens.
+/// A file the engine opens, or the folder of a bare repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Place {
     /// In the stage, and in what the adapter sees of it.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "Swift keeps its commits in the project")
+        expect(dead_code, reason = "no adapter has an archive in the project")
     )]
     Stage(String),
     /// Below the nth of [`Adapter::caches`].
@@ -278,8 +316,8 @@ pub(crate) struct Beside {
 pub(crate) trait Host: Sync {
     /// The keys it signs with, by their identifier; none for a host that does not sign.
     fn keys(&self) -> &[(&str, &str)];
-    /// Where its word on a package is.
-    fn word_at(&self, package: &Package) -> Address;
+    /// Where its word on a package is. A cache can have the address that the tool asked, where there is more than one.
+    fn word_at(&self, caches: &Files, package: &Package) -> Address;
     /// Where the archive is.
     fn archive_at(&self, package: &Package) -> Address;
     /// What it signs of a version, when it has [keys](Host::keys), for the archive with the hash `hash`: all of `package` and of `hash` is in it, or a signature over another
@@ -291,16 +329,18 @@ pub(crate) trait Host: Sync {
     /// Its word as a cache has it. It counts only by a signature, so a host with no [keys](Host::keys) is not asked for one.
     fn cached_word(&self, caches: &Files, package: &Package) -> Option<Word>;
     /// Where a cache has the archive of `package` with the hash `hash`, if it does. By that hash, or by the name and the version, where another can be
-    /// too: what is there is hashed, and counts only when it has this hash.
+    /// too: what is there is hashed, and counts only when it has this hash. For a [commit](Hash::Commit), the folder of the bare repository that would
+    /// have it: it is read there or not at all, and nothing is fetched.
     fn cached_archive(&self, caches: &Files, package: &Package, hash: &Hash) -> Option<Place>;
-    /// The hash of the archive a cache has for `package`, which can be another than the published one.
+    /// The hash of the archive a cache has for `package`, which can be another than the published one; for a host of commits, the one that a cache has
+    /// under the version's tag ([`Files::reference`]).
     fn cached_as(&self, caches: &Files, package: &Package) -> Option<Hash>;
 }
 
 /// What a host says of a version.
 #[derive(Debug, Clone)]
 pub(crate) struct Word {
-    /// The hash of the archive; for one of a kind that is not known here, what is signed of it, which proves nothing and tells a signature
+    /// The hash of the archive, or the commit; for one of a kind that is not known here, what is signed of it, which proves nothing and tells a signature
     /// that does not hold. A host with no keys signs nothing of it, and any text will do.
     pub reference: Result<Hash, String>,
     /// `None` when it signed nothing.
@@ -328,16 +368,11 @@ impl Manager {
         self.adapter
     }
 
-    /// Its caches on this machine.
-    pub(crate) fn files(&self) -> Files<'_> {
-        Files(&self.caches)
-    }
-
-    /// The file at `place` in one of its caches, of at most `most` bytes; `None` for one that is in the stage.
-    pub(crate) fn cached(&self, place: &Place, most: u64) -> Option<impl Read + use<>> {
-        match place {
-            Place::Stage(_) => None,
-            Place::Cache(nth, path) => self.files().reader(*nth, path, most),
+    /// Its caches on this machine, whose repositories are opened in `repos`.
+    pub(crate) fn files<'a>(&'a self, repos: &'a Repos) -> Files<'a> {
+        Files {
+            caches: &self.caches,
+            repos,
         }
     }
 }
@@ -403,6 +438,8 @@ pub(crate) struct Found {
     pub placed: HashSet<String>,
     /// The settings by which the tool can have been given another archive than the published one.
     pub settings: Vec<&'static str>,
+    /// How many of the paths that a mask removed, the user's or our own, are at a place of what a build does not need ([`Unneeded::top_of`]).
+    pub left_out: u64,
 }
 
 impl Found {
@@ -508,6 +545,7 @@ pub(crate) struct Look<'a> {
     /// The packages of other adapters.
     hidden: Hidden<'a>,
     manager: &'a Manager,
+    repos: &'a Repos,
     late: &'a (dyn Fn() -> bool + Sync),
 }
 
@@ -556,6 +594,24 @@ impl<'a> Look<'a> {
             .map(|(_, path)| *path)
     }
 
+    /// Every entry below `folder`.
+    pub(crate) fn below(&self, folder: &str) -> impl Iterator<Item = (&'a str, Kind)> + use<'a> {
+        let below = format!("{folder}/");
+        let from = (Bound::Included(&below[..]), Bound::Unbounded);
+        let all = self.entries.range::<str, _>(from);
+        let all = all.map(|(path, kind)| (*path, *kind));
+        all.take_while(move |(path, _)| path.starts_with(&below))
+    }
+
+    /// Whether at `path` is a folder with nothing in it, by the whole stage: what is hidden here, as another manager's package, is something too.
+    pub(crate) fn is_empty_folder(&self, path: &str) -> bool {
+        let below = format!("{path}/");
+        let from = (Bound::Included(&below[..]), Bound::Unbounded);
+        let next = self.stage.entries.range::<str, _>(from).next();
+        self.kind(path) == Some(Kind::Dir)
+            && !next.is_some_and(|(next, _)| next.starts_with(&below))
+    }
+
     /// The text of the target of the link at `path`.
     pub(crate) fn target(&self, path: &str) -> Option<String> {
         (self.stage.target)(path).filter(|_| is_seen(path, self.hidden))
@@ -573,7 +629,7 @@ impl<'a> Look<'a> {
 
     /// The adapter's caches.
     pub(crate) fn files(&self) -> Files<'_> {
-        self.manager.files()
+        self.manager.files(self.repos)
     }
 
     /// Whether the time is out: what is found then is thrown away.
@@ -590,7 +646,7 @@ impl<'a> Look<'a> {
     /// The file at `place`, of at most `most` bytes.
     fn at(&self, place: &Place, most: u64) -> Option<Box<dyn Read>> {
         let Place::Stage(path) = place else {
-            return Some(Box::new(self.manager.cached(place, most)?));
+            return Some(Box::new(self.files().cached(place, most)?));
         };
         let file = self.open(path)?;
         let fits = file.metadata().ok()?.len() <= most;
@@ -615,8 +671,8 @@ fn is_in(rest: &str, nested: Option<&str>) -> bool {
 
 /// The outermost folders that hold packages of the manager that `look` is of. Those of two managers can be one, or one in the other: only a
 /// package is of one manager alone.
-fn tops(look: &Look) -> BTreeSet<String> {
-    let mut named = look.manager.adapter.tops(look);
+fn tops(look: &Look) -> Result<BTreeSet<String>, Incomplete> {
+    let mut named = look.manager.adapter.tops(look)?;
     // One of the stage.
     named.retain(|top| look.kind(top) == Some(Kind::Dir));
     // A folder comes before those in it.
@@ -627,7 +683,7 @@ fn tops(look: &Look) -> BTreeSet<String> {
             tops.insert(top);
         }
     }
-    tops
+    Ok(tops)
 }
 
 /// Those of `named` that can be folders of packages: of what is seen, below one of `tops`, and in another package only in its folder
@@ -691,21 +747,22 @@ pub(crate) fn inspect(
     late: &(dyn Fn() -> bool + Sync),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<Found>, Incomplete> {
+    let repos = &Repos::until(Instant::now() + READING);
     let mut owners = Owners::new();
     let mut folders: Vec<Folders> = {
-        let whole = Whole::of(stage, managers, &owners, late);
+        let whole = Whole::of(stage, managers, &owners, repos, late);
         whole
             .looks()
             .iter()
-            .map(|look| Folders::Tops(tops(look)))
-            .collect()
+            .map(|look| tops(look).map(Folders::Tops))
+            .collect::<Result<_, _>>()?
     };
     let has_tops = |folders: &Folders| matches!(folders, Folders::Tops(tops) if !tops.is_empty());
     let mut order: Vec<usize> = (0..folders.len()).collect();
     match folders.iter().filter(|one| has_tops(one)).count() {
         // What is in the packages of the one is hidden from the others, which have none.
         0 | 1 => order.sort_by_key(|n| !has_tops(&folders[*n])),
-        _ => (owners, folders) = settled(stage, managers, folders, late, cancelled)?,
+        _ => (owners, folders) = settled(stage, managers, folders, repos, late, cancelled)?,
     }
     let mut found: Vec<Option<Found>> = managers.iter().map(|_| None).collect();
     for n in order {
@@ -714,7 +771,7 @@ pub(crate) fn inspect(
             by: &owners,
             from: n,
         };
-        let one = inspect_one(stage, &managers.0[n], own, hidden, late, cancelled)?;
+        let one = inspect_one(stage, &managers.0[n], own, hidden, repos, late, cancelled)?;
         let owner = Owner {
             place: n,
             nested: one.nested,
@@ -768,6 +825,7 @@ struct Whole<'a> {
     owners: &'a Owners,
     entries: Seen<'a>,
     lockfiles: Vec<Lockfiles<'a>>,
+    repos: &'a Repos,
     late: &'a (dyn Fn() -> bool + Sync),
 }
 
@@ -777,6 +835,7 @@ impl<'a> Whole<'a> {
         stage: &'a Stage<'a>,
         managers: &'a Managers,
         owners: &'a Owners,
+        repos: &'a Repos,
         late: &'a (dyn Fn() -> bool + Sync),
     ) -> Whole<'a> {
         let entries = seen(
@@ -793,6 +852,7 @@ impl<'a> Whole<'a> {
             owners,
             lockfiles: lockfiles.collect(),
             entries,
+            repos,
             late,
         }
     }
@@ -808,6 +868,7 @@ impl<'a> Whole<'a> {
                 from,
             },
             manager,
+            repos: self.repos,
             late: self.late,
         };
         each.map(look).collect()
@@ -818,14 +879,21 @@ impl<'a> Whole<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Known {
     Nothing,
-    /// There is nothing here to compare it with, and its host may be asked about it.
+    /// There is nothing here to compare it with, and its host may be asked about it; or all was compared but its submodules.
     ToBeAsked,
     Compared,
 }
 
 impl Known {
     fn of(one: &Installed) -> Known {
+        let is_open = |one: &&PackageAltered| compare::is_by_submodules(one);
         match one.may_be_asked {
+            // Nothing was compared in its submodule, so one that is altered there takes its place.
+            _ if one.standing.is() != compare::Compared::Altered
+                && one.altered.as_ref().filter(is_open).is_some() =>
+            {
+                Known::ToBeAsked
+            }
             _ if one.is_compared() => Known::Compared,
             true => Known::ToBeAsked,
             false => Known::Nothing,
@@ -842,13 +910,14 @@ fn settled(
     stage: &Stage,
     managers: &Managers,
     folders: Vec<Folders>,
+    repos: &Repos,
     late: &(dyn Fn() -> bool + Sync),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(Owners, Vec<Folders>), Incomplete> {
     let stop = AtomicBool::new(false);
     let late = &|| late() || stop.load(Ordering::Relaxed);
     let nobody = Owners::new();
-    let whole = Whole::of(stage, managers, &nobody, late);
+    let whole = Whole::of(stage, managers, &nobody, repos, late);
     let looks = whole.looks();
     let mut projects = Vec::new();
     let mut alone = Vec::new();
@@ -1007,6 +1076,7 @@ fn inspect_one(
     manager: &Manager,
     folders: Folders,
     hidden: Hidden,
+    repos: &Repos,
     late: &(dyn Fn() -> bool + Sync),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Found, Incomplete> {
@@ -1019,6 +1089,7 @@ fn inspect_one(
         lockfiles: &lockfiles(entries, manager.adapter),
         hidden,
         manager,
+        repos,
         late,
     };
     let project = &*manager.adapter.project(look)?;
@@ -1041,6 +1112,26 @@ fn inspect_one(
     let files = contents_of(look, &packages, nested);
     let mut compared = compare_all(look, project, &tops, &files, &stop, cancelled)?;
     compared.extend(altered);
+    // By the place alone: the lockfile that they were left out by can be another in the stage, or not there.
+    let left_out = manager.adapter.unneeded().map_or(0, |unneeded| {
+        let masked: HashSet<&str> = stage.masked.iter().map(String::as_str).collect();
+        // The folders that a mask took a lockfile of the manager's out of. What is a folder of packages by one alone is none in the stage.
+        let removed = masked.iter().map(|path| split(path));
+        let removed = removed.filter(|(_, name)| manager.adapter.lockfile(name).is_some());
+        let unlocked: HashSet<&str> = removed.map(|(folder, _)| folder).collect();
+        let is_top = |top: &String| {
+            let is_there = look.kind(top) == Some(Kind::Dir);
+            let is_removed = masked.contains(&top[..]);
+            let ups = || above(top).chain([""]);
+            is_there && up_from(top).any(|up| tops.contains(up))
+                || (is_there || is_removed) && ups().any(|up| unlocked.contains(up))
+                // With no lockfile nothing of ours is left out.
+                || is_removed && ups().any(|up| look.lockfiles.contains_key(up))
+        };
+        let masked = stage.masked.iter();
+        let tops = masked.filter_map(|path| unneeded.top_of(path));
+        tops.filter(is_top).count() as u64
+    });
     Ok(Found {
         manager: manager.adapter.name(),
         manifest: manager.adapter.manifest(),
@@ -1052,6 +1143,7 @@ fn inspect_one(
         linked,
         placed,
         settings: project.settings(),
+        left_out,
     })
 }
 
@@ -1111,7 +1203,7 @@ fn compare_all(
     })
 }
 
-/// What of `beside` can be so. What is taken for the tool's own work has no member of its own, so it is a file or a link below one of
+/// What of `beside` can be so. What is taken for the tool's own work has no member of its own, so it is a file, a link or an empty folder below one of
 /// `tops`, and none of a package's own; what is loose can be anywhere that is seen.
 fn checked(
     mut beside: Beside,
@@ -1131,7 +1223,7 @@ fn checked(
     let is_file = |path: &str| look.kind(path).is_some_and(|kind| kind != Kind::Dir);
     beside
         .placed
-        .retain(|path| is_file(path) && is_beside(path));
+        .retain(|path| (is_file(path) || look.is_empty_folder(path)) && is_beside(path));
     beside
         .linked
         .retain(|link| look.kind(&link.path) == Some(Kind::Link) && is_beside(&link.path));

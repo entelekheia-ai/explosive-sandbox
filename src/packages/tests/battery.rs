@@ -11,9 +11,10 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use super::cargos::{CARGOS, INDEXED};
-use super::commits::Commits;
+use super::commits::{COMMITS, OPEN_COMMITS, PACKED_COMMITS, repository};
 use super::crates::{CRATES, HOSTED, TOP};
 use super::npms::Npms;
+use super::swifts::SWIFTS;
 use super::*;
 use crate::context::RunContext;
 use crate::packages::address::Url;
@@ -23,17 +24,36 @@ use crate::state::{Entry, JournalEntry, PackagesFound, Provenance};
 use crate::verdict::{Verdict, VerdictKind};
 use crate::verify::{Offline, With, verify};
 
+mod commit;
 mod crates_io;
+mod left_out;
 mod locks;
 mod overlap;
+mod readers;
+mod repositories;
+mod swift;
 mod vendored;
 
 /// The package managers that the cases run over, one line for each.
 fn tools() -> Vec<&'static dyn Tool> {
     vec![
         &Npms, //
-        &CRATES, &Commits, &CARGOS,
+        &CRATES, &COMMITS, &CARGOS,
     ]
+}
+
+/// The same with Swift, for the cases where a package has the folder that its address gives. It is in the place of the one that is shaped as SwiftPM's, whose
+/// folders are also named `checkouts`.
+fn with_swift() -> Vec<&'static dyn Tool> {
+    vec![&Npms, &CRATES, &SWIFTS, &CARGOS]
+}
+
+/// Those that can be in one project with `tool`.
+fn beside(tool: &dyn Tool) -> Vec<&'static dyn Tool> {
+    match tool.name() {
+        "swift" => with_swift(),
+        _ => tools(),
+    }
 }
 
 /// What a package manager does, as far as the cases need it.
@@ -58,16 +78,10 @@ pub(super) trait Tool: Sync {
     fn locked(&self, all: &[(&str, &Package, String)]) -> String;
     /// What cannot be read safely, of which a careless reader makes the files of `good`.
     fn hostile(&self, good: &Release) -> Vec<(&'static str, Vec<u8>)>;
-    /// The step of a package that is as published and that the commit's lockfile names, with the network and without it. A folder of a commit
-    /// has none yet: Track 4 of Plan-010 brings it.
-    fn step(&self, _offline: bool) -> Option<&'static str> {
-        None
-    }
+    /// The step of a package that is as published and that the commit's lockfile names, with the network and without it.
+    fn step(&self, offline: bool) -> Option<&'static str>;
     /// The lockfile `text`, whose one package has the archive `bytes`, with no hash of it, and with a right one of a kind that is not read.
-    /// Asked only of a tool whose lockfile gives a step.
-    fn without_hash(&self, _text: &str, _bytes: &[u8]) -> [String; 2] {
-        unreachable!("no lockfile of it gives a step")
-    }
+    fn without_hash(&self, text: &str, bytes: &[u8]) -> [String; 2];
 
     /// The answer to the case `what`, with the network and without it, where the way of this tool makes it another.
     fn answer(&self, _what: &str, _offline: bool) -> Option<Want> {
@@ -345,7 +359,8 @@ impl World {
         );
     }
 
-    /// Records a run and asks about it, with a registry of npm's that signs what the cache has, and a crates.io that says what cargo's has.
+    /// Records a run and asks about it, with a registry of npm's that signs what the cache has, and a crates.io and a git's host that say what cargo's and
+    /// the one of commits have.
     fn run(&self, masks: &[&str], offline: bool) -> Told {
         let id = self.start(masks, "");
         match offline {
@@ -361,10 +376,17 @@ impl World {
 
     /// Records a run of the folder `project`, in the place of those before it, and gives its identifier.
     fn start(&self, masks: &[&str], project: &str) -> String {
+        self.start_with(masks, project, &[])
+    }
+
+    /// The same, with the files of a spec `inline`.
+    fn start_with(&self, masks: &[&str], project: &str, inline: &[(&str, &str)]) -> String {
         let masks: Vec<_> = masks.iter().map(|m| (*m).to_owned()).collect();
-        let (none, p) = (BTreeMap::new(), self.at(project));
+        let inline = inline.iter();
+        let inline = inline.map(|(path, text)| ((*path).to_owned(), (*text).to_owned()));
+        let (inline, p) = (inline.collect(), self.at(project));
         let work = self.rig.at("w");
-        let stage = Held::create_masked(&work, "r", Some(&p), &none, None, &masks).unwrap();
+        let stage = Held::create_masked(&work, "r", Some(&p), &inline, None, &masks).unwrap();
         stage.hash(&self.managers, &|| false);
         stage
             .members(("folder", "x"), Some(&p), &|| false)
@@ -381,9 +403,17 @@ impl World {
             None => Answer::None,
         };
         let honest = |urls: &[Url]| -> Vec<Answer> {
-            match urls[0].as_str().starts_with(CRATES_IO) {
-                true => urls.iter().map(index).collect(),
-                false => npms(urls),
+            match urls[0].as_str() {
+                url if url.starts_with(CRATES_IO) => urls.iter().map(index).collect(),
+                url if url.starts_with(super::swifts::HOST) => {
+                    let answer = |url| super::swifts::answer(&self.rig.at("swift"), url);
+                    urls.iter().map(answer).collect()
+                }
+                url if url.starts_with(super::commits::HOST) => {
+                    let answer = |url| super::commits::answer(&self.rig.at("commits"), url);
+                    urls.iter().map(answer).collect()
+                }
+                _ => npms(urls),
             }
         };
         let network = crate::signed::Network {
@@ -836,7 +866,7 @@ fn hostile_names() -> Vec<Package> {
 /// answered alike, but for what vouches for a clean one.
 fn battery(tool: &'static dyn Tool) {
     // In the place of the one with its name.
-    let mut all = tools();
+    let mut all = beside(tool);
     all.retain(|one| one.name() != tool.name());
     all.push(tool);
     let next = AtomicUsize::new(0);
@@ -869,6 +899,11 @@ fn battery(tool: &'static dyn Tool) {
 /// A world with the good `zebra` of `tool`, and its folder.
 fn clean(tool: &'static dyn Tool, all: &[&'static dyn Tool]) -> (World, String) {
     let world = World::new(all);
+    if tool.name() == "swift" {
+        // `.build` is SwiftPM's beside this one, whatever is in it.
+        world.write("Package.swift", &Body::File("x".into()));
+        world.track("Package.swift");
+    }
     let at = format!("{}/zebra", tool.top());
     let good = release(tool, named("zebra", "1.0.0"), "1");
     let hash = world.publish(tool, &good.package, &tool.pack(&good));
@@ -900,15 +935,32 @@ fn an_adapter_shaped_as_cargos_passes_the_battery() {
 
 #[test]
 fn an_adapter_shaped_as_swiftpms_passes_the_battery() {
-    battery(&Commits);
+    battery(&COMMITS);
+}
+
+#[test]
+fn swift_passes_the_battery() {
+    battery(&SWIFTS);
+}
+
+/// With commits whose host may be asked about them.
+#[test]
+fn an_adapter_shaped_as_swiftpms_passes_the_battery_with_a_host() {
+    battery(&OPEN_COMMITS);
+}
+
+/// With what git itself makes of the repositories: packs, and the tags in one file.
+#[test]
+fn an_adapter_shaped_as_swiftpms_passes_the_battery_with_packed_repositories() {
+    battery(&PACKED_COMMITS);
 }
 
 /// Class: an archive, or a commit, that one reader takes for the package and another for something else. The lockfile has the hash of the
 /// hostile one, and what is installed is what a careless reader makes of it.
 #[test]
 fn a_reference_that_can_be_read_two_ways_confirms_nothing() {
-    for tool in tools() {
-        let world = World::new(&tools());
+    for tool in with_swift().into_iter().chain([&COMMITS as &dyn Tool]) {
+        let world = World::new(&beside(tool));
         let mut all = Vec::new();
         let count = tool
             .hostile(&release(tool, named("zebra", "1.0.0"), "1"))
@@ -1038,9 +1090,11 @@ fn an_altered_crate_is_told_whatever_lists_the_commit_has() {
 /// own manager say.
 #[test]
 fn what_is_in_a_package_of_another_manager_is_that_packages() {
-    for outer in tools() {
-        for inner in tools() {
-            if outer.name() == inner.name() {
+    for outer in with_swift().into_iter().chain([&COMMITS as &dyn Tool]) {
+        for inner in with_swift().into_iter().chain([&COMMITS as &dyn Tool]) {
+            // Both have folders named `checkouts`.
+            let is_swift = |one: &dyn Tool| matches!(one.name(), "swift" | "commits");
+            if outer.name() == inner.name() || is_swift(outer) && is_swift(inner) {
                 continue;
             }
             for order in [vec![outer, inner], vec![inner, outer]] {
@@ -1153,24 +1207,26 @@ fn a_package_published_with_another_name_in_its_manifest_is_told() {
 /// The hash that the cases give a commit's folder is the one git gives it.
 #[test]
 fn the_commits_of_the_battery_are_as_git_makes_them() {
-    let one = release(&Commits, named("zebra", "1.0.0"), "1");
-    let world = World::new(&[]);
-    world.install(&Commits, "x", &one);
-    world.track("x");
-    let tree = git(&world.rig.at("p"), &["rev-parse", "HEAD:x"]);
-    assert_eq!(super::commits::tree(&one.files), tree);
+    let (world, at) = clean(&COMMITS, &[&COMMITS]);
+    world.track(&at);
+    let tree = git(&world.rig.at("p"), &["rev-parse", &format!("HEAD:{at}")]);
+    let repository = world.rig.at("commits").join(repository("zebra"));
+    git(&repository, &["init", "-q", "--bare"]);
+    git(&repository, &["fsck", "--full", "--strict"]);
+    let own = git(&repository, &["rev-parse", "refs/tags/1.0.0^{tree}"]);
+    assert_eq!(own, tree);
 }
 
 /// Class: a name of the project in what a model reads. The record has them all.
 #[test]
 fn the_status_of_three_managers_has_their_counts_and_no_name() {
-    let world = World::new(&tools());
+    let world = World::new(&with_swift());
     world.write(
         ".npmrc",
         &Body::File("proxy=http://gnu.example/\n".to_owned()),
     );
     world.track(".npmrc");
-    for tool in tools() {
+    for tool in with_swift() {
         let mut all = Vec::new();
         for name in ["zebra", "quagga"] {
             let one = release(tool, named(name, "1.0.0"), "1");
@@ -1196,7 +1252,7 @@ fn the_status_of_three_managers_has_their_counts_and_no_name() {
     world.write("stork", &Body::File("1".to_owned()));
     let told = world.run(&[], false);
     let shown = &told.status["recent"][0];
-    for tool in tools() {
+    for tool in with_swift() {
         let vouched = match tool.step(false) {
             Some(step) => json!({"contradicted": 1, "none": 1, step: 1}),
             None => json!({"contradicted": 1, "none": 2}),
@@ -1213,7 +1269,7 @@ fn the_status_of_three_managers_has_their_counts_and_no_name() {
         assert_eq!(packages, &want, "{name}");
     }
     let vouched = shown["verification"]["vouched"].as_object().unwrap();
-    assert_eq!(vouched.len(), tools().len());
+    assert_eq!(vouched.len(), with_swift().len());
     assert_eq!(told.report["result"], "differs");
     told.check_status("three managers");
     // The lists are known to be left out, and so they do not make the view one that is not whole.

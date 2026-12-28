@@ -1116,6 +1116,49 @@ fn with_a_signed_one() -> (Rig, Vec<String>, serde_json::Value) {
     (rig, members.list, serde_json::to_value(packages).unwrap())
 }
 
+/// Class: a count that an older record does not have, or that no run can have, and a panic or a wrong sum of it.
+#[test]
+fn what_the_record_says_was_left_out_is_told_for_all_managers_together() {
+    let (rig, clean, packages) = with_a_signed_one();
+    let run = record_members(&rig, clean, false);
+    let told_of = |counts: [Option<u64>; 2]| {
+        let mut all = packages.clone();
+        all["later"] = said(0);
+        for (name, count) in ["npm", "later"].iter().zip(counts) {
+            if let Some(count) = count {
+                all[name]["unneeded"] = count.into();
+            }
+        }
+        say_packages(&rig, all);
+        let [report, kept] = told(&rig, &run);
+        assert_eq!(report["result"], "verified", "{report}");
+        assert_eq!(report["summary"], kept["summary"]);
+        let summary = report["summary"].as_str().unwrap().to_owned();
+        (report["unneeded"].as_u64(), summary)
+    };
+    let (count, summary) = told_of([None, None]);
+    assert_eq!(count, None);
+    assert!(!summary.contains("left out"), "{summary}");
+    for (counts, all, says) in [
+        ([Some(1), None], 1, "1 path a build does not need left out"),
+        (
+            [Some(1), Some(2)],
+            3,
+            "3 paths a build does not need left out",
+        ),
+        (
+            [Some(u64::MAX), Some(2)],
+            u64::MAX,
+            "18446744073709551615 paths a build does not need left out",
+        ),
+    ] {
+        let (count, summary) = told_of(counts);
+        assert_eq!(count, Some(all));
+        let first = format!("verified, {says}, packages: 1 npm signed: ");
+        assert!(summary.starts_with(&first), "{summary}");
+    }
+}
+
 /// Class: a package manager read in the place of another, or not at all. One that is not known here is neither proved nor asked about.
 #[test]
 fn the_packages_of_two_managers_are_told_apart() {
@@ -1315,6 +1358,34 @@ fn the_links_of_a_manager_that_is_not_known_are_without_proof() {
     assert_eq!(report["vouched"], vouched);
 }
 
+/// Class: a file told as in a package that has the name which is shown in the place of its folder's, one that is no text.
+#[test]
+fn a_file_in_a_folder_whose_name_is_no_text_is_in_no_package() {
+    let managers = managers(None, None);
+    let mut content = Content::default();
+    for folder in ["a", "\u{fffd}"] {
+        let one = Asked {
+            manager: "npm",
+            package: Package {
+                name: "x".to_owned(),
+                version: "1.0.0".to_owned(),
+            },
+            id: [7; 20],
+            may_ask: true,
+            at_host: false,
+        };
+        let at = format!("node_modules/{folder}").into_bytes();
+        content.named.insert(at, one);
+    }
+    let of = |folder: &[u8]| {
+        let mut paths = Paths::default();
+        paths.add(&[b"node_modules/", folder, b"/.DS_Store"].concat());
+        excepted(&paths, &content, &managers)
+    };
+    assert!(of(b"a").contains("x@1.0.0 + .DS_Store"), "{}", of(b"a"));
+    assert!(!of(b"\xff").contains("x@1.0.0"), "{}", of(b"\xff"));
+}
+
 /// Class: a word that a later version adds to say what makes an answer worse, passed over by this one.
 #[test]
 fn a_member_with_a_word_that_is_not_known_is_refused() {
@@ -1469,7 +1540,7 @@ fn the_sentence_says_whose_the_packages_are_when_there_are_several_managers() {
             signatures,
             ..Default::default()
         };
-        summary(&report, 0, "", said, 0, false)
+        summary(&report, 0, "", said, 0, false, "")
     };
     let none = BTreeMap::new();
     for (names, whose) in [
@@ -1508,7 +1579,10 @@ fn word_on_a(cache: &Path) -> String {
     let a = package_of("a@1.0.0").unwrap();
     let manager = managers(None, None);
     let host = manager.get("npm").unwrap().adapter().host().unwrap();
-    let url = host.word_at(&a).url().unwrap();
+    let url = host
+        .word_at(&crate::packages::tests::files(&[]), &a)
+        .url()
+        .unwrap();
     match crate::signed::tests::honest(cache)(&[url]).remove(0) {
         signed::Answer::Text(text) => text,
         _ => panic!("it has the archive"),
@@ -2447,7 +2521,7 @@ fn the_steps_of_the_packages_are_the_first_thing_that_is_said() {
             report.vouched.insert(name.to_owned(), words);
             report.signatures.insert(name.to_owned(), signatures);
         }
-        summary(&report, 0, excepted, &BTreeMap::new(), 0, false)
+        summary(&report, 0, excepted, &BTreeMap::new(), 0, false, "")
     };
     let both = || {
         let npm = locked(&[(Unproven::Offline, 25)], false);
@@ -2583,7 +2657,10 @@ fn an_esbuild_that_is_not_the_signed_one_is_not_locked_for_want_of_who_gave_its_
     other.install_files("node_modules/esbuild", "esbuild", "1.0.0", &of("script"));
     let host = managers(None, None);
     let host = host.get("npm").unwrap().adapter().host().unwrap();
-    let url = host.word_at(&esbuild).url().unwrap();
+    let url = host
+        .word_at(&crate::packages::tests::files(&[]), &esbuild)
+        .url()
+        .unwrap();
     let word = crate::signed::tests::honest(&elsewhere.at("npm"))(&[url]).remove(0);
     let signed::Answer::Text(word) = word else {
         panic!("it has the archive")
@@ -2592,7 +2669,10 @@ fn an_esbuild_that_is_not_the_signed_one_is_not_locked_for_want_of_who_gave_its_
     let hash =
         crate::packages::npm::signatures::sha512_of(word["dist"]["integrity"].as_str().unwrap());
     let made = managers(None, None);
-    let files = made.get("npm").unwrap().files();
+    let files = made
+        .get("npm")
+        .unwrap()
+        .files(crate::packages::tests::repos());
     let at = host.cached_archive(&files, &esbuild, &hash.unwrap());
     let Some(crate::packages::Place::Cache(_, at)) = at else {
         panic!("it has the archive")

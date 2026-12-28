@@ -77,14 +77,15 @@ impl Host for Public {
     fn keys(&self) -> &[(&str, &str)] {
         &[]
     }
-    fn word_at(&self, package: &Package) -> Address {
+    fn word_at(&self, _: &Files, package: &Package) -> Address {
         Address {
             host: "public.example".to_owned(),
             path: format!("/{}", package.name),
+            query: None,
         }
     }
     fn archive_at(&self, package: &Package) -> Address {
-        self.word_at(package)
+        self.word_at(&files(&[]), package)
     }
     fn message(&self, package: &Package, _: &Hash) -> String {
         package.to_string()
@@ -122,11 +123,11 @@ impl Adapter for Crates {
     fn is_package(&self, package: &Package) -> bool {
         super::battery::is_plain_name(package)
     }
-    fn tops(&self, look: &Look) -> Vec<String> {
-        match self.is_marked {
+    fn tops(&self, look: &Look) -> Result<Vec<String>, Incomplete> {
+        Ok(match self.is_marked {
             true => marked(look).into_iter().collect(),
             false => super::battery::folders_named(look, TOP),
-        }
+        })
     }
     fn project<'a>(&'a self, look: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete> {
         Ok(Box::new(Vendored(

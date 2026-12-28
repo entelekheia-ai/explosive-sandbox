@@ -156,7 +156,10 @@ fn record(package: &Package, integrity: &str) -> Answer {
 pub(crate) fn honest(npm: &Path) -> impl Fn(&[Url]) -> Vec<Answer> {
     let managers = managers(Some(npm), None);
     move |urls| {
-        let files = managers.get("npm").unwrap().files();
+        let files = managers
+            .get("npm")
+            .unwrap()
+            .files(crate::packages::tests::repos());
         let answer = |p: Package| match came_as(&files, &url_of(&p)) {
             Some(Hash::Sha512(hash)) => record(&p, &format!("sha512-{}", STANDARD.encode(hash))),
             _ => Answer::None,
@@ -365,7 +368,10 @@ fn no_name_that_is_none_is_asked_about() {
         let proof = prove(&[(one, [0; 20])], None, Some(only(&ask)), &|| false);
         assert_eq!(proof, [Proof::Unproven(Unproven::Unasked)]);
     }
-    let at = NPM.host().unwrap().word_at(&package("@s/a", "1.0.0+b"));
+    let at = NPM.host().unwrap().word_at(
+        &crate::packages::tests::files(&[]),
+        &package("@s/a", "1.0.0+b"),
+    );
     let config = config(&[at.url().unwrap()]);
     assert_eq!(
         config,
@@ -377,20 +383,21 @@ fn no_name_that_is_none_is_asked_about() {
 #[test]
 fn a_host_that_refuses_has_answered() {
     let of = |status: &str| {
-        let mut all = answers(format!("{{}}\n{MARK} {status} 0\n").as_bytes(), MARK);
+        let mut all = answers(format!("{{}}\n{MARK} {status} 0\n").as_bytes(), MARK).0;
         assert_eq!(all.len(), 1, "{status}");
         match all.remove(0) {
             Answer::Text(_) => "text",
             Answer::Cut(_) => "cut",
             Answer::TooLarge => "too large",
             Answer::NoRoom => "no room",
+            Answer::OutOfTime => "not asked",
             Answer::None => "none",
+            Answer::WhoAsks => "who asks",
             Answer::Unreachable => "unreachable",
         }
     };
     for no in [
-        "400", "401", "402", "403", "404", "405", "406", "407", "409", "410", "418", "422", "451",
-        "499",
+        "400", "402", "403", "404", "405", "406", "407", "409", "410", "418", "422", "451", "499",
     ] {
         assert_eq!(of(no), "none", "{no}");
     }
@@ -401,6 +408,7 @@ fn a_host_that_refuses_has_answered() {
     ] {
         assert_eq!(of(silent), "unreachable", "{silent}");
     }
+    assert_eq!(of("401"), "who asks");
     assert_eq!(of("200"), "text");
 }
 
@@ -666,7 +674,7 @@ fn each_answer_is_of_the_one_asked_in_its_place() {
         ("{}", "503 0"),
     ];
     let text = all.map(|(body, status)| format!("{body}\n{MARK} {status}\n"));
-    let answers = answers(text.concat().as_bytes(), MARK);
+    let answers = answers(text.concat().as_bytes(), MARK).0;
     let kinds: Vec<_> = answers
         .iter()
         .map(|a| match a {
@@ -675,8 +683,9 @@ fn each_answer_is_of_the_one_asked_in_its_place() {
                 let word = NPM.host().unwrap().word(&package("react", "19.0.0"), text);
                 word.map_or("none", |_| "react")
             }
-            Answer::None => "none",
+            Answer::None | Answer::WhoAsks => "none",
             Answer::Unreachable | Answer::TooLarge | Answer::NoRoom => "unreachable",
+            Answer::OutOfTime => panic!("it was asked"),
         })
         .collect();
     assert_eq!(
@@ -946,14 +955,15 @@ fn each_host_is_asked_about_its_own_packages_alone() {
         fn keys(&self) -> &[(&str, &str)] {
             &[]
         }
-        fn word_at(&self, package: &Package) -> Address {
+        fn word_at(&self, _: &Files, package: &Package) -> Address {
             Address {
                 host: self.0.to_owned(),
                 path: format!("/{}", package.name),
+                query: None,
             }
         }
         fn archive_at(&self, package: &Package) -> Address {
-            self.word_at(package)
+            self.word_at(&crate::packages::tests::files(&[]), package)
         }
         fn message(&self, package: &Package, _: &Hash) -> String {
             package.to_string()
@@ -1034,14 +1044,15 @@ impl<F: Fn(&Package) -> (Hash, String) + Sync> Host for Signs<F> {
     fn keys(&self) -> &[(&str, &str)] {
         keys()
     }
-    fn word_at(&self, package: &Package) -> Address {
+    fn word_at(&self, _: &Files, package: &Package) -> Address {
         Address {
             host: "made.example".to_owned(),
             path: format!("/{}", package.name),
+            query: None,
         }
     }
     fn archive_at(&self, package: &Package) -> Address {
-        self.word_at(package)
+        self.word_at(&crate::packages::tests::files(&[]), package)
     }
     fn message(&self, package: &Package, hash: &Hash) -> String {
         NPM.host().unwrap().message(package, hash)
@@ -1184,6 +1195,7 @@ fn a_lockfile_vouches_only_where_nobody_was_asked_or_nobody_answered() {
         (TooLarge, false),
         (NoRoom, false),
         (NotRead, false),
+        (Submodule, false),
         (NoGiver, false),
     ] {
         assert_eq!(why.leaves_lockfile(), leaves, "{why:?}");
@@ -1284,6 +1296,7 @@ pub(crate) fn line(version: &str, hash: &Hash) -> String {
     match hash {
         Hash::Sha256(hash) => format!("{version} sha256 {}\n", hex(hash)),
         Hash::Sha512(hash) => format!("{version} sha512 {}\n", hex(hash)),
+        Hash::Commit(name) => format!("{version} commit {}\n", hex(name)),
     }
 }
 
@@ -1291,16 +1304,18 @@ impl Host for Index {
     fn keys(&self) -> &[(&str, &str)] {
         &[]
     }
-    fn word_at(&self, package: &Package) -> Address {
+    fn word_at(&self, _: &Files, package: &Package) -> Address {
         Address {
             host: "index.example".to_owned(),
             path: format!("/{}", package.name),
+            query: None,
         }
     }
     fn archive_at(&self, package: &Package) -> Address {
         Address {
             host: "static.example".to_owned(),
             path: format!("/{}/{}", package.name, package.version),
+            query: None,
         }
     }
     fn message(&self, _: &Package, _: &Hash) -> String {
@@ -1318,6 +1333,7 @@ impl Host for Index {
         let hash = match words[1] {
             "sha256" => bytes(32).map(|all| Hash::Sha256(all.try_into().unwrap())),
             "sha512" => bytes(64).map(|all| Hash::Sha512(all.try_into().unwrap())),
+            "commit" => bytes(20).map(|all| Hash::Commit(all.try_into().unwrap())),
             _ => None,
         };
         Some(Word {
@@ -1335,6 +1351,7 @@ impl Host for Index {
         }
         match hash {
             Hash::Sha256(hash) => Some(Place::Cache(0, hex(hash))),
+            Hash::Commit(_) => Some(Place::Cache(0, "repository".to_owned())),
             Hash::Sha512(_) => None,
         }
     }
@@ -1473,6 +1490,74 @@ fn an_archive_the_cache_has_in_the_place_of_the_published_one_is_told() {
         let proof = world.one(world.id(&evil), Some((&of_good, fetch)));
         assert_eq!(proof, Proof::OtherInCache);
     }
+}
+
+/// A host that names a commit: that one is read in the cache, and nothing is fetched whatever comes of it. The commit has no archive of that name, and an
+/// archive no commit.
+#[test]
+fn a_commit_that_a_host_names_is_read_in_the_cache_or_not_at_all() {
+    let commit = |rig: &Rig| {
+        let head = crate::compose::tests::git(&rig.at("p"), &["rev-parse", "HEAD"]);
+        crate::repo::id_of(&head).unwrap()
+    };
+    let rig = Rig::new(&[("x", "1")]);
+    let old = commit(&rig);
+    let git = crate::compose::tests::git;
+    let id = |rig: &Rig| {
+        let tree = git(&rig.at("p"), &["rev-parse", "HEAD^{tree}"]);
+        crate::repo::id_of(&tree).unwrap()
+    };
+    let is_old = id(&rig);
+    rig.write(&[("x", "2")]);
+    rig.commit();
+    let (new, is_new) = (commit(&rig), id(&rig));
+    let name = |id: Id| line("1.0.0", &Hash::Commit(id));
+    let world = |given: Option<Hash>, has_new: bool| {
+        let world = Plain::new(Index {
+            given,
+            ..Index::default()
+        });
+        let to = world.cache().join("repository");
+        git(
+            &rig.at("p"),
+            &["clone", "-q", "--bare", ".", to.to_str().unwrap()],
+        );
+        if !has_new {
+            git(&to, &["update-ref", "refs/heads/main", &hex(&old)]);
+            git(&to, &["prune", "--expire=now"]);
+            let objects = to.join("objects/pack");
+            assert_eq!(std::fs::read_dir(objects).unwrap().count(), 0);
+        }
+        world
+    };
+    let of =
+        |world: &Plain, id: Id, named: Id| world.one(id, Some((&says(&name(named)), NO_FETCH)));
+    let no_archive = Proof::Unproven(Unproven::NoArchive);
+    let both = world(None, true);
+    assert_eq!(of(&both, is_new, new), Proof::Published);
+    assert_eq!(of(&both, is_old, new), Proof::Other);
+    assert_eq!(of(&both, is_old, [1; 20]), no_archive);
+    // By the one the cache has under the version.
+    let both = world(Some(Hash::Commit(old)), true);
+    assert_eq!(of(&both, is_old, new), Proof::OtherInCache);
+    assert_eq!(of(&both, is_new, new), Proof::Published);
+    let one = world(Some(Hash::Commit(old)), false);
+    assert_eq!(of(&one, is_old, new), Proof::OtherInCache);
+    assert_eq!(of(&one, is_new, new), no_archive);
+    assert_eq!(of(&one, is_old, old), Proof::Published);
+    // Of one that is not another nothing is known, and of an archive neither.
+    let one = world(Some(Hash::Commit(new)), false);
+    assert_eq!(of(&one, is_old, new), no_archive);
+    let one = world(Some(sha256(b"x")), false);
+    assert_eq!(of(&one, is_old, new), no_archive);
+    // Nobody is asked, so nobody speaks.
+    assert_eq!(one.one(is_old, None), Proof::Unproven(Unproven::Offline));
+    // The hash of an archive is fetched and never looked for among commits.
+    let good = file("good");
+    let of_good = says(&line("1.0.0", &sha256(&good)));
+    let given = world(Some(Hash::Commit(old)), true);
+    let proof = given.one(is_old, Some((&of_good, &gives(&good))));
+    assert_eq!(proof, Proof::Other);
 }
 
 /// Class: a host that has answered, and whose answer names no archive, passed over for the lockfile. And one that did not answer, told as if it
@@ -1740,8 +1825,8 @@ fn an_answer_is_read_for_no_more_versions_when_it_was_stopped() {
         fn keys(&self) -> &[(&str, &str)] {
             &[]
         }
-        fn word_at(&self, package: &Package) -> Address {
-            Index::default().word_at(package)
+        fn word_at(&self, _: &Files, package: &Package) -> Address {
+            Index::default().word_at(&crate::packages::tests::files(&[]), package)
         }
         fn archive_at(&self, package: &Package) -> Address {
             Index::default().archive_at(package)
@@ -1827,7 +1912,7 @@ fn no_text_of_a_host_is_taken_for_the_end_of_its_answer() {
         "x\n200\n404\n200 0\n{other} 404 0\n {MARK} 404 0\nx{MARK} 404 0\n%{{http_code}}\n\n000"
     );
     let text = format!("{hostile}\n{MARK} 200 0\n\n{MARK} 404 0\nlast\n{MARK} 200 0\n");
-    let all = answers(text.as_bytes(), MARK);
+    let all = answers(text.as_bytes(), MARK).0;
     let [Answer::Text(first), Answer::None, Answer::Text(last)] = &all[..] else {
         panic!("{} answers", all.len())
     };
@@ -1840,7 +1925,7 @@ fn no_text_of_a_host_is_taken_for_the_end_of_its_answer() {
         &format!("\n{MARK} 200 0"),
     ] {
         let text = format!("one\n{MARK} 200 0\ntwo{cut}");
-        assert_eq!(answers(text.as_bytes(), MARK).len(), 1, "{cut:?}");
+        assert_eq!(answers(text.as_bytes(), MARK).0.len(), 1, "{cut:?}");
     }
     // Each run has another, of 128 bits.
     let marks: HashSet<_> = (0..50).map(|_| mark().unwrap()).collect();
@@ -1849,18 +1934,48 @@ fn no_text_of_a_host_is_taken_for_the_end_of_its_answer() {
     assert!(marks.iter().all(is_hex), "{marks:?}");
 }
 
+/// Class: an answer that says how long its parts are, cut or with a byte more. It has a NUL, digits alone on a line, bytes of no text and no line end.
+#[test]
+fn an_answer_with_lengths_is_handed_on_as_it_came() {
+    let one = |body: &[u8], status: &str| {
+        let text = [body, format!("\n{MARK} {status}\n").as_bytes()].concat();
+        match answers(&text, MARK).0.remove(0) {
+            Answer::Text(text) | Answer::Cut(text) => text,
+            _ => panic!("no text"),
+        }
+    };
+    let own =
+        "001e# service=git-upload-pack\n000000a0 HEAD\0multi_ack agent=x\n200\n0000\n200 0\n0000";
+    for body in [own, "", "\n", "0000", "x\n", "\n\n", "\0"] {
+        assert_eq!(one(body.as_bytes(), "200 0"), body, "{body:?}");
+        assert_eq!(one(body.as_bytes(), "200 28"), body, "{body:?}");
+    }
+    // The next one starts where this one ends.
+    let two = format!("{own}\n{MARK} 200 0\n{own}\n{MARK} 200 0\n");
+    let two = answers(two.as_bytes(), MARK).0;
+    assert!(
+        two.iter()
+            .all(|one| matches!(one, Answer::Text(text) if text == own))
+    );
+    assert_eq!(two.len(), 2);
+    // A name that is no UTF-8 has as many characters as it had bytes.
+    let bad = one(b"000bab\xe2\x82\xff\n0000", "200 0");
+    assert_eq!(bad, "000bab???\n0000");
+}
+
 /// Class: an answer that broke off, or that is over the bound, read as the whole of what the host has.
 #[test]
 fn an_answer_is_whole_only_when_curl_says_so_and_it_is_within_the_bound() {
     let of = |body: &[u8], status: &str| {
         let text = [body, format!("\n{MARK} {status}\n").as_bytes()].concat();
-        match answers(&text, MARK).remove(0) {
+        match answers(&text, MARK).0.remove(0) {
             Answer::Text(text) => ("text", text.trim_end().len()),
             Answer::Cut(_) => ("cut", 0),
             Answer::TooLarge => ("too large", 0),
             Answer::NoRoom => ("no room", 0),
-            Answer::None => ("none", 0),
+            Answer::None | Answer::WhoAsks => ("none", 0),
             Answer::Unreachable => ("unreachable", 0),
+            Answer::OutOfTime => ("not asked", 0),
         }
     };
     // As large as the largest index of a crate there is.
@@ -1915,8 +2030,9 @@ fn what_curl_writes_after_an_answer_is_read_as_its_end() {
     let end = Instant::now() + Duration::from_secs(20);
     let room = Room::new(MAX_HELD);
     let config = "url = \"https://127.0.0.1:1/a\"\n";
-    let all = run_curl(config, end, &|| false, &room).unwrap();
+    let (all, went_on) = run_curl(config, end, &|| false, &room).unwrap();
     assert!(matches!(all[..], [Answer::Unreachable]), "{}", all.len());
+    assert!(!went_on, "it ends at one that fails");
     assert!(room.left.load(Ordering::Relaxed) < MAX_HELD);
     // Without what became of the transfer no answer would be whole.
     let mut child = curl(&["--write-out", &between(MARK)], config).unwrap();
@@ -1932,17 +2048,149 @@ fn what_curl_writes_after_an_answer_is_read_as_its_end() {
     // One that came and had no room, though others have given some back since: nothing more is asked, and each has its place. Nobody says that the host
     // gave no answer.
     let urls = [plain("a", "1.0.0", [0; 20]), plain("ab", "1.0.0", [0; 20])];
-    let urls = urls.map(|one| Index::default().word_at(&one.package).url().unwrap());
+    let urls = urls.map(|one| {
+        Index::default()
+            .word_at(&crate::packages::tests::files(&[]), &one.package)
+            .url()
+            .unwrap()
+    });
     let over = Room::new(9);
     over.is_over.store(true, Ordering::Relaxed);
-    let all = ask_some(&urls, end, &|| panic!("a run was started"), &over);
+    let run: Run = &|_, _, _| panic!("a run was started");
+    let all = ask_some(&urls, end, &|| false, &over, run);
     assert!(matches!(all[..], [Answer::NoRoom, Answer::NoRoom]));
-    // No time is no answer.
-    let all = ask_some(&urls, Instant::now(), &|| false, &Room::new(9));
-    assert!(matches!(
-        all[..],
-        [Answer::Unreachable, Answer::Unreachable]
-    ));
+    // With no time none is asked, and nobody says that a host gave no answer.
+    let all = ask_some(&urls, Instant::now(), &|| false, &Room::new(9), run);
+    assert!(matches!(all[..], [Answer::OutOfTime, Answer::OutOfTime]));
+}
+
+/// The addresses of these hosts, each with so many, in the order in which the names of packages are asked about.
+fn urls_of(hosts: &[(&str, usize)]) -> Vec<Url> {
+    let of = |(host, count): &(&str, usize)| {
+        let host = format!("{host}.example");
+        let at = |n: usize| Address {
+            host: host.clone(),
+            path: format!("/{n:03}"),
+            query: None,
+        };
+        (0..*count)
+            .map(|n| at(n).url().unwrap())
+            .collect::<Vec<_>>()
+    };
+    hosts.iter().flat_map(of).collect()
+}
+
+/// Class: a host said to have given no answer that nobody asked. It is what was asked that has an answer or none.
+#[test]
+fn an_address_that_was_not_asked_is_told_as_that() {
+    let text = || Answer::Text(String::new());
+    let kinds = |all: Vec<Answer>| -> String {
+        let of = |one: &Answer| match one {
+            Answer::Text(_) => 't',
+            Answer::Unreachable => 'u',
+            Answer::OutOfTime => 'o',
+            _ => '?',
+        };
+        all.iter().map(of).collect()
+    };
+    let urls = urls_of(&[("a", 5)]);
+    for (count, went_on, want) in [
+        // The time was out while the third was asked, after the second had failed, and at the first.
+        (2, true, "ttuoo"),
+        (2, false, "ttooo"),
+        (0, true, "uoooo"),
+        (5, true, "ttttt"),
+    ] {
+        let end = Instant::now() + Duration::from_millis(500);
+        let run = |_: &[Url], end: Instant, _: &Room| {
+            std::thread::sleep(end.saturating_duration_since(Instant::now()));
+            Some(((0..count).map(|_| text()).collect(), went_on))
+        };
+        let all = ask_some(&urls, end, &|| false, &Room::new(9), &run);
+        assert_eq!(kinds(all), want, "{count} {went_on}");
+    }
+    // One that could not be asked at all is passed over, and so is one that ended with no word before its time.
+    let end = Instant::now() + Duration::from_secs(20);
+    assert_eq!(
+        kinds(ask_some(
+            &urls,
+            end,
+            &|| false,
+            &Room::new(9),
+            &|_, _, _| None
+        )),
+        "uuuuu"
+    );
+    // By what `curl` writes: it goes on after one that is whole, whatever its status, and ends at one that is not.
+    for (last, want) in [
+        ("200 0", true),
+        ("503 0", true),
+        ("000 28", false),
+        ("200 63", false),
+    ] {
+        let text = format!("x\n{MARK} 200 0\n\n{MARK} {last}\n");
+        assert_eq!(answers(text.as_bytes(), MARK).1, want, "{last}");
+    }
+    assert!(answers(b"x", MARK).1);
+}
+
+/// Class: the time of one host taken by another. Each is asked apart, however many addresses the slow ones have.
+#[test]
+fn a_host_that_stands_still_takes_only_its_own_time() {
+    for hosts in [
+        &[("a", 3), ("good", 29)][..],
+        &[("a", 28), ("good", 4)],
+        &["a", "b", "c", "d", "e", "f", "f2", "f3", "f4", "good"].map(|host| (host, 6)),
+        &[("a", 1), ("b", 40), ("good", 2), ("h", 1), ("i", 9)],
+    ] {
+        let urls = urls_of(hosts);
+        let asked = Mutex::new(Vec::new());
+        let run = |urls: &[Url], end: Instant, _: &Room| {
+            let mut all = Vec::new();
+            for url in urls {
+                asked.lock().unwrap().push(url.as_str().to_owned());
+                if !url.as_str().starts_with("https://good.") {
+                    let own = Instant::now() + Duration::from_millis(800);
+                    std::thread::sleep(own.min(end).saturating_duration_since(Instant::now()));
+                    all.push(Answer::Unreachable);
+                    return Some((all, false));
+                }
+                all.push(Answer::Text(url.as_str().to_owned()));
+            }
+            Some((all, true))
+        };
+        let end = Instant::now() + Duration::from_millis(2000);
+        let all = ask_all(&urls, end, &|| false, &run);
+        assert_eq!(all.len(), urls.len());
+        let asked = asked.into_inner().unwrap();
+        for (url, answer) in urls.iter().zip(&all) {
+            let is_asked = asked.iter().any(|one| one == url.as_str());
+            let is_good = url.as_str().starts_with("https://good.");
+            let is_right = match answer {
+                Answer::Text(text) => is_good && text == url.as_str(),
+                Answer::Unreachable => !is_good && is_asked,
+                Answer::OutOfTime => !is_good && !is_asked,
+                _ => false,
+            };
+            assert!(is_right, "{hosts:?}: {} asked {is_asked}", url.as_str());
+        }
+    }
+    // The addresses of one host alone are parted as they are for a registry, over no more than eight runs.
+    let urls = urls_of(&[("a", 100)]);
+    let parts = Mutex::new(Vec::new());
+    let run = |urls: &[Url], _: Instant, _: &Room| {
+        parts.lock().unwrap().push(urls.len());
+        Some((urls.iter().map(|_| Answer::None).collect(), true))
+    };
+    ask_all(
+        &urls,
+        Instant::now() + Duration::from_secs(20),
+        &|| false,
+        &run,
+    );
+    let mut parts = parts.into_inner().unwrap();
+    parts.sort_unstable();
+    assert_eq!(parts, [9, 13, 13, 13, 13, 13, 13, 13]);
 }
 
 /// Class: the few addresses that broke, not asked again for the many packages that others are about.
@@ -1955,9 +2203,11 @@ fn an_address_whose_connection_broke_is_asked_once_more() {
     let names = ["a", "ab", "ac", "ad"];
     let packages = names.map(|name| plain(name, "1.0.0", id));
     let own = line("1.0.0", &sha256(&good));
-    for broken in [(|| Answer::Unreachable) as fn() -> Answer, || {
-        Answer::Cut(String::new())
-    }] {
+    for broken in [
+        (|| Answer::Unreachable) as fn() -> Answer,
+        || Answer::Cut(String::new()),
+        || Answer::OutOfTime,
+    ] {
         let asked = Mutex::new(Vec::new());
         let ask = |urls: &[Url]| -> Vec<Answer> {
             let mut asked = asked.lock().unwrap();

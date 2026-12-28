@@ -10,6 +10,23 @@ pub(crate) struct Address {
     pub host: String,
     /// With its first slash.
     pub path: String,
+    /// What is after the path. An adapter names one that is known here, and gives no text of its own.
+    pub query: Option<Query>,
+}
+
+/// The one query that is asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Query {
+    /// `service=git-upload-pack`: at `info/refs` of a repository, for its references.
+    UploadPack,
+}
+
+impl Query {
+    fn text(self) -> &'static str {
+        match self {
+            Query::UploadPack => "?service=git-upload-pack",
+        }
+    }
 }
 
 /// An address that was looked at. Only [`Address::url`] makes one.
@@ -40,7 +57,8 @@ impl Address {
             && last.starts_with(|c: char| c.is_ascii_lowercase());
         let is_path =
             self.path.len() <= MAX_PATH && self.path.strip_prefix('/')?.split('/').all(is_step);
-        (is_host && is_path).then(|| Url(format!("https://{}{}", self.host, self.path)))
+        let query = self.query.map_or("", Query::text);
+        (is_host && is_path).then(|| Url(format!("https://{}{}{query}", self.host, self.path)))
     }
 }
 

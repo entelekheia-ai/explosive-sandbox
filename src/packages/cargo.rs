@@ -75,8 +75,8 @@ impl Adapter for Cargo {
     }
 
     /// A folder with one in it that has cargo's list, whatever its name. The project's own folder is none.
-    fn tops(&self, look: &Look) -> Vec<String> {
-        tops(look).into_iter().map(str::to_owned).collect()
+    fn tops(&self, look: &Look) -> Result<Vec<String>, Incomplete> {
+        Ok(tops(look).into_iter().map(str::to_owned).collect())
     }
 
     fn project<'a>(&'a self, look: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete> {
@@ -689,7 +689,7 @@ fn hash_of(caches: &Files, path: &str, late: &dyn Fn() -> bool) -> Option<[u8; 3
 
 /// The names of the folders that cargo keeps for the archives of its registries: crates.io's first, then by name.
 fn registries(files: &Files) -> Vec<String> {
-    let home = files.0.get(HOME).and_then(Option::as_ref);
+    let home = files.caches.get(HOME).and_then(Option::as_ref);
     let all = home.and_then(|home| std::fs::read_dir(home.join("registry/cache")).ok());
     let all = all.into_iter().flatten().take(MAX_LISTED).flatten();
     let names = all.filter_map(|entry| entry.file_name().into_string().ok());
@@ -726,7 +726,7 @@ fn is_name(name: &str) -> bool {
 }
 
 /// Whether `version` is three numbers, and what can follow them.
-fn is_version(version: &str) -> bool {
+pub(super) fn is_version(version: &str) -> bool {
     let is_number = |text: &str| {
         let is_plain = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
         is_plain && (text == "0" || !text.starts_with('0'))
