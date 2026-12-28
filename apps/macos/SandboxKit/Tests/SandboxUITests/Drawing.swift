@@ -32,7 +32,33 @@ import XCTest
     }
   }
 
-  func image() -> NSBitmapImageRep {
+  func image() -> NSBitmapImageRep { image(of: host) }
+
+  /// With the window's own frame around it.
+  func image(titled title: String) -> NSBitmapImageRep {
+    window.title = title
+    window.styleMask.formUnion([.closable, .miniaturizable])
+    settle()
+    let square = image(of: host.superview ?? host)
+    // The corners that the window server would have cut.
+    let rounded = square.copy() as! NSBitmapImageRep
+    NSGraphicsContext.saveGraphicsState()
+    defer { NSGraphicsContext.restoreGraphicsState() }
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rounded)
+    let all = NSRect(origin: .zero, size: square.size)
+    NSColor.clear.set()
+    all.fill(using: .copy)
+    let edge = NSBezierPath(roundedRect: all.insetBy(dx: 0.5, dy: 0.5), xRadius: 14, yRadius: 14)
+    NSGraphicsContext.saveGraphicsState()
+    edge.addClip()
+    square.draw(in: all)
+    NSGraphicsContext.restoreGraphicsState()
+    NSColor.gray.withAlphaComponent(0.5).setStroke()
+    edge.stroke()
+    return rounded
+  }
+
+  private func image(of host: NSView) -> NSBitmapImageRep {
     let image = NSBitmapImageRep(
       bitmapDataPlanes: nil, pixelsWide: Int(host.bounds.width * 2), pixelsHigh: Int(host.bounds.height * 2),
       bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,

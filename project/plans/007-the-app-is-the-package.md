@@ -593,26 +593,27 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
   them; with too little memory for it a second waits and says so, and so does it under a warning, whatever is
   available; an existing policy with `maxConcurrent: 1` still means one; and the usage shown is within 10% of
   what macOS reports for the virtual machines.
-- [ ] **Track 5 — The app, setup and Claude Code.** The usage panel, stopping, the two permissions in the
-      settings, setup, Connect, the repair of the path, the migration. At the end, an account with 0.2.0 and one
-      that already has the notice connect with one click and keep their policy, history and options; options
-      that cannot be read stop it with nothing removed; a `deny` of the old name is shown; a session of 0.2.0
-      left open still runs; changing a setting that one cannot read warns first; the other plugins of the public
-      marketplace still load; after an interactive session `codesign --verify --deep --strict` accepts the
-      bundle; a moved app is repaired from the app; the Start button works under "never"; and a permission
-      changed to "always allow" is listed and confirmed.
-- [ ] **Track 6 — The certificate, and the app's memory.** The screen, the button, and what the 46 MB are. At
-      the end, a run verified from the terminal shows its answer in the app without a click; a run of each kind
-      reads as the design says; "verified" is on screen only after `verify` answered it; nothing is asked of the
-      network before the notice was seen; and the app's memory with no window open is recorded against the aim.
-- [ ] **Track 7 — The release.** Launchers signed in advance, notarisation, the disk image, Sparkle, the notice
-      in the public marketplace, the removal of the shim, `README.md` with the app's picture, and `AGENTS.md`.
-      At the end, a notarised build runs on a clean account a command of each backend without `codesign` having
-      been called there to sign; a custom data directory still gets launchers signed on the machine; it updates
-      itself to a second build while a run works, which ends well, and the next native run uses the second
-      build's launcher; the notice loads from the public marketplace; and `README.md` shows the released app in
-      light and in dark, with invented projects only. A security review on the strongest model reads it before
-      it merges.
+- [x] **Track 5 — The app, setup and Claude Code.** ([dossier](../tasks/059-the-app-connects.md)) The usage
+  panel, stopping, the two permissions in the settings, setup, Connect, the repair of the path, the migration.
+  At the end, an account with 0.2.0 and one that already has the notice connect with one click and keep their
+  policy, history and options; options that cannot be read stop it with nothing removed; a `deny` of the old
+  name is shown; a session of 0.2.0 left open still runs; changing a setting that one cannot read warns first;
+  the other plugins of the public marketplace still load; after an interactive session `codesign --verify --deep
+  --strict` accepts the bundle; a moved app is repaired from the app; the Start button works under "never"; and
+  a permission changed to "always allow" is listed and confirmed.
+- [x] **Track 6 — The certificate, and the app's memory.** ([dossier](../tasks/060-what-ran-in-the-app.md)) The
+  screen, the button, and what the 46 MB are. At the end, a run verified from the terminal shows its answer in
+  the app without a click; a run of each kind reads as the design says; "verified" is on screen only after
+  `verify` answered it; nothing is asked of the network before the notice was seen; and the app's memory with no
+  window open is recorded against the aim.
+- [ ] **Track 7 — The release.** ([dossier](../tasks/061-the-release.md)) Launchers signed in advance,
+      notarisation, the disk image, Sparkle, the notice in the public marketplace, the removal of the shim,
+      `README.md` with the app's picture, and `AGENTS.md`. At the end, a notarised build runs on a clean account
+      a command of each backend without `codesign` having been called there to sign; a custom data directory
+      still gets launchers signed on the machine; it updates itself to a second build while a run works, which
+      ends well, and the next native run uses the second build's launcher; the notice loads from the public
+      marketplace; and `README.md` shows the released app in light and in dark, with invented projects only. A
+      security review on the strongest model reads it before it merges.
 - [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file itself is
       kept. Stays unchecked until the plan is actually closed; a track list that is otherwise complete but has
       this box open is not finished.

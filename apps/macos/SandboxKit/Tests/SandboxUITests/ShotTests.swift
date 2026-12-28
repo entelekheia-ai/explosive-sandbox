@@ -27,10 +27,10 @@ func history(
 
 /// Every view over made-up data. Each is drawn; the images are written where SANDBOX_SHOTS says.
 @MainActor final class ShotTests: XCTestCase {
-  private func shoot(_ name: String, _ view: some View, size: CGSize? = nil) throws {
+  private func shoot(_ name: String, _ view: some View, size: CGSize? = nil, inWindow title: String? = nil) throws {
     for isDark in [false, true] {
       let drawing = Drawing(view, size: size, isDark: isDark)
-      let image = drawing.image()
+      let image = title.map(drawing.image(titled:)) ?? drawing.image()
       XCTAssertGreaterThan(image.pixelsWide, 0)
       guard let shots else { continue }
       try FileManager.default.createDirectory(atPath: shots, withIntermediateDirectories: true)
@@ -460,6 +460,25 @@ func history(
         name, PolicyQuestionView(question: .init(kind: .locksOut(sessions: 2, and: more), about: ""), actions: actions))
     }
     try shoot("policy-changed", PolicyQuestionView(question: .init(kind: .changedElsewhere, about: ""), actions: actions))
+  }
+
+  /// The picture at the top of the README, `assets/app-light.png` and `app-dark.png`: copy the drawings `readme-…` there.
+  func testThePictureOfTheReadme() throws {
+    let open = Samples.entry(
+      11, "demo", ended: 95, argv: ["sh", "-c", "npm ci --offline && node fuzz.mjs"], verdict: "oom", signal: 9, peak: 512, took: 21_000)
+    let recent = [
+      open,
+      Samples.entry(10, "handbook", ended: 260, argv: ["cargo", "test", "--workspace"], verdict: "ok", exitCode: 0, peak: 388, took: 74_000),
+      Samples.entry(12, "storefront", ended: 540, argv: ["npm", "test"], verdict: "ok", exitCode: 0, peak: 290, took: 48_000),
+      Samples.entry(14, "storefront", ended: 830, argv: ["node", "parse.mjs", "loop.json"], verdict: "timeout", signal: 9, peak: 96, took: 60_000),
+      Samples.entry(16, "demo", ended: 1180, argv: ["sh", "bomb.sh"], verdict: "oom", signal: 9, peak: 256, took: 1256),
+      Samples.entry(18, "handbook", ended: 1420, argv: ["cargo", "build"], verdict: "ok", exitCode: 0, peak: 441, took: 112_000),
+    ]
+    let running = Samples.using(
+      212, 341, Samples.entry(1, "handbook", elapsed: 41_000, ceiling: 512, held: 41, timeout: 300_000, started: 40))
+    let state = QueueState.current(
+      Samples.status(holders: [running], waiters: [], recent: recent, slots: 4, machine: Machine(memoryMib: 24_576, availableMib: 9000, pressure: .normal, roomFor: 3)))
+    try shoot("readme", history(state, run: Samples.run(open), selection: 11), size: CGSize(width: 980, height: 620), inWindow: "Sandbox history")
   }
 
   func testTheSettings() throws {

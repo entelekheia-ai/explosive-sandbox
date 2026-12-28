@@ -1,15 +1,8 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/icon/readme-dark.png">
-    <img alt="explosive-sandbox icon: a glowing seven-pointed burst held inside a glass tile" src="assets/icon/readme-light.png" width="160">
-  </picture>
-</p>
-
 <h1 align="center">explosive-sandbox</h1>
 
 <p align="center">
   <strong>Run untrusted code in a disposable, memory-capped sandbox and get back a typed verdict of how it ended.</strong><br>
-  One binary, a CLI and an MCP server, for security tests, fuzzers and code a model just wrote.
+  A macOS app with a command and tools for Claude Code, for security tests, fuzzers and code a model just wrote.
 </p>
 
 <p align="center">
@@ -24,6 +17,13 @@
   <a href="#what-ran-and-what-happened">What ran</a> ·
   <a href="https://github.com/entelekheia-ai/explosive-sandbox/tree/main/docs/reference">Reference</a> ·
   <a href="https://github.com/entelekheia-ai/explosive-sandbox/releases">Releases</a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/app-dark.png">
+    <img alt="The app's window: a list of runs with the verdicts ok, oom and timeout, and one open with its command, its commit and what it used" src="assets/app-light.png" width="820">
+  </picture>
 </p>
 
 A shell loop that doubles a string until memory runs out, run under a 256 MiB ceiling:
@@ -68,34 +68,29 @@ hard one.
 
 ## Install
 
-The command line, from the latest signed and notarized release:
+1. Download the disk image from the [latest release](https://github.com/entelekheia-ai/explosive-sandbox/releases/latest) and drag **Explosive
+   Sandbox** to Applications. The app is signed and notarized.
+2. Install [Apple's `container`](https://github.com/apple/container/releases), which runs the sandboxes, and start it:
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/entelekheia-ai/explosive-sandbox/main/install.sh | sh
-```
+   ```bash
+   container system start
+   ```
 
-It puts a small shim in `~/.local/bin` and runs `setup`, which creates the data directory and a default policy, signs
-the native launchers and checks Apple `container`, one line per step. The shim downloads the release on first use and
-refuses it unless its sha256 is pinned in this repository and macOS accepts its signature and notarization.
+   The first start on an account asks to install a Linux kernel, a download of about 680 MB. The system stops at every logout and restart. A run can
+   start it for you: [Apple's container system](https://github.com/entelekheia-ai/explosive-sandbox/blob/main/docs/reference/container-system.md).
+3. Open the app and choose **Connect to Claude Code** in its menu. It lists what it would do, and does it after a click: it installs its plugin, prepares
+   your data directory with a default policy, and links the command `explosive-sandbox` in `~/.local/bin`.
+4. Fetch the image that runs start from:
 
-The Claude Code plugin serves the MCP tools `sandbox_run`, `sandbox_validate` and `sandbox_status`:
+   ```bash
+   explosive-sandbox setup --pull
+   ```
 
-```text
-claude plugin marketplace add entelekheia-ai/skills
-claude plugin install explosive-sandbox@entelekheia
-```
+Without Claude Code, the command is `/Applications/Explosive Sandbox.app/Contents/MacOS/explosive-sandbox`: link it where your `PATH` looks, and step 4
+prepares the rest.
 
-Run `/explosive-sandbox:setup` once after installing it, and again after an update.
-
-Then start Apple's container system, which stops at every logout and restart, and fetch the image:
-
-```bash
-container system start
-explosive-sandbox setup --pull
-```
-
-The first start on an account asks to install a Linux kernel, a download of about 680 MB. A run can also start the system for you:
-[Apple's container system](https://github.com/entelekheia-ai/explosive-sandbox/blob/main/docs/reference/container-system.md).
+Nothing of it runs while no sandbox does, and the command works with the app closed. The app asks once whether it may look for new versions.
+[Connecting](https://github.com/entelekheia-ai/explosive-sandbox/blob/main/docs/reference/connecting.md) has what is installed and how to undo it.
 
 To build from source instead (Rust 1.89 or newer and a C compiler):
 
@@ -116,6 +111,7 @@ explosive-sandbox [--data <dir>] <command>
   run --spec <file|-> [--secure] [--verify [--offline]] [--certificate <text> --reading <text>]
                                      run a spec and print the verdict as JSON
   status [--recent <n>]              print the queue and the last ended runs as JSON
+  stop <run>                         stop a run, waiting or at work
   verify --run <run> --repo <dir> [--commit <rev>] [--offline]
                                      compare the files a run started from with a git commit
   certificate save --run <run> --repo <dir> --about <text> --reading <text> [--spec <file|->] [--to <dir>]
@@ -219,8 +215,9 @@ ended.
 
 ## Requirements
 
-- macOS on Apple silicon.
+- macOS 26 or newer, on Apple silicon.
 - Apple `container`, for the default backend, from [Apple's installer](https://github.com/apple/container/releases) or Homebrew.
+- Claude Code 2.1.354 or newer, for its tools there.
 
 ## License
 

@@ -60,8 +60,8 @@ the release and the push. This track makes all of it ready, tried with ad hoc si
 ## Implementation order
 
 - [x] P0 — items 1 and 2
-- [ ] P0 — items 3 to 6 (3 to 5 are done)
-- [ ] P0 — items 7 to 10
+- [x] P0 — items 3 to 6
+- [x] P0 — items 7 to 10
 - [ ] P0 — items 11 and 12
 
 ## Surprises & Discoveries
@@ -88,4 +88,10 @@ the release and the push. This track makes all of it ready, tried with ad hoc si
   feed with one word changed, and an image with one bit changed, were not installed.
 - Observation: the app is 16 MB, its image 10.7, and the command starts in 5.4 ms, as before Sparkle.
 - Observation: `xcodebuild` asks the keychain for a password of github.com to fetch Sparkle's public archive, and waits for the user: `-packageAuthorizationProvider netrc` keeps it from asking.
-
+- Ruling: the release is made as a draft, by two jobs: the one that compiles has no secret, and the one that signs runs nothing of what was built — the feed answers with a version only
+  once its release is published, so the maintainer can try the notarized image first — cost if wrong: one more click.
+- Ruling: the workflow runs the Swift tests of the binding and of SandboxKit, and not those that draw windows, which run before the tag — a runner's screen was not tried — cost if
+  wrong: a view that broke between the gate and the tag.
+- Observation: with a private key that is not the app's, `generate_appcast` warns, exits 0 and leaves the image unsigned in the feed. The step `feed` refuses that.
+- Deferred minor: the workflow itself has not run; its scripts passed shellcheck, and its steps `build`, `sign`, `image` and `feed` ran on this Mac, ad hoc. The label `xcode-27`
+  and its Xcode 27.3 are from the runner's published list.
