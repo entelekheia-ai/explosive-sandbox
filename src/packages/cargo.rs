@@ -75,8 +75,8 @@ impl Adapter for Cargo {
     }
 
     /// A folder with one in it that has cargo's list, whatever its name. The project's own folder is none.
-    fn tops(&self, look: &Look) -> Vec<String> {
-        tops(look).into_iter().map(str::to_owned).collect()
+    fn tops(&self, look: &Look) -> Result<Vec<String>, Incomplete> {
+        Ok(tops(look).into_iter().map(str::to_owned).collect())
     }
 
     fn project<'a>(&'a self, look: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete> {

@@ -750,6 +750,35 @@ fn a_lockfile_past_a_bound_is_not_passed_over() {
     assert_eq!(gap(8 << 20), None);
 }
 
+/// Class: the same, where the lockfile is in a package of another manager's, whose files the adapter is not shown.
+#[test]
+fn a_lockfile_past_a_bound_is_not_passed_over_in_a_package_of_another_manager() {
+    let gap = |count: usize, lock: &str| {
+        let (world, _) = resolved();
+        world.write(&format!("{AT}/lib/more.swift"), &Body::File("1".into()));
+        for n in 0..count {
+            let at = format!("node_modules/p{n}");
+            std::fs::create_dir_all(world.at(&format!("{at}/x/checkouts"))).unwrap();
+            let manifest = json!({"name": "p", "version": "1.0.0"}).to_string();
+            world.write(&format!("{at}/package.json"), &Body::File(manifest));
+            world.write(&format!("{at}/{LOCK}"), &Body::File(lock.to_owned()));
+        }
+        let (work, none) = (world.rig.at("w"), BTreeMap::new());
+        let stage = Held::create(&work, "r", Some(&world.at("")), &none, None).unwrap();
+        let read = stage.hash(&world.managers, &|| false);
+        let swift = read.packages.iter().find(|one| one.manager == "swift");
+        let is_told = swift.is_some_and(|one| one.packages.values().any(|p| p.altered.is_some()));
+        (read.gap, is_told)
+    };
+    assert_eq!(gap(0, ""), (None, true));
+    assert_eq!(gap(1, "{}"), (None, true));
+    assert_eq!(
+        gap(1, &" ".repeat((8 << 20) + 1)),
+        (Some(Incomplete::TooMany), false)
+    );
+    assert_eq!(gap(65, "{}"), (Some(Incomplete::TooMany), false));
+}
+
 /// Class: a rule of SwiftPM's that a project with no Swift is to feel, though files in it have the names of SwiftPM's.
 #[test]
 fn a_project_with_no_swift_is_answered_as_without_the_adapter_of_swift() {

@@ -7,8 +7,10 @@
 //! that they are regular files.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::CStr;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -145,8 +147,26 @@ impl Repo {
     /// The commit that the first of the full references `names` that is there has, an annotated tag being the commit it is of. Each is what has that very
     /// name. An error when none is there, and when the first cannot be read or is of no commit: no other stands in for it.
     pub fn first_reference(&self, names: &[String]) -> Got<Id> {
-        let first = self.first_of(names, |_| true)?;
+        // A disk can open a file by its name in other letters, and that one is another reference.
+        let names: Vec<String> = { names.iter() }
+            .filter(|name| !self.is_misspelled(name))
+            .cloned()
+            .collect();
+        let first = self.first_of(&names, |_| true)?;
         self.commit_of(first.ok_or_else(|| self.not_there())?)
+    }
+
+    /// Whether the file that the disk opens for the reference `name` has another name, to the letter. It is then no such reference, and beside it there can be
+    /// none.
+    fn is_misspelled(&self, name: &str) -> bool {
+        let Some(file) = open(&self.at.common.join(name)) else {
+            return false;
+        };
+        let mut path = [0_u8; libc::PATH_MAX as usize];
+        // SAFETY: a valid descriptor; F_GETPATH writes at most PATH_MAX bytes, with a NUL at the end, into `path`.
+        let done = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) };
+        let path = CStr::from_bytes_until_nul(&path).map(CStr::to_bytes);
+        done < 0 || !path.is_ok_and(|path| path.ends_with(format!("/{name}").as_bytes()))
     }
 
     /// The commit that the object `id` is, or that it is a tag of.

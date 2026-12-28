@@ -162,7 +162,8 @@ pub(super) fn found(
     let (nobody, repos) = (Owners::new(), Repos::until(deadline));
     let whole = Whole::of(&stage, &managers, &nobody, &repos, &late);
     let looks = whole.looks();
-    let all: Vec<BTreeSet<String>> = looks.iter().map(tops).collect();
+    let all: Result<Vec<BTreeSet<String>>, _> = looks.iter().map(tops).collect();
+    let all = all.ok()?;
     let mut masks: Vec<Mask> = Vec::new();
     let mut named = 0_usize;
     for (n, look) in looks.iter().enumerate() {

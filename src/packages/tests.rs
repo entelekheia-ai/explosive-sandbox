@@ -100,8 +100,8 @@ impl Adapter for Made {
     fn is_package(&self, package: &Package) -> bool {
         package.name.starts_with('a')
     }
-    fn tops(&self, _: &Look) -> Vec<String> {
-        self.tops.iter().map(|top| (*top).to_owned()).collect()
+    fn tops(&self, _: &Look) -> Result<Vec<String>, Incomplete> {
+        Ok(self.tops.iter().map(|top| (*top).to_owned()).collect())
     }
     fn project<'a>(&'a self, _: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete> {
         Ok(Box::new(self))

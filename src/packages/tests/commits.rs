@@ -169,8 +169,8 @@ impl Adapter for Commits {
     fn is_package(&self, package: &Package) -> bool {
         super::battery::is_plain_name(package)
     }
-    fn tops(&self, look: &Look) -> Vec<String> {
-        super::battery::folders_named(look, TOP)
+    fn tops(&self, look: &Look) -> Result<Vec<String>, Incomplete> {
+        Ok(super::battery::folders_named(look, TOP))
     }
     fn project<'a>(&'a self, look: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete> {
         Ok(Box::new(Checkouts(look, self.may_ask)))

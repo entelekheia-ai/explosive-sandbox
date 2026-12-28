@@ -123,11 +123,11 @@ impl Adapter for Crates {
     fn is_package(&self, package: &Package) -> bool {
         super::battery::is_plain_name(package)
     }
-    fn tops(&self, look: &Look) -> Vec<String> {
-        match self.is_marked {
+    fn tops(&self, look: &Look) -> Result<Vec<String>, Incomplete> {
+        Ok(match self.is_marked {
             true => marked(look).into_iter().collect(),
             false => super::battery::folders_named(look, TOP),
-        }
+        })
     }
     fn project<'a>(&'a self, look: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete> {
         Ok(Box::new(Vendored(

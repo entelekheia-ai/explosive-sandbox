@@ -84,10 +84,8 @@ impl Adapter for Swift {
 
     /// The folder that has `checkouts`, when a package in that is one that its lockfile names, or when it is the `.build` right beside a `Package.swift`: any
     /// other with these names is the project's own. One in the `checkouts` of another is of a package.
-    fn tops(&self, look: &Look) -> Vec<String> {
-        // Past a bound `project`, which is always asked, fails by the same one, and there is no list of the run.
-        let tree = Tree::read(look).ok();
-        tree.map_or_else(Vec::new, |tree| tree.tops.into_keys().collect())
+    fn tops(&self, look: &Look) -> Result<Vec<String>, Incomplete> {
+        Ok(Tree::read(look)?.tops.into_keys().collect())
     }
 
     fn project<'a>(&'a self, look: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete> {

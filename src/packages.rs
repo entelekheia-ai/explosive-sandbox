@@ -100,8 +100,9 @@ pub(crate) trait Adapter: Sync {
     fn caches(&self) -> Vec<Option<PathBuf>>;
     /// Whether this can be the name and the version of a package: what is not is never put in an address or a sentence.
     fn is_package(&self, package: &Package) -> bool;
-    /// The outermost folders that hold packages. Another adapter can have the same ones: only a package is of one adapter alone.
-    fn tops(&self, look: &Look) -> Vec<String>;
+    /// The outermost folders that hold packages. Another adapter can have the same ones: only a package is of one adapter alone. An error when a lockfile is
+    /// past a bound, where it takes one to know them: with no folder in its place nobody would be told of what is in them.
+    fn tops(&self, look: &Look) -> Result<Vec<String>, Incomplete>;
     /// What is known of the packages in them. `look` has nothing that is in a package of another adapter's. It can be read twice, the first time with
     /// what is in those too. An error when a lockfile above one of the folders that hold packages is past a bound ([`Look::lockfile`]).
     fn project<'a>(&'a self, look: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete>;
@@ -670,8 +671,8 @@ fn is_in(rest: &str, nested: Option<&str>) -> bool {
 
 /// The outermost folders that hold packages of the manager that `look` is of. Those of two managers can be one, or one in the other: only a
 /// package is of one manager alone.
-fn tops(look: &Look) -> BTreeSet<String> {
-    let mut named = look.manager.adapter.tops(look);
+fn tops(look: &Look) -> Result<BTreeSet<String>, Incomplete> {
+    let mut named = look.manager.adapter.tops(look)?;
     // One of the stage.
     named.retain(|top| look.kind(top) == Some(Kind::Dir));
     // A folder comes before those in it.
@@ -682,7 +683,7 @@ fn tops(look: &Look) -> BTreeSet<String> {
             tops.insert(top);
         }
     }
-    tops
+    Ok(tops)
 }
 
 /// Those of `named` that can be folders of packages: of what is seen, below one of `tops`, and in another package only in its folder
@@ -753,8 +754,8 @@ pub(crate) fn inspect(
         whole
             .looks()
             .iter()
-            .map(|look| Folders::Tops(tops(look)))
-            .collect()
+            .map(|look| tops(look).map(Folders::Tops))
+            .collect::<Result<_, _>>()?
     };
     let has_tops = |folders: &Folders| matches!(folders, Folders::Tops(tops) if !tops.is_empty());
     let mut order: Vec<usize> = (0..folders.len()).collect();

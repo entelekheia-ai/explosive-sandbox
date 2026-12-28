@@ -16,7 +16,7 @@ vibe-ops-template: task@3
 
 | Field | Value |
 |---|---|
-| Status | In Progress |
+| Status | Done |
 | Created | 2026-12-27 |
 | Author | Danilo Borges |
 | Issue | none; the plan holds the summary |
@@ -107,8 +107,20 @@ A commit of its own, before the adapter, as in Track 3. Nothing of it names Swif
 ## Implementation order
 
 - [x] P0 — item 1
-- [ ] P0 — item 2
-- [ ] P0 — item 3
+- [x] P0 — item 2
+- [x] P0 — item 3
+
+## The trial
+
+Clean clones of two public projects, resolved with `--disable-experimental-prebuilts` and run in a container with no network:
+
+| Project | Packages | Offline | With the network |
+|---|---|---|---|
+| huggingface/swift-jinja | 1 | `verified`, `git-commit` | `verified`, `published` |
+| huggingface/swift-huggingface | 25 | `verified`, 25 `git-commit` | `verified`, 25 `published` |
+
+In the first, a file of the package changed, added and removed are `differs`, and so is a `Package.resolved` that is not the commit's or names another commit. A setting in the clone's `.git` is left out and counted. One file more in `.build` is
+`unconfirmed`. A tag that moved, and an address that SwiftPM has not used, were tried with a made-up host alone.
 
 ## Surprises & Discoveries
 
@@ -199,6 +211,8 @@ A commit of its own, before the adapter, as in Track 3. Nothing of it names Swif
 - Ruling (the implementer of the review of the adapter): where a folder is SwiftPM's by its lockfile alone and the spec writes another lockfile in the place of that one, what was left out is not counted — nothing in the stage says then that the folder is SwiftPM's — such a run is `differs`, or `unconfirmed` where the commit has no lockfile. Only a spec that writes the commit's own lockfile, over a changed one of the project, can be `verified` with nothing told of the `.git` folders.
 - Observation: `Repo::tree_within` in `src/compose.rs` gives the answer that the listing of the whole tree gave, a commit that cannot be read: the names of a tree are never longer than the paths that are counted after. What changes is what is held on the way there, so no test of an answer can tell the two apart.
 - Observation: optimised, a stage with what is left out beside one with nothing left out: three folders of 250 letters with 250 clones and 40,000 files, 1.0 and 0.5 s; 55 such folders with 250 clones and 3,500 files, 0.8 and 0.2 s; a public project with 25 packages, 0.4 and 0.2 s, of which the look takes 0.07. Just under the bound of the globs, with four and ten folders of SwiftPM's below one long path, it takes 1.5 to 1.8 s more. On a disk image each glob is held against the paths twice, which was not measured. To count 40,000 paths that a mask took out is a part of 0.3 s of hashing.
+- Ruling: `Adapter::tops` fails where a lockfile that it needs is past a bound, and there is no list of the run — with no folder in its place nobody would be told of what is in them — a dependency of any manager that has a `checkouts` below such a lockfile leaves the project with no list.
+- Ruling: a reference in a cache is the one with that very name also on a disk that takes other letters for it — `V1.0.0` is no tag of SwiftPM's for `1.0.0` — none.
 
 ## Closure
 

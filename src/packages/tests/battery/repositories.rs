@@ -243,6 +243,21 @@ fn a_version_has_the_commit_of_its_first_tag_that_is_there_or_none() {
         ),
         // Under another name.
         (
+            "one in other letters",
+            vec![Loose("refs/tags/V1.0.0", own)],
+            false,
+        ),
+        (
+            "a folder in other letters",
+            vec![Loose("refs/Tags/1.0.0", own)],
+            false,
+        ),
+        (
+            "one in other letters, over a packed one",
+            vec![Loose("refs/tags/V1.0.0", own), Packed(&good)],
+            true,
+        ),
+        (
             "a branch",
             vec![Loose("refs/heads/refs/tags/1.0.0", own)],
             false,
