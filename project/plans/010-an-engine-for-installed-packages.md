@@ -230,8 +230,9 @@ the code in its new place.
       asked; a tag that now leads to another commit is `differs`; a file changed, added and removed in a package, another commit under the same version, a
       clone whose `.git` has a setting of its own and a `Package.resolved` that is not the commit's are each told; and the battery passes. A
       security review on the strongest model reads it before it merges. Dossier: [048](../tasks/048-the-packages-of-swift.md).
-- [ ] **Track 5 — Python.** The measurement, on five public projects, and a decision recorded here. Then the adapter, if it is worth it,
-      with the same acceptance as cargo's and with `signed` for the files that have a statement.
+- [ ] **Track 5 — Python.** The measurement, on five public projects, and a decision recorded here: the adapter is built, for the plain
+      folder that `--target` makes, with the same acceptance as cargo's, `published` and `locked`, and no `signed`. An environment (`.venv`) stays `unconfirmed`, and the
+      first line says why and what to do. Dossier: [049](../tasks/049-the-measurement-of-python.md).
 - [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file itself is
       kept. Stays unchecked until the plan is actually closed; a track list that is otherwise complete but has
       this box open is not finished.
@@ -337,6 +338,12 @@ the code in its new place.
   Rationale: the maintainer's ruling. The names can be private, so npm is not asked, and projects behind a mirror keep their answer. A signature in npm's cache that is against a package still makes the
   run `differs`. The other way was `unconfirmed`.
   Date / Author: 2026-12-26 / Danilo Borges
+
+- Decision: the adapter of Python is built, for a plain folder made by `--target`, with `published` where PyPI is asked and `locked` where pip's cache has the wheel. It has no `signed`: the statements that
+  PyPI has of where a package was built are future work, in a plan of its own with those of npm.
+  Rationale: the maintainer's ruling, on the measurement in dossier 049. A plain folder is as clean to compare as cargo's, and an environment has links to a Python outside the project. To check a statement takes
+  more than all the rest, and keys that change. This is the one exception to the rule that an adapter comes in with every step its host makes possible.
+  Date / Author: 2026-12-27 / Danilo Borges
 
 ## Outcomes & Retrospective
 

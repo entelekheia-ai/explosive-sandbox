@@ -85,7 +85,7 @@ all the rest, brings keys that change, and says of a wheel only which repository
 ## Implementation order
 
 - [x] P0 — the measurement
-- [ ] P0 — the maintainer's decision
+- [x] P0 — the maintainer's decision: built as recommended, 2026-12-27
 
 ## Surprises & Discoveries
 
