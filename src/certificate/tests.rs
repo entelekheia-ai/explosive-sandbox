@@ -417,8 +417,15 @@ fn another_folder_has_the_declaration_and_only_what_the_policy_admits_when_a_mod
         assert_eq!(one.path.parent().unwrap(), journal.canonicalize().unwrap());
         assert_eq!(names(&w.rig.at(real).join(FOLDER)), [PAGE, JOURNAL]);
         assert_eq!(w.check(&one.path).exit_code(), 0);
+        let page = std::fs::read_to_string(w.rig.at(real).join(FOLDER).join(PAGE)).unwrap();
+        assert_eq!(page, super::page(false));
     }
     assert!(w.rig.at("p").join(FOLDER).symlink_metadata().is_err());
+
+    // Its own root is the repository, whichever way it was named.
+    to("p", false).unwrap();
+    let page = std::fs::read_to_string(w.rig.at("p").join(FOLDER).join(PAGE)).unwrap();
+    assert_eq!(page, super::page(true));
 
     // What is there already is theirs, as in a repository.
     std::fs::remove_dir_all(w.rig.at("elsewhere").join(FOLDER)).unwrap();
@@ -1130,4 +1137,18 @@ fn a_kept_answer_without_the_counts_is_asked_again() {
     )
     .unwrap();
     assert_eq!(read(&declared.path)["packages"]["npm"]["signed"], 1);
+}
+
+/// The page beside a declaration that is not in the repository of what was tested says nothing of the one it is in.
+#[test]
+fn the_page_of_another_folder_speaks_of_no_repository_of_its_own() {
+    for (here, elsewhere) in super::ELSEWHERE {
+        assert_eq!(PAGE_TEXT.matches(here).count(), 1, "{here}");
+        assert!(super::page(false).contains(elsewhere));
+    }
+    let page = super::page(false);
+    for of_its_own in ["This project", "this repository", "--repo ."] {
+        assert!(!page.contains(of_its_own), "{of_its_own}");
+    }
+    assert!(super::page(true).contains("This project is tested in"));
 }

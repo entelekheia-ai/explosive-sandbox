@@ -33,6 +33,25 @@ use explosive_sandbox_core::certificate::{
 
 /// The page of [`FOLDER`], with `{version}` where the program's version goes.
 const PAGE_TEXT: &str = include_str!("certificate/page.md");
+/// What the page says of the repository it is in, and what it says in a folder that is not the root of the one that was tested.
+const ELSEWHERE: [(&str, &str); 4] = [
+    (
+        "This project is tested in",
+        "The declarations in this folder come from a project tested in",
+    ),
+    (
+        "the lockfile in this repository",
+        "the lockfile in the repository of the project that was tested",
+    ),
+    (
+        "in this repository's history",
+        "in the history of the repository of the project that was tested",
+    ),
+    (
+        "--repo .`",
+        "--repo <a checkout of the project that was tested>`",
+    ),
+];
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The first line of what the digest of a record is of.
 const RECORD_HEADER: &[u8] = b"explosive-sandbox record 1\n";
@@ -292,7 +311,7 @@ pub fn declare(
     };
     Ok(Declared {
         path: place.join(FOLDER).join(JOURNAL).join(name),
-        page_not_written: write_page(&folder),
+        page_not_written: write_page(&folder, place == root),
         digest,
     })
 }
@@ -786,14 +805,25 @@ fn write_declaration(root: &OwnedFd, name: &str, bytes: &[u8]) -> io::Result<Own
     Ok(folder)
 }
 
+/// The page, for the root of the repository that was tested or for any other folder.
+fn page(in_its_repository: bool) -> String {
+    let mut text = PAGE_TEXT.replace("{version}", VERSION);
+    for (here, elsewhere) in ELSEWHERE {
+        if !in_its_repository {
+            text = text.replace(here, elsewhere);
+        }
+    }
+    text
+}
+
 /// Writes the page in `folder` when nothing there has its name, in any letter case; why it could not, when it could not.
-fn write_page(folder: &OwnedFd) -> Option<String> {
+fn write_page(folder: &OwnedFd, in_its_repository: bool) -> Option<String> {
     let write = || -> io::Result<()> {
         let is_page = |name: &CString| name.as_bytes().eq_ignore_ascii_case(PAGE.as_bytes());
         if list_names(folder)?.iter().any(is_page) {
             return Ok(());
         }
-        let text = PAGE_TEXT.replace("{version}", VERSION);
+        let text = page(in_its_repository);
         match new_file(folder, PAGE, text.as_bytes(), 0o644) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
             written => written,

@@ -35,7 +35,8 @@ compared as with `--verify`, and that answer is given too. `page` is there with 
 `--spec` with `save` puts the spec and its test files in the record. It has to be the spec of that run; the values of its environment variables are not compared. Without it the record says that it has none.
 
 `--to` puts the declaration in another folder than the repository, with the same folders in it: `.explosive-sandbox/journal/`, and the `README.md` when there is none.
-The folder has to be there, and the repository then gets nothing. On the command line it is any folder of yours, and a link is followed to where it leads.
+The folder has to be there, and the repository then gets nothing. The page in it speaks of a project tested elsewhere, unless the folder is the root of the
+repository that ran. On the command line it is any folder of yours, and a link is followed to where it leads.
 What makes a run get a declaration is the same. Over MCP it is no folder of another repository: the page there would speak of a project that did not run.
 
 The app runs the same command and writes no file itself. Its button works for a run that ended with exit code 0, has a project and an answer that [stands](./verify.md#answers-that-are-kept) and is

@@ -830,7 +830,9 @@ track either settles its items or says why not.
   Date / Author: 2026-12-27, Danilo Borges.
 - Decision: the app saves the declaration of a run too, in the run's repository or in a folder the person picks,
   always as `.explosive-sandbox/journal/` in it. The command does the writing, with a new `--to`, and so does
-  its tool, there only under `projectPaths`.
+  its tool, there only under `projectPaths`. The page beside it is the usual one in the root of the run's
+  repository, and elsewhere says that its declarations come from a project tested in another place, without its
+  name.
   Rationale: the maintainer's, who wants the app to do what the command does. The app writes no public text by
   itself: it asks for both, and says that they are public.
   Date / Author: 2026-12-27, Danilo Borges.
