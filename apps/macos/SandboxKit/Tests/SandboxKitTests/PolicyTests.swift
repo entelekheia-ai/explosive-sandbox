@@ -164,8 +164,22 @@ final class PolicyLooseningTests: XCTestCase {
     }
     check(["masks"], .array([.string("b")]), .unmasked(["a"]))
     check(["containerService"], .string("start"), .startsContainers)
+    var never = base
+    never[["containerService"]] = .string("never")
+    for (word, more) in [("refuse", .asksToStart), ("start", .startsContainers)] as [(Exact, PolicyLoosening)] {
+      var after = base
+      after[["containerService"]] = .string(word)
+      XCTAssertEqual(PolicyLoosening.all(from: never, to: after), [more])
+      XCTAssertEqual(PolicyLoosening.all(from: after, to: never), [])
+    }
     check(["disk"], .string("soft"), .softDisk)
-    for word in [JSON.string("ask"), .string("allow"), nil] { check(["verifyNetwork"], word, .asksRegistry) }
+    for word in [JSON.string("ask"), nil] { check(["verifyNetwork"], word, .asksRegistry) }
+    check(["verifyNetwork"], .string("allow"), .usesRegistry)
+    var asks = base
+    asks[["verifyNetwork"]] = nil
+    var allows = base
+    allows[["verifyNetwork"]] = .string("allow")
+    XCTAssertEqual(PolicyLoosening.all(from: asks, to: allows), [.usesRegistry])
     check(["backends", "default"], .string("macos-native"), .usualBackend("macos-native"))
     XCTAssertEqual(seen, Set(keys.keys))
     XCTAssertEqual(PolicyLoosening.all(from: base, to: base), [])
@@ -544,7 +558,7 @@ final class PolicyLooseningTests: XCTestCase {
   func testWhatLocksOpenSessionsOutIsAskedInTheOneQuestion() async throws {
     let first = try String(contentsOf: file, encoding: .utf8)
     for (what, change, more) in [
-      ("tighter", { $0.set(.containerService, to: .never) }, []), ("a key", { $0.set(.verifyNetwork, to: .allow) }, [.asksRegistry]),
+      ("tighter", { $0.set(.containerService, to: .never) }, []), ("a key", { $0.set(.verifyNetwork, to: .allow) }, [.usesRegistry]),
       ("no number", { $0.setMostAtOnce(nil) }, [.moreAtOnce(from: 2, to: nil)]),
     ] as [(String, (inout PolicyDraft) -> Void, [PolicyLoosening])] {
       try write(first)
@@ -572,7 +586,7 @@ final class PolicyLooseningTests: XCTestCase {
     model.edit { $0.set(.verifyNetwork, to: .allow) }
     await within(2, for: "the check") { model.canSave }
     await model.save()
-    XCTAssertEqual(model.question?.kind, .loosens([.asksRegistry]))
+    XCTAssertEqual(model.question?.kind, .loosens([.usesRegistry]))
     model.keepEditing()
     model.edit { $0.set(.verifyNetwork, to: .never) }
     await within(2, for: "the check") { model.canSave }

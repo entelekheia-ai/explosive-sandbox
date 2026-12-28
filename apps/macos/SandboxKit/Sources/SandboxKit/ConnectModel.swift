@@ -15,13 +15,16 @@ public struct ConnectRow: Equatable, Sendable {
   }
 
   public let step: ConnectStep
-  /// What it will do, or why there is nothing to do: text to show through `Shown.plain`.
+  /// What it will do, or why there is nothing to do.
   public let words: String
+  /// The place the words speak of, to be shown apart from them, through `Exact`.
+  public let path: String?
   public internal(set) var state: State
 
-  init(step: ConnectStep, words: String, state: State) {
+  init(step: ConnectStep, words: String, path: String? = nil, state: State) {
     self.step = step
     self.words = words
+    self.path = path
     self.state = state
   }
 }
@@ -35,6 +38,8 @@ public enum ConnectState: Equatable, Sendable {
 /// What the app offers by itself about Claude Code.
 public enum ConnectOffer: Equatable, Sendable {
   case connect
+  /// An earlier connect was not done to its end.
+  case unfinished
   /// The app was moved, and Claude Code looks for it where it was.
   case moved
   /// Claude Code uses the app at this path.
@@ -45,7 +50,10 @@ public enum ConnectOffer: Equatable, Sendable {
 @MainActor public final class ConnectModel: ObservableObject {
   private enum Key {
     static let program = "claudeProgram"
+    /// Where this app is registered, which says nothing of the other steps.
     static let marketplace = "connectedMarketplace"
+    /// From the first step to the last.
+    static let isUnfinished = "connectIsUnfinished"
     static let launchers = "setUpLaunchers"
     static let wasSeen = "sawConnect"
   }
@@ -77,10 +85,10 @@ public enum ConnectOffer: Equatable, Sendable {
   /// Over this app, this user's home and this process's data directory.
   public convenience init() {
     let app = AppPlace(bundle: Bundle.main.bundlePath)
-    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    let home = Program.accountHome()
     let connector = Result { try dataDir() }.map { dataDir in
       Connector(
-        app: app, home: home, configuration: ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"], dataDir: dataDir,
+        app: app, home: home, configuration: ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"].flatMap { $0.isEmpty ? nil : $0 }, dataDir: dataDir,
         places: ClaudeCode.places(home: home),
         refusal: { app.willGo() ?? app.signatureProblem() ?? app.signerProblem() })
     }
@@ -106,8 +114,10 @@ public enum ConnectOffer: Equatable, Sendable {
   /// that an ordinary start runs nothing.
   public func start() async {
     guard case .success(let connector) = connector else { return }
+    // Unless the move of the app is found below, which a repair mends with the rest.
+    if preferences.bool(forKey: Key.isUnfinished) { offer = .unfinished }
     guard let kept = preferences.object(forKey: Key.marketplace) as? String else {
-      offer = preferences.bool(forKey: Key.wasSeen) ? nil : .connect
+      if offer == nil, !preferences.bool(forKey: Key.wasSeen) { offer = .connect }
       return
     }
     guard kept != connector.app.marketplace else { return }
@@ -121,7 +131,10 @@ public enum ConnectOffer: Equatable, Sendable {
     switch registered {
     case .here: preferences.set(connector.app.marketplace, forKey: Key.marketplace)
     // The user took it out.
-    case .nowhere: preferences.set(nil, forKey: Key.marketplace)
+    case .nowhere:
+      preferences.set(nil, forKey: Key.marketplace)
+      preferences.set(false, forKey: Key.isUnfinished)
+      offer = nil
     case .elsewhere(let path):
       offer = path.flatMap { FileManager.default.fileExists(atPath: $0) ? .another($0) : nil } ?? .moved
     }
@@ -165,6 +178,7 @@ public enum ConnectOffer: Equatable, Sendable {
       hasChanged = true
       return
     }
+    preferences.set(true, forKey: Key.isUnfinished)
     for at in rows.indices where rows[at].state == .ahead {
       rows[at].state = .working
       state = .steps(rows)
@@ -182,6 +196,7 @@ public enum ConnectOffer: Equatable, Sendable {
       case .failure(let error):
         rows[at].state = .failed(Self.words(error))
         state = .steps(rows)
+        offer = .unfinished
         return
       }
     }
@@ -212,7 +227,7 @@ public enum ConnectOffer: Equatable, Sendable {
       self.findings = findings
       state = .steps(
         ConnectStep.allCases.map {
-          ConnectRow(step: $0, words: findings.words($0), state: findings.needs($0) ? .ahead : .needless)
+          ConnectRow(step: $0, words: findings.words($0), path: findings.path($0), state: findings.needs($0) ? .ahead : .needless)
         })
       if isConnected, case .success(let connector) = connector { isDone(connector) }
     case .failure(let error):
@@ -223,6 +238,7 @@ public enum ConnectOffer: Equatable, Sendable {
 
   private func isDone(_ connector: Connector) {
     preferences.set(connector.app.marketplace, forKey: Key.marketplace)
+    preferences.set(false, forKey: Key.isUnfinished)
     offer = nil
     server = Shown.command(connector.server())
   }

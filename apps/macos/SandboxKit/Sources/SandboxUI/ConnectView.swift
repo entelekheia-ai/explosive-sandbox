@@ -56,6 +56,7 @@ public struct ConnectView: View {
     }
   }
 
+  private static let oldPlugin = "explosive-sandbox@entelekheia"
   private static let path = #"export PATH="$HOME/.local/bin:$PATH""#
 
   private let status: Status
@@ -96,6 +97,18 @@ public struct ConnectView: View {
       Message(title: "The app cannot be connected from here.", detail: Shown.plain(reason, max: 600), isWarning: true)
     case .stopped(.failed(let reason)):
       Message(title: "It cannot be connected yet.", detail: Shown.plain(reason, max: 900), isWarning: true)
+    case .stopped(.onlyForProject(let path, let scope)):
+      VStack(alignment: .leading, spacing: 8) {
+        Message(
+          title: "The old plugin is installed only for a project.",
+          detail: "Its options can be read only in the folder of that project:", isWarning: true)
+        PathLine(path)
+        Note("Go there in a terminal and look at secure in what this prints:")
+        CommandLine("claude plugin configure \(Self.oldPlugin) --json", copy: actions.copy)
+        Note("Then remove the plugin there, and try again here:")
+        CommandLine("claude plugin uninstall \(Self.oldPlugin) --scope \(scope)", copy: actions.copy)
+        Note("secure is not taken over. If it was true, turn it on in the new plugin with /plugin in Claude Code.")
+      }
     case .stopped(.notClaude(let reason)):
       Message(
         title: "The program there does not answer as Claude Code.", detail: Shown.plain(reason, max: 900),
@@ -119,6 +132,18 @@ public struct ConnectView: View {
             title: "Something changed on this Mac, so nothing was done.", detail: "Look at the steps again.",
             isWarning: true)
         }
+        if let folders = status.findings?.unusualFolders, !folders.isEmpty {
+          VStack(alignment: .leading, spacing: 6) {
+            Message(
+              title: "This is not done in the usual folders.",
+              detail: "The app was started with variables that name others.", isWarning: true)
+            ForEach(folders, id: \.path) { folder in
+              Note(folder.kind == .configuration ? "The configuration of Claude Code:" : "The policy and the journal:")
+                .padding(.leading, 24)
+              PathLine(folder.path)
+            }
+          }
+        }
         ForEach(rows, id: \.step) { StepView(row: $0) }
       }
       if rows.contains(where: { $0.state == .done }), !status.isWorking {
@@ -136,9 +161,12 @@ public struct ConnectView: View {
         detail: "They keep the old version until they are opened again.")
     }
     if !findings.oldProjects.isEmpty {
-      Message(
-        title: "The old plugin is also installed for a project, and stays there.",
-        detail: findings.oldProjects.map { Shown.plain($0, max: 300) }.joined(separator: "\n"), isWarning: true)
+      VStack(alignment: .leading, spacing: 6) {
+        Message(
+          title: "The old plugin is also installed for a project, and stays there.",
+          detail: "If secure is on for that project alone, it is not taken over.", isWarning: true)
+        ForEach(Array(findings.oldProjects.enumerated()), id: \.offset) { _, path in PathLine(path) }
+      }
     }
     if let rules = findings.oldRules {
       if !rules.isEmpty {
@@ -222,7 +250,7 @@ extension ConnectStop {
   fileprivate var isAboutClaude: Bool {
     switch self {
     case .noClaude, .notClaude: return true
-    case .app, .failed: return false
+    case .app, .failed, .onlyForProject: return false
     }
   }
 }
@@ -254,6 +282,7 @@ private struct StepView: View {
         Text(verbatim: row.step.title).fontWeight(.medium)
           .foregroundStyle(row.state == .needless ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
         Text(verbatim: detail).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+        if let path = row.path { PathText(path) }
       }
       .fixedSize(horizontal: false, vertical: true)
     }
@@ -310,6 +339,25 @@ private struct OldRuleView: View {
   }
 }
 
+/// A path, on a line of its own and in quotes: a folder can have a sentence for a name.
+private struct PathText: View {
+  let path: String
+  init(_ path: String) { self.path = path }
+
+  var body: some View {
+    Text(verbatim: "“\(Exact(path).shown)”").font(.callout.monospaced()).textSelection(.enabled)
+      .fixedSize(horizontal: false, vertical: true)
+  }
+}
+
+/// One under a message that has a mark.
+private struct PathLine: View {
+  let path: String
+  init(_ path: String) { self.path = path }
+
+  var body: some View { PathText(path).padding(.leading, 24) }
+}
+
 /// A command with a button that copies it.
 private struct CommandLine: View {
   let command: String
@@ -340,16 +388,28 @@ struct ConnectOfferView: View {
 
   var body: some View {
     HStack(alignment: .firstTextBaseline) {
-      Message(title: title, detail: detail, isWarning: offer != .connect)
+      VStack(alignment: .leading, spacing: 4) {
+        Message(title: title, detail: detail, isWarning: offer != .connect)
+        if case .another(let path) = offer { PathLine(path) }
+      }
       Spacer(minLength: 8)
-      Button(action: open) { Text(verbatim: offer == .connect ? "Connect…" : "Repair…") }.controlSize(.small)
+      Button(action: open) { Text(verbatim: button) }.controlSize(.small)
     }
     .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  private var button: String {
+    switch offer {
+    case .connect: return "Connect…"
+    case .unfinished: return "Go on…"
+    case .moved, .another: return "Repair…"
+    }
   }
 
   private var title: String {
     switch offer {
     case .connect: return "Use it in Claude Code"
+    case .unfinished: return "Connecting to Claude Code was not finished."
     case .moved: return "The app was moved."
     case .another: return "Claude Code uses another copy of the app."
     }
@@ -358,8 +418,9 @@ struct ConnectOfferView: View {
   private var detail: String {
     switch offer {
     case .connect: return "Its sessions get the tools of the sandbox."
+    case .unfinished: return "It goes on from where it stopped."
     case .moved: return "Claude Code looks for it in its old place."
-    case .another(let path): return Shown.plain(path, max: 200)
+    case .another: return "It is in this one:"
     }
   }
 }

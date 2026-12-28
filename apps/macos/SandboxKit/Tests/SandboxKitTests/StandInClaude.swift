@@ -12,6 +12,7 @@ final class MadeUpMac {
   let preferences = Preferences()
   var app: AppPlace
   var refusal: String?
+  var configuration: String?
 
   init() throws {
     root = FileManager.default.temporaryDirectory.appendingPathComponent("connect-\(UUID().uuidString)").path
@@ -53,6 +54,7 @@ final class MadeUpMac {
       """
       #!/bin/sh
       echo "app $*" >> "\(root)/claude/log"
+      [ -e "\(root)/claude/f/say-variables" ] && env > "\(root)/claude/variables-app"
       [ -e "\(root)/claude/f/setup" ] && { echo "ok: data directory"; echo "FAILED: policy x: denied"; exit 1; }
       mkdir -p "$2/launchers"; echo signed > "$2/launchers/offline"
       [ -e "$2/policy.json" ] || echo '{}' > "$2/policy.json"
@@ -108,7 +110,7 @@ final class MadeUpMac {
     return ConnectModel(
       .success(
         Connector(
-          app: app, home: home, dataDir: data.path, places: ClaudeCode.places(home: home).filter { $0.hasPrefix(root) },
+          app: app, home: home, configuration: configuration, dataDir: data.path, places: ClaudeCode.places(home: home).filter { $0.hasPrefix(root) },
           refusal: { refusal })), preferences: preferences)
   }
 
@@ -118,6 +120,7 @@ final class MadeUpMac {
     #!/bin/sh
     S="@STATE@"
     echo "claude $*" >> "$S/log"
+    [ -e "$S/f/say-variables" ] && env > "$S/variables-claude"
     say() { printf '{"command":"x","outcome":"%s","message":"%s"%s}\n' "$1" "$2" "$3"; [ "$1" = ok ]; exit; }
     declared() { case $1 in *@entelekheia) [ -e "$S/f/undeclared" ] || echo secure; echo container_service;; *) echo secure;; esac; }
     if [ "$1" = --version ]; then cat "$S/f/version" 2>/dev/null || echo "2.1.358 (Claude Code)"; exit 0; fi
@@ -140,7 +143,7 @@ final class MadeUpMac {
       for p in "$S"/p/*; do [ -e "$p" ] || continue
         id=${p##*/}; from=$(cat "$S/m/${id#*@}" 2>/dev/null); more=
         case $id in *@entelekheia-explosive-sandbox)
-          if [ -d "$from" ]; then more=",\"readFromFolder\":\"$from/explosive-sandbox\""; else more=',"errors":["cache-miss"]'; fi;;
+          if [ -e "$S/f/no-folder" ]; then :; elif [ -d "$from" ]; then more=",\"readFromFolder\":\"$from/explosive-sandbox\""; else more=',"errors":["cache-miss"]'; fi;;
         esac
         [ "$(cat "$p")" = user ] || more="$more,\"projectPath\":\"/x/project\""
         enabled=true; [ -e "$S/f/disabled-$id" ] && enabled=false
@@ -161,16 +164,20 @@ final class MadeUpMac {
       done
       printf '{"pluginId":"%s","schema":{%s},"inputs":{%s},"choices":{},"configured":[%s],"unconfigured":[%s]}\n' "$2" "${schema#,}" "${inputs#,}" "${set#,}" "${unset#,}";;
     install*)
+      while [ -e "$S/f/wait-install" ]; do sleep 0.05; done
       id=$2; shift 2; mkdir -p "$S/o/$id"; applied=
       echo user > "$S/p/$id"; rm -f "$S/f/disabled-$id"
       while [ $# -gt 0 ]; do
         if [ "$1" = --config ]; then
           if [ -e "$S/f/not-applied" ]; then applied=',"configApplied":false'; else
             applied=',"configApplied":true'; v=${2#*=}; [ -e "$S/f/other-value" ] && v=false
+            [ -e "$S/f/other-once" ] && v=false && rm "$S/f/other-once"
             printf %s "$v" > "$S/o/$id/${2%%=*}"; fi
         fi; shift
       done
       say ok "Successfully installed" "$applied";;
+    disable*)
+      : > "$S/f/disabled-$2"; say ok "Successfully disabled";;
     uninstall*)
       [ -e "$S/f/uninstall" ] && say failed "it is held"
       rm -rf "$S/p/$2" "$S/o/$2"; say ok "Successfully uninstalled";;

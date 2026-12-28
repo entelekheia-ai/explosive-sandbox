@@ -52,22 +52,31 @@ struct AppPlace: Equatable, Sendable {
   /// Why `codesign --verify --deep --strict` does not accept the bundle; nothing when it does.
   func signatureProblem() -> String? {
     let answer = Program.ask(
-      "/usr/bin/codesign", ["--verify", "--deep", "--strict", bundle], environment: Program.environment(), within: 60,
+      "/usr/bin/codesign", ["--verify", "--deep", "--strict", bundle], environment: [:], within: 60,
       errors: .apart)
     guard answer?.status != 0 else { return nil }
     let why = answer.map { String(decoding: $0.errors, as: UTF8.self) } ?? "codesign did not answer"
     return "The signature of the app is not valid, so it was changed after it was made. Install it again. \(why)"
   }
 
-  /// Why the bundle is not of who signed this process, as when another took its place; nothing when it is.
+  /// Why the bundle on the disk is not the app that is open, as when another took its place; nothing when it is.
+  ///
+  /// The process that is open says what the bundle has to be, never the bundle itself. An app signed with a certificate asks
+  /// for its signer and its identifier, so a new version of it passes. One signed ad hoc asks for its own build alone, unless
+  /// whoever signed it wrote a weaker requirement in it.
   func signerProblem() -> String? {
     var own: SecCode?
     var requirement: SecRequirement?
     var code: SecStaticCode?
-    guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: bundle) as CFURL, [], &code) == errSecSuccess, let code,
-      SecCodeCopyDesignatedRequirement(code, [], &requirement) == errSecSuccess,
-      SecCodeCopySelf([], &own) == errSecSuccess, let own, let requirement,
-      SecCodeCheckValidity(own, [], requirement) == errSecSuccess
+    var running: SecStaticCode?
+    guard SecCodeCopySelf([], &own) == errSecSuccess, let own,
+      // First: what is read of a process whose file is gone can be another file's.
+      SecCodeCheckValidity(own, [], nil) == errSecSuccess,
+      SecCodeCopyStaticCode(own, [], &running) == errSecSuccess, let running,
+      SecCodeCopyDesignatedRequirement(running, [], &requirement) == errSecSuccess, let requirement,
+      SecCodeCheckValidity(own, [], requirement) == errSecSuccess,
+      SecStaticCodeCreateWithPath(URL(fileURLWithPath: bundle) as CFURL, [], &code) == errSecSuccess, let code,
+      SecStaticCodeCheckValidity(code, [], requirement) == errSecSuccess
     else { return "The app on the disk is not the one that is open. Quit this one, and open it again." }
     return nil
   }
