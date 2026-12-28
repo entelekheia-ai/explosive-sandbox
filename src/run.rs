@@ -120,6 +120,7 @@ pub fn run_text(
     };
     if let Some(provenance) = &mut ended.provenance {
         provenance.spec_hash = spec_hash;
+        provenance.folder = run.project.clone();
     }
     ended
 }

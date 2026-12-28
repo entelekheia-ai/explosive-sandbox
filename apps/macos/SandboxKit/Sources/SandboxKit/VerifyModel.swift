@@ -7,7 +7,7 @@ public struct RunFolder: Equatable, Sendable {
   public let run: String
   let path: String
   /// What the caller said the run is for, a first draft of what was tested.
-  let description: String?
+  public let description: String?
 
   /// Nothing for a run that has not ended, that the core says can have no answer, or whose identifier or folder no command can be given.
   public init?(_ shown: ShownRun) {

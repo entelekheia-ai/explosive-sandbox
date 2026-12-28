@@ -134,6 +134,8 @@ test('what cannot be shown whole and as it is, is not asked about, and the answe
   const args = { argv: ['true'], description: 'Runs the tests' }
   const odd: [object, object][] = [
     [{ folder: { ...folder, folder: `/work/${'a'.repeat(400)}` } }, args],
+    [{ folder: { ...folder, folder: '/w/client  a' } }, args],
+    [{ folder: { ...folder, folder: '/w/client ' } }, args],
     [{ folder }, { ...args, description: 'a\nCommand: true' }],
     [{ folder }, { ...args, description: 'a\u202eb' }],
     [{ folder }, { ...args, argv: ['sh', '-c', 'x'.repeat(1001)] }],
@@ -161,7 +163,10 @@ test('the questions are the ones that were approved', async () => {
     'Save this certificate? Anyone who sees the repository can read it.\n\nTested: Hostile input\nConclusion: No input crashed it\n\nFolder: "/work"',
   )
   expect(certificateQuestion({ ...certificate, elsewhere: true })).toContain('Anyone who sees the folder can')
-  expect(commandLine(['sh', '-c', "echo 'a'\nrm -rf /\u202e"])).toBe("sh -c 'echo '\\''a'\\''\\nrm -rf /\\u{202e}'")
+  expect(commandLine(['sh', '-c', "echo 'a'\nrm -rf /\u202e"])).toBe("sh -c 'echo '\\''a'\\''⟨U+000A⟩rm -rf /⟨U+202E⟩'")
+  // Two commands that are not the same never read the same.
+  const all = [['a', 'b  c'], ['a', 'b c'], ['a', 'b\u00a0c'], ['a', 'b\\nc'], ['a', 'b\nc'], ['a', 'b⟨U+000A⟩c'], ['a b', 'c'], ['a', 'b', 'c'], ['a', ' b c']]
+  expect(new Set(all.map(commandLine)).size).toBe(all.length)
   // The chip has room for twelve, and an emoji counts as two.
   expect(HEADER.length).toBeLessThanOrEqual(12)
 })

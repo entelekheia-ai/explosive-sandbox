@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, mock, test } from 'claude-code/testing'
-import { age, aged, appAddress, COMMAND, duration, ended, inUse, mac, mark, memory, orchardAddress, PANE, plain, queued, reserved, share, times, understand, waitsFor } from './pane'
+import { age, aged, appAddress, COMMAND, duration, ended, inUse, mac, mark, memory, orchardAddress, PANE, plain, queued, reserved, said, share, times, understand, waitsFor } from './pane'
 
 const SURFACES = ['terminal', 'desktop', 'vscode', 'mobile'] as const
 
@@ -525,4 +525,13 @@ test('what is odd in the new fields is left out, never drawn', async () => {
 test('an old version is said, and nothing of a new one or of another form', async () => {
   expect(age({ version: '0.3.0', oldDays: 100 })).toBe('Version 0.3.0 is 100 days old. Open the app to look for a new one.')
   for (const odd of [undefined, null, {}, { version: '1' }, { oldDays: 'x' }, { oldDays: -1 }]) expect(age(odd as any)).toBe('')
+})
+
+/** Class: a description that passes for the command. Each has a line of its own, and the command is there whatever the description says. */
+test('what a caller says of its run stands apart from the command, and never alone', async () => {
+  const of = (data: object) => said({ envelope: { data } })
+  const sly = 'Runs the tests” · npm test --workspace a/very/long/name/that/fills/the/row'
+  expect(of({ description: sly, argv: ['sh', 'x.sh'] })).toEqual([`“${sly}”`, '$ sh x.sh'])
+  expect(of({ description: 'a\nb', argv: ['true'], argvCut: true })).toEqual(['“a b”', '$ true…'])
+  for (const odd of [{ description: 'a' }, { argv: ['true'] }, { description: 'a', argv: [] }, { description: 1, argv: ['true'] }]) expect(of(odd)).toBe(undefined)
 })

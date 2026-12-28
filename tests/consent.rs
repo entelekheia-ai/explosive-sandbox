@@ -181,7 +181,7 @@ fn a_folder_is_admitted_for_good_and_the_rest_of_the_policy_stays_as_it_was_writ
 #[test]
 fn what_a_run_left_is_read_in_parts_and_only_where_it_may_be() {
     let (rig, project) = world();
-    let line = |name: &str, project: Option<&Path>, once: bool| {
+    let line = |name: &str, project: Option<&Path>, once: bool, more: Value| {
         let unnamed = project.is_none().then_some("inline-files");
         let mut data = json!({
             "formatVersion": 1, "localName": name, "entry": "mcp", "endedAt": "2026-12-10T14:05:00Z",
@@ -197,15 +197,24 @@ fn what_a_run_left_is_read_in_parts_and_only_where_it_may_be() {
         if once {
             data["allowedOnce"] = json!(project);
         }
+        for (key, value) in more.as_object().unwrap() {
+            data[key] = value.clone();
+        }
         json!({"id": format!("ref:folder:{name};when=2026-12-10T14:03:11.123456789Z"), "data": data}).to_string()
     };
-    let names = [1, 2, 3, 4].map(|n| format!("r42-{n}-20261210T140311123456789Z"));
+    let names = [1, 2, 3, 4, 5, 6, 7].map(|n| format!("r42-{n}-20261210T140311123456789Z"));
     let admitted = rig.root.join("admitted");
+    let link = admitted.join("link");
+    std::os::unix::fs::symlink(&admitted, &link).unwrap();
     let text = [
-        line(&names[0], Some(&admitted), false),
-        line(&names[1], Some(&project), false),
-        line(&names[2], Some(&project), true),
-        line(&names[3], None, false),
+        line(&names[0], Some(&admitted), false, json!({})),
+        line(&names[1], Some(&project), false, json!({})),
+        line(&names[2], Some(&project), true, json!({})),
+        line(&names[3], None, false, json!({})),
+        // Asked for by a link in an admitted folder: what it led to is what ran, whatever is there now.
+        line(&names[4], Some(&link), false, json!({"folder": project})),
+        line(&names[5], Some(&link), false, json!({})),
+        line(&names[6], Some(&admitted.join("gone")), false, json!({})),
     ];
     // A run makes the journal and its lock.
     run(&rig, &[], &spec(&project));
@@ -220,6 +229,9 @@ fn what_a_run_left_is_read_in_parts_and_only_where_it_may_be() {
         (1, false, false),
         (2, true, true),
         (3, false, true),
+        (4, false, false),
+        (5, false, false),
+        (6, false, false),
     ] {
         assert_eq!(
             read(&[], stdout(&names[at])).get("text").is_some(),
@@ -275,4 +287,74 @@ fn what_a_run_left_is_read_in_parts_and_only_where_it_may_be() {
         of(json!({"what": "stdout", "offset": 10_000_000}))["text"],
         ""
     );
+}
+
+/// A run that waits for its place, held by a command of the queue's own tests, in a policy with one slot.
+#[test]
+fn a_folder_that_is_swapped_while_the_run_waits_is_not_the_one_that_runs() {
+    if !common::takes_a_fake() {
+        return;
+    }
+    let rig = common::fake_rig(Some(1));
+    // Beside the folder that the rig admits.
+    let outside = tempfile::tempdir().unwrap();
+    let outside = outside.path().canonicalize().unwrap();
+    for name in ["shown", "private"] {
+        std::fs::create_dir(outside.join(name)).unwrap();
+        std::fs::write(outside.join(name).join("f"), name).unwrap();
+    }
+    let project = outside.join("shown");
+    let mut hold = rig.cmd();
+    let mut hold = hold
+        .args(["queue-hold", "--dir"])
+        .arg(rig.data.join("queue"))
+        .args([
+            "--budget-mib",
+            "4096",
+            "--max-concurrent",
+            "1",
+            "--ceiling-mib",
+            "1",
+            "--hold-ms",
+            "3000",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    common::wait_for("the slot is held", || {
+        !common::status(&rig)["holders"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    });
+    let yes = format!("--folder-approved={}", project.display());
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| run(&rig, &[&yes], &spec(&project)));
+        common::wait_for("the run waits", || {
+            !common::status(&rig)["waiters"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        });
+        std::fs::rename(&project, outside.join("moved")).unwrap();
+        std::os::unix::fs::symlink(outside.join("private"), &project).unwrap();
+        let answer = run.join().unwrap();
+        assert_eq!(answer["verdict"], "refused", "{answer}");
+        let why = answer["refusal"]["reason"].as_str().unwrap();
+        assert!(why.contains("leads to another folder"), "{answer}");
+    });
+    hold.wait().unwrap();
+}
+
+/// Class: a reason that sends the person after a yes that would change nothing.
+#[test]
+fn a_certificate_that_cannot_be_says_why_and_is_not_asked_about() {
+    let (rig, _) = world();
+    let project = rig.root.join("admitted");
+    let mut asked = spec(&project);
+    asked["certificate"] = json!({"about": "a", "reading": "r"});
+    assert_eq!(needs(&rig, &asked).get("certificate"), None);
+    let answer = run(&rig, &[], &asked);
+    let why = answer["certificate"]["none"].as_str().unwrap();
+    assert!(why.contains("in no repository"), "{answer}");
 }

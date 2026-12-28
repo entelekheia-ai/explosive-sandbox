@@ -93,13 +93,16 @@ function nameOf(e: Entry): string {
   return plain(e?.project) || '(unknown run)'
 }
 
-/** What the caller says the run is for, in quotes since it is the caller's word, and always beside the command itself; empty without either. */
-export function said(e: Entry): string {
+/**
+ * What the caller says the run is for, in quotes since it is the caller's word, and the command itself, each for a line of its own: on one, a description could
+ * pass for the command and push it out of sight. Nothing without either.
+ */
+export function said(e: Entry): [description: string, command: string] | undefined {
   const { description, argv, argvCut } = e?.envelope?.data ?? {}
   const text = plain(description, 120)
-  if (!text || !Array.isArray(argv)) return ''
+  if (!text || !Array.isArray(argv)) return undefined
   const command = plain(argv.filter(item => typeof item === 'string').join(' '), 80)
-  return command && `“${text}” · ${command}${argvCut === true && !command.endsWith('…') ? '…' : ''}`
+  return command ? [`“${text}”`, `$ ${command}${argvCut === true && !command.endsWith('…') ? '…' : ''}`] : undefined
 }
 
 const mib = (n: unknown) => (typeof n === 'number' ? `${n} MiB` : '')
@@ -311,7 +314,7 @@ function drawApp(
               {name(held)}
             </Text>
             {small(what(held))}
-            {small(said(held))}
+            {said(held)?.map(small)}
           </Box>
         </Box>
         {line(
@@ -369,7 +372,7 @@ function drawApp(
           {longest.map(waiter => (
             <Box flexDirection="column">
               {line(<Text wrap="truncate-end">{name(waiter)}</Text>, small(join(waitsFor(waiter), duration(waiter?.elapsedMs))))}
-              {small(said(waiter))}
+              {said(waiter)?.map(small)}
             </Box>
           ))}
         </Box>
@@ -407,7 +410,7 @@ function drawApp(
                 </Box>,
               )}
               {why && <Box paddingLeft={1.8}>{small(join(why, ago))}</Box>}
-              {said(run) && <Box paddingLeft={1.8}>{small(said(run))}</Box>}
+              {said(run)?.map(text => <Box paddingLeft={1.8}>{small(text)}</Box>)}
             </Box>
           )
         })}
@@ -609,7 +612,7 @@ export function registerPane(on: On): void {
         <Text dimColor wrap="truncate-end">
           {queued(held) || 'no details'}
         </Text>
-        {said(held) && <Text dimColor wrap="truncate-end">{said(held)}</Text>}
+        {said(held)?.map(text => <Text dimColor wrap="truncate-end">{text}</Text>)}
       </Box>
     )
     return (
@@ -648,7 +651,7 @@ export function registerPane(on: On): void {
                 <Text dimColor wrap="truncate-end">
                   {detail || 'no details'}
                 </Text>
-                {said(r) && <Text dimColor wrap="truncate-end">{said(r)}</Text>}
+                {said(r)?.map(text => <Text dimColor wrap="truncate-end">{text}</Text>)}
               </Box>
             )
           })}

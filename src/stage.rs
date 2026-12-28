@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
@@ -270,7 +270,8 @@ impl Stage {
         files: &BTreeMap<String, String>,
         cwd: Option<&str>,
     ) -> Result<Stage, Refusal> {
-        Stage::create_masked(work_root, run_id, project, files, cwd, &[])
+        let project = project.map(|project| project.canonicalize().expect("a test's project"));
+        Stage::create_masked(work_root, run_id, project.as_deref(), files, cwd, &[])
     }
 
     /// Creates `<work_root>/<run_id>/` with `project/`, `home/` and `tmp/` inside; clones `project`
@@ -433,8 +434,7 @@ impl Stage {
         mkdir_at(&mount, &name("project"))
             .map_err(|e| full(io_refusal("create the project directory", &self.dir, &e)))?;
         if let Some(p) = project {
-            let src = canonical_project(p)?;
-            let src_fd = open_dir(&src).map_err(|e| io_refusal("open the project", &src, &e))?;
+            let src_fd = open_project(p)?;
             let dst = step_dir(&mount, &name("project"), false)
                 .map_err(|e| symlink_refusal("project", &e))?;
             copy_tree(&src_fd, &dst, "", masks, 0, &mut self.masked).map_err(full)?;
@@ -500,8 +500,7 @@ impl Stage {
         check_place_free(stage)?;
         // The project too: a mask, and the copy to a disk image, leave things out of the stage.
         if let Some(project) = project {
-            let src = canonical_project(project)?;
-            let src_fd = open_dir(&src).map_err(|e| io_refusal("open the project", &src, &e))?;
+            let src_fd = open_project(project)?;
             check_place_free(&src_fd)?;
         }
         self.tests = true;
@@ -669,6 +668,7 @@ impl Stage {
             image: None,
             filled: None,
             spec_hash: None,
+            folder: None,
         })
     }
 
@@ -882,18 +882,14 @@ impl Stage {
     }
 
     fn clone_project(&self, project: &Path) -> Result<(), Refusal> {
-        // clonefileat(2) with CLONE_NOFOLLOW into the run directory this process just created and
-        // opened: on APFS the copy is instant and shares blocks, the original is only read, and no
-        // path the workload could touch is resolved. The source is canonicalised first because the
-        // flag would otherwise clone a symlink given as the project instead of what it points to.
-        let src = canonical_project(project)?;
-        let c_src = CString::new(src.as_os_str().as_encoded_bytes())
-            .map_err(|_| Refusal::unkeyed("the project path contains a NUL".to_owned()))?;
-        // SAFETY: valid C strings and an open descriptor; the call only reads `src`.
+        // clonefileat(2) into the run directory this process just created and opened: on APFS the copy is instant and shares blocks, the original is
+        // only read, and no path the workload could touch is resolved. What is cloned is the folder that is open, whatever has its name by then.
+        let src = open_project(project)?;
+        // SAFETY: valid C strings and open descriptors; the call only reads the source.
         let r = unsafe {
             libc::clonefileat(
-                libc::AT_FDCWD,
-                c_src.as_ptr(),
+                src.as_raw_fd(),
+                c".".as_ptr(),
                 self.root_fd.as_raw_fd(),
                 c"project".as_ptr(),
                 CLONE_NOFOLLOW,
@@ -906,13 +902,13 @@ impl Stage {
         if e.raw_os_error() == Some(libc::EXDEV) {
             return Err(Refusal::unkeyed(format!(
                 "project {} is on another volume than the run directory {}: a clone cannot cross volumes, so the project is refused, not copied",
-                src.display(),
+                project.display(),
                 self.root.display()
             )));
         }
         Err(Refusal::unkeyed(format!(
             "cloning {} failed: {e}",
-            src.display()
+            project.display()
         )))
     }
 }
@@ -960,18 +956,32 @@ pub(crate) fn millis(of: Duration) -> u64 {
     u64::try_from(of.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// The project's canonical path, which must be a directory. Canonicalised because a symlink given
-/// as the project would otherwise be cloned or copied as a link instead of what it points to.
-fn canonical_project(project: &Path) -> Result<PathBuf, Refusal> {
-    let src = std::fs::canonicalize(project)
-        .map_err(|e| io_refusal("resolve the project", project, &e))?;
-    if !src.is_dir() {
-        return Err(Refusal::unkeyed(format!(
-            "project {} is not a directory",
-            project.display()
-        )));
+/// Opens the project's folder at `project`, the canonical path that the policy was held against. A link anywhere in it is refused, and never followed: the path was
+/// resolved before the run waited, so it leads elsewhere by now.
+fn open_project(project: &Path) -> Result<OwnedFd, Refusal> {
+    let path = CString::new(project.as_os_str().as_encoded_bytes())
+        .map_err(|_| Refusal::unkeyed("the project path contains a NUL".to_owned()))?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC;
+    // SAFETY: a valid C string; the returned descriptor is owned here alone.
+    let fd = unsafe { libc::open(path.as_ptr(), flags) };
+    if fd >= 0 {
+        // SAFETY: `open` just returned it.
+        return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
     }
-    Ok(src)
+    let e = std::io::Error::last_os_error();
+    Err(match e.raw_os_error() {
+        Some(libc::ELOOP) => Refusal::keyed(
+            "projectPaths",
+            format!(
+                "project {} leads to another folder than when it was checked",
+                project.display()
+            ),
+        ),
+        Some(libc::ENOTDIR) => {
+            Refusal::unkeyed(format!("project {} is not a directory", project.display()))
+        }
+        _ => io_refusal("open the project", project, &e),
+    })
 }
 
 /// Refuses when the project folder `root` has anything at [`TESTS`], or at its parent what is no folder: a folder, a
@@ -2376,7 +2386,7 @@ mod tests {
         let stage = Stage::create_masked(
             &t.path().join("w"),
             "m",
-            Some(&p),
+            Some(&p.canonicalize().unwrap()),
             &files(&[]),
             None,
             &masks,
@@ -2468,7 +2478,7 @@ mod tests {
         let stage = Stage::create_masked(
             &t.path().join("w"),
             "m",
-            Some(&p),
+            Some(&p.canonicalize().unwrap()),
             &files(&[]),
             None,
             &["**/*.pem".to_string(), "link".to_string()],

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use crate::certificate::{folder_of, has_project};
 use crate::data;
 use crate::journal;
 use crate::policy::{Policy, Refusal};
@@ -64,11 +65,9 @@ fn may_read(entry: &StoredEntry, mut policy: Policy, is_own_run: bool) -> bool {
             .map(PathBuf::from)
     };
     policy.once.extend(path("allowedOnce"));
-    match path("project") {
-        Some(project) => {
-            let now = std::fs::canonicalize(&project);
-            policy.admits_project(now.as_deref().unwrap_or(&project))
-        }
+    // The folder that ran, and never what its path leads to by now.
+    match has_project(entry).then(|| folder_of(entry)) {
+        Some(folder) => folder.is_some_and(|folder| policy.admits_project(&folder)),
         None => {
             is_own_run && entry.data.get("unnamed").and_then(Value::as_str) == Some("inline-files")
         }

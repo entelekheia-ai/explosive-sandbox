@@ -27,36 +27,8 @@ pub struct Word {
     pub is_own_run: bool,
 }
 
-/// Folders of keys, credentials and what guards them, below the home.
-const GUARDED_IN_HOME: [&str; 24] = [
-    ".1password",
-    ".android",
-    ".aws",
-    ".azure",
-    ".cargo/credentials.toml",
-    ".claude",
-    ".config",
-    ".docker",
-    ".explosive-sandbox",
-    ".fly",
-    ".gem",
-    ".gnupg",
-    ".kube",
-    ".local/share",
-    ".mozilla",
-    ".netrc",
-    ".npmrc",
-    ".oci",
-    ".password-store",
-    ".pki",
-    ".ssh",
-    ".terraform.d",
-    ".vault-token",
-    "Library",
-];
-
-/// Whether a person may admit `folder`, a canonical path, for every run to come: neither the root, nor the home or what holds it, nor a folder of keys
-/// and credentials, one in it or one that holds it, `data`, the data directory, among them. A run in such a folder can still be allowed once.
+/// Whether a person may admit `folder`, a canonical path, for every run to come: neither the root, nor the home or what holds it, nor a hidden folder of the home or its
+/// Library, where programs keep keys and settings, with what is in them, nor `data`, the data directory, what is in it and what holds it. A run in such a folder can still be allowed once.
 pub fn may_always(folder: &Path, home: &Path, data: &Path) -> bool {
     let touches = |guarded: &Path| {
         let guarded = guarded
@@ -69,12 +41,23 @@ pub fn may_always(folder: &Path, home: &Path, data: &Path) -> bool {
         folder.starts_with(guarded) || guarded.starts_with(folder)
     };
     let home = data::canonical(home);
+    // Programs keep their keys and settings in a hidden folder of the home, or in its Library. Which ones do changes with each new program.
+    let is_guarded = |folder: &Path| {
+        let first = folder
+            .strip_prefix(&home)
+            .ok()
+            .and_then(|inside| inside.iter().next());
+        first.is_some_and(|first| {
+            let first = first.to_string_lossy();
+            first.starts_with('.') || first.eq_ignore_ascii_case("library")
+        })
+    };
     !home.starts_with(folder)
+        && !is_guarded(folder)
         && !touches(data)
         && !["/etc", "/System", "/Library", "/var/root"]
             .iter()
             .any(|dir| touches(Path::new(dir)))
-        && !GUARDED_IN_HOME.iter().any(|name| touches(&home.join(name)))
 }
 
 /// Adds `folder` to the policy's `projectPaths`, on a person's word. Refuses one that is no whole path of a folder, or leads elsewhere, and one that
@@ -106,7 +89,7 @@ fn project_of(spec: &RunSpec) -> Option<PathBuf> {
 
 /// What of the call of the tool `name` with the arguments `text` waits for a person: `folder`, `network` and `certificate`, each with what they have to be
 /// shown, and whether a stopped container system may be asked about. A call that is refused whatever they say asks nothing.
-pub fn needs(name: &str, text: &str) -> serde_json::Value {
+pub fn needs(name: &str, text: &str, secure: bool) -> serde_json::Value {
     let nothing = || serde_json::json!({});
     let Ok(path) = data::policy_path_from_env() else {
         return nothing();
@@ -153,7 +136,7 @@ pub fn needs(name: &str, text: &str) -> serde_json::Value {
             let request = asked
                 .certificate
                 .as_ref()
-                .filter(|request| request.check().is_ok());
+                .filter(|request| !secure && !asked.spec.secure && request.check().is_ok());
             if let Some(request) = request
                 && let Some(folder) = asked.spec.project.as_deref().and_then(certificate::root)
             {
@@ -172,7 +155,7 @@ pub fn needs(name: &str, text: &str) -> serde_json::Value {
             let Some((repo, saved)) = mcp::about_a_run(name, text) else {
                 return nothing();
             };
-            if let Some((folder, request)) = saved {
+            if let Some((folder, request)) = saved.filter(|_| !secure) {
                 let elsewhere = certificate::root(&repo).as_ref() != Some(&folder);
                 out.insert(
                     "certificate".into(),
@@ -221,7 +204,7 @@ mod tests {
         ] {
             assert!(!may(folder), "{folder:?}");
         }
-        for folder in ["work", "work/a", ".ssh-notes", "Library-of-mine"] {
+        for folder in ["work", "work/a", "work/.hidden", "Library-of-mine"] {
             assert!(may(&home.join(folder)), "{folder}");
         }
     }

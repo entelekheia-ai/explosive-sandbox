@@ -391,7 +391,7 @@ pub(crate) fn ended(mut entry: StoredEntry, taken_at: &Timestamp) -> StatusEntry
     entry.sets = None;
     // These are for the journal alone, and their absence is not a cut.
     if let Some(data) = entry.data.as_object_mut() {
-        for member in ["image", "filled", "specHash"] {
+        for member in ["image", "filled", "specHash", "folder", "allowedOnce"] {
             data.remove(member);
         }
     }
@@ -1152,7 +1152,7 @@ mod tests {
         let status = read_valid(&data);
         assert!(!status.recent[0].clipped);
         let shown = &status.recent[0].envelope.as_ref().unwrap().data;
-        for member in ["image", "filled", "specHash"] {
+        for member in ["image", "filled", "specHash", "folder", "allowedOnce"] {
             assert_eq!(shown.get(member), None, "{member}");
         }
         assert!(!serde_json::to_string(&status).unwrap().contains("MARK"));

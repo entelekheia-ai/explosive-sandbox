@@ -246,18 +246,32 @@ fn a_verify_or_a_save_past_its_cap_is_refused_at_once_and_validate_answers() {
 fn a_cancelled_save_writes_nothing() {
     let rig = native_rig();
     let (project, save) = a_recorded_run(&rig);
-    let mut client = McpClient::start(&rig.data);
+    // As the plugin starts it once a person said yes, and ends it when the call is interrupted.
+    let start = || {
+        let mut command = rig.cmd();
+        command.args(["tool", "sandbox_certificate_save", "--certificate-approved"]);
+        command
+            .arg(&project)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        std::io::Write::write_all(&mut stdin, save.to_string().as_bytes()).unwrap();
+        child
+    };
     let held = hold_journal(&rig);
-    let id = client.send_call("sandbox_certificate_save", &save);
+    let mut child = start();
     std::thread::sleep(Duration::from_millis(500));
-    client.cancel(id);
+    // SAFETY: no memory is involved, and the child was not reaped yet.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
     std::thread::sleep(Duration::from_millis(300));
     drop(held);
-    std::thread::sleep(Duration::from_millis(2500));
+    child.wait().unwrap();
     assert!(!project.join(".explosive-sandbox").exists());
     let records = std::fs::read_dir(rig.data.join("certificates"));
     assert_eq!(records.map_or(0, |all| all.count()), 0);
     // Not cancelled, the same call writes one.
-    let answer = client.call("sandbox_certificate_save", &save);
+    let out = start().wait_with_output().unwrap();
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(answer["certificate"]["file"].is_string(), "{answer}");
 }

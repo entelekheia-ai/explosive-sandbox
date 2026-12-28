@@ -193,6 +193,9 @@ enum Command {
     Needs {
         /// The tool, as `tools` names it.
         name: String,
+        /// The call keeps no text of a run, so there is no certificate to ask about.
+        #[arg(long)]
+        secure: bool,
     },
     /// Add a folder, a canonical path, to the policy's `projectPaths`, once the user was shown it and said yes.
     #[command(hide = true)]
@@ -485,8 +488,9 @@ pub fn command() -> u8 {
             });
             if printed { 0 } else { 1 }
         }
-        Command::Needs { name } => {
-            let needs = read_spec("-").map(|text| consent::needs(&name, &text));
+        Command::Needs { name, secure } => {
+            let secure = secure || journal::secure_from_env();
+            let needs = read_spec("-").map(|text| consent::needs(&name, &text, secure));
             let needs = needs.unwrap_or_else(|refusal| status::refused(&refusal));
             if print_line(&needs.to_string()) { 0 } else { 1 }
         }
@@ -669,6 +673,7 @@ fn certificate_command(action: CertificateAction) -> u8 {
                         by_policy: false,
                     }),
                     &once,
+                    None,
                     &|| {
                         let asked = compared(&run, &repo, None, offline, policy.clone());
                         certificate::kept_of(Some(&asked))

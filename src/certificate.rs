@@ -169,17 +169,16 @@ pub fn is_of(run: &str, repo: &Path, policy: &Policy) -> Result<(), Refusal> {
     let Some(entry) = entry else {
         return Ok(());
     };
-    let ran = entry.data.get("project").and_then(|ran| ran.as_str());
-    if let Some(ran) = ran.map(Path::new) {
-        let now = std::fs::canonicalize(ran);
-        if !policy.admits_project(now.as_deref().unwrap_or(ran)) {
+    if has_project(&entry) {
+        let ran = folder_of(&entry);
+        let Some(ran) = ran.filter(|ran| policy.admits_project(ran)) else {
             return Err(Refusal::keyed(
                 "projectPaths",
                 "the run was of a project that is not under `projectPaths`",
             ));
-        }
+        };
         // A path that is a link by now can lead to another folder than it did.
-        if ran == repo && now.is_ok_and(|now| now == ran) {
+        if ran == repo && std::fs::canonicalize(&ran).is_ok_and(|now| now == ran) {
             return Ok(());
         }
     }
@@ -197,6 +196,19 @@ pub fn root(project: &Path) -> Option<PathBuf> {
     root_of(project).ok().map(|(root, _)| root)
 }
 
+/// Why the run `run` gets no certificate with the texts of `request` whatever a person says, when that is known before they are asked.
+pub fn cannot(run: Option<&str>, project: &Path, request: &Request) -> Option<Refusal> {
+    let passed = |run: &str| {
+        let data = data::canonical(&data::data_dir()?);
+        let entry = journal::find(&data, run).ok().flatten();
+        passed(&entry.ok_or_else(|| no("the journal has no such run; it keeps the latest ones"))?)
+    };
+    let checked = { request.check() }
+        .and_then(|()| run.map_or(Ok(()), passed))
+        .and_then(|()| root_of(project).map(|_| ()));
+    checked.err()
+}
+
 /// The refusal of a certificate that a model asked for and no person said yes to.
 pub fn unasked() -> Refusal {
     no(
@@ -204,16 +216,34 @@ pub fn unasked() -> Refusal {
     )
 }
 
+/// Whether the run `entry` was asked for with a project.
+pub fn has_project(entry: &StoredEntry) -> bool {
+    entry
+        .data
+        .get("project")
+        .is_some_and(|project| !project.is_null())
+}
+
+/// The folder that the run `entry` had a copy of. An entry that does not say it is of an older version, or of a run with no copy: its project's path is then taken only while
+/// it leads to itself, since what a link led to then is not known.
+pub fn folder_of(entry: &StoredEntry) -> Option<PathBuf> {
+    let path = |name: &str| entry.data.get(name)?.as_str().map(PathBuf::from);
+    path("folder").or_else(|| {
+        path("project").filter(|project| project.canonicalize().is_ok_and(|now| now == *project))
+    })
+}
+
 /// Whether the run `run` of the journal under `data` was of the project at `dir`, a canonical folder, and that folder is still there.
 pub fn ran_in(data: &Path, run: &str, dir: &Path) -> bool {
     let entry = journal::find(data, run).ok().flatten();
-    let ran = entry.and_then(|entry| Some(PathBuf::from(entry.data.get("project")?.as_str()?)));
+    let ran = entry.as_ref().and_then(folder_of);
     ran.is_some_and(|ran| ran == dir && std::fs::canonicalize(&ran).is_ok_and(|now| now == ran))
 }
 
 /// [`declare`] in the data directory of this process, under the user's policy at `policy`. Refuses also when the data
 /// directory is not the user's alone or the policy cannot be read, and when `secure`, by which the user asked that no text of a run
-/// be kept: a record is one more copy of it. The declaration can go to a folder of `once` too, which a person was shown.
+/// be kept: a record is one more copy of it. The declaration can go to a folder of `once` too. With `shown`, the
+/// folder that a person was shown, it goes to that one or nowhere.
 #[allow(clippy::too_many_arguments)]
 pub fn save(
     run: &str,
@@ -224,6 +254,7 @@ pub fn save(
     policy: Result<PathBuf, Refusal>,
     to: Option<Destination>,
     once: &[PathBuf],
+    shown: Option<&Path>,
     ask: &dyn Fn() -> Result<Verification, Refusal>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Declared, Refusal> {
@@ -235,7 +266,7 @@ pub fn save(
     let mut policy = Policy::load(&policy?)?;
     policy.once.extend(once.iter().cloned());
     declare(
-        &data, run, project, request, spec, &policy, to, ask, cancelled,
+        &data, run, project, request, spec, &policy, to, shown, ask, cancelled,
     )
 }
 
@@ -269,6 +300,7 @@ pub fn declare(
     spec: Option<&RunSpec>,
     policy: &Policy,
     to: Option<Destination>,
+    shown: Option<&Path>,
     ask: &dyn Fn() -> Result<Verification, Refusal>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Declared, Refusal> {
@@ -297,6 +329,11 @@ pub fn declare(
     let place = place_fd.and_then(|fd| Ok((path_of(&fd)?, fd)));
     let (place, place_fd) =
         place.map_err(|e| no(&format!("the folder for it cannot be opened: {e}")))?;
+    if shown.is_some_and(|shown| shown != place) {
+        return Err(no(
+            "its folder is another one by now than the one that was shown",
+        ));
+    }
     if to.is_none_or(|to| to.by_policy) {
         admitted(&place, policy)?;
         // The page speaks of the project it stands in, and a declaration names no other.

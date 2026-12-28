@@ -54,26 +54,29 @@ export const NO_KERNEL = "Don't download"
 const MAX_COMMAND = 1000
 
 /**
- * `text` as one line of a question, or nothing when it cannot be shown there whole and as it is, in at most `most` characters: the person would then say yes to another
- * one, and a text that breaks the line could pass for a line of the question.
+ * `text` as one line of a question, or nothing when it cannot be shown there whole and exactly, in at most `most` characters: the person would then say yes to another
+ * one. A line break could pass for a line of the question, and two spaces look like one.
  */
 export function line(text: unknown, most: number): string | undefined {
-  if (typeof text !== 'string') return undefined
-  const spaced = text.replace(/ +/g, ' ').trim()
-  return spaced !== '' && plain(spaced, most) === spaced ? spaced : undefined
+  return typeof text === 'string' && text !== '' && plain(text, most) === text ? text : undefined
 }
 
-/** The command in one line, as a shell would take it. What is not seen in it is written as an escape. */
+/** What is not seen, or not as it is, and the sign that says so here: each is written as its number. */
+const UNSEEN = /[^\S ]|[\p{C}\p{Zl}\p{Zp}\p{DI}\u2800⟨]|(?<= ) |^ | $/gu
+
+/** The command in one line, as a shell would take it, with what is not seen in it as `⟨U+000A⟩`. */
 export function commandLine(argv: unknown): string | undefined {
   if (!Array.isArray(argv) || !argv.every(item => typeof item === 'string')) return undefined
   const all = argv.map(item => (/^[\w@%+=:,./-]+$/.test(item) ? item : `'${item.replace(/'/g, "'\\''")}'`)).join(' ')
-  const escaped = all.replace(/\n/g, '\\n').replace(/[\p{C}\p{Zl}\p{Zp}\p{DI}\u2800]/gu, c => `\\u{${c.codePointAt(0)!.toString(16)}}`)
-  return line(escaped, MAX_COMMAND)
+  return line(all.replace(UNSEEN, c => `⟨U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}⟩`), MAX_COMMAND)
 }
+
+/** The description, whose spaces mean nothing. */
+const sentence = (text: unknown) => (typeof text === 'string' ? line(text.replace(/ +/g, ' ').trim(), 120) : undefined)
 
 /** Each question is nothing when a text in it cannot be shown whole. The answer is then a no. */
 export function folderQuestion(folder: string, args: Record<string, unknown>): string | undefined {
-  const [place, run, command] = [line(folder, 400), line(args.description, 120), commandLine(args.argv)]
+  const [place, run, command] = [line(folder, 400), sentence(args.description), commandLine(args.argv)]
   if (!place || !run || !command) return undefined
   return `Allow access to this folder?\n"${place}"\n\nRun: ${run}\nCommand: ${command}\n\nIt runs on a copy, and Claude reads the result.`
 }
@@ -110,8 +113,8 @@ async function chooses<T extends string>($: EngineInterface, question: string | 
 }
 
 /** What of a call of the tool `tool` waits for the person. Nothing when the program does not say: it refuses then what they would have been asked. */
-async function needs($: EngineInterface, tool: string, args: object): Promise<Needs> {
-  return (await read($, ['needs', tool], JSON.stringify(args))) ?? {}
+async function needs($: EngineInterface, tool: string, args: object, isSecure: boolean): Promise<Needs> {
+  return (await read($, ['needs', tool, ...(isSecure ? ['--secure'] : [])], JSON.stringify(args))) ?? {}
 }
 
 /** What a call that was cancelled answers. It starts nothing more: nobody waits for it. */
@@ -121,8 +124,8 @@ const CANCELLED = { deny: 'The call was cancelled.' }
  * Asks the person what the call waits for, in turn, and gives what they said yes to as options of the program; nothing when the call was cancelled
  * meanwhile. The words are this module's own: no argument of the model's is one.
  */
-async function words($: EngineInterface, signal: AbortSignal, tool: string, args: Record<string, unknown>): Promise<string[] | undefined> {
-  const { folder, network, certificate } = await needs($, tool, args)
+async function words($: EngineInterface, signal: AbortSignal, tool: string, args: Record<string, unknown>, isSecure: boolean): Promise<string[] | undefined> {
+  const { folder, network, certificate } = await needs($, tool, args, isSecure)
   const all: string[] = []
   if (folder) {
     const said = await chooses($, folderQuestion(folder.folder, args), folder.always ? [ONCE, ALWAYS, DENY] : [ONCE, DENY])
@@ -245,14 +248,14 @@ export function registerTools(on: On, options: { isSecure: boolean }): void {
     try {
       const args = argumentsOf(e)
       // Asked before the run, which then holds no slot while the person thinks.
-      const said = await words($, next.signal, 'sandbox_run', args)
+      const said = await words($, next.signal, 'sandbox_run', args, options.isSecure)
       if (!said) return CANCELLED
       const asked = { tool: 'sandbox_run', isSecure: options.isSecure, words: said }
       let verdict = await carryOut($, args, asked)
       // Twice at most: a stopped system can also turn out to have no kernel.
       for (let turn = 0; turn < 2 && !('problem' in verdict); turn += 1) {
         const what = startFor(verdict)
-        if (!what || !(await needs($, 'sandbox_run', args)).container || !(await starts($, next.signal, what))) break
+        if (!what || !(await needs($, 'sandbox_run', args, options.isSecure)).container || !(await starts($, next.signal, what))) break
         if (next.signal.aborted) return CANCELLED
         verdict = await carryOut($, args, asked)
       }
@@ -275,7 +278,7 @@ export function registerTools(on: On, options: { isSecure: boolean }): void {
       atWork += 1
       try {
         const args = argumentsOf(e)
-        const yes = asks ? await words($, next.signal, name, args) : tool === OUTPUT && own.has(String(args.run)) ? ['--own-run'] : []
+        const yes = asks ? await words($, next.signal, name, args, options.isSecure) : tool === OUTPUT && own.has(String(args.run)) ? ['--own-run'] : []
         if (!yes || next.signal.aborted) return CANCELLED
         const said = await carryOut($, args, { tool: name, isSecure: options.isSecure, words: yes })
         return 'problem' in said ? { deny: said.problem } : { result: JSON.stringify(said) }

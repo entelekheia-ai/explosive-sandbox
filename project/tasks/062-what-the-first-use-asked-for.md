@@ -84,3 +84,13 @@ Reversible details, by the coordination of the work or by this task:
 - Ruling: a certificate that nobody said yes to does not stop its run: the run goes on and leaves none — cost if wrong: a run made for nothing but its certificate.
 - Ruling: the plugin asks the program what a call needs (`needs`), and passes each yes with the folder that was shown — cost if wrong: one more start of the program for each call.
 - Observation: the engine's question has a chip of 12 characters at most; "💥 Sandbox" is 10 as JavaScript counts. It was not seen in the real window yet.
+- Reviewed: ef8c88c..d306961, by one reviewer on the strongest model, on the person's word and on what a model reads. One blocker: a folder could be swapped while its run waited in the
+  queue. All but one finding were fixed with a test each.
+- Ruling: the project is copied from its open folder, and a link anywhere in the path that was checked refuses the run — cost if wrong: a project whose path becomes a link during the wait is asked for
+  again.
+- Ruling: the journal records the folder that ran, and who may ask about a run is judged by it. An older entry counts only while its path leads to itself — cost if wrong: an old run
+  asked for by a link is verified from the command line and not by a model.
+- Ruling: no hidden folder of the home can be admitted for good, in place of a list of the known ones — cost if wrong: a project kept in one is allowed once each time, or by hand in the app.
+- Observation: the first use of the skill by an agent that knew only its text found four gaps, and that a project with no repository was told that nobody had said yes.
+- Open: whether the question about a folder also names the files, the network, the variables and the native backend that the model asked for. Its text is the maintainer's.
+

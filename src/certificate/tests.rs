@@ -106,6 +106,7 @@ impl World {
             image: None,
             filled: None,
             spec_hash: ran.spec.map(spec_hash),
+            folder: None,
         });
         let dir = self.rig.at("data/journal");
         let mut builder = std::fs::DirBuilder::new();
@@ -145,6 +146,7 @@ impl World {
             &request(),
             spec,
             &self.policy,
+            None,
             None,
             &|| self.ask(run, folder),
             &|| false,
@@ -416,6 +418,7 @@ fn another_folder_has_the_declaration_and_only_what_the_policy_admits_when_a_mod
                 folder: &folder,
                 by_policy,
             }),
+            None,
             &|| w.ask(&run, "p"),
             &|| false,
         )
@@ -545,6 +548,7 @@ fn a_run_that_gets_no_declaration_writes_nothing() {
                 None,
                 &w.policy,
                 None,
+                None,
                 &|| panic!("an answer that differs is the end"),
                 &|| false,
             );
@@ -568,6 +572,7 @@ fn a_kept_answer_writes_nothing_in_a_repository_without_the_commit_or_the_folder
             &request(),
             None,
             &w.policy,
+            None,
             None,
             &never,
             &|| false,
@@ -668,6 +673,7 @@ fn a_cancelled_call_writes_nothing() {
         None,
         &w.policy,
         None,
+        None,
         &|| w.ask(&run, "p"),
         &|| true,
     );
@@ -688,6 +694,7 @@ fn a_call_cancelled_while_the_record_is_made_leaves_neither() {
         &request(),
         None,
         &w.policy,
+        None,
         None,
         &|| w.ask(&run, "p"),
         &|| asked.replace(asked.get() + 1) > 0,
@@ -727,6 +734,7 @@ fn a_folder_changed_for_another_while_it_was_compared_gets_nothing() {
         &request(),
         None,
         &policy,
+        None,
         None,
         &|| {
             let answer = w.ask(&run, "zone/p");
@@ -864,6 +872,7 @@ fn a_text_that_is_not_seen_as_it_is_is_refused_before_anything() {
             &request,
             None,
             &w.policy,
+            None,
             None,
             &|| panic!("nothing is asked"),
             &|| false,
@@ -1173,6 +1182,7 @@ fn a_kept_answer_without_the_counts_is_asked_again() {
         &request(),
         None,
         &w.policy,
+        None,
         None,
         &|| Ok(counted.clone()),
         &|| false,

@@ -47,7 +47,18 @@ fn identical_through_cli_and_mcp(backend: &str) {
     assert_eq!(cli["stdout"], "out\n");
     assert_eq!(cli["changedFiles"][0]["path"], "made.txt", "{cli}");
     assert!(cli["enforced"].is_object());
-    assert_eq!(without_timings(cli), without_timings(mcp));
+    // A tool's answer has the run's name, what is easily missed in words, and no content of a file.
+    let (mut cli, mut mcp) = (without_timings(cli), without_timings(mcp));
+    let said = mcp.as_object_mut().unwrap();
+    assert!(said.remove("run").unwrap().is_string());
+    let notes = said.remove("notes").map(|notes| notes.to_string());
+    assert_eq!(
+        notes.is_some_and(|notes| notes.contains("soft")),
+        backend == "apple-container"
+    );
+    let file = cli["changedFiles"][0].as_object_mut().unwrap();
+    assert_eq!(file.remove("content").unwrap(), "made\n");
+    assert_eq!(cli, mcp);
     assert_eq!(
         std::fs::read_to_string(project.join("input.txt")).unwrap(),
         "do not touch"

@@ -90,7 +90,12 @@ pub fn carry_out(
         .collect();
     let unasked = match (&asked.certificate, asked.certificate_in, project) {
         (Some(_), Some(said), Some(project)) if !context.secure => {
-            certificate::root(project).is_none_or(|root| said != Some(&root))
+            // Where it can have none whatever they say, why is the answer.
+            asked
+                .certificate
+                .as_ref()
+                .is_some_and(|request| certificate::cannot(None, project, request).is_none())
+                && certificate::root(project).as_deref() != said
         }
         _ => false,
     };
@@ -146,6 +151,7 @@ pub fn carry_out(
             policy(),
             None,
             &once,
+            asked.certificate_in.flatten(),
             &|| certificate::kept_of(compared.as_ref()),
             &cancelled,
         )

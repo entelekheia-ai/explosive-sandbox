@@ -273,6 +273,7 @@ mod tests {
                 image: None,
                 filled: None,
                 spec_hash: None,
+                folder: None,
             })
         }
     }

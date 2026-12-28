@@ -459,6 +459,10 @@ pub struct JournalData {
     /// The spec's project path; absent when it has none or could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<PathBuf>,
+    /// The project's folder as it was copied for the run, a canonical path; absent with no project, for a run that had no working copy, and when an older version wrote this. `project` can be a
+    /// link to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
     /// The project's folder, a canonical path, when a person let this one run use it though the policy did not admit it. Who may ask about
     /// this run by that folder still may.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -795,6 +799,8 @@ pub struct Provenance {
     pub filled: Option<Filled>,
     /// As [`JournalData::spec_hash`].
     pub spec_hash: Option<String>,
+    /// As [`JournalData::folder`].
+    pub folder: Option<PathBuf>,
 }
 
 /// The sizes of the text an entry does not hold.
@@ -831,6 +837,7 @@ impl JournalEntry {
                 description: run.description.clone(),
                 argv: spec.map(|s| s.argv.clone()),
                 project: spec.and_then(|s| s.project.clone()),
+                folder: None,
                 allowed_once: run.allowed_once.clone(),
                 limits: spec.map(|s| s.limits.clone()),
                 stage_ms: None,
@@ -914,6 +921,7 @@ impl JournalEntry {
             image,
             filled,
             spec_hash,
+            folder,
         } = provenance;
         let root = members.as_deref().and_then(|m| ref_id::digest(m).ok());
         if self.data.omitted.is_some() {
@@ -939,6 +947,7 @@ impl JournalEntry {
             self.id.push_str(";over=unknown");
         }
         self.data.stage_ms = Some(stage_ms);
+        self.data.folder = folder;
         self.data.container_signed_by_apple = container_signed_by_apple;
         // They are names the project or the user chose, and no declaration is made of such a run.
         if self.data.omitted.is_none() {
@@ -1053,6 +1062,7 @@ mod tests {
     fn provenance(members: Option<Vec<String>>) -> Provenance {
         Provenance {
             stage_ms: 5,
+            folder: None,
             files: FilesRead {
                 count: 2,
                 incomplete: members.is_none().then_some(Incomplete::OutOfTime),

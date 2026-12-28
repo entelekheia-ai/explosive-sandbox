@@ -57,6 +57,7 @@ fn record_with(
         image: None,
         filled: None,
         spec_hash: None,
+        folder: None,
     });
     let dir = rig.at("data/journal");
     let mut builder = std::fs::DirBuilder::new();

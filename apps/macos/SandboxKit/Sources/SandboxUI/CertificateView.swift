@@ -83,6 +83,7 @@ struct CertificateView: View {
         Binding(
           get: { texts.reading }, set: { action.edit(target.run, CertificateTexts(about: texts.about, reading: $0)) }))
       // An empty field needs no reproach.
+      if let said = target.description, texts.about == said { Note("“What was tested” starts as what the caller said of the run.") }
       if let problem, !texts.about.isEmpty, !texts.reading.isEmpty { Note(Shown.plain(problem, max: 300)) }
       if let obstacle { Note("No certificate. \(obstacle)") }
       HStack {
