@@ -113,10 +113,17 @@ import XCTest
     XCTAssertEqual(click(.stopping, CGPoint(x: 163, y: 121)), [])
   }
 
+  /// Class: each host that a check asks, as `docs/reference/verify.md` has them.
+  func testTheNoticeNamesWhoIsAsked() {
+    for who in ["registry.npmjs.org", "index.crates.io", "static.crates.io", "the address of each Swift package's repository to its own host"] {
+      XCTAssertTrue(VerifyView.notice.contains(who), who)
+    }
+  }
+
   /// In the drawings `ran-asked`, `ran-unchecked`, `ran-form-refused`, `ran-form` and `ran-verified` of `ShotTests`.
   func testTheButtonsOfWhatRanDoWhatTheySay() {
     var asked: [String] = []
-    let name = Samples.name(10)
+    let name = "ref:folder:10"
     func click(
       _ place: CGPoint, answers: Answers? = nil, state: VerifyModel.State? = nil, choice: VerifyModel.Choice? = nil,
       form: CertificateModel.State? = nil, texts: CertificateTexts = CertificateTexts()
@@ -133,15 +140,15 @@ import XCTest
         .click(place)
       return asked
     }
-    XCTAssertEqual(click(CGPoint(x: 330, y: 382), state: .asked), ["answer registries"])
-    XCTAssertEqual(click(CGPoint(x: 447, y: 382), state: .asked), ["answer offline"])
-    XCTAssertEqual(click(CGPoint(x: 510, y: 382), state: .asked), ["cancel"])
+    XCTAssertEqual(click(CGPoint(x: 311, y: 385), state: .asked), ["answer registries"])
+    XCTAssertEqual(click(CGPoint(x: 392, y: 385), state: .asked), ["answer offline"])
+    XCTAssertEqual(click(CGPoint(x: 467, y: 385), state: .asked), ["cancel"])
     XCTAssertEqual(click(CGPoint(x: 296, y: 302)), ["verify"])
     XCTAssertEqual(click(CGPoint(x: 330, y: 330)), [], "a run that was not checked gets no certificate")
     let verified = Samples.answer("verified")
     XCTAssertEqual(click(CGPoint(x: 330, y: 342), answers: verified, choice: .offline), ["open"])
     let texts = CertificateTexts(about: "The build", reading: "It builds.")
-    let (form, repository, folder) = (CertificateModel.State.editing(refusal: "why"), CGPoint(x: 344, y: 528), CGPoint(x: 455, y: 528))
+    let (form, repository, folder) = (CertificateModel.State.editing(refusal: SaveRefusal("why")), CGPoint(x: 344, y: 528), CGPoint(x: 455, y: 528))
     XCTAssertEqual(click(repository, answers: verified, choice: .offline, form: form, texts: texts), ["save repository"])
     XCTAssertEqual(click(folder, answers: verified, choice: .offline, form: form, texts: texts), ["save chosenFolder"])
     XCTAssertEqual(click(repository, answers: verified, choice: .offline, form: form), [], "nothing was typed")

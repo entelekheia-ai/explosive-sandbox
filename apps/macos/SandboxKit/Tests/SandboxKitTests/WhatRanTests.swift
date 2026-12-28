@@ -87,6 +87,15 @@ func endedRun(
     XCTAssertNil(ShownWhatRan(oneRun(entry(heldSince: "2026-12-10T14:03:12Z"))))
   }
 
+  /// The answer does not count them, so they are taken from the record of the run.
+  func testFoldersThatWereLeftOutOfTheRunStandBesideTheWord() throws {
+    var some = ran()
+    some.unneeded = 2
+    XCTAssertEqual(try shown(some, keptAnswer("verified")).headline, "verified · 2 folders left out")
+    XCTAssertTrue(try shown(some).facts.contains { $0.name == "Left out" && $0.text.hasPrefix("2 folders") })
+    XCTAssertFalse(try shown().facts.contains { $0.name == "Left out" })
+  }
+
   func testWhatAnAnswerLetsThroughStandsBesideItsWord() throws {
     let one = try shown(
       ran(),
@@ -102,17 +111,17 @@ func endedRun(
   /// Class: a word of a later version, wherever one can be. It is shown by its name, in quotes, and never as something good.
   func testANameThatIsNotKnownIsShownWithANeutralMark() throws {
     let one = try shown(
-      ran(packages: [PackageCounts(manager: "swift", intact: 3, altered: 0, unconfirmed: 0, doubted: 0, loose: 0)]),
+      ran(packages: [PackageCounts(manager: "later-manager", intact: 3, altered: 0, unconfirmed: 0, doubted: 0, loose: 0)]),
       keptAnswer("unconfirmed") {
-        $0.reasons = [Reason(why: "later-why", manager: "swift", count: 2, places: [Place(path: "src", count: 2)], placesLeftOut: 4)]
+        $0.reasons = [Reason(why: "later-why", manager: "later-manager", count: 2, places: [Place(path: "src", count: 2)], placesLeftOut: 4)]
         $0.vouched = [
           Vouched(manager: "npm", steps: [Step(name: "attested", count: 5), Step(name: "locked", count: 1)], stepsLeftOut: 0),
-          Vouched(manager: "swift", steps: [Step(name: "signed", count: 3)], stepsLeftOut: 2),
+          Vouched(manager: "later-manager", steps: [Step(name: "signed", count: 3)], stepsLeftOut: 2),
           Vouched(manager: "npm", steps: [Step(name: "contradicted", count: 1), Step(name: "attested", count: 1)], stepsLeftOut: 0),
         ]
         ($0.offline, $0.offlineBecause, $0.managersLeftOut, $0.reasonsLeftOut) = (true, "eclipse", 1, 4980)
       })
-    XCTAssertEqual(one.reasons.map(\.text), ["2 swift “later-why”, in “src” (2), 4 more", "and 4980 more reasons"])
+    XCTAssertEqual(one.reasons.map(\.text), ["2 later-manager “later-why”, in “src” (2), 4 more", "and 4980 more reasons"])
     XCTAssertEqual(one.reasons.map(\.mark), [.neutral, .neutral])
     XCTAssertEqual(
       one.vouched.map(\.text),
@@ -122,10 +131,41 @@ func endedRun(
       ])
     XCTAssertEqual(one.vouched.map(\.mark), [.neutral, .neutral, .error, .neutral])
     XCTAssertTrue(one.headline.hasSuffix("no registry asked: “eclipse”"))
-    XCTAssertEqual(try shown(ran(packages: [PackageCounts(manager: "swift", intact: 3, altered: 0, unconfirmed: 0, doubted: 0, loose: 0)])).facts[2].mark, .neutral)
+    XCTAssertEqual(try shown(ran(packages: [PackageCounts(manager: "later-manager", intact: 3, altered: 0, unconfirmed: 0, doubted: 0, loose: 0)])).facts[2].mark, .neutral)
     var later = entry(verdict: "ok")
     later.answer = "attested"
     XCTAssertEqual(ShownWhatRan.result(of: later)?.mark, .neutral)
+  }
+
+  func testAManagerThatVerifyKnowsHasNoMark() throws {
+    for name in ["npm", "cargo", "swift"] {
+      let one = try shown(ran(packages: [PackageCounts(manager: name, intact: 3, altered: 0, unconfirmed: 0, doubted: 0, loose: 0)]))
+      XCTAssertNil(one.facts[2].mark, name)
+    }
+  }
+
+  func testRecordsThatWereNotLookedAtAreSaid() throws {
+    let one = Declared(testedAt: "2026-12-10", file: "a.json")
+    for declarations in [[], [one]] {
+      var some = ran(declarations: declarations)
+      XCTAssertFalse(try shown(some).facts.contains { $0.text.contains("not every record") })
+      some.declarationsCut = true
+      let last = try XCTUnwrap(try shown(some).facts.last)
+      XCTAssertTrue(last.text.contains("not every record"), last.text)
+      XCTAssertEqual(last.name, declarations.isEmpty ? "Certificate" : "")
+    }
+  }
+
+  /// A path is of the project, and two places are not made of one.
+  func testANameInQuotesCannotCloseThem() throws {
+    let one = try shown(
+      ran(),
+      keptAnswer("unconfirmed") {
+        $0.reasons = [Reason(why: "other-files", manager: nil, count: 1, places: [Place(path: "a” (1), “src", count: 1)], placesLeftOut: 0)]
+      })
+    let text = one.reasons[0].text
+    XCTAssertEqual([text.count { $0 == "“" }, text.count { $0 == "”" }], [1, 1], text)
+    XCTAssertTrue(text.contains("⟨U+201D⟩"), text)
   }
 
   /// Class: a record or an answer of a later form. What is not known is not left out, which would read as all being well.

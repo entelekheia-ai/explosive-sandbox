@@ -69,13 +69,7 @@ import XCTest
 
   /// The public marketplace as it is, made here: the plugin of 0.2.0 and another.
   private func installOld(_ options: [String: String]) throws {
-    let archive = Process()
-    archive.executableURL = URL(fileURLWithPath: "/bin/sh")
-    archive.arguments = [
-      "-c", #"git -C "$1" archive v0.2.0 .claude-plugin hooks commands bin | tar -xC "$2""#, "sh", repository, "\(root)/old/plugin",
-    ]
-    try archive.run()
-    archive.waitUntilExit()
+    try shell(#"git -C "$1" archive v0.2.0 .claude-plugin hooks commands bin | tar -xC "$2""#, repository, "\(root)/old/plugin")
     for (path, text) in [
       (
         "old/.claude-plugin/marketplace.json",
@@ -86,6 +80,36 @@ import XCTest
     try claude.addMarketplace("\(root)/old")
     try claude.install(ClaudeCode.oldPlugin, options: options)
     try claude.install("other-plugin@entelekheia", options: [:])
+  }
+
+  private func shell(_ script: String, _ arguments: String...) throws {
+    let shell = Process()
+    shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+    shell.arguments = ["-c", script, "sh"] + arguments
+    try shell.run()
+    shell.waitUntilExit()
+    XCTAssertEqual(shell.terminationStatus, 0, script)
+  }
+
+  /// Puts the notice that is at the root of this repository in the place of 0.2.0, as its marketplace will, and updates the plugin to it. Gives
+  /// what `claude` then lists.
+  private func updateToTheNotice() throws -> String {
+    let folder = "\(root)/old/plugin"
+    // A later version, or there is nothing to update to.
+    try shell(
+      #"rm -rf "$2" && mkdir "$2" && cp -R "$1/.claude-plugin" "$1/hooks" "$2" && sed -i '' 's/"version": "[^"]*"/"version": "0.9.9"/' "$2/.claude-plugin/plugin.json""#,
+      repository, folder)
+    func tell(_ arguments: String...) throws -> String {
+      var environment = Program.environment(home: home)
+      environment["CLAUDE_CONFIG_DIR"] = configuration
+      let answer = Program.ask(try claude().program, ["plugin"] + arguments, environment: environment, in: home, within: 60, errors: .withOutput)
+      let said = String(decoding: answer?.output ?? Data(), as: UTF8.self)
+      XCTAssertEqual(answer?.status, 0, said)
+      return said
+    }
+    _ = try tell("marketplace", "update", "entelekheia")
+    _ = try tell("update", ClaudeCode.oldPlugin, "--scope", "user")
+    return try tell("list", "--json")
   }
 
   private func plugin(_ id: String) throws -> ClaudeCode.Installed? { try claude().plugins().first { $0.id == id } }
@@ -146,6 +170,29 @@ import XCTest
     XCTAssertEqual(try claude().options(of: ClaudeCode.plugin, ["secure": ["true"]])["secure"]?.value, "true")
     XCTAssertEqual(Program.ask(link, ["--version"], environment: [:], within: 20)?.status, 0)
     codesignAccepts()
+  }
+
+  /// Who had 0.2.0 and updated it before opening the app has the notice in its place, which keeps both options for Connect.
+  func testVersion020ThatWasUpdatedToTheNoticeGivesItsOptions() async throws {
+    try installOld(["secure": "true", "container_service": "refuse"])
+    let listed = try updateToTheNotice()
+    XCTAssertTrue(listed.contains("0.9.9"), listed)
+    let both = ["secure": ["true", "false"], "container_service": ["refuse", "start"]]
+    XCTAssertEqual(
+      try claude().options(of: ClaudeCode.oldPlugin, both),
+      ["secure": .init(value: "true", isSet: true), "container_service": .init(value: "refuse", isSet: true)])
+    _ = Program.ask(app.command, ["--data", data, "setup"], environment: Program.environment(home: home), within: 120)
+    let path = "\(data)/policy.json"
+    let written = try String(contentsOfFile: path, encoding: .utf8)
+    try Data(written.replacingOccurrences(of: #""containerService": "refuse""#, with: #""containerService": "start""#).utf8)
+      .write(to: URL(fileURLWithPath: path))
+
+    let model = try await connect()
+    XCTAssertTrue(model.isConnected, failure(model))
+    XCTAssertEqual(try claude().options(of: ClaudeCode.plugin, ["secure": ["true"]])["secure"], .init(value: "true", isSet: true))
+    XCTAssertEqual(JSON(text: try String(contentsOfFile: path, encoding: .utf8)), JSON(text: written))
+    XCTAssertNil(try plugin(ClaudeCode.oldPlugin))
+    XCTAssertEqual(try plugin("other-plugin@entelekheia")?.enabled, true)
   }
 
   func testAMacWithNothingConnects() async throws {

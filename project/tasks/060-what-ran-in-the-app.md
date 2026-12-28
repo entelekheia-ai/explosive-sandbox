@@ -149,4 +149,19 @@ change that gains less than 1 MB is not made.
 - Observation: a file of answers that cannot be read when a run is first shown reads "not checked yet", since `run_data::read` takes it for none, as it did before. The next answer that can be read mends it.
 - Ruling: the app sets `MallocSpaceEfficient=1` for itself, in `LSEnvironment` — nearly all it holds beyond its start is nearly empty pages of the allocator,
   and no code of ours holds them; the programs it starts get a short list of variables, without this one — cost if wrong: the app uses what it used before.
-
+- Ruling: `EXPLOSIVE_SANDBOX_CONTAINER_SERVICE` goes to the app's command beside the two variables of `secure` — it too can only tighten, and no command the app starts today uses it but to say so — cost if
+  wrong: a value that is not known is refused, as in a terminal.
+- Ruling: a refusal of the command is searched for the folders the app gave it, those above them and what a certificate adds to them; the longest that is there is taken out and stands below, in quotes — the
+  command gives one sentence and no field for the path — cost if wrong: another path stays in the sentence, which then is cut in its middle and keeps its end.
+- Ruling: a save or a check that ended with no answer is "not known", with a state of its own; the form keeps what was typed — cost if wrong: one more look in a folder.
+- Ruling: the states of a check and of a save are kept by the run's identifier, as the command is given it.
+- Observation: the notice of who is asked names the git hosts since the packages of SwiftPM came in. A choice made before that stands: no version of the app with the choice was released.
+- Ruling: the folders that were left out of a run (`unneeded`) are said beside the word of the answer and in a line of their own — the kept answer does not count them, so they are read from the run's record —
+  cost if wrong: a word too many beside "verified".
+- Ruling: `swift` is a manager that the app knows, so it has no neutral mark — `verify` of this version speaks of it.
+- Ruling: with the usual data folder the setup is done when the policy is there, whatever version of the app did it — the launchers are the app's own, and `setup` signs none — cost if wrong: Connect offers no
+  setup where one is missing, and a run says so.
+- Observation: over the real `claude`, 0.2.0 with `secure` on and `container_service` at `refuse`, updated to the notice at the root of this repository, gave both to Connect: the plugin of the app has
+  `secure` on, the policy went from `start` to `refuse`, and the notice was removed.
+- Observation: `scripts/fill-bundle.sh` runs the app's executable before Xcode signs it, and Xcode links it with no signature (`-no_adhoc_codesign`), so macOS kills it: a build that links anew fails
+  with "Killed: 9". Signed by hand once (`codesign -f -s -`), the same build passes. The script is not of this track.

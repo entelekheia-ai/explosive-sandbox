@@ -340,12 +340,12 @@ private struct OldRuleView: View {
 }
 
 /// A path, on a line of its own and in quotes: a folder can have a sentence for a name.
-private struct PathText: View {
+struct PathText: View {
   let path: String
   init(_ path: String) { self.path = path }
 
   var body: some View {
-    Text(verbatim: "“\(Exact(path).shown)”").font(.callout.monospaced()).textSelection(.enabled)
+    Text(verbatim: "\(Shown.inQuotes(Exact(path).shown))").font(.callout.monospaced()).textSelection(.enabled)
       .fixedSize(horizontal: false, vertical: true)
   }
 }

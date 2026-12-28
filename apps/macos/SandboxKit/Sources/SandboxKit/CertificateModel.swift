@@ -28,12 +28,38 @@ public struct CertificateTexts: Equatable, Sendable {
   }
 }
 
+/// Why a save did not work: text of another to show, the sentence through `Shown.ends`.
+public struct SaveRefusal: Equatable, Sendable {
+  public let reason: String
+  /// The path that the reason was about, taken out of it so that it stands on a line of its own.
+  public let path: String?
+
+  /// Looks in `reason` for the folders that `request` names, those above them and what a certificate adds to them.
+  init(_ reason: String, of request: CertificateModel.Request? = nil) {
+    var folders: [String] = []
+    for folder in [request?.folder, request?.target.path].compactMap({ $0 }).flatMap({ [$0, realPath($0) ?? $0] }) {
+      var above = folder as NSString
+      // One of a single name could be a part of any other path.
+      while above.pathComponents.count > 2 {
+        folders.append(above as String)
+        above = above.deletingLastPathComponent as NSString
+      }
+    }
+    let paths = folders.flatMap { folder in ["", "/.explosive-sandbox", "/.explosive-sandbox/journal"].map { folder + $0 } }
+    path = paths.filter(reason.contains).max { $0.utf8.count < $1.utf8.count }
+    self.reason = path.map { reason.replacingOccurrences(of: $0, with: "the folder below") } ?? reason
+  }
+}
+
 /// The one owner of saving certificates of runs, by the command `certificate save`. The app writes no file itself.
 @MainActor public final class CertificateModel: ObservableObject {
   public enum State: Equatable, Sendable {
     /// The texts are being typed. `refusal` is why the last save did not work: text to show through `Shown.plain`.
-    case editing(refusal: String?)
+    case editing(refusal: SaveRefusal?)
     case saving
+    /// The command ended without a word of it. `folder` is where the file is if there is one: the folder that was chosen, or else the one
+    /// that ran, in whose repository it then is.
+    case unknown(folder: String, isChosen: Bool)
     /// The absolute path of the file, and why the page beside it could not be written.
     case saved(file: String, page: String?)
   }
@@ -41,6 +67,8 @@ public struct CertificateTexts: Equatable, Sendable {
   enum Outcome: Equatable, Sendable {
     case saved(file: String, page: String?)
     case refused(String)
+    /// Whether a file was written is not known.
+    case unknown
   }
 
   /// What a save is of. `folder` is where to, when that is not the run's repository.
@@ -51,7 +79,7 @@ public struct CertificateTexts: Equatable, Sendable {
     let isOffline: Bool
   }
 
-  /// By the name of the run.
+  /// By the identifier of the run.
   @Published public private(set) var states: [String: State] = [:]
   /// What was typed for each run, kept until it is saved.
   @Published public private(set) var texts: [String: CertificateTexts] = [:]
@@ -82,7 +110,7 @@ public struct CertificateTexts: Equatable, Sendable {
     let entry = run.run.entry
     if entry.verdict != "ok" || entry.exitCode != 0 { return "The command did not end with exit code 0." }
     if !ran.isVerified { return "Only a run that a check found to be its own commit's gets one." }
-    return RunFolder(run) == nil ? "The record does not name the run." : nil
+    return RunFolder(run) == nil ? "The record does not say which run it is." : nil
   }
 
   /// Opens the form for `target`. Does nothing while it is being saved.
@@ -114,7 +142,8 @@ public struct CertificateTexts: Equatable, Sendable {
     case .saved(let file, let page):
       states[target.run] = .saved(file: file, page: page)
       self.texts[target.run] = nil
-    case .refused(let why): states[target.run] = .editing(refusal: why)
+    case .refused(let why): states[target.run] = .editing(refusal: SaveRefusal(why, of: request))
+    case .unknown: states[target.run] = .unknown(folder: folder ?? target.path, isChosen: folder != nil)
     }
   }
 
@@ -142,6 +171,6 @@ public struct CertificateTexts: Equatable, Sendable {
     let said = Program.ask(command, arguments, environment: Program.environment(home: Program.accountHome()), within: seconds)
     let answer = said.flatMap { try? JSONDecoder().decode(Said.self, from: $0.output) }?.certificate
     if said?.status == 0, let file = answer?.file { return .saved(file: file, page: answer?.page) }
-    return .refused(answer?.none ?? "The command did not answer, so it is not known whether a certificate was written.")
+    return answer?.none.map(Outcome.refused) ?? .unknown
   }
 }

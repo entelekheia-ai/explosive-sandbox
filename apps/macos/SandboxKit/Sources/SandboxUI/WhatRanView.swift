@@ -14,7 +14,7 @@ public struct VerifyAction {
   let cancel: (String) -> Void
   let stop: (String) -> Void
 
-  /// `states` are by the name of the run. `isNever` says that the policy keeps every check offline.
+  /// `states` are by the identifier of the run. `isNever` says that the policy keeps every check offline.
   public init(
     states: [String: VerifyModel.State] = [:], choice: VerifyModel.Choice? = nil, isNever: Bool = false,
     verify: @escaping (RunFolder) -> Void = { _ in },
@@ -105,7 +105,13 @@ struct OutcomeView: View {
 }
 
 /// The button that checks what ran, which becomes the question about the network, then says that it is at work or why it has no answer.
-private struct VerifyView: View {
+struct VerifyView: View {
+  /// What a check that may use the network sends, and to whom.
+  static let notice =
+    "It sends the names and versions of the npm packages that ran to registry.npmjs.org, those of the vendored crates to "
+    + "index.crates.io and static.crates.io, and the address of each Swift package's repository to its own host. Archives that are not on this Mac are downloaded from there, "
+    + "compared and thrown away. Offline, packages are compared with what is on this Mac only."
+
   let target: RunFolder
   let isAnswered: Bool
   let action: VerifyAction
@@ -121,7 +127,13 @@ private struct VerifyView: View {
           button("Stop") { action.stop(target.run) }
         }
       case .failed(let why):
-        Message(title: "The check gave no answer.", detail: Shown.plain(why, max: 400), isWarning: true).font(.callout)
+        Message(title: "The check gave no answer.", detail: Shown.ends(why), isWarning: true).font(.callout)
+        start
+      case .unknown:
+        Message(
+          title: "It is not known how the check ended.",
+          detail: "If it kept an answer, that is taken into the one above.", isWarning: true
+        ).font(.callout)
         start
       case .ended:
         start
@@ -139,7 +151,7 @@ private struct VerifyView: View {
         Note("The policy keeps every check offline.")
       } else if let choice = action.choice {
         Toggle(isOn: Binding(get: { choice == .registries }, set: { action.choose($0 ? .registries : .offline) })) {
-          Text(verbatim: "Ask npm's registry and crates.io").font(.callout)
+          Text(verbatim: "Ask npm's registry, crates.io and the git hosts").font(.callout)
         }
         .toggleStyle(.checkbox).controlSize(.small)
       }
@@ -149,12 +161,10 @@ private struct VerifyView: View {
   private var question: some View {
     VStack(alignment: .leading, spacing: 6) {
       Message(
-        title: "May the check ask the public registries?",
-        detail: "It sends the names and versions of the npm packages that ran to registry.npmjs.org, and those of the "
-          + "vendored crates to index.crates.io and static.crates.io. Archives that are not on this Mac are downloaded from there, "
-          + "compared and thrown away. Offline, packages are compared with what is on this Mac only.")
+        title: "May the check ask the public registries and the git hosts?",
+        detail: Self.notice)
       HStack {
-        button("Ask the registries") { action.answer(target, .registries) }
+        button("Ask them") { action.answer(target, .registries) }
         button("Stay offline") { action.answer(target, .offline) }
         button("Cancel") { action.cancel(target.run) }
       }

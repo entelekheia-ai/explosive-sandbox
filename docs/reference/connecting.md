@@ -29,7 +29,8 @@ variable, or with `EXPLOSIVE_SANDBOX_DATA`, the window shows the folders it will
 
 `claude` and the app's command get few of the variables the app was started with: the user, the language, the folder for temporary files, the time zone, the proxies (`HTTP_PROXY`,
 `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`) and the certificates (`SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, `CLAUDE_CODE_CERT_STORE` and the three that start with
-`CLAUDE_CODE_CLIENT_`).
+`CLAUDE_CODE_CLIENT_`). They also get `EXPLOSIVE_SANDBOX_SECURE`, `EXPLOSIVE_SANDBOX_PLUGIN_SECURE` and `EXPLOSIVE_SANDBOX_CONTAINER_SERVICE`, which can only
+ask for less than the policy allows: with one of the first two, the app saves no certificate either.
 
 Sessions that are already open change only when they are opened again.
 

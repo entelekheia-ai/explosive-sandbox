@@ -75,6 +75,20 @@ public enum Shown {
     return String(kept)
   }
 
+  /// `text` as `plain` gives it, and when it is too long its beginning and its end: a sentence can have a long name of another's in it, and its
+  /// reason after that.
+  public static func ends(_ text: String, max: Int = 400) -> String {
+    let all = plain(text, max: Swift.max(max, text.unicodeScalars.count)).unicodeScalars
+    guard all.count > max else { return String(all) }
+    let half = (max - 1) / 2
+    return String(all.prefix(half)) + "…" + String(all.suffix(half))
+  }
+
+  /// `text`, which is ready to draw, between quotes that it cannot close.
+  public static func inQuotes(_ text: String) -> String {
+    "“" + text.replacingOccurrences(of: "“", with: "⟨U+201C⟩").replacingOccurrences(of: "”", with: "⟨U+201D⟩") + "”"
+  }
+
   /// `text` with its lines, for what a run printed. Newlines and tabs stay; every other control, bidirectional
   /// or invisible character is written out, as `␛` or `⟨U+202E⟩`, and so is each mark of a letter after the
   /// second. Takes time in proportion to the text, and makes it at most six times as long in bytes.

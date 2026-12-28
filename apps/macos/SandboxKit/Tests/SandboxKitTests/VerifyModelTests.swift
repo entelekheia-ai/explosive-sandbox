@@ -32,7 +32,7 @@ final class StandIn {
     func model() -> VerifyModel {
       VerifyModel(preferences: preferences) { _, isOffline, _ in
         asked.with { $0.append(isOffline) }
-        return nil
+        return .answered
       }
     }
     let first = model()
@@ -70,7 +70,7 @@ final class StandIn {
     let model = VerifyModel(preferences: Preferences()) { _, _, stopper in
       count.with { $0 += 1 }
       _ = gate.wait(timeout: .now() + 5)
-      return stopper.isStopped ? "killed" : count.now == 1 ? "why" : nil
+      return stopper.isStopped ? .refused("killed") : count.now == 1 ? .refused("why") : count.now == 2 ? .answered : .unknown
     }
     model.choose(.offline)
     let first = Task { await model.verify(target, isNever: false) }
@@ -92,6 +92,9 @@ final class StandIn {
     gate.signal()
     await third.value
     XCTAssertEqual(model.states, [:], "one that was stopped did not fail")
+    gate.signal()
+    await model.verify(target, isNever: false)
+    XCTAssertEqual(model.states, [target.run: .unknown])
   }
 
   func testStoppingLeavesNothingBehind() async throws {
@@ -124,22 +127,24 @@ final class StandIn {
   func testTheCommandIsGivenTheRunAndOnlyItsEndIsBelieved() async throws {
     let standIn = try StandIn()
     let target = try target()
-    func said(_ script: String, isOffline: Bool = false) -> String? {
+    func said(_ script: String, isOffline: Bool = false) -> VerifyModel.Outcome {
       VerifyModel.verify(
         target, standIn.command(script), dataDir: "/x y", isOffline: isOffline, stopper: Program.Stopper(), within: 5)
     }
-    let given = ["--data", "/x y", "verify", "--run", runName, "--repo", "/p/handbook"]
-    for code in [0, 1, 3] { XCTAssertNil(said("exit \(code)"), "\(code)") }
+    let given = ["--data", "/x y", "verify", "--run", "ref:folder:handbook", "--repo", "/p/handbook"]
+    for code in [0, 1, 3] { XCTAssertEqual(said("exit \(code)"), .answered, "\(code)") }
     XCTAssertEqual(standIn.log, given)
-    XCTAssertNil(said("exit 0", isOffline: true))
+    XCTAssertEqual(said("exit 0", isOffline: true), .answered)
     XCTAssertEqual(standIn.log, given + ["--offline"])
     // A report of more than is read, as one that lists many paths.
-    XCTAssertNil(said("head -c 1200000 /dev/zero; exit 1"))
+    XCTAssertEqual(said("head -c 1200000 /dev/zero; exit 1"), .answered)
     XCTAssertEqual(
       said(#"echo '{"ok":false,"refusal":{"key":null,"reason":"the journal has no such run"}}'; exit 2"#),
-      "the journal has no such run")
-    XCTAssertTrue(said("echo 'journal: the answer is not kept: full' >&2")?.contains("not kept") == true)
-    for script in ["exit 2", "kill -9 $$", "exit 127"] { XCTAssertNotNil(said(script), script) }
+      .refused("the journal has no such run"))
+    let full = "journal: the answer is not kept: full"
+    XCTAssertEqual(said("echo '\(full)' >&2"), .refused("\(full)\n"))
+    // It kept its answer, or did not, before it ended so.
+    for script in ["exit 2", "kill -9 $$", "exit 127", "exec sleep 20"] { XCTAssertEqual(said(script), .unknown, script) }
   }
 
   func testOnlyAnEndedRunWithAFolderCanBeChecked() {
@@ -148,9 +153,26 @@ final class StandIn {
     XCTAssertNil(folder(oneRun(entry(heldSince: "2026-12-10T14:03:12Z"))))
     XCTAssertNil(folder(endedRun(ran(noAnswer: "why"))))
     for path in ["p/handbook", "", "--commit", "/a\0b"] { XCTAssertNil(folder(endedRun(ran(project: path))), path) }
-    var nameless = endedRun()
-    nameless.entry.localName = "--help"
-    XCTAssertNil(folder(nameless))
+    for id in [nil, "", "--help", "handbook", "ref:a\0b"] {
+      var nameless = endedRun()
+      nameless.entry.id = id
+      XCTAssertNil(folder(nameless), id ?? "nil")
+    }
+  }
+
+  /// The command knows a run by the identifier that the app gives it, and not by a name that two lines can have.
+  func testTheRealCommandFindsTheRunByItsIdentifier() throws {
+    let data = try DataDirectory()
+    let binary = try data.binary(["run", "--spec", "-"], input: #"{"argv":["true"],"files":{"a":"b"},"limits":{"memoryMiB":9999}}"#)
+    binary.waitUntilExit()
+    let entry = try XCTUnwrap(try status(dataDir: data.path, recent: 1).recent.first)
+    var run = endedRun()
+    (run.entry.id, run.entry.localName) = (entry.id, runName)
+    let target = try XCTUnwrap(RunFolder(ShownRun(run)))
+    guard case .refused(let why) = VerifyModel.verify(
+      target, try XCTUnwrap(binary.executableURL?.path), dataDir: data.path, isOffline: true, stopper: Program.Stopper())
+    else { return XCTFail("an answer about a run that was refused") }
+    XCTAssertTrue(why.contains("no command ran"), why)
   }
 
   /// The policy as the file has it, not as an edit that was not saved.

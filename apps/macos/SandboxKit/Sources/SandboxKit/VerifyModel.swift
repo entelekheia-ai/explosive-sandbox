@@ -2,17 +2,17 @@
 import ExplosiveSandboxCore
 import Foundation
 
-/// A run that can be compared with its own commit: its name, and the folder that ran.
+/// A run that can be compared with its own commit: its identifier, and the folder that ran.
 public struct RunFolder: Equatable, Sendable {
   public let run: String
   let path: String
 
-  /// Nothing for a run that has not ended, that the core says can have no answer, or whose name or folder no command can be given.
+  /// Nothing for a run that has not ended, that the core says can have no answer, or whose identifier or folder no command can be given.
   public init?(_ shown: ShownRun) {
     guard !shown.isLive, let ran = shown.whatRan, ran.cannot == nil, let path = ShownWhatRan.folder(shown.run),
-      let name = shown.run.entry.localName, isRunName(name: name)
+      let id = shown.run.entry.id, id.hasPrefix("ref:"), !id.utf8.contains(0)
     else { return nil }
-    run = name
+    run = id
     self.path = path
   }
 }
@@ -29,14 +29,23 @@ public struct RunFolder: Equatable, Sendable {
     case working
     /// It ended with an answer, which may not be the one that stands.
     case ended
+    /// The check did not end by itself, so whether an answer was kept is not known until the answers are read again.
+    case unknown
     /// Why there is none: text to show through `Shown.plain`.
     case failed(String)
   }
 
-  /// Compares, and gives why no answer was kept. Blocks for as long as that takes.
-  typealias Check = @Sendable (_ target: RunFolder, _ isOffline: Bool, _ stopper: Program.Stopper) -> String?
+  enum Outcome: Equatable, Sendable {
+    case answered
+    /// Why there is no answer.
+    case refused(String)
+    case unknown
+  }
 
-  /// By the name of the run.
+  /// Compares. Blocks for as long as that takes.
+  typealias Check = @Sendable (_ target: RunFolder, _ isOffline: Bool, _ stopper: Program.Stopper) -> Outcome
+
+  /// By the identifier of the run.
   @Published public private(set) var states: [String: State] = [:]
   /// What the person chose; nothing before the first time.
   @Published public private(set) var choice: Choice?
@@ -60,9 +69,9 @@ public struct RunFolder: Equatable, Sendable {
       do {
         return Self.verify(target, command, dataDir: try data.get(), isOffline: isOffline, stopper: stopper)
       } catch CoreError.Refused(_, let reason) {
-        return reason
+        return .refused(reason)
       } catch {
-        return "\(error)"
+        return .refused("\(error)")
       }
     }
   }
@@ -109,13 +118,18 @@ public struct RunFolder: Equatable, Sendable {
     let (stopper, isOffline) = (Program.Stopper(), isOffline)
     states[target.run] = .working
     stoppers[target.run] = stopper
-    let failure = await withCheckedContinuation { done in
+    let outcome = await withCheckedContinuation { done in
       DispatchQueue.global(qos: .userInitiated).async { [check] in
         done.resume(returning: check(target, isOffline, stopper))
       }
     }
     stoppers[target.run] = nil
-    states[target.run] = stopper.isStopped ? nil : failure.map(State.failed) ?? .ended
+    switch outcome {
+    case _ where stopper.isStopped: states[target.run] = nil
+    case .answered: states[target.run] = .ended
+    case .refused(let why): states[target.run] = .failed(why)
+    case .unknown: states[target.run] = .unknown
+    }
   }
 
   private struct Refused: Decodable {
@@ -127,20 +141,20 @@ public struct RunFolder: Equatable, Sendable {
   nonisolated static func verify(
     _ target: RunFolder, _ command: String, dataDir: String, isOffline: Bool, stopper: Program.Stopper,
     within seconds: TimeInterval = 1800
-  ) -> String? {
+  ) -> Outcome {
     let arguments = ["--data", dataDir, "verify", "--run", target.run, "--repo", target.path] + (isOffline ? ["--offline"] : [])
     // A whole report can be long, and only a refusal is read of it.
     let said = Program.ask(
       command, arguments, environment: Program.environment(home: Program.accountHome()), within: seconds, errors: .apart, keepsEnd: true,
       stopper: stopper)
-    guard let said, let status = said.status else { return "The check did not end by itself, and no answer of it is known." }
+    guard let said, let status = said.status else { return .unknown }
     switch status {
     case 0, 1, 3:
       let errors = String(decoding: said.errors, as: UTF8.self)
-      return errors.contains("the answer is not kept") ? errors : nil
+      return errors.contains("the answer is not kept") ? .refused(errors) : .answered
     default:
       let refused = try? JSONDecoder().decode(Refused.self, from: said.output)
-      return refused?.refusal.reason ?? "The check ended with no answer, and did not say why."
+      return refused.map { .refused($0.refusal.reason) } ?? .unknown
     }
   }
 }

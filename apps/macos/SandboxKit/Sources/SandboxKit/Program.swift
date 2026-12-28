@@ -89,7 +89,8 @@ enum Program {
   /// chose the rest of it, and some of it says what such a program loads or where it writes.
   ///
   /// Kept are who the user is and their language, and what a company's network needs: the proxies and the certificates to
-  /// trust or to show. `home` is the user's, whatever `HOME` says.
+  /// trust or to show. So are the product's own variables that can only ask for less than the policy allows. `home` is the user's,
+  /// whatever `HOME` says.
   static func environment(home: String) -> [String: String] {
     var kept = ProcessInfo.processInfo.environment.filter { name, _ in
       allowed.contains(name) || name.hasPrefix("LC_") || proxies.contains(name.uppercased())
@@ -102,7 +103,8 @@ enum Program {
   private static let allowed: Set<String> = [
     "USER", "LOGNAME", "TMPDIR", "LANG", "TZ", "__CF_USER_TEXT_ENCODING", "SSL_CERT_FILE", "SSL_CERT_DIR",
     "NODE_EXTRA_CA_CERTS", "CLAUDE_CODE_CERT_STORE", "CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_CLIENT_KEY",
-    "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
+    "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE", "EXPLOSIVE_SANDBOX_SECURE", "EXPLOSIVE_SANDBOX_PLUGIN_SECURE",
+    "EXPLOSIVE_SANDBOX_CONTAINER_SERVICE",
   ]
   private static let proxies: Set<String> = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]
 

@@ -123,7 +123,8 @@ public struct ConnectFindings: Equatable, Sendable {
         ? "There is none." : "After its options were read back from the new one. Other plugins from its marketplace stay."
     case .setup:
       return isSetUp
-        ? "Already done." : "The data folder, a policy if there is none, and the launchers of native runs. Nothing is downloaded."
+        ? "Already done."
+        : "The data folder, and a policy if there is none. In a data folder that is not the usual one, also the launchers of native runs. Nothing is downloaded."
     case .link:
       switch link {
       case .absent: return "A link at ~/.local/bin/explosive-sandbox."
@@ -263,7 +264,15 @@ struct Connector: Sendable {
     }
   }
 
+  /// Whether the launchers of the app itself serve the data directory, as `app_serves` in `src/backend/native/launchers.rs` has it: they are signed for the usual
+  /// one of the home, and for no place that a link leads to.
+  private var hasOwnLaunchers: Bool {
+    "\(realPath(home) ?? home)/Library/Application Support/explosive-sandbox" == realPath(dataDir) ?? dataDir
+  }
+
   private func isSetUp(with launchers: String?) -> Bool {
+    // There `setup` signs none, and no version of the app needs it again.
+    if hasOwnLaunchers { return FileManager.default.fileExists(atPath: "\(dataDir)/policy.json") }
     let signed = "\(app.bundle)/Contents/Helpers/launchers"
     let names = (try? FileManager.default.contentsOfDirectory(atPath: signed)) ?? []
     return launchers == app.launchers

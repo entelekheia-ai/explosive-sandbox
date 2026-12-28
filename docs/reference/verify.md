@@ -47,7 +47,7 @@ A run's view has two parts: "What happened", which is the verdict, and "What ran
 | "What ran" says | When |
 |---|---|
 | not checked yet | nobody asked |
-| `verified`, `differs` or `unconfirmed`, with what is [let through](#what-is-let-through) and whether a registry was asked beside the word; then when, against which commit and by which version, the reasons, and what vouches for the packages of each manager | an answer [stands](#answers-that-are-kept) |
+| `verified`, `differs` or `unconfirmed`, with what is [let through](#what-is-let-through), the folders that were left out of the run, and whether a registry was asked beside the word; then when, against which commit and by which version, the reasons, and what vouches for the packages of each manager | an answer [stands](#answers-that-are-kept) |
 | no answer, and why | the one that stands says so |
 | checked only against another commit | every answer kept is about another one |
 | cannot be checked, and why | the run was refused or `secure`, was in no commit, or its files were not read whole |
@@ -57,7 +57,7 @@ reason, a step or a package manager of a later version is shown by its name and 
 runs show the result alone, and nothing for a run nobody checked.
 
 **Verify** runs `explosive-sandbox verify` on the run's own commit and folder. An answer made in a terminal meanwhile shows by itself. The first time, before
-anything is asked, the app says what is sent and to whom, and you choose: ask the registries, or stay offline. The choice is kept and can be changed
+anything is asked, the app says what is sent and to whom, and you choose: ask the registries and the git hosts, or stay offline. The choice is kept and can be changed
 beside the button. It is the app's alone: the command and the policy have their own. Under `"verifyNetwork": "never"` every check is offline and nothing is asked. "Stop" ends a check, and so does
 quitting the app.
 

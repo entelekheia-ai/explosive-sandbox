@@ -74,7 +74,7 @@ public struct ShownWhatRan: Equatable, Sendable {
       summary = ""
       return
     }
-    headline = ([Shown.plain(answer.result)] + Self.letThrough(answer)).joined(separator: " · ")
+    headline = ([Shown.plain(answer.result)] + Self.letThrough(answer, unneeded: ran.unneeded)).joined(separator: " · ")
     detail = made
     var reasons = answer.reasons.map(Self.reason)
     if answer.reasonsLeftOut > 0 {
@@ -126,6 +126,10 @@ public struct ShownWhatRan: Equatable, Sendable {
       let text = parts.filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: " · ")
       if !text.isEmpty { lines.append(Line(mark: mark(ofManager: one.manager), name: "\(manager) packages", text: text)) }
     }
+    if ran.unneeded > 0 {
+      lines.append(
+        Line(name: "Left out", text: "\(many(ran.unneeded, "folder", "folders")) beside the packages, that a build does not need"))
+    }
     if let changed = ran.changed {
       let parts = [(changed.created, "created"), (changed.modified, "modified"), (changed.deleted, "deleted")]
       let text = parts.filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: " · ")
@@ -138,13 +142,20 @@ public struct ShownWhatRan: Equatable, Sendable {
     lines += kept
     let more = ran.declarations.count - kept.count
     if more > 0 { lines.append(Line(name: "", text: "and \(more) more")) }
+    if ran.declarationsCut {
+      lines.append(
+        Line(
+          mark: .neutral, name: kept.isEmpty ? "Certificate" : "",
+          text: "there may be more: this Mac has too many records, and not every record was looked at"))
+    }
     return lines
   }
 
   /// What an answer lets through, which stands beside its word.
-  private static func letThrough(_ answer: Answer) -> [String] {
+  private static func letThrough(_ answer: Answer, unneeded: UInt64) -> [String] {
     var parts: [String] = []
     if answer.excepted > 0 { parts.append("\(many(answer.excepted, "file", "files")) not checked") }
+    if unneeded > 0 { parts.append("\(many(unneeded, "folder", "folders")) left out") }
     if answer.testFiles > 0 { parts.append("with \(many(answer.testFiles, "test file", "test files"))") }
     if answer.outsideLockfile > 0 {
       parts.append("\(many(answer.outsideLockfile, "package", "packages")) outside the lockfile")
@@ -220,10 +231,10 @@ public struct ShownWhatRan: Equatable, Sendable {
   }
 
   /// Neutral for a manager that this version does not know.
-  private static func mark(ofManager name: String) -> Mark? { ["npm", "cargo"].contains(name) ? nil : .neutral }
+  private static func mark(ofManager name: String) -> Mark? { ["npm", "cargo", "swift"].contains(name) ? nil : .neutral }
 
   /// A name of another's, so that it is not taken for a word of the app.
-  private static func quoted(_ text: String) -> String { "“\(Shown.plain(text, max: 60))”" }
+  private static func quoted(_ text: String) -> String { Shown.inQuotes(Shown.plain(text, max: 60)) }
 
   private static func short(_ commit: String) -> String { Shown.plain(String(commit.prefix(12))) }
 

@@ -14,6 +14,11 @@ IDENTITY=${EXPANDED_CODE_SIGN_IDENTITY:--}
 
 ln -sf "Explosive Sandbox" "$CONTENTS/MacOS/explosive-sandbox"
 
+# Xcode links them with no signature and signs them after this script, and a Mac runs no code without one.
+for program in "$CONTENTS/MacOS/"*; do
+  [ -L "$program" ] || codesign --force --sign - "$program"
+done
+
 launchers=$CONTENTS/Helpers/launchers
 "$ROOT/scripts/build-launchers.sh" "$launchers"
 rm -f "$launchers"/*.Info.plist

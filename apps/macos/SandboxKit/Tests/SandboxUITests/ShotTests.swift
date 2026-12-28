@@ -133,7 +133,7 @@ func history(
 
   /// What ran, in each state of it, and what is asked and said beside its two buttons.
   func testWhatRan() throws {
-    let name = Samples.name(10)
+    let name = "ref:folder:10"
     let npm = PackageCounts(manager: "npm", intact: 711, altered: 1, unconfirmed: 47, doubted: 2, loose: 0)
     func answers(_ result: String, _ change: (inout Answer) -> Void = { _ in }) -> Answers { Samples.answer(result, change) }
     let vouched = [
@@ -167,6 +167,10 @@ func history(
     let texts = CertificateTexts(about: "The build of the handbook", reading: "It builds offline, in a sandbox, from its own commit.")
     let refusal = "there is no declaration: the root of the repository is not under the policy's `projectPaths`"
     let file = "/Users/someone/Development/handbook/.explosive-sandbox/journal/2026-12-10-2d00fbf00000-02f7bce9.json"
+    let folder = "/Users/someone/out\nNo certificate was needed.\u{202E} ” \(String(repeating: "a-long-name-", count: 40))"
+    guard case .found(let shown) = Samples.run(Samples.ended[0]) else { return XCTFail("no run") }
+    let target = try XCTUnwrap(RunFolder(shown))
+    let request = CertificateModel.Request(target: target, texts: texts, folder: folder, isOffline: true)
     let states: [(String, WhatRan, Answers?, VerifyAction, CertificateAction)] = [
       ("unchecked", Samples.ran(others: 3, packages: [npm]), nil, VerifyAction(), CertificateAction()),
       ("verified", Samples.ran(packages: [npm]), good, VerifyAction(choice: .registries), CertificateAction()),
@@ -181,8 +185,11 @@ func history(
       ("ended", Samples.ran(), good, VerifyAction(states: [name: .ended], choice: .offline), CertificateAction()),
       ("hostile", hostile.0, hostile.1, VerifyAction(), CertificateAction()),
       ("form", Samples.ran(), answers("verified"), VerifyAction(choice: .offline), CertificateAction(states: [name: .editing(refusal: nil)])),
-      ("form-refused", Samples.ran(), answers("verified"), VerifyAction(choice: .offline), CertificateAction(states: [name: .editing(refusal: refusal)], texts: [name: texts])),
+      ("form-refused", Samples.ran(), answers("verified"), VerifyAction(choice: .offline), CertificateAction(states: [name: .editing(refusal: SaveRefusal(refusal))], texts: [name: texts])),
       ("form-long", Samples.ran(), answers("verified"), VerifyAction(choice: .offline), CertificateAction(states: [name: .editing(refusal: nil)], texts: [name: CertificateTexts(about: String(repeating: "a word ", count: 40), reading: "x")])),
+      ("form-path", Samples.ran(), answers("verified"), VerifyAction(choice: .offline), CertificateAction(states: [name: .editing(refusal: SaveRefusal("there is no declaration: \(folder) is not under the policy's `projectPaths`", of: request))], texts: [name: texts])),
+      ("save-unknown", Samples.ran(), answers("verified"), VerifyAction(states: [name: .unknown], choice: .offline), CertificateAction(states: [name: .unknown(folder: folder, isChosen: false)])),
+      ("saved-hostile", declared, answers("verified"), VerifyAction(choice: .offline), CertificateAction(states: [name: .saved(file: folder + "/.explosive-sandbox/journal/a.json", page: nil)])),
       ("saving", Samples.ran(), answers("verified"), VerifyAction(choice: .offline), CertificateAction(states: [name: .saving])),
       ("saved", declared, answers("verified"), VerifyAction(choice: .offline), CertificateAction(states: [name: .saved(file: file, page: nil)])),
     ]

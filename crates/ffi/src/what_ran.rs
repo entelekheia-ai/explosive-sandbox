@@ -42,10 +42,16 @@ pub struct WhatRan {
     pub test_files: u64,
     /// The installed packages, by their manager.
     pub packages: Vec<PackageCounts>,
+    /// How many folders beside the packages were left out of what the run had, since a build does not need them. No answer says anything of them.
+    #[uniffi(default = 0)]
+    pub unneeded: u64,
     /// What the run did to the files; absent when no command ran.
     pub changed: Option<Changes>,
     /// The declarations of the run whose record is on this machine.
     pub declarations: Vec<Declared>,
+    /// Whether some records were not looked at, so that `declarations` can lack some.
+    #[uniffi(default = false)]
+    pub declarations_cut: bool,
 }
 
 /// How the installed packages of one manager compared, as the run started, with what the manager keeps on this machine. It is no proof.
@@ -203,6 +209,7 @@ impl From<what_ran::WhatRan> for WhatRan {
             files: ran.files,
             test_files: ran.test_files,
             packages: packages.collect(),
+            unneeded: ran.unneeded,
             changed: ran.changed.map(|changed| Changes {
                 created: changed.created,
                 modified: changed.modified,
@@ -210,6 +217,7 @@ impl From<what_ran::WhatRan> for WhatRan {
                 is_whole: changed.is_whole,
             }),
             declarations: declarations.collect(),
+            declarations_cut: ran.declarations_cut,
         }
     }
 }

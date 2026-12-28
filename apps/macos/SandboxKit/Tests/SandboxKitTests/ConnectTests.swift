@@ -220,7 +220,10 @@ import XCTest
   /// Class: what started the app decides what a program it starts loads, or where that one writes.
   func testTheProgramsGetOnlyTheVariablesTheyNeed() async throws {
     let bad = ["NODE_OPTIONS", "BUN_OPTIONS", "BASH_ENV", "CLAUDE_CONFIG_DIR", "EXPLOSIVE_SANDBOX_DATA", "GIT_CONFIG_GLOBAL", "ES_TEST"]
-    let good = ["HTTPS_PROXY", "no_proxy", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"]
+    let good = [
+      "HTTPS_PROXY", "no_proxy", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "EXPLOSIVE_SANDBOX_SECURE", "EXPLOSIVE_SANDBOX_PLUGIN_SECURE",
+      "EXPLOSIVE_SANDBOX_CONTAINER_SERVICE",
+    ]
     let before = ProcessInfo.processInfo.environment
     for name in bad + good { setenv(name, "/from-outside", 1) }
     defer {
@@ -497,6 +500,41 @@ import XCTest
     XCTAssertEqual(QuitQuestion.all(isConnecting: false, isEdited: false), [])
     XCTAssertEqual(QuitQuestion.all(isConnecting: true, isEdited: true), [.connecting, .edits])
     XCTAssertEqual(QuitQuestion.all(isConnecting: false, isEdited: true), [.edits])
+    XCTAssertTrue(QuitQuestion.connecting.detail.contains("`secure`"))
+  }
+
+  /// Class: whose launchers a run uses. The app's own serve the usual data folder alone, and there `setup` leaves none.
+  func testOnlyTheUsualDataFolderNeedsNoLaunchersOfItsOwn() async throws {
+    let mac = try MadeUpMac()
+    func needsSetup() async throws -> Bool {
+      let model = mac.model()
+      await model.look()
+      return try XCTUnwrap(model.findings, failure(model)).needs(.setup)
+    }
+    let usual = "\(mac.home)/Library/Application Support/explosive-sandbox"
+    mac.dataDir = usual
+    var isNeeded = try await needsSetup()
+    XCTAssertTrue(isNeeded, "there is no policy")
+    try mac.write("home/Library/Application Support/explosive-sandbox/policy.json", "{}")
+    isNeeded = try await needsSetup()
+    XCTAssertFalse(isNeeded)
+    // A link to it, or from it, is another place to what the launchers are signed for only when it leads away.
+    let other = "\(mac.root)/other"
+    try FileManager.default.moveItem(atPath: usual, toPath: other)
+    try FileManager.default.createSymbolicLink(atPath: usual, withDestinationPath: other)
+    isNeeded = try await needsSetup()
+    XCTAssertTrue(isNeeded, "a link leads away")
+    mac.dataDir = other
+    isNeeded = try await needsSetup()
+    XCTAssertTrue(isNeeded)
+    // As now: signed there, and again for another version of the app.
+    try mac.write("other/launchers/offline", "signed")
+    mac.preferences.set(mac.app.launchers as Any, forKey: "setUpLaunchers")
+    isNeeded = try await needsSetup()
+    XCTAssertFalse(isNeeded)
+    try mac.write("Applications/Explosive Sandbox.app/Contents/Helpers/launchers/offline", "two")
+    isNeeded = try await needsSetup()
+    XCTAssertTrue(isNeeded, "of another version")
   }
 
   func testASetupThatFailsStopsWithItsReason() async throws {

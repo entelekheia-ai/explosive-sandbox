@@ -13,6 +13,8 @@ final class MadeUpMac {
   var app: AppPlace
   var refusal: String?
   var configuration: String?
+  /// Another data directory than `data`.
+  var dataDir: String?
 
   init() throws {
     root = FileManager.default.temporaryDirectory.appendingPathComponent("connect-\(UUID().uuidString)").path
@@ -110,7 +112,7 @@ final class MadeUpMac {
     return ConnectModel(
       .success(
         Connector(
-          app: app, home: home, configuration: configuration, dataDir: data.path, places: ClaudeCode.places(home: home).filter { $0.hasPrefix(root) },
+          app: app, home: home, configuration: configuration, dataDir: dataDir ?? data.path, places: ClaudeCode.places(home: home).filter { $0.hasPrefix(root) },
           refusal: { refusal })), preferences: preferences)
   }
 

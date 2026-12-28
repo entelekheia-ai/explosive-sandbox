@@ -15,7 +15,7 @@ public struct CertificateAction {
   let save: (RunFolder, Place) -> Void
   let show: (String) -> Void
 
-  /// `states` and `texts` are by the name of the run. `show` is given the path of a file that was saved.
+  /// `states` and `texts` are by the identifier of the run. `show` is given the path of a file that was saved, or of the folder to look for one in.
   public init(
     states: [String: CertificateModel.State] = [:], texts: [String: CertificateTexts] = [:],
     open: @escaping (RunFolder) -> Void = { _ in }, close: @escaping (String) -> Void = { _ in },
@@ -42,6 +42,7 @@ struct CertificateView: View {
     let target = RunFolder(run)
     VStack(alignment: .leading, spacing: 6) {
       switch target.flatMap({ action.states[$0.run] }) {
+      case .unknown(let folder, let isChosen)?: if let target { unknown(target, folder, isChosen) }
       case .editing(let refusal)?: if let target { form(target, refusal: refusal, obstacle: obstacle) }
       case .saving?:
         HStack(spacing: 6) {
@@ -61,13 +62,14 @@ struct CertificateView: View {
     }
   }
 
-  private func form(_ target: RunFolder, refusal: String?, obstacle: String?) -> some View {
+  private func form(_ target: RunFolder, refusal: SaveRefusal?, obstacle: String?) -> some View {
     let texts = action.texts[target.run] ?? CertificateTexts()
     let problem = texts.problem
     let isReady = obstacle == nil && problem == nil
     return VStack(alignment: .leading, spacing: 6) {
       if let refusal {
-        Message(title: "No certificate was saved.", detail: Shown.plain(refusal, max: 600), isWarning: true)
+        Message(title: "No certificate was saved.", detail: Shown.ends(refusal.reason, max: 600), isWarning: true)
+        if let path = refusal.path { PathText(path) }
       }
       Message(
         title: "Both texts are public.",
@@ -105,9 +107,26 @@ struct CertificateView: View {
     }
   }
 
+  private func unknown(_ target: RunFolder, _ folder: String, _ isChosen: Bool) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Message(
+        title: "It is not known whether a certificate was saved.",
+        detail: "The command ended without an answer. Look for the file before you save again: it would be in .explosive-sandbox/journal, "
+          + (isChosen ? "in this folder." : "at the root of the repository of this folder."), isWarning: true)
+      PathText(folder)
+      HStack {
+        button("Back to the form") { action.open(target) }
+        button("Show in Finder") { action.show(folder) }
+        button("Done") { action.close(target.run) }
+      }
+    }
+    .font(.callout)
+  }
+
   private func saved(_ target: RunFolder, _ file: String, _ page: String?) -> some View {
     VStack(alignment: .leading, spacing: 6) {
-      Message(title: "The certificate is saved.", detail: Shown.visible(file))
+      Message(title: "The certificate is saved.")
+      PathText(file)
       if let page { Note(Shown.plain(page, max: 300)) }
       Note("Nothing is committed: adding the file to the repository is yours to do.")
       HStack {

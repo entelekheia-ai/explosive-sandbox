@@ -37,10 +37,15 @@ pub struct WhatRan {
     pub test_files: u64,
     /// The installed packages by their manager, for the first [`MAX_MANAGERS`] with a [short](is_short_word) name.
     pub packages: Vec<PackageCounts>,
+    /// How many folders beside the packages were left out of what the run had, since a build does not need them, whichever the manager. No answer
+    /// of `verify` says anything of them.
+    pub unneeded: u64,
     /// What the run did to the files; `None` when no command ran, or it is not known.
     pub changed: Option<Changes>,
     /// The declarations of the run whose record is on this machine, by their file's name.
     pub declarations: Vec<Declared>,
+    /// Whether there are more records on this machine than are looked through, so that `declarations` can lack some.
+    pub declarations_cut: bool,
 }
 
 /// How the installed packages of one manager compared, as the run started, with what the manager keeps on this machine. The counts are those of
@@ -82,6 +87,8 @@ pub fn of(data: &Path, entry: &StoredEntry) -> WhatRan {
     let none = Vec::new();
     let members = entry.sets.as_ref().and_then(|sets| sets.get("over"));
     let commit = members.and_then(|all| commit_of(all.first()?));
+    let (declarations, declarations_cut) =
+        declarations(data, entry, commit.as_deref(), MAX_RECORDS);
     WhatRan {
         not_the_commits: commit
             .as_ref()
@@ -91,13 +98,15 @@ pub fn of(data: &Path, entry: &StoredEntry) -> WhatRan {
         files: count("/files/count"),
         test_files: count("/files/testFiles").unwrap_or_default(),
         packages: packages(at("/packages")),
+        unneeded: unneeded(at("/packages")),
         changed: at("/changed").filter(|c| c.is_object()).map(|_| Changes {
             created: count("/changed/created").unwrap_or_default(),
             modified: count("/changed/modified").unwrap_or_default(),
             deleted: count("/changed/deleted").unwrap_or_default(),
             is_whole: at("/changed/incomplete").is_none_or(Value::is_null),
         }),
-        declarations: declarations(data, entry, commit.as_deref()),
+        declarations,
+        declarations_cut,
         commit,
     }
 }
@@ -199,15 +208,27 @@ fn packages(found: Option<&Value>) -> Vec<PackageCounts> {
     counts.take(MAX_MANAGERS).collect()
 }
 
-/// The declarations of the run of `entry`, which started from `commit`. That a record was changed since is not looked at: `certificate check` does.
-fn declarations(data: &Path, entry: &StoredEntry, commit: Option<&str>) -> Vec<Declared> {
+/// How many folders were left out beside the packages of all managers.
+fn unneeded(found: Option<&Value>) -> u64 {
+    let managers = found.and_then(Value::as_object).into_iter().flatten();
+    let counts = managers.filter_map(|(_, one)| one.get("unneeded")?.as_u64());
+    counts.fold(0, u64::saturating_add)
+}
+
+/// The declarations of the run of `entry`, which started from `commit`, among the first `most` records, and whether there are more records. That a record was changed since is not looked at: `certificate check` does.
+fn declarations(
+    data: &Path,
+    entry: &StoredEntry,
+    commit: Option<&str>,
+    most: usize,
+) -> (Vec<Declared>, bool) {
     /// The one field looked at.
     #[derive(Deserialize)]
     struct Of {
         run: String,
     }
     let Some(commit) = commit.filter(|_| certificate::passed(entry).is_ok()) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let records = queue::open_queue_dir(&data::certificates_dir(data)).ok();
     let names = records
@@ -216,9 +237,11 @@ fn declarations(data: &Path, entry: &StoredEntry, commit: Option<&str>) -> Vec<D
     let is_digest = |name: &String| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit());
     let names = names.into_iter().flatten();
     let names = names.filter_map(|name| name.into_string().ok());
+    let names: Vec<_> = names.filter(is_digest).collect();
+    let is_cut = names.len() > most;
     let mut found: Vec<Declared> = names
-        .filter(is_digest)
-        .take(MAX_RECORDS)
+        .into_iter()
+        .take(most)
         .filter_map(|digest| {
             let record = OwnedFd::from(queue::open(records.as_ref()?, &digest, false).ok()?);
             let read = |name: &str, most: u64| {
@@ -240,7 +263,7 @@ fn declarations(data: &Path, entry: &StoredEntry, commit: Option<&str>) -> Vec<D
         })
         .collect();
     found.sort_by(|a, b| a.file.cmp(&b.file));
-    found
+    (found, is_cut)
 }
 
 #[cfg(test)]
@@ -263,7 +286,7 @@ mod tests {
             "data": {
                 "formatVersion": 1, "project": "/p/handbook", "verdict": {"verdict": "ok", "exitCode": 0},
                 "files": {"count": 12, "testFiles": 1},
-                "packages": {"npm": {"intact": 711, "altered": 1, "unconfirmed": 47, "doubted": 2, "loose": 3}},
+                "packages": {"npm": {"intact": 711, "altered": 1, "unconfirmed": 47, "doubted": 2, "loose": 3, "unneeded": 1}, "swift": {"unneeded": 2}},
                 "changed": {"created": 1, "modified": 0, "deleted": 1},
             },
         });
@@ -310,6 +333,7 @@ mod tests {
             ),
             ("npm", 711, 1, 47, 2, 3)
         );
+        assert_eq!(ran.unneeded, 3);
         let changed = ran.changed.unwrap();
         assert_eq!(
             (changed.created, changed.deleted, changed.is_whole),
@@ -432,5 +456,8 @@ mod tests {
                 file: "2026-12-10-2d00fbf00000-aaaaaaaa.json".into()
             }]
         );
+        let cut = |most| declarations(t.path(), &entry, Some(COMMIT), most).1;
+        // Five names have the form of a record.
+        assert_eq!((cut(4), cut(5)), (true, false));
     }
 }
