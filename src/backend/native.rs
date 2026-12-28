@@ -26,6 +26,10 @@ use std::time::{Duration, Instant};
 use libproc::pid_rusage::{RUsageInfoV4, pidrusage};
 use libproc::processes::{ProcFilter, pids_by_type};
 
+pub mod launchers;
+
+use launchers::{BUNDLE_PREFIX, PROFILES, has_sandbox_entitlement, profile_name};
+
 use super::{Backend, Caller, RunReport, Stop, USED_EVERY, Used};
 use crate::capture::{capped_reader, collect};
 use crate::data::native_root;
@@ -39,7 +43,6 @@ use crate::verdict::{
 };
 
 /// The bundle id prefix the launchers' embedded `Info.plist` carries; see `launcher/launcher.c`.
-pub const BUNDLE_PREFIX: &str = "local.explosive-sandbox";
 /// How often the watcher samples the group's footprint.
 const SAMPLE: Duration = Duration::from_millis(50);
 /// How long the sweep before a stage, and at least the sweep after a run, keep killing before the
@@ -90,105 +93,7 @@ const LIBRARY_SKELETON: [&str; 7] = [
 /// The `PATH` a sandboxed command sees, and the one `argv[0]` is resolved against.
 const SANDBOX_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin";
 
-pub fn profile_name(p: NetworkProfile) -> &'static str {
-    match p {
-        NetworkProfile::Offline => "offline",
-        NetworkProfile::NetClient => "net-client",
-        NetworkProfile::NetServer => "net-server",
-    }
-}
-
-const PROFILES: [NetworkProfile; 3] = [
-    NetworkProfile::Offline,
-    NetworkProfile::NetClient,
-    NetworkProfile::NetServer,
-];
-
-/// Copies the unsigned launchers from `unsigned_dir` into `<data_dir>/launchers/` and signs each
-/// ad-hoc with its profile's entitlements. [`native_root`]`(data_dir)` gets the read-write exception;
-/// `runtime_prefixes` (absolute, ending in `/`) get read-only ones. Called by `setup`; a launcher
-/// signed before the native root existed must be signed again.
-///
-/// Errors: `refused` with key `setup` when a launcher cannot be copied, its entitlements cannot be
-/// written, or `codesign` fails.
-pub fn sign_launchers(
-    unsigned_dir: &Path,
-    data_dir: &Path,
-    runtime_prefixes: &[PathBuf],
-) -> Result<(), Refusal> {
-    let work_root = native_root(data_dir);
-    let work_root = work_root.as_path();
-    let dest = data_dir.join("launchers");
-    std::fs::create_dir_all(&dest)
-        .map_err(|e| setup_refusal(format!("create {}: {e}", dest.display())))?;
-    for p in PROFILES {
-        let name = profile_name(p);
-        let bin = dest.join(name);
-        std::fs::copy(unsigned_dir.join(name), &bin)
-            .map_err(|e| setup_refusal(format!("copy the {name} launcher: {e}")))?;
-        let ent = dest.join(format!("{name}.entitlements"));
-        std::fs::write(&ent, entitlements(p, work_root, runtime_prefixes))
-            .map_err(|e| setup_refusal(format!("write {}: {e}", ent.display())))?;
-        let out = Command::new("/usr/bin/codesign")
-            .args(["-s", "-", "-f", "--entitlements"])
-            .arg(&ent)
-            .arg("-i")
-            .arg(format!("{BUNDLE_PREFIX}.{name}"))
-            .arg(&bin)
-            .output()
-            .map_err(|e| setup_refusal(format!("run codesign: {e}")))?;
-        if !out.status.success() {
-            return Err(setup_refusal(format!(
-                "codesign {name}: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-fn dir_string(p: &Path) -> String {
-    let mut s = p.to_string_lossy().into_owned();
-    if !s.ends_with('/') {
-        s.push('/');
-    }
-    xml_escape(&s)
-}
-
-fn entitlements(p: NetworkProfile, work_root: &Path, runtime_prefixes: &[PathBuf]) -> String {
-    let mut keys = String::from("<key>com.apple.security.app-sandbox</key><true/>\n");
-    if matches!(p, NetworkProfile::NetClient | NetworkProfile::NetServer) {
-        keys.push_str("<key>com.apple.security.network.client</key><true/>\n");
-    }
-    if matches!(p, NetworkProfile::NetServer) {
-        keys.push_str("<key>com.apple.security.network.server</key><true/>\n");
-    }
-    keys.push_str(
-        "<key>com.apple.security.temporary-exception.files.absolute-path.read-only</key><array>",
-    );
-    for r in runtime_prefixes {
-        keys.push_str(&format!("<string>{}</string>", dir_string(r)));
-    }
-    keys.push_str("</array>\n");
-    keys.push_str(
-        "<key>com.apple.security.temporary-exception.files.absolute-path.read-write</key><array>",
-    );
-    keys.push_str(&format!(
-        "<string>{}</string></array>\n",
-        dir_string(work_root)
-    ));
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n{keys}</dict></plist>\n"
-    )
-}
-
-fn setup_refusal(reason: String) -> Refusal {
+pub(super) fn setup_refusal(reason: String) -> Refusal {
     Refusal::keyed("setup", reason)
 }
 
@@ -260,7 +165,7 @@ impl NativeBackend {
     }
 
     fn launcher(&self, p: NetworkProfile) -> PathBuf {
-        self.data_dir.join("launchers").join(profile_name(p))
+        launchers::of(&self.data_dir).join(profile_name(p))
     }
 
     fn check_launcher(&self, p: NetworkProfile) -> Result<PathBuf, Refusal> {
@@ -281,6 +186,7 @@ impl NativeBackend {
             .map(|s| s.success())
             .unwrap_or(false);
         if ok && has_sandbox_entitlement(&bin) {
+            launchers::check_version(&bin)?;
             Ok(bin)
         } else {
             Err(setup_refusal(format!(
@@ -289,18 +195,6 @@ impl NativeBackend {
             )))
         }
     }
-}
-
-/// Whether the signature of `bin` carries `com.apple.security.app-sandbox`: a launcher signed
-/// without it would run its command with no sandbox at all.
-fn has_sandbox_entitlement(bin: &Path) -> bool {
-    Command::new("/usr/bin/codesign")
-        .args(["-d", "--entitlements", "-"])
-        .arg(bin)
-        .stdin(Stdio::null())
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("com.apple.security.app-sandbox"))
-        .unwrap_or(false)
 }
 
 /// Resolves `argv[0]` to an absolute program path: absolute as given, relative to `cwd` when it
@@ -1058,13 +952,15 @@ mod tests {
     fn entitlements_follow_the_profile() {
         let w = Path::new("/w");
         let r = [PathBuf::from("/opt/homebrew")];
-        let off = entitlements(NetworkProfile::Offline, w, &r);
+        let off = launchers::entitlements(NetworkProfile::Offline, launchers::Reach::Folder(w), &r);
         assert!(off.contains("app-sandbox") && !off.contains("network.client"));
         assert!(off.contains("<string>/opt/homebrew/</string>"));
         assert!(off.contains("<string>/w/</string>"));
-        let client = entitlements(NetworkProfile::NetClient, w, &r);
+        let client =
+            launchers::entitlements(NetworkProfile::NetClient, launchers::Reach::Folder(w), &r);
         assert!(client.contains("network.client") && !client.contains("network.server"));
-        let server = entitlements(NetworkProfile::NetServer, w, &r);
+        let server =
+            launchers::entitlements(NetworkProfile::NetServer, launchers::Reach::Folder(w), &r);
         assert!(server.contains("network.client") && server.contains("network.server"));
     }
 
@@ -1638,8 +1534,16 @@ mod acceptance {
         work: PathBuf,
     }
 
+    /// Asks every test here for launchers signed as the app's are, with an exception relative to the home. The rigs are then in this checkout's
+    /// `target`, which has to be in the user's home.
+    const AS_IN_THE_APP: &str = "ES_LAUNCHERS_AS_IN_THE_APP";
+
     fn rig() -> Rig {
-        let tmp = tempfile::tempdir().unwrap();
+        let as_in_the_app = std::env::var_os(AS_IN_THE_APP).is_some();
+        let tmp = match as_in_the_app {
+            true => tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target")).unwrap(),
+            false => tempfile::tempdir().unwrap(),
+        };
         // Canonical: the sandbox matches exceptions against real paths (/private/var, not /var).
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         let built = root.join("built");
@@ -1655,7 +1559,25 @@ mod acceptance {
         assert!(st.success(), "building the launchers failed");
         let data = root.join("data");
         let work = native_root(&data);
-        sign_launchers(&built, &data, &[PathBuf::from("/opt/homebrew/")]).unwrap();
+        let prefixes = [PathBuf::from("/opt/homebrew/")];
+        launchers::sign_launchers(&built, &data, &prefixes).unwrap();
+        if as_in_the_app {
+            let in_home = work.strip_prefix(user_home().unwrap()).unwrap();
+            for p in PROFILES {
+                let ent = root.join("in-home.entitlements");
+                let reach = launchers::Reach::InHome(in_home);
+                std::fs::write(&ent, launchers::entitlements(p, reach, &prefixes)).unwrap();
+                let signed = Command::new("/usr/bin/codesign")
+                    .args(["-s", "-", "-f", "--options", "runtime", "--entitlements"])
+                    .arg(&ent)
+                    .arg("-i")
+                    .arg(format!("{BUNDLE_PREFIX}.{}", profile_name(p)))
+                    .arg(data.join("launchers").join(profile_name(p)))
+                    .stderr(Stdio::null())
+                    .status();
+                assert!(signed.unwrap().success());
+            }
+        }
         Rig {
             _tmp: tmp,
             backend: NativeBackend::new(data),

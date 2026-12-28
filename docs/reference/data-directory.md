@@ -18,7 +18,7 @@ writes no default in its place.
 |---|---|
 | `policy.json` | The limits and allow-lists you set. Edit it to list your `projectPaths`; a request can only tighten it. |
 | `release/<version>/` | The verified release the shim downloaded: the binary and the unsigned launchers. |
-| `launchers/` | The launchers signed by `setup` for this machine. |
+| `launchers/` | The launchers signed by `setup` for this machine, and the hash of what each was made from. The app needs none for the usual data directory: it runs its own. |
 | `work/native/`, `work/container/` | Per-run working directories. |
 | `work/trash/` | The working directories of runs that ended, until they are deleted. |
 | `queue/` | The runs at work and the runs that wait; see [Queue and last runs](queue-and-status.md). |

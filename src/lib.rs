@@ -181,6 +181,12 @@ enum Command {
     /// A run starts it once it has answered.
     #[command(hide = true)]
     EmptyTrash,
+    /// Print the entitlements that the build of the app signs one of its launchers with.
+    #[command(hide = true)]
+    LauncherEntitlements {
+        /// `offline`, `net-client` or `net-server`.
+        launcher: String,
+    },
     /// Hold a queue slot for a while; used only by the two-process queue tests.
     #[command(hide = true)]
     QueueHold {
@@ -504,6 +510,12 @@ pub fn command() -> u8 {
                     eprintln!("empty-trash: {}", refusal.reason);
                     2
                 }
+            }
+        }
+        Command::LauncherEntitlements { launcher } => {
+            match backend::native::launchers::entitlements_in_app(&launcher) {
+                Some(text) if print_line(&text) => 0,
+                _ => 1,
             }
         }
         Command::QueueHold {

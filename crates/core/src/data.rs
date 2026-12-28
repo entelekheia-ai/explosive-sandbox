@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 use crate::dirs::{own, rename, unlink};
 use crate::policy::{Refusal, bad_policy};
 
+/// The data directory of a user who chose none, in their home.
+pub const USUAL_IN_HOME: &str = "Library/Application Support/explosive-sandbox";
+
 /// Where the data directory is, from the two environment values.
 ///
 /// `data` (`EXPLOSIVE_SANDBOX_DATA`) wins; else `<home>/Library/Application Support/explosive-sandbox`.
@@ -38,7 +41,7 @@ pub fn data_dir_from(data: Option<OsString>, home: Option<OsString>) -> Result<P
         return absolute("EXPLOSIVE_SANDBOX_DATA", &dir);
     }
     match home {
-        Some(h) => Ok(absolute("HOME", &h)?.join("Library/Application Support/explosive-sandbox")),
+        Some(h) => Ok(absolute("HOME", &h)?.join(USUAL_IN_HOME)),
         None => Err(Refusal::keyed(
             "setup",
             "neither EXPLOSIVE_SANDBOX_DATA nor HOME is set; pass --policy",

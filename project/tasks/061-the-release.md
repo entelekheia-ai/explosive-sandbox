@@ -59,7 +59,7 @@ the release and the push. This track makes all of it ready, tried with ad hoc si
 
 ## Implementation order
 
-- [ ] P0 — items 1 and 2
+- [x] P0 — items 1 and 2
 - [ ] P0 — items 3 to 6
 - [ ] P0 — items 7 to 10
 - [ ] P0 — items 11 and 12
@@ -70,3 +70,10 @@ the release and the push. This track makes all of it ready, tried with ad hoc si
   home, was compared with the copied one of today over fifteen attempts: writing in and out of the work folder, reading outside it, the home, another's
   preferences and the app's own files, the network, a signal to another process. The answers were the same in all, and the bundle was still sealed. A launcher reads
   the folder it is in, wherever that is, so it stays in one that has nothing else. A signature with the Developer ID was not tried: it is the maintainer's.
+- Observation: the 41 tests of the native acceptance pass with launchers signed as the app's, relative to the home and with the hardened runtime, as with
+  those that `setup` signs. With another folder in that exception they fail.
+- Ruling: a data directory that a link leads to, or that is not the usual one of the account's home, gets signed copies — the exception holds for the real
+  path alone — cost if wrong: one more `setup` for a user who moved their data by a link.
+- Ruling: the build asks the command itself what to sign each launcher with (`launcher-entitlements`) — one place says what a launcher may do — cost if wrong:
+  none seen.
+

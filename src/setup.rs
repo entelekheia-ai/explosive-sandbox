@@ -8,14 +8,10 @@ use std::process::Stdio;
 
 use crate::backend::Backend;
 use crate::backend::container::{ContainerBackend, container_command, installed_container};
-use crate::backend::native::sign_launchers;
+use crate::backend::native::launchers::{RUNTIME_PREFIXES, app_serves, bundled, sign_launchers};
 use crate::data;
 use crate::policy::{MAX_POLICY_BYTES, Policy};
 use crate::program::Container;
-
-/// The read-only prefixes the launchers are signed with: where Homebrew keeps its tools, which the
-/// native backend's `PATH` includes.
-const RUNTIME_PREFIXES: [&str; 1] = ["/opt/homebrew/"];
 
 /// What one `setup` step did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,21 +215,11 @@ fn write_policy(data: &Path) -> Step {
     }
 }
 
-/// The launchers that came with the executable `exe`, a link or not: in an app, `Contents/Helpers/launchers`, beside the
-/// `MacOS` it is in. `None` when there are none there, as for a binary built by Cargo.
-fn bundled_launchers(exe: &Path) -> Option<PathBuf> {
-    let exe = exe.canonicalize().ok()?;
-    let contents = exe
-        .parent()
-        .filter(|d| d.file_name().is_some_and(|name| name == "MacOS"))?
-        .parent()?;
-    Some(contents.join("Helpers/launchers")).filter(|d| d.is_dir())
-}
-
 fn sign(data: &Path, launchers: Option<&Path>) -> Step {
-    let bundled = std::env::current_exe()
-        .ok()
-        .and_then(|exe| bundled_launchers(&exe));
+    let bundled = bundled();
+    if launchers.is_none() && bundled.is_some() && app_serves(data) {
+        return Step::ok("launchers of the app, signed with it");
+    }
     let Some(dir) = launchers.or(bundled.as_deref()) else {
         let present = data.join("launchers").join("offline").is_file();
         return Step::ok(if present {
@@ -543,27 +529,6 @@ mod tests {
         let data = data::create_layout(&t.path().join("d")).unwrap();
         let step = sign(&data, None);
         assert!(step.ok && step.line.contains("skipped"), "{step:?}");
-    }
-
-    #[test]
-    fn an_app_has_its_launchers_beside_its_executable() {
-        let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
-        let macos = root.join("Some.app/Contents/MacOS");
-        std::fs::create_dir_all(&macos).unwrap();
-        std::fs::write(macos.join("Some"), "").unwrap();
-        std::os::unix::fs::symlink("Some", macos.join("explosive-sandbox")).unwrap();
-        let outside = root.join("linked");
-        std::os::unix::fs::symlink(macos.join("explosive-sandbox"), &outside).unwrap();
-        assert_eq!(bundled_launchers(&outside), None, "none in the app");
-
-        let launchers = root.join("Some.app/Contents/Helpers/launchers");
-        std::fs::create_dir_all(&launchers).unwrap();
-        for exe in [macos.join("explosive-sandbox"), outside] {
-            assert_eq!(bundled_launchers(&exe), Some(launchers.clone()));
-        }
-        std::fs::write(root.join("plain"), "").unwrap();
-        assert_eq!(bundled_launchers(&root.join("plain")), None);
     }
 
     #[test]

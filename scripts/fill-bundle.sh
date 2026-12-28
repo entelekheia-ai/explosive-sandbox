@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Put into the app what Xcode does not: the link that makes its executable the command line, the native launchers, and the Claude Code
-# plugin in its marketplace. Xcode runs it before it signs the app, whose signature covers all three. The launchers are signed here because a bundle holds no unsigned code; `setup`
-# signs the copy it uses with the entitlements of its data directory.
+# plugin in its marketplace. Xcode runs it before it signs the app, whose signature covers all three. The launchers are signed here, with what the command itself says that each may do: for the usual
+# data directory they run from the bundle, and `setup` signs copies for another.
 #
 #   scripts/fill-bundle.sh <the app's Contents>
 set -eu
@@ -17,8 +17,13 @@ ln -sf "Explosive Sandbox" "$CONTENTS/MacOS/explosive-sandbox"
 launchers=$CONTENTS/Helpers/launchers
 "$ROOT/scripts/build-launchers.sh" "$launchers"
 rm -f "$launchers"/*.Info.plist
+entitlements=$(mktemp)
+trap 'rm -f "$entitlements"' EXIT
 for launcher in "$launchers"/*; do
-  codesign --force --options runtime --sign "${IDENTITY:--}" "$launcher"
+  name=$(basename "$launcher")
+  "$CONTENTS/MacOS/explosive-sandbox" launcher-entitlements "$name" > "$entitlements"
+  codesign --force --options runtime ${TIMESTAMP:+--timestamp} --sign "${IDENTITY:--}" --identifier "local.explosive-sandbox.$name" \
+    --entitlements "$entitlements" "$launcher"
 done
 
 # All but the tests, which a session would load with the rest of the folder.

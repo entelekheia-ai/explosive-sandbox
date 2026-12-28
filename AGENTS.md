@@ -49,8 +49,9 @@ shaped for Linux and Windows later.
   run.
 - **Policy is the user's.** Caller input — CLI flag, spec file, MCP argument — can only tighten the
   policy file's limits; a looser request is `refused` naming the policy key.
-- **The native launchers are signed at `setup`, on the user's machine**, never at build time: their
-  entitlements carry machine-specific paths. A launcher without an embedded `Info.plist` dies at start
+- **What a native launcher lets its command write in is in its signature.** The app's launchers are signed with the app, for the usual data directory of
+  whichever home, and run from inside it (`src/backend/native/launchers.rs`); a link that leads there, or any other data directory, gets copies that
+  `setup` signs on the machine, and a copy made from another version is refused. A launcher without an embedded `Info.plist` dies at start
   with exit 133.
 - **`container` is started from two fixed places and never by its name** (`crates/core/src/program.rs`): the `PATH` can start
   with a folder of the project, as under `npm run`, and what is found there would run on the host.
@@ -94,6 +95,7 @@ shaped for Linux and Windows later.
   that `-derivedDataPath`. An uncommitted `apps/macos/Local.xcconfig` sets one's own identifier and team.
 - `SANDBOX_TEST_CLAUDE=<folder>` before `swift test --package-path apps/macos/SandboxKit --filter ConnectAcceptance` connects the Release app over the real
   `claude`, with a configuration of its own in that folder; needs that build and the tag `v0.2.0`.
+- `ES_LAUNCHERS_AS_IN_THE_APP=1 cargo test --features integration --lib backend::native` runs the native acceptance with launchers signed as the app's.
 - `EXPLOSIVE_SANDBOX_TEST_BIN=<app>/Contents/MacOS/explosive-sandbox` before `cargo test --test <name>` runs that suite
   over the command in the app.
 - `EXPLOSIVE_SANDBOX_TEST_MACHINE=<file>`, with four numbers, is a made-up machine for the rule of admission, in debug builds only: the tests over the binary give one with room, so what else the Mac does decides nothing.
