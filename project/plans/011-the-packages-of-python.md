@@ -150,14 +150,6 @@ Each track is a dossier, reviewed for security on the strongest model by who did
   Rationale: the maintainer's ruling, on the measurement in task 049. The plain folder is as clean to compare as vendored crates. To check a statement costs more than all the rest and is one question with npm's.
   Date / Author: 2026-12-27 / Danilo Borges
 
-- Decision: bytecode in `__pycache__` is left out of the stage, and not made again and compared.
-  Rationale: to make it again takes the Python that made it, and 3% has other bytes for the same code. Python writes it anew when it runs.
-  Date / Author: 2026-12-27 / proposed by this draft; the maintainer has not ruled on it
-
-- Decision: implementation goes to subagents by track, behind the repository's gate. What the engine is given to compare, the scale and the triage of reviews stay with the session that has the plan.
-  Rationale: the split of Plan-010, which held.
-  Date / Author: 2026-12-27 / proposed by this draft; the maintainer has not ruled on it
-
 ## Outcomes & Retrospective
 
 Nothing yet.
@@ -170,9 +162,11 @@ Nothing yet.
 
 - **Can an environment ever be vouched for?** One made inside a Linux image has links to that image's Python and scripts of the environment, some 17 files, that no wheel has. They are the same for each version of the tool that made them, as pnpm's scripts are. It would have to be made for the image that
   runs it, and to say what the links lead to. Nobody has measured one.
+- **What is done with bytecode.** pip writes a `__pycache__` in each package, and a `.pyc` planted there runs in the place of the source that was compared. Three ways: it is left out of the stage, as this plan draws it, and Python writes
+  it anew as it runs; it stays, and a run with any is `unconfirmed`, so that a folder has to be made with `--no-compile`; or it is made again and compared, which takes the Python that made it, and gives other bytes for 3% of the files.
 - **The first line of a script or a command** names a Python by its path. That path is of the machine that installed, and whoever wrote it chose what runs the command. Either only the names of Python's own programs are taken, wherever they are, or `bin` is left out of the stage
   and the packages run by `python -m`. The first keeps more projects working; the second says more. For Track 2.
-- **The order of the tracks** is by how the forms were met, uv first, and requirements before poetry and pdm since both export to it. No numbers of use were taken.
+- **The order of the lockfiles.** That of the tracks is by how the forms were met, uv first, and requirements before poetry and pdm since both export to it. No numbers of use were taken.
 - **A folder that two packages write to.** pip and uv take the last that is installed. Not measured.
 
 ## Related
