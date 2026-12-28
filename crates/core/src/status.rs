@@ -60,6 +60,9 @@ pub struct Status {
     pub format_version: u32,
     /// When the state was read, RFC 3339 in UTC.
     pub taken_at: String,
+    /// The program that read it. Absent in a document of a version before 0.3.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<Program>,
     /// What the policy lets the queue admit, and how much of it is taken.
     pub budget: Budget,
     /// The machine's memory; absent when it cannot be read, and runs then go one at a time.
@@ -73,6 +76,48 @@ pub struct Status {
     /// without the names of files: `sets` and the `files` of `data.changed` are left out, which `clipped` does not say.
     /// Nor does it say that `data.image`, `data.filled` and `data.specHash` are left out.
     pub recent: Vec<StatusEntry>,
+}
+
+/// How old a version is before it is said. The app looks for a new one only while it is open, and runs work without it.
+pub const OLD_DAYS: u64 = 90;
+
+/// A version of this program.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Program {
+    pub version: String,
+    /// The day it was built, `2026-12-10`; absent for a build that is no release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub built: Option<String>,
+    /// Whole days since then, when that is [`OLD_DAYS`] or more: it is then time to look for a new version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_days: Option<u64>,
+}
+
+impl Program {
+    /// This one, now.
+    pub fn this() -> Program {
+        Program::built_on(option_env!("EXPLOSIVE_SANDBOX_BUILT"), &Timestamp::now())
+    }
+
+    fn built_on(day: Option<&str>, now: &Timestamp) -> Program {
+        let built = day.and_then(|day| Timestamp::parse(&format!("{day}T00:00:00Z")));
+        let days = built.map(|built| now.millis_since(&built) / 86_400_000);
+        Program {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            built: day.filter(|_| built.is_some()).map(str::to_owned),
+            old_days: days.filter(|days| *days >= OLD_DAYS),
+        }
+    }
+
+    /// What to tell a person of its age, if anything.
+    pub fn old(&self) -> Option<String> {
+        let days = self.old_days?;
+        Some(format!(
+            "this version, {}, is {days} days old: open the app to look for a new one",
+            self.version
+        ))
+    }
 }
 
 /// The queue's admission budget and its use.
@@ -227,6 +272,7 @@ pub fn read_on(
     Ok(Status {
         format_version: FORMAT_VERSION,
         taken_at: taken_at.rfc3339(),
+        program: Some(Program::this()),
         budget: Budget {
             memory_budget_mib: budget_mib,
             max_concurrent: rule.most_at_once(),
@@ -1426,6 +1472,28 @@ mod tests {
             };
             let budget = read_on(&data, 0, || Some(machine)).unwrap().budget;
             assert_eq!((budget.max_concurrent, budget.automatic), (want, false));
+        }
+    }
+
+    #[test]
+    fn a_version_says_its_age_from_ninety_days_on() {
+        let now = Timestamp::parse("2026-12-10T12:00:00Z").unwrap();
+        for (day, old_days) in [
+            (Some("2026-12-10"), None),
+            (Some("2026-09-12"), None),
+            (Some("2026-09-11"), Some(90)),
+            // A clock that was set back, and what is no day.
+            (Some("2027-01-01"), None),
+            (Some("yesterday"), None),
+            (None, None),
+        ] {
+            let program = Program::built_on(day, &now);
+            assert_eq!(program.old_days, old_days, "{day:?}");
+            assert_eq!(
+                program.built.is_some(),
+                day.is_some_and(|d| d != "yesterday")
+            );
+            assert_eq!(program.old().is_some(), old_days.is_some());
         }
     }
 }

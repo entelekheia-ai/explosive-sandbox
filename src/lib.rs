@@ -368,6 +368,7 @@ pub fn command() -> u8 {
             let steps = data::data_dir()
                 .map(|d| setup::setup(&d, launchers.as_deref(), pull, adopt_policy_from.as_deref()))
                 .unwrap_or_else(|r| vec![setup::Step::failed(r.reason)]);
+            say_age();
             let mut all_ok = true;
             for step in &steps {
                 all_ok &= step.ok;
@@ -443,6 +444,7 @@ pub fn command() -> u8 {
             }
         }
         Command::Status { recent } => {
+            say_age();
             let (out, ok) = status::output(Some(recent), machine);
             match (print_line(&out.to_string()), ok) {
                 (true, true) => 0,
@@ -546,6 +548,13 @@ pub fn command() -> u8 {
                 }
             }
         }
+    }
+}
+
+/// Says on standard error that this version is old, when it is.
+fn say_age() {
+    if let Some(why) = status::Program::this().old() {
+        eprintln!("explosive-sandbox: {why}");
     }
 }
 

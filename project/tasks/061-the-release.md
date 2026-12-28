@@ -76,4 +76,6 @@ the release and the push. This track makes all of it ready, tried with ad hoc si
   path alone — cost if wrong: one more `setup` for a user who moved their data by a link.
 - Ruling: the build asks the command itself what to sign each launcher with (`launcher-entitlements`) — one place says what a launcher may do — cost if wrong:
   none seen.
+- Ruling: the day of the build comes from the release, by `EXPLOSIVE_SANDBOX_BUILT`, and a build of one's own has none — a build made twice from one commit is then
+  the same — cost if wrong: such a build never says its age.
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, mock, test } from 'claude-code/testing'
-import { aged, appAddress, COMMAND, duration, ended, inUse, mac, mark, memory, orchardAddress, PANE, plain, queued, reserved, share, times, understand, waitsFor } from './pane'
+import { age, aged, appAddress, COMMAND, duration, ended, inUse, mac, mark, memory, orchardAddress, PANE, plain, queued, reserved, share, times, understand, waitsFor } from './pane'
 
 const SURFACES = ['terminal', 'desktop', 'vscode', 'mobile'] as const
 
@@ -520,4 +520,9 @@ test('what is odd in the new fields is left out, never drawn', async () => {
   expect(mac({ memoryMiB: 1024, pressure: 'warning', roomFor: 0 })).toBe('Mac 1 GiB · memory pressure high · no room for another now')
   expect(['constructor', 7, null].map(w => waitsFor({ waitsFor: w }))).toEqual(['', '', ''])
   expect(reserved({ ...empty, budget: { ...budget, heldMiB: 4096 }, holders: [{}] })).toBe(4096)
+})
+
+test('an old version is said, and nothing of a new one or of another form', async () => {
+  expect(age({ version: '0.3.0', oldDays: 100 })).toBe('Version 0.3.0 is 100 days old. Open the app to look for a new one.')
+  for (const odd of [undefined, null, {}, { version: '1' }, { oldDays: 'x' }, { oldDays: -1 }]) expect(age(odd as any)).toBe('')
 })

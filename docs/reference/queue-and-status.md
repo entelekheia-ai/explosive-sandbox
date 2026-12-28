@@ -42,6 +42,7 @@ A run that waited for as long as its timeout, and a minute at the least, is `ref
 
 | Field | Meaning |
 |---|---|
+| `program` | The `version` that answered and the day it was `built`. `oldDays` is there from ninety days on: the app looks for a new version only while it is open, so the pane and the command say it. |
 | `budget.maxConcurrent` | The most runs that can work at once on this machine and under this policy. `budget.automatic` is `true` when the policy gives no number. |
 | `budget.heldMiB` | The ceilings of the runs at work: what they reserve, not what they use. |
 | `machine` | `memoryMiB`, `availableMiB`, `pressure` (`normal`, `warning` or `critical`), and `roomFor`: how many more runs of the policy's default ceiling would enter now. Absent when the machine cannot be read. |

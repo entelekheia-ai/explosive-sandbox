@@ -28,6 +28,8 @@ type Entry = {
 }
 
 export type Status = {
+  /** The version that answered; missing in the document of an older one. */
+  program?: { version?: unknown; oldDays?: unknown } | null
   budget: { memoryBudgetMiB: number; maxConcurrent: number; heldMiB: number }
   /** The Mac's memory; missing when it cannot be read, and in the document of an older version. */
   machine?: { memoryMiB?: unknown; pressure?: unknown; roomFor?: unknown } | null
@@ -114,6 +116,13 @@ export function inUse(holders: Entry[]): string {
   const known = holders.map(held => held?.usage?.hostMiB).filter((n): n is number => typeof n === 'number' && n >= 0)
   if (known.length === 0) return ''
   return `${known.length < holders.length ? 'at least ' : ''}${memory(known.reduce((a, b) => a + b, 0))} in use`
+}
+
+/** That the version is old, once it is; empty before. */
+export function age(program: Status['program']): string {
+  const { version, oldDays } = program ?? {}
+  if (typeof oldDays !== 'number' || !(oldDays >= 1)) return ''
+  return `Version ${plain(version, 20)} is ${Math.floor(oldDays)} days old. Open the app to look for a new one.`
 }
 
 const PRESSURE: Record<string, string> = { normal: 'normal', warning: 'high', critical: 'critical' }
@@ -342,6 +351,7 @@ function drawApp(
         )}
         {small(inUse(holders))}
         {small(mac(status.machine))}
+        {small(age(status.program))}
       </Box>
       {waiters.length > 0 && (
         <Box flexDirection="column" gap={0.4}>
@@ -592,6 +602,7 @@ export function registerPane(on: On): void {
             `${holders.length} of ${budget.maxConcurrent} slots · ${atMost}${reserved(answer.status)} of ${budget.memoryBudgetMiB} MiB`,
             inUse(holders),
             mac(answer.status.machine),
+            age(answer.status.program),
           ]
             .filter(Boolean)
             .join('\n')}
