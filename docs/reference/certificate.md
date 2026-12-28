@@ -36,7 +36,7 @@ compared as with `--verify`, and that answer is given too. `page` is there with 
 
 `--to` puts the declaration in another folder than the repository, with the same folders in it: `.explosive-sandbox/journal/`, and the `README.md` when there is none.
 The folder has to be there, and the repository then gets nothing. On the command line it is any folder of yours, and a link is followed to where it leads.
-What makes a run get a declaration is the same.
+What makes a run get a declaration is the same. Over MCP it is no folder of another repository: the page there would speak of a project that did not run.
 
 The app runs the same command and writes no file itself. Its button works for a run that ended with exit code 0, has a project and an answer that [stands](./verify.md#answers-that-are-kept) and is
 `verified`; else it says why. It fills in neither text. After a refusal what you typed is still there. Saving the same run again makes a second

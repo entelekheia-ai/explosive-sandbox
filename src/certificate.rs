@@ -75,7 +75,7 @@ pub(crate) fn spec_hash(spec: &RunSpec) -> String {
 #[derive(Debug, Clone, Copy)]
 pub struct Destination<'a> {
     pub folder: &'a Path,
-    /// Whether the policy has to admit it, as for one that a model names.
+    /// Whether the policy has to admit it, and it must be in no other repository, as for one that a model names.
     pub by_policy: bool,
 }
 
@@ -236,7 +236,7 @@ pub fn declare(
     let (root, inside) = root_of(project)?;
     let place = match to {
         Some(to) => std::fs::canonicalize(to.folder),
-        None => Ok(root),
+        None => Ok(root.clone()),
     };
     // Held from here on, and admitted by where it is once it is open: what is written goes to that folder, whatever its path led to before or
     // leads to later.
@@ -246,6 +246,12 @@ pub fn declare(
         place.map_err(|e| no(&format!("the folder for it cannot be opened: {e}")))?;
     if to.is_none_or(|to| to.by_policy) {
         admitted(&place, policy)?;
+        // The page speaks of the project it stands in, and a declaration names no other.
+        let mut above = place.ancestors();
+        let is_repository = |dir: &&Path| dir.join(".git").symlink_metadata().is_ok();
+        if above.find(is_repository).is_some_and(|other| other != root) {
+            return Err(no("its folder is in another repository than the run's"));
+        }
     }
     let answer = answer(&data, &entry, ask)?;
     let commit = verify::has_run_commit(&entry, project)?;

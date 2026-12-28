@@ -389,6 +389,11 @@ fn another_folder_has_the_declaration_and_only_what_the_policy_admits_when_a_mod
     for folder in ["admitted", "elsewhere"] {
         std::fs::create_dir(w.rig.at(folder)).unwrap();
     }
+    std::fs::create_dir_all(w.rig.at("admitted/other/.git")).unwrap();
+    std::fs::create_dir(w.rig.at("admitted/other/in")).unwrap();
+    let why = to("admitted/other/in", true).unwrap_err().reason;
+    assert!(why.contains("another repository"), "{why}");
+    std::fs::remove_dir_all(w.rig.at("admitted/other")).unwrap();
     symlink(w.rig.at("elsewhere"), w.rig.at("admitted/link")).unwrap();
     for (folder, by_policy) in [
         ("elsewhere", true),

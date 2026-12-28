@@ -118,8 +118,8 @@ explosive-sandbox [--data <dir>] <command>
   status [--recent <n>]              print the queue and the last ended runs as JSON
   verify --run <run> --repo <dir> [--commit <rev>] [--offline]
                                      compare the files a run started from with a git commit
-  certificate save --run <run> --repo <dir> --about <text> --reading <text> [--spec <file|->]
-                                     leave a declaration of a run already made in its repository
+  certificate save --run <run> --repo <dir> --about <text> --reading <text> [--spec <file|->] [--to <dir>]
+                                     leave a declaration of a run already made, in its repository or in <dir>
   certificate check <file> --repo <dir>
                                      tell whether a declaration is the one of a record
   setup [--launchers <dir>] [--pull] [--adopt-policy-from <dir>]

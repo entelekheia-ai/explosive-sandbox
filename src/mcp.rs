@@ -84,7 +84,7 @@ struct SaveArgs {
     /// The spec of that run, which the record then keeps with its test files.
     #[serde(default)]
     spec: Option<RunSpec>,
-    /// Another folder for the declaration than the repository's root, an absolute path under the policy's `projectPaths`. It gets the same
+    /// Another folder for the declaration than the repository's root, an absolute path under the policy's `projectPaths` that is in no other repository. It gets the same
     /// `.explosive-sandbox/journal/` in it.
     #[serde(default)]
     to: Option<PathBuf>,
@@ -292,9 +292,9 @@ fn structured(verdict: Verdict) -> Result<CallToolResult, ErrorData> {
     Ok(CallToolResult::structured(value))
 }
 
-/// The user's policy and the canonical folder `repo`, which it has to admit. A path that is relative, is not there or
+/// The user's policy and the canonical folder `repo`, given as the argument `name`, which it has to admit. A path that is relative, is not there or
 /// is not admitted has one refusal, so it does not say what is there.
-fn admitted(repo: &Path) -> Result<(Policy, PathBuf), Refusal> {
+fn admitted(name: &str, repo: &Path) -> Result<(Policy, PathBuf), Refusal> {
     let data = data::canonical(&data::data_dir()?);
     data::check_private(&data)?;
     let policy = Policy::load(&data::policy_path_from_env()?)?;
@@ -303,7 +303,9 @@ fn admitted(repo: &Path) -> Result<(Policy, PathBuf), Refusal> {
         Some(real) => Ok((policy, real)),
         None => Err(Refusal::keyed(
             "projectPaths",
-            "`repo` has to be the absolute path of a folder under the policy's `projectPaths`",
+            format!(
+                "`{name}` has to be the absolute path of a folder under the policy's `projectPaths`"
+            ),
         )),
     }
 }
@@ -351,7 +353,8 @@ fn save_answer(
         Ok(repo) => repo,
         Err(refusal) => return status::refused(&refusal),
     };
-    let to = match args.to.as_deref().map(admitted).transpose() {
+    let to = args.to.as_deref();
+    let to = match to.map(|to| admitted("to", to)).transpose() {
         Ok(to) => to.map(|(_, folder)| folder),
         Err(refusal) => return status::refused(&refusal),
     };
@@ -381,7 +384,7 @@ fn save_answer(
 
 /// The answer of `sandbox_certificate_check`.
 fn check_answer(args: &CheckArgs) -> serde_json::Value {
-    let checked = admitted(&args.repo).and_then(|(policy, repo)| {
+    let checked = admitted("repo", &args.repo).and_then(|(policy, repo)| {
         certificate::check_named(&data::data_dir()?, &repo, &args.file, &policy)
     });
     match checked {
@@ -392,7 +395,7 @@ fn check_answer(args: &CheckArgs) -> serde_json::Value {
 
 /// The canonical folder `repo`, when the policy admits it and it is of the run `run`.
 fn admitted_for(run: &str, repo: &Path) -> Result<PathBuf, Refusal> {
-    let (policy, repo) = admitted(repo)?;
+    let (policy, repo) = admitted("repo", repo)?;
     certificate::is_of(run, &repo, &policy)?;
     Ok(repo)
 }
