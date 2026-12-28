@@ -18,6 +18,7 @@ import SwiftUI
   let container = ContainerSystem()
   let images = LocalImages()
   let connection = ConnectModel()
+  private(set) lazy var updates = Updates()
   let stopper = StopModel()
   let verifier = VerifyModel()
   let certificates = CertificateModel()
@@ -38,6 +39,7 @@ import SwiftUI
     watching = queue.$state.sink { [weak self] state in self?.changed(state) }
     queue.start()
     Task { await connection.start() }
+    _ = updates
     choosing = dock.$choice.sink { [weak self] choice in self?.placeInDock(choice) }
   }
 
@@ -107,7 +109,7 @@ import SwiftUI
   }
 
   func showSettings() {
-    let window = settings ?? window("Sandbox settings", SettingsRoot(notices: notices, app: self, dock: dock, policy: policy, images: images), size: nil, name: "settings")
+    let window = settings ?? window("Sandbox settings", SettingsRoot(notices: notices, app: self, dock: dock, policy: policy, images: images, updates: updates), size: nil, name: "settings")
     settings = window
     front(window)
   }
@@ -282,6 +284,7 @@ private struct SettingsRoot: View {
   @ObservedObject var dock: DockModel
   @ObservedObject var policy: PolicyModel
   @ObservedObject var images: LocalImages
+  @ObservedObject var updates: Updates
 
   var body: some View {
     SettingsTabs(
@@ -312,11 +315,17 @@ private struct SettingsRoot: View {
       isRefused: notices.isRefused,
       openSystemSettings: {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!)
-      }, openConnect: app.showConnect
+      }, openConnect: app.showConnect,
+      updates: updates.isThere
+        ? .init(isAutomatic: Binding(get: { updates.isAutomatic }, set: { updates.setAutomatic($0) }), check: updates.check) : nil,
+      openLicences: {
+        if let file = Bundle.main.url(forResource: "Licenses", withExtension: "txt") { NSWorkspace.shared.open(file) }
+      }
     )
   }
 
   private func refresh() {
+    updates.refresh()
     Task { await notices.refreshPermission() }
     Task { await policy.refresh() }
     Task { await images.ask() }

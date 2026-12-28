@@ -9,7 +9,7 @@ exclude = [".claude/worktrees", "spikes"]
 # One version for every crate: the core names the product and its version in each run's identifier. The
 # release workflow reads the first `version = "…"` line of this file, which must stay this one.
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"

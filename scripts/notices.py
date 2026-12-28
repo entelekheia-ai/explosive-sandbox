@@ -76,8 +76,10 @@ def main():
             print(f"{p['name']} {p['version']} ({p['license']}) has no licence text: {p['repository']}", file=sys.stderr)
         sys.exit(1)
     print("Explosive Sandbox has these libraries in it. Each is under its own licence.\n")
+    print("Sparkle: MIT, with the parts that its text names, https://github.com/sparkle-project/Sparkle")
     for p in packages:
         print(f"{p['name']} {p['version']}: {p['license']}, {p['repository'] or 'crates.io'}")
+    print(f"\n{'-' * 78}\nSparkle\n\n{(ROOT / 'scripts/licences/sparkle.txt').read_text().strip()}")
     for text, of in shared.items():
         print(f"\n{'-' * 78}\n{', '.join(sorted({p['name'] for p in of}))}\n\n{text}")
 

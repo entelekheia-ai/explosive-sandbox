@@ -48,12 +48,28 @@ public struct SettingsView: View {
   private let isRefused: Bool
   private let openSystemSettings: () -> Void
   private let openConnect: () -> Void
+  private let updates: Updates?
+  private let openLicences: () -> Void
+
+  /// Looking for new versions, in an app that can.
+  public struct Updates {
+    let isAutomatic: Binding<Bool>
+    let check: () -> Void
+
+    public init(isAutomatic: Binding<Bool>, check: @escaping () -> Void) {
+      self.isAutomatic = isAutomatic
+      self.check = check
+    }
+  }
 
   /// `isRefused` says that macOS does not let the app show notices.
   public init(
     dockIcon: Binding<DockIcon>, isOn: Binding<Bool>, thresholdMs: Binding<UInt64>, isRefused: Bool,
-    openSystemSettings: @escaping () -> Void, openConnect: @escaping () -> Void
+    openSystemSettings: @escaping () -> Void, openConnect: @escaping () -> Void,
+    updates: Updates?, openLicences: @escaping () -> Void
   ) {
+    self.updates = updates
+    self.openLicences = openLicences
     _dockIcon = dockIcon
     _isOn = isOn
     _thresholdMs = thresholdMs
@@ -101,16 +117,23 @@ public struct SettingsView: View {
         Note("A notice has the project's name, the verdict and the duration. It never has the command or the output.")
           .frame(maxWidth: .infinity, alignment: .leading)
       }
-      Section {
-        VStack(alignment: .leading, spacing: 2) {
-          Text(verbatim: "UniFFI")
-          Text(verbatim: "Mozilla Public License 2.0").font(.callout).foregroundStyle(.secondary)
-          Link(destination: URL(string: "https://github.com/mozilla/uniffi-rs")!) {
-            Text(verbatim: "github.com/mozilla/uniffi-rs").font(.callout)
-          }
+      if let updates {
+        Section {
+          Toggle(isOn: updates.isAutomatic) { Text(verbatim: "Look for new versions") }
+          Button(action: updates.check) { Text(verbatim: "Look now…") }
+        } header: {
+          Text(verbatim: "Updates")
+        } footer: {
+          Note("Looking asks github.com, which sees your address and the app's version, and nothing of your runs. The app looks only while it is open.")
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+      }
+      Section {
+        Button(action: openLicences) { Text(verbatim: "Open the licences…") }
       } header: {
         Text(verbatim: "Acknowledgements")
+      } footer: {
+        Note("Of the libraries that are in this app.").frame(maxWidth: .infinity, alignment: .leading)
       }
     }
     .formStyle(.grouped)

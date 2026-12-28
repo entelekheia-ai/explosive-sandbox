@@ -1,6 +1,6 @@
 {
   "name": "explosive-sandbox",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "explosive-sandbox is a macOS app now. This plugin only says so, and keeps your options for the app to take over.",
   "author": { "name": "Danilo Borges" },
   "license": "Apache-2.0",

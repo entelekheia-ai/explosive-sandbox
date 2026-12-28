@@ -700,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "explosive-sandbox"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "explosive-sandbox-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "glob",
  "jsonschema",
@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "explosive-sandbox-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "explosive-sandbox",
  "explosive-sandbox-core",

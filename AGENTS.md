@@ -80,6 +80,7 @@ shaped for Linux and Windows later.
 - `claude plugin test apps/macos/marketplace/explosive-sandbox` — the tests of the hooks module of the app's plugin: its tools, its
   questions and the `/sandbox-status` pane. The notice at the root is tested from a copy, since the command also takes every test below the folder:
   `t=$(mktemp -d) && git archive HEAD .claude-plugin hooks README.md | tar -xC "$t" && claude plugin test "$t"`.
+- `scripts/package-app.sh app|image|feed <out>` makes the released app, its disk image and the feed of updates; ad hoc without `SIGN_IDENTITY`. `.github/workflows/release.yml` runs it on a `v*` tag.
 - `scripts/notices.py` prints the licences of what is linked into the app, and fails for a crate that has no text: put it in `scripts/licences/`.
 - `scripts/build-xcframework.sh`, then `swift test --package-path crates/ffi/swift` — the binding as Swift
   calls it; needs Xcode and the Rust target `aarch64-apple-darwin`. Run the script
@@ -87,8 +88,8 @@ shaped for Linux and Windows later.
 - After that script and `cargo build`, `swift test --package-path apps/macos/SandboxKit`: the tests over the
   binary skip themselves without it, and the one over a real panel while the screen is off or locked.
   `SANDBOX_SHOTS=<dir>` makes it write each view there as an image. Then `xcodebuild -project apps/macos/ExplosiveSandbox.xcodeproj -scheme
-  ExplosiveSandbox -destination 'generic/platform=macOS' -derivedDataPath apps/macos/build build`: always with
-  that `-derivedDataPath`. An uncommitted `apps/macos/Local.xcconfig` sets one's own identifier and team.
+  ExplosiveSandbox -destination 'generic/platform=macOS' -derivedDataPath apps/macos/build -packageAuthorizationProvider netrc build`: always with
+  that `-derivedDataPath`, and with `netrc`, or Xcode asks the user's keychain for github.com. An uncommitted `apps/macos/Local.xcconfig` sets one's own identifier and team.
 - `SANDBOX_TEST_CLAUDE=<folder>` before `swift test --package-path apps/macos/SandboxKit --filter ConnectAcceptance` connects the Release app over the real
   `claude`, with a configuration of its own in that folder; needs that build and the tag `v0.2.0`.
 - `ES_LAUNCHERS_AS_IN_THE_APP=1 cargo test --features integration --lib backend::native` runs the native acceptance with launchers signed as the app's.

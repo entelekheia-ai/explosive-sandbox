@@ -60,7 +60,7 @@ the release and the push. This track makes all of it ready, tried with ad hoc si
 ## Implementation order
 
 - [x] P0 — items 1 and 2
-- [ ] P0 — items 3 to 6
+- [ ] P0 — items 3 to 6 (3 to 5 are done)
 - [ ] P0 — items 7 to 10
 - [ ] P0 — items 11 and 12
 
@@ -80,4 +80,12 @@ the release and the push. This track makes all of it ready, tried with ad hoc si
   the same — cost if wrong: such a build never says its age.
 - Observation: 183 crates are linked into the app, none under the GPL; `scripts/notices.py` gathers their texts, 390 KB of them, and fails for a crate that has none.
   The app had 382 paths of the machine that built it, all from Rust; it has none since the build renames them.
+- Ruling: Sparkle is in the app and not linked with it, and is loaded by name when the app opens — the command is the same executable, and would have loaded it at each start and not
+  started without it — cost if wrong: a name of Sparkle's that changes is found by the trial of an update, not by the compiler.
+- Ruling: the app looks for updates only when the build was given their public key; a build of one's own has none — cost if wrong: whoever builds it looks for new versions by hand.
+- Observation: a whole update was tried on this Mac with a throwaway key, a feed on it and a copy of another identifier: the old app took the signed feed and the image by itself, and the new one was in
+  its place a second after the old one ended, still sealed. A container run that was at work meanwhile ended `ok` with all its output, and the next run was the new version's. A
+  feed with one word changed, and an image with one bit changed, were not installed.
+- Observation: the app is 16 MB, its image 10.7, and the command starts in 5.4 ms, as before Sparkle.
+- Observation: `xcodebuild` asks the keychain for a password of github.com to fetch Sparkle's public archive, and waits for the user: `-packageAuthorizationProvider netrc` keeps it from asking.
 

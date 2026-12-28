@@ -15,6 +15,17 @@
 			</array>
 		</dict>
 	</array>
+	<key>SUFeedURL</key>
+	<string>https://github.com/entelekheia-ai/explosive-sandbox/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>$(SPARKLE_PUBLIC_KEY)</string>
+	<!-- The feed, its notes and the archive are all signed, for this app alone, and checked before anything of them is opened. -->
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SURequireFeedBundleIdentifier</key>
+	<true/>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
 	<!-- The allocator then gives back the pages of a window that was closed: the app holds half as much. macOS does not document the name; one that
 	it does not know changes nothing. -->
 	<key>LSEnvironment</key>

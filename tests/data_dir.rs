@@ -401,7 +401,14 @@ fn the_plugins_default_does_not_turn_off_the_users_variable() {
 #[test]
 fn the_plugin_before_the_app_keeps_its_options_and_has_no_program() {
     let plugin: Value = serde_json::from_str(&plugin_file(".claude-plugin/plugin.json")).unwrap();
-    assert_eq!(plugin["version"], env!("CARGO_PKG_VERSION"));
+    // One version for the product: a release is made only when they all agree with its tag.
+    let of_the_app = "apps/macos/marketplace/explosive-sandbox/.claude-plugin/plugin.json";
+    let of_the_app: Value = serde_json::from_str(&plugin_file(of_the_app)).unwrap();
+    for version in [&plugin["version"], &of_the_app["version"]] {
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
+    }
+    let app = format!("\nMARKETING_VERSION = {}\n", env!("CARGO_PKG_VERSION"));
+    assert!(plugin_file("apps/macos/App.xcconfig").contains(&app));
     assert_eq!(plugin.get("mcpServers"), None);
     let options: Vec<_> = plugin["userConfig"].as_object().unwrap().keys().collect();
     assert_eq!(options, ["container_service", "secure"]);
