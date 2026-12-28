@@ -17,7 +17,10 @@ LIB=libexplosive_sandbox_ffi.a
 # older than the macOS 26 of the Swift package.
 unset MACOSX_DEPLOYMENT_TARGET
 
-cargo build --release --locked -p explosive-sandbox-ffi --lib --target-dir target \
+# A panic names the file it is in. The app is not to say where it was built, so the folders of this machine go by names of their own.
+sep=$(printf '\037')
+CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo${sep}--remap-path-prefix=$(rustc --print sysroot)=/rust${sep}--remap-path-prefix=$PWD=/source" \
+  cargo build --release --locked -p explosive-sandbox-ffi --lib --target-dir target \
   --target aarch64-apple-darwin
 
 work=$(mktemp -d)

@@ -78,4 +78,6 @@ the release and the push. This track makes all of it ready, tried with ad hoc si
   none seen.
 - Ruling: the day of the build comes from the release, by `EXPLOSIVE_SANDBOX_BUILT`, and a build of one's own has none — a build made twice from one commit is then
   the same — cost if wrong: such a build never says its age.
+- Observation: 183 crates are linked into the app, none under the GPL; `scripts/notices.py` gathers their texts, 390 KB of them, and fails for a crate that has none.
+  The app had 382 paths of the machine that built it, all from Rust; it has none since the build renames them.
 

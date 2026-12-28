@@ -26,10 +26,13 @@ for launcher in "$launchers"/*; do
     --entitlements "$entitlements" "$launcher"
 done
 
+# What is linked in, and under which licence.
+mkdir -p "$CONTENTS/Resources"
+PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH" /usr/bin/python3 "$ROOT/scripts/notices.py" > "$CONTENTS/Resources/Licenses.txt"
+
 # All but the tests, which a session would load with the rest of the folder.
 plugin=$CONTENTS/Resources/marketplace
 rm -rf "$plugin"
-mkdir -p "$CONTENTS/Resources"
 cp -R "$ROOT/apps/macos/marketplace" "$plugin"
 find "$plugin" -name '*.test.*' -delete
 find "$plugin" -name .DS_Store -delete
