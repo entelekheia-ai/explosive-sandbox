@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The sandbox pane: who holds a queue slot, who waits and how the last runs ended, beside the chat.
-// `/sandbox-status` opens it, and it only shows. While it is open it looks every two seconds at the files the app's program
+// `/explosive-sandbox-status` opens it, and it only shows. While it is open it looks every two seconds at the files the app's program
 // keeps, which starts no process, and asks the program for the status when one of them changed.
 import type { Elements, EngineInterface, On } from 'claude-code'
 import { offer, program, READ_MS } from './program'
 
-export const PANE = 'sandbox-status'
-export const COMMAND = 'sandbox-status'
+export const PANE = 'explosive-sandbox-status'
+export const COMMAND = 'explosive-sandbox-status'
 
 const PERIOD_MS = 2000
 const RECENT = 10

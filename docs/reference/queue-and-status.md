@@ -7,7 +7,7 @@ budget and slots, the machine's memory, the runs that hold a slot and what they 
 newest first (20, or `--recent <n>` up to 100). It covers every run that shares the data directory, whichever project or session started it.
 The command and the description of a run that is waiting or at work are left out too, since a model of another project may read it: the app and the pane show them.
 What a run printed and changed is left out and its sizes are given; the [journal](journal.md) has the text, unless it was kept out.
-In Claude Code the plugin's `/sandbox-status` command shows the queue and the last 10 runs in a pane beside the
+In Claude Code the plugin's `/explosive-sandbox-status` command shows the queue and the last 10 runs in a pane beside the
 chat until you close it. It looks at the files of the queue and the journal every two seconds, and asks again when one changed, or after ten seconds while a run is at
 work or waits. With no run it does not ask again, and leaves out what it knew of the Mac's memory once that is ten seconds old. Outside the terminal, a run in a container has a button that
 opens it in [Orchard](https://github.com/andrew-waters/orchard), if you have that app in `/Applications`.

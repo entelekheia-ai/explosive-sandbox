@@ -97,4 +97,6 @@ Reversible details, by the coordination of the work or by this task:
   takes on whose word it writes now, and refuses nobody's; a hundred tries of the same attack wrote none.
 - Deferred minor: after the project is copied, its repository is still read by its path, so a folder swapped at that moment puts another commit in the journal. No certificate comes of it.
 - Deferred minor: a hidden file of the home that is a link, as `~/.netrc` into a folder of dotfiles, does not keep that folder from "Always allow".
-
+- Decision of the maintainer, 2026-12-28: the pane opens with `/explosive-sandbox-status`, in place of `/sandbox-status`, which is not kept as another name.
+- Observation: `/reload-plugins` loads the plugin of the app again in an open session, by Claude Code's documentation and as seen in one that had 0.3.0. When the set of tools would change it warns
+  and does nothing without `--force`.

@@ -147,7 +147,7 @@ public struct ConnectView: View {
         ForEach(rows, id: \.step) { StepView(row: $0) }
       }
       if rows.contains(where: { $0.state == .done }), !status.isWorking {
-        Note("Sessions of Claude Code that are already open change only when they are opened again.")
+        Note("Open your Claude Code sessions again. One that already has this app's plugin can run /reload-plugins.")
       }
     }
   }

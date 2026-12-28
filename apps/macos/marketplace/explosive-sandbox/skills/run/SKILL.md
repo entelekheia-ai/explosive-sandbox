@@ -52,7 +52,7 @@ Run the same script with one case and a short timeout. Check three things in the
 2. `enforced` has the strength you count on;
 3. `cut` is absent. When it is there, raise `outputBytes` or print less.
 
-Then start the long round. The changes a run makes to files are thrown away with its copy: print what you need, or write it to a file and read it with `sandbox_output`.
+Then start the long round. Tell the user that `/explosive-sandbox-status` shows it beside the chat. The changes a run makes to files are thrown away with its copy: print what you need, or write it to a file and read it with `sandbox_output`.
 
 ## 6. The answer is read for what it says
 

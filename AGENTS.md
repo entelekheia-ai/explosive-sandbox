@@ -81,7 +81,7 @@ shaped for Linux and Windows later.
   (`--lib`, `--test <name>`) to leave it out. The tests that say "free space fell" sample
   the whole disk. They wait for the other container tests, and still fail when another program writes: run one alone before believing it.
 - `claude plugin test apps/macos/marketplace/explosive-sandbox` — the tests of the hooks module of the app's plugin: its tools, its
-  questions and the `/sandbox-status` pane. The notice at the root is tested from a copy, since the command also takes every test below the folder:
+  questions and the `/explosive-sandbox-status` pane. The notice at the root is tested from a copy, since the command also takes every test below the folder:
   `t=$(mktemp -d) && git archive HEAD .claude-plugin hooks README.md | tar -xC "$t" && claude plugin test "$t"`.
 - `scripts/package-app.sh app|image|feed <out>` makes the released app, its disk image and the feed of updates; ad hoc without `SIGN_IDENTITY`. `.github/workflows/release.yml` runs it on a `v*` tag.
 - `scripts/notices.py` prints the licences of what is linked into the app, and fails for a crate that has no text: put it in `scripts/licences/`.

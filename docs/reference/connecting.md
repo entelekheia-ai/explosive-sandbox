@@ -32,7 +32,8 @@ variable, or with `EXPLOSIVE_SANDBOX_DATA`, the window shows the folders it will
 `CLAUDE_CODE_CLIENT_`). They also get `EXPLOSIVE_SANDBOX_SECURE`, `EXPLOSIVE_SANDBOX_PLUGIN_SECURE` and `EXPLOSIVE_SANDBOX_CONTAINER_SERVICE`, which can only
 ask for less than the policy allows: with one of the first two, the app saves no certificate either.
 
-Sessions that are already open change only when they are opened again.
+Sessions that are already open keep what they have until they are opened again. One that has the plugin of this app already, as after an update of the app,
+reads it again with `/reload-plugins`. When that warns that the tools would change, `/reload-plugins --force` goes on.
 
 ## When it is refused
 

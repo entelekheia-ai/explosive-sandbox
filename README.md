@@ -209,7 +209,7 @@ ended.
 
 ### More
 
-- [Queue and last runs](https://github.com/entelekheia-ai/explosive-sandbox/blob/main/docs/reference/queue-and-status.md): `status`, and `/sandbox-status` in Claude Code.
+- [Queue and last runs](https://github.com/entelekheia-ai/explosive-sandbox/blob/main/docs/reference/queue-and-status.md): `status`, and `/explosive-sandbox-status` in Claude Code.
 - [Disk ceiling](https://github.com/entelekheia-ai/explosive-sandbox/blob/main/docs/reference/disk-ceiling.md): `soft` watches, `hard` makes the kernel refuse the write.
 - [Verifying a run](https://github.com/entelekheia-ai/explosive-sandbox/blob/main/docs/reference/verify.md): what is compared, and what is asked of the network.
 

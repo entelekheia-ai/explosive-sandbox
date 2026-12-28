@@ -9,7 +9,7 @@ queue and the last runs, and `sandbox_output` reads what a run left. `sandbox_ve
 `sandbox_certificate_check` write and check a public declaration of a run that passed. Each call starts the app's own program, which ends with it: nothing keeps running between
 calls, and one run that fails touches no other.
 
-`/sandbox-status` opens a pane with the queue and the last runs beside the chat.
+`/explosive-sandbox-status` opens a pane with the queue and the last runs beside the chat.
 
 Claude Code asks you before a run uses a folder that your policy does not admit, checks packages on the network, starts Apple's
 container system or downloads its Linux kernel, and before a certificate is saved. The app's settings can answer some of these for you.
