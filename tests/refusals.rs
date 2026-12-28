@@ -81,6 +81,7 @@ fn the_mcp_server_lists_its_tools_with_their_schemas() {
         [
             "sandbox_certificate_check",
             "sandbox_certificate_save",
+            "sandbox_output",
             "sandbox_run",
             "sandbox_status",
             "sandbox_validate",
@@ -90,7 +91,7 @@ fn the_mcp_server_lists_its_tools_with_their_schemas() {
     for tool in tools {
         let argument = match tool["name"].as_str().unwrap() {
             "sandbox_status" => "recent",
-            "sandbox_verify" | "sandbox_certificate_save" => "run",
+            "sandbox_verify" | "sandbox_certificate_save" | "sandbox_output" => "run",
             "sandbox_certificate_check" => "file",
             _ => "argv",
         };

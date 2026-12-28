@@ -56,7 +56,8 @@ pub fn run_text(
     {
         return Verdict::refused(refusal, None, None).into();
     }
-    let (policy, run) = match crate::document::validate_text(text, policy_path) {
+    let once = context.allowed_once.as_deref();
+    let (policy, run) = match crate::document::validate_with(text, policy_path, once) {
         Ok(ok) => ok,
         Err(refusal) => return Verdict::refused(refusal, None, None).into(),
     };

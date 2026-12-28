@@ -126,7 +126,7 @@ test('a run moves from the waiters to the holders to the last runs, one look aft
   const { seen, clock } = engine(on, queue)
   await openPane($)
   await clock.advance(0)
-  expect(seen.runs[0]!.slice(1)).toEqual(['status', '--recent', '10'])
+  expect(seen.runs[0]!.slice(1)).toEqual(['status', '--for-a-person', '--recent', '10'])
   expect(seen.runs[0]![0]!.endsWith('/../../../MacOS/explosive-sandbox')).toBe(true)
   expect(seen.limits[0]).toBe(10_000)
   expect(await words($)).toBe(

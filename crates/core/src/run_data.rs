@@ -148,7 +148,7 @@ pub fn read(data: &Path, local_name: &str) -> Result<Option<RunData>, Refusal> {
 fn live_run(entry: StoredEntry, is_waiting: bool) -> RunData {
     let (argv, argv_cut) = command(&entry.data);
     RunData {
-        entry: status::queued(Some(entry), &Timestamp::now()),
+        entry: status::queued(Some(entry), &Timestamp::now(), status::Reader::Person),
         is_live: true,
         is_waiting,
         argv,
@@ -169,12 +169,18 @@ fn ended_run(entry: StoredEntry) -> RunData {
     let verdict = entry.data.get("verdict").filter(|_| stored);
     // Anything but a `false` leaves in doubt whether the output is whole.
     let whole = |of: &Value| of.get("truncated") == Some(&Value::Bool(false));
+    // What was cut is named since 0.3.0; before, one word stood for all of it.
+    let is_whole = |verdict: &Value, name: &str| match verdict.get("cut").and_then(Value::as_array)
+    {
+        Some(cut) => !cut.is_empty() && cut.iter().all(|one| one.is_string() && one != name),
+        None => whole(verdict),
+    };
     let printed = |name: &str| {
         let verdict = verdict?;
         let (text, cut) = shortened(verdict.get(name)?.as_str()?);
         Some(Text {
             text,
-            whole: whole(verdict) && !cut,
+            whole: is_whole(verdict, name) && !cut,
         })
     };
     let mut changed_files = Vec::new();
@@ -355,13 +361,11 @@ mod tests {
             (held.changed_files.len(), held.changed_files_left_out),
             (0, 0)
         );
-        let status = status::read(&data, 0).unwrap();
+        let status = status::read_for(status::Reader::Person, &data, 0, || None).unwrap();
         assert_eq!(timeless(&held.entry), timeless(&status.holders[0]));
-        assert!(
-            !serde_json::to_string(&held.entry)
-                .unwrap()
-                .contains("cargo\"")
-        );
+        // Another reader has nothing of the command.
+        let others = status::read(&data, 0).unwrap();
+        assert!(!serde_json::to_string(&others).unwrap().contains("cargo\""));
 
         let mut entry = fixture("queue-waiter-cut-command.json");
         let live = format!("r{}-0-20261210T140311123456789Z", std::process::id());

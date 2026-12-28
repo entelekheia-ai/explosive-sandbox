@@ -31,7 +31,9 @@ const MAX_FOLDER: usize = 1000;
 pub const MAX_BYTES: u64 = 64 << 10;
 
 /// How [`Declaration::by`] starts, before the version.
-const PROGRAM: &str = "explosive-sandbox ";
+const PROGRAM: &str = "ref:url:entelekheia.ai/p/explosive-sandbox@";
+/// How it started in what a build of 0.3.0 before its release wrote.
+const PROGRAM_BEFORE: &str = "explosive-sandbox ";
 
 /// What who asks for a declaration writes in it. Both texts are public: the method of the test does not belong in them, nor a flaw
 /// that is not mended.
@@ -60,7 +62,7 @@ impl Request {
     }
 }
 
-fn check_text(text: &str, most: usize) -> Result<(), String> {
+pub(crate) fn check_text(text: &str, most: usize) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err("is empty".to_owned());
     }
@@ -207,7 +209,8 @@ impl Declaration {
         }
         let By { by } =
             serde_json::from_str(text).map_err(|_| no("it does not say who wrote it"))?;
-        let own = by.strip_prefix(PROGRAM).and_then(version_of);
+        let own = { by.strip_prefix(PROGRAM) }.or_else(|| by.strip_prefix(PROGRAM_BEFORE));
+        let own = own.and_then(version_of);
         let own = own.ok_or_else(|| no("it does not name a version of explosive-sandbox"))?;
         if version_of(version).is_some_and(|here| own > here) {
             return Err(Refusal::unkeyed(

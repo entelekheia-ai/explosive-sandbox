@@ -472,6 +472,7 @@ mod tests {
 
     fn spec(argv: &str) -> RunSpec {
         RunSpec {
+            description: None,
             secure: false,
             argv: vec![argv.to_owned()],
             project: None,
@@ -500,7 +501,7 @@ mod tests {
                 queued_ms: 0,
                 stdout: stdout.into(),
                 stderr: stderr.into(),
-                truncated: false,
+                cut: Vec::new(),
                 changed_files: changed,
             },
         )
@@ -806,11 +807,13 @@ mod tests {
             "MARK-errors",
             vec![
                 ChangedFile {
+                    bytes: None,
                     path: "MARK-path".into(),
                     content: Some("MARK-content".into()),
                     truncated: false,
                 },
                 ChangedFile {
+                    bytes: None,
                     path: "MARK-binary".into(),
                     content: None,
                     truncated: false,
@@ -903,6 +906,7 @@ mod tests {
                     &text,
                     // A changed file's path counts against the cap with its content.
                     vec![ChangedFile {
+                        bytes: None,
                         path: "f".into(),
                         content: Some(fill.repeat(cap - 1)),
                         truncated: true,

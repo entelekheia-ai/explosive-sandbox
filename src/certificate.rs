@@ -80,6 +80,8 @@ pub(crate) fn spec_bytes(spec: &RunSpec) -> Vec<u8> {
             .keys()
             .map(|name| (name.clone(), String::new()))
             .collect::<BTreeMap<_, _>>(),
+        // The same test in other words is the same test.
+        description: None,
         ..spec.clone()
     };
     serde_json::to_vec(&bare).expect("a spec that was read from JSON is always JSON")
@@ -133,11 +135,16 @@ pub fn before_run(
     request: &Request,
     secure: bool,
     policy: Result<PathBuf, Refusal>,
+    once: &[PathBuf],
 ) -> Result<(), Refusal> {
     let data = data::canonical(&data::data_dir()?);
     // Before the policy is parsed: a file another user can write is not read at all.
     data::check_private(&data)?;
-    let (policy, _) = crate::document::validate_text(text, &policy?)?;
+    let project = spec.project.as_deref().and_then(|p| p.canonicalize().ok());
+    let own = once.iter().find(|folder| Some(*folder) == project.as_ref());
+    let (mut policy, _) =
+        crate::document::validate_with(text, &policy?, own.map(PathBuf::as_path))?;
+    policy.once.extend(once.iter().cloned());
     before(spec, request, secure, &policy)
 }
 
@@ -179,6 +186,24 @@ pub fn is_of(run: &str, repo: &Path, policy: &Policy) -> Result<(), Refusal> {
     verify::has_run_commit(&entry, repo).map(|_| ())
 }
 
+/// The folder that a person let the run `run` of the journal under `data` use, though the policy did not admit it.
+pub fn allowed_once(data: &Path, run: &str) -> Option<PathBuf> {
+    let entry = journal::find(data, run).ok()??;
+    entry.data.get("allowedOnce")?.as_str().map(PathBuf::from)
+}
+
+/// The root of the repository that holds `project`: where a declaration goes that is sent nowhere else.
+pub fn root(project: &Path) -> Option<PathBuf> {
+    root_of(project).ok().map(|(root, _)| root)
+}
+
+/// The refusal of a certificate that a model asked for and no person said yes to.
+pub fn unasked() -> Refusal {
+    no(
+        "a person has to say yes to its texts and its folder, and none did. They can save it in the app, in the run's details",
+    )
+}
+
 /// Whether the run `run` of the journal under `data` was of the project at `dir`, a canonical folder, and that folder is still there.
 pub fn ran_in(data: &Path, run: &str, dir: &Path) -> bool {
     let entry = journal::find(data, run).ok().flatten();
@@ -188,7 +213,7 @@ pub fn ran_in(data: &Path, run: &str, dir: &Path) -> bool {
 
 /// [`declare`] in the data directory of this process, under the user's policy at `policy`. Refuses also when the data
 /// directory is not the user's alone or the policy cannot be read, and when `secure`, by which the user asked that no text of a run
-/// be kept: a record is one more copy of it.
+/// be kept: a record is one more copy of it. The declaration can go to a folder of `once` too, which a person was shown.
 #[allow(clippy::too_many_arguments)]
 pub fn save(
     run: &str,
@@ -198,6 +223,7 @@ pub fn save(
     secure: bool,
     policy: Result<PathBuf, Refusal>,
     to: Option<Destination>,
+    once: &[PathBuf],
     ask: &dyn Fn() -> Result<Verification, Refusal>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Declared, Refusal> {
@@ -206,7 +232,8 @@ pub fn save(
     }
     let data = data::canonical(&data::data_dir()?);
     data::check_private(&data)?;
-    let policy = Policy::load(&policy?)?;
+    let mut policy = Policy::load(&policy?)?;
+    policy.once.extend(once.iter().cloned());
     declare(
         &data, run, project, request, spec, &policy, to, ask, cancelled,
     )

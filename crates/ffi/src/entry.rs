@@ -58,7 +58,10 @@ pub struct Entry {
     pub started_at: Option<String>,
     /// When the run ended, RFC 3339 in UTC.
     pub ended_at: Option<String>,
-    /// The command of a run that ended. A run in the queue has none here: `run` gives it.
+    /// What the caller says the run is for: its word, to be shown only beside `argv`.
+    #[uniffi(default = None)]
+    pub description: Option<String>,
+    /// The command of a run that ended. Of a run in the queue it has the start, and only beside a `description`: `run` gives it whole.
     pub argv: Option<Vec<String>>,
     /// How the run ended.
     pub verdict: Option<String>,
@@ -183,6 +186,7 @@ impl From<StatusEntry> for Entry {
             timeout_ms: count("/timeoutMs"),
             started_at: text("/startedAt"),
             ended_at: text("/endedAt"),
+            description: text("/description"),
             argv: at("/argv").and_then(argv),
             verdict: text("/verdict/verdict"),
             interruption: text("/verdict/interruption"),
@@ -289,6 +293,7 @@ mod tests {
             "timeoutMs": 60000,
             "startedAt": "2026-12-10T14:03:13Z",
             "endedAt": "2026-12-10T14:03:31Z",
+            "description": "Runs the tests",
             "argv": ["cargo", "test"],
             "omitted": {
                 "stdoutBytes": 5,
@@ -355,6 +360,7 @@ mod tests {
                 timeout_ms: Some(60000),
                 started_at: Some("2026-12-10T14:03:13Z".into()),
                 ended_at: Some("2026-12-10T14:03:31Z".into()),
+                description: Some("Runs the tests".into()),
                 argv: Some(vec!["cargo".into(), "test".into()]),
                 verdict: Some("ok".into()),
                 interruption: Some("why".into()),
@@ -412,6 +418,7 @@ mod tests {
             ("/timeoutMs", count(), |e| e.timeout_ms = None),
             ("/startedAt", text(), |e| e.started_at = None),
             ("/endedAt", text(), |e| e.ended_at = None),
+            ("/description", text(), |e| e.description = None),
             (
                 "/argv",
                 // One wrong item makes it another command, so none of it is shown.

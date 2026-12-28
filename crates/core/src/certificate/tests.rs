@@ -40,8 +40,9 @@ fn run(change: impl FnOnce(&mut Value, &mut Verification)) -> (StoredEntry, Veri
         queued_ms: 77_004,
         stdout: "MARK-stdout".into(),
         stderr: "MARK-stderr".into(),
-        truncated: false,
+        cut: Vec::new(),
         changed_files: vec![ChangedFile {
+            bytes: None,
             path: "MARK-changed".into(),
             content: Some("MARK-content".into()),
             truncated: false,
@@ -125,7 +126,10 @@ fn a_declaration_has_these_fields_and_nothing_else_of_the_run() {
     ]);
     all.sort_unstable();
     assert_eq!(fields(&most), all);
-    assert_eq!(most["by"], "explosive-sandbox 0.3.0");
+    assert_eq!(
+        most["by"],
+        "ref:url:entelekheia.ai/p/explosive-sandbox@0.3.0"
+    );
     assert_eq!(most["testFiles"], 3);
     assert_eq!(most["packages"]["cargo"]["locked"], 25);
     assert_eq!(most["enforced"]["filesystem"], "clone");
@@ -280,6 +284,16 @@ fn what_is_not_in_the_form_is_no_declaration() {
         with("by", json!("MARK 0.3.0")),
         with("by", json!("explosive-sandbox 0.3")),
         with("by", json!("explosive-sandbox +0.3.0")),
+        with(
+            "by",
+            json!("ref:url:entelekheia.ai/p/explosive-sandbox@0.3"),
+        ),
+        with(
+            "by",
+            json!("ref:url:entelekheia.ai/p/explosive-sandbox@0.3.0;x=y"),
+        ),
+        with("by", json!("ref:url:entelekheia.ai/p/other@0.3.0")),
+        with("by", json!("ref:pkg:cargo/explosive-sandbox@0.3.0")),
         with("commit", json!("MARK")),
         with("commit", json!(COMMIT.to_uppercase())),
         with("testedAt", json!("2026-12-2\u{661}")),

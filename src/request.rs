@@ -31,6 +31,10 @@ pub struct Asked<'a> {
     pub offline: bool,
     /// On whose word the comparison of the project it is given may use the network.
     pub asker: &'a dyn Fn(&Path) -> Asker,
+    /// The folder that a person let this run use, a canonical path. It counts only while the spec's project is that very folder.
+    pub folder: Option<&'a Path>,
+    /// Who has to say yes to the certificate: `None` for a person's own command, and else the folder that a person let it be written in, if one did.
+    pub certificate_in: Option<Option<&'a Path>>,
     /// The policy file; the user's when `None`.
     pub policy: Option<PathBuf>,
     /// End the run when the process that started this one ends.
@@ -51,7 +55,7 @@ pub struct Answers {
 pub fn carry_out(
     text: Result<String, Refusal>,
     asked: &Asked,
-    told: &mut dyn FnMut(&Verdict),
+    told: &mut dyn FnMut(&RunContext, &Verdict),
 ) -> Answers {
     let parsed: Option<RunSpec> = text
         .as_ref()
@@ -67,6 +71,12 @@ pub fn carry_out(
     process::take_requests(asked.with_parent);
     context.owner_start = process::start_of(std::process::id());
     let cancelled = || process::asked().is_some();
+    let project = parsed.as_ref().and_then(|spec| spec.project.as_deref());
+    let is_project = |folder: &&Path| {
+        let now = project.and_then(|project| project.canonicalize().ok());
+        now.as_deref() == Some(folder)
+    };
+    context.allowed_once = asked.folder.filter(is_project).map(Path::to_owned);
     let policy = || {
         asked
             .policy
@@ -74,10 +84,21 @@ pub fn carry_out(
             .map_or_else(data::policy_path_from_env, Ok)
     };
 
+    // The certificate's folder is for the certificate alone: the run does not get it.
+    let once: Vec<PathBuf> = { context.allowed_once.iter().cloned() }
+        .chain(asked.certificate_in.flatten().map(Path::to_owned))
+        .collect();
+    let unasked = match (&asked.certificate, asked.certificate_in, project) {
+        (Some(_), Some(said), Some(project)) if !context.secure => {
+            certificate::root(project).is_none_or(|root| said != Some(&root))
+        }
+        _ => false,
+    };
+
     // What would leave the run without its declaration refuses it before it starts.
     let barred = match (&asked.certificate, &parsed, &text) {
-        (Some(request), Some(spec), Ok(text)) => {
-            certificate::before_run(text, spec, request, context.secure, policy()).err()
+        (Some(request), Some(spec), Ok(text)) if !unasked => {
+            certificate::before_run(text, spec, request, context.secure, policy(), &once).err()
         }
         _ => None,
     };
@@ -91,17 +112,17 @@ pub fn carry_out(
     };
     // Before it is told, so a reader that has closed the pipe still leaves a line.
     journal::record_ended(&context, parsed.as_ref(), &ended.verdict, ended.provenance);
-    told(&ended.verdict);
+    told(&context, &ended.verdict);
     // After the answer, whatever is still to be compared: nobody waits for the deletion.
     if let Ok(data) = data::data_dir() {
         trash::start_emptying(&data::canonical(&data));
     }
 
     // The run has ended, and let go of its slot. One with no project has no commit either, which the answer says.
-    let project = parsed.as_ref().and_then(|spec| spec.project.as_deref());
     let project = project.unwrap_or(Path::new("/"));
     let for_certificate = asked.certificate.is_some()
         && barred.is_none()
+        && !unasked
         && !cancelled()
         && certificate::may_have(&context.local_name);
     let compared = (asked.verify || for_certificate).then(|| {
@@ -112,6 +133,9 @@ pub fn carry_out(
         if let Some(refusal) = barred {
             return Err(refusal);
         }
+        if unasked {
+            return Err(certificate::unasked());
+        }
         let unread = || Refusal::unkeyed("there is no declaration: the spec could not be read");
         certificate::save(
             &context.local_name,
@@ -121,6 +145,7 @@ pub fn carry_out(
             context.secure,
             policy(),
             None,
+            &once,
             &|| certificate::kept_of(compared.as_ref()),
             &cancelled,
         )

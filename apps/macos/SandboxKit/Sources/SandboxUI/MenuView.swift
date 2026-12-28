@@ -142,6 +142,7 @@ public struct MenuView: View {
             VStack(alignment: .leading, spacing: 2) {
               Text(verbatim: Shown.name(of: entry)).font(isFirst ? .headline : .body.weight(.medium)).lineLimit(1)
               Small(Self.details(entry))
+              SaidView(entry: entry)
             }
             Spacer(minLength: 0)
           }
@@ -210,6 +211,7 @@ public struct MenuView: View {
               }
               let reason = Shown.waitsFor(row.entry)
               if !reason.isEmpty { Note(reason) }
+              SaidView(entry: row.entry)
             }
           }
           .buttonStyle(RowButton())

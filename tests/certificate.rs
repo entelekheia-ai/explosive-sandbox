@@ -63,6 +63,25 @@ impl World {
         McpClient::start_with(&self.rig.data, &all, Stdio::inherit())
     }
 
+    /// The answer of the tool `name` as the plugin asks for it once a person let the certificate be written in `place`.
+    #[cfg(feature = "integration")]
+    fn approved(&self, name: &str, arguments: &Value, place: &Path) -> Value {
+        use std::io::Write;
+        let mut cmd = self.cmd();
+        cmd.args(["tool", name, "--certificate-approved"])
+            .arg(place);
+        let mut child = { cmd.stdin(Stdio::piped()).stdout(Stdio::piped()) }
+            .spawn()
+            .unwrap();
+        let arguments = common::called(name, arguments)["arguments"].to_string();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(arguments.as_bytes()).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        let said = String::from_utf8(out.stdout).unwrap();
+        serde_json::from_str(said.lines().last().unwrap()).unwrap()
+    }
+
     fn mcp(&self) -> McpClient {
         self.mcp_with(&[])
     }
@@ -654,7 +673,21 @@ mod with_runs {
 
         let mut asked = spec(&project, "true");
         asked["certificate"] = json!({"about": ABOUT, "reading": READING});
+        // With nobody to ask, the run goes on and leaves none.
         let answer = client.call("sandbox_run", &asked);
+        assert_eq!(answer["verdict"], "ok", "{answer}");
+        assert!(
+            none(&answer).contains("a person has to say yes"),
+            "{answer}"
+        );
+        // A yes is for the folder that was shown.
+        let answer = w.approved("sandbox_run", &asked, &w.rig.root);
+        assert!(
+            none(&answer).contains("a person has to say yes"),
+            "{answer}"
+        );
+        assert_eq!(status(&project), "");
+        let answer = w.approved("sandbox_run", &asked, &project);
         assert_eq!(answer["verification"]["result"], "verified", "{answer}");
         assert_eq!(
             file(&answer).parent().unwrap(),
@@ -697,17 +730,15 @@ mod with_runs {
         assert_eq!((code, lines.len()), (4, 3), "{lines:?}");
         assert_eq!(lines[1]["result"], "unconfirmed", "{lines:?}");
         assert!(none(&lines[2]).contains("not verified"), "{lines:?}");
-        let mut client = w.mcp();
         let mut asked = spec(&project, "true");
         asked["certificate"] = json!({"about": ABOUT, "reading": READING});
-        let answer = client.call("sandbox_run", &asked);
+        let answer = w.approved("sandbox_run", &asked, &project);
         assert!(none(&answer).contains("not verified"), "{answer}");
         assert_eq!(answer["verification"]["result"], "unconfirmed", "{answer}");
         asked["argv"] = json!(["/bin/sh", "-c", "exit 3"]);
-        let answer = client.call("sandbox_run", &asked);
+        let answer = w.approved("sandbox_run", &asked, &project);
         assert!(none(&answer).contains("did not end with 0"), "{answer}");
         assert_eq!(answer.get("verification"), None);
-        client.finish();
         assert!(!project.join(".explosive-sandbox").exists());
         assert!(!w.rig.data.join("certificates").exists());
     }
@@ -738,13 +769,13 @@ mod with_runs {
         assert!(record(&w, &file(&with)).join("spec.json").exists());
 
         let mut client = w.mcp();
-        let mut call = |spec: Option<&Value>| {
+        let call = |spec: Option<&Value>| {
             let mut arguments =
                 json!({"run": run, "repo": project, "about": ABOUT, "reading": READING});
             if let Some(spec) = spec {
                 arguments["spec"] = spec.clone();
             }
-            client.call("sandbox_certificate_save", &arguments)
+            w.approved("sandbox_certificate_save", &arguments, &project)
         };
         let answer = call(Some(&other));
         assert!(none(&answer).contains("spec is not the one"), "{answer}");
@@ -777,18 +808,30 @@ mod with_runs {
         let run = last_run(&w);
         let outside = tempfile::tempdir().unwrap();
         let outside = outside.path().canonicalize().unwrap();
-        let mut client = w.mcp();
         let mut asked =
             json!({"run": run, "repo": project, "about": ABOUT, "reading": READING, "to": outside});
-        let answer = client.call("sandbox_certificate_save", &asked);
+        let answer = w.approved("sandbox_certificate_save", &asked, &outside);
         assert_eq!(answer["refusal"]["key"], "projectPaths", "{answer}");
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
         let inside = w.rig.root.join("kept");
         std::fs::create_dir(&inside).unwrap();
         asked["to"] = json!(inside);
+        let mut client = w.mcp();
         let answer = client.call("sandbox_certificate_save", &asked);
-        assert!(file(&answer).starts_with(&inside), "{answer}");
+        assert!(
+            none(&answer).contains("a person has to say yes"),
+            "{answer}"
+        );
         client.finish();
+        // The yes was for the repository, and the file would go elsewhere.
+        let answer = w.approved("sandbox_certificate_save", &asked, &project);
+        assert!(
+            none(&answer).contains("a person has to say yes"),
+            "{answer}"
+        );
+        assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 0);
+        let answer = w.approved("sandbox_certificate_save", &asked, &inside);
+        assert!(file(&answer).starts_with(&inside), "{answer}");
 
         let mut cmd = w.cmd();
         cmd.args(["certificate", "save", "--run", &run, "--about", ABOUT]);

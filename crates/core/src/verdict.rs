@@ -111,6 +111,33 @@ pub struct Enforced {
     pub tree: TreeEnforcement,
 }
 
+/// What of a run's text was cut at the output cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Cut {
+    /// Standard output.
+    Stdout,
+    /// Standard error.
+    Stderr,
+    /// The files the run changed: the content of one, or files that are not listed.
+    Files,
+}
+
+impl Cut {
+    /// Those of the three that were cut.
+    pub fn of(stdout: bool, stderr: bool, files: bool) -> Vec<Cut> {
+        let all = [
+            (stdout, Cut::Stdout),
+            (stderr, Cut::Stderr),
+            (files, Cut::Files),
+        ];
+        all.iter()
+            .filter(|(cut, _)| *cut)
+            .map(|one| one.1)
+            .collect()
+    }
+}
+
 /// One file the run changed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -121,6 +148,9 @@ pub struct ChangedFile {
     pub content: Option<String>,
     /// The content was cut at the output cap.
     pub truncated: bool,
+    /// How many bytes the file has, a link its target; absent when an older version wrote this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
 }
 
 /// What a run returns.
@@ -148,8 +178,11 @@ pub struct Verdict {
     pub stdout: String,
     /// Captured standard error.
     pub stderr: String,
-    /// The output cap was hit; never changes `verdict`.
+    /// The output cap was hit; never changes `verdict`. `cut` says by what.
     pub truncated: bool,
+    /// What was cut when `truncated` is true; absent when nothing was, and when an older version wrote this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut: Vec<Cut>,
     /// Files the run changed.
     pub changed_files: Vec<ChangedFile>,
     /// Set exactly when `verdict` is `refused`.
@@ -179,8 +212,8 @@ pub struct RunOutcome {
     pub stdout: String,
     /// Captured standard error.
     pub stderr: String,
-    /// The output cap was hit.
-    pub truncated: bool,
+    /// What was cut at the output cap.
+    pub cut: Vec<Cut>,
     /// Files the run changed.
     pub changed_files: Vec<ChangedFile>,
 }
@@ -207,6 +240,7 @@ impl Verdict {
             stdout: String::new(),
             stderr: String::new(),
             truncated: false,
+            cut: Vec::new(),
             changed_files: Vec::new(),
             refusal: Some(refusal),
             interruption: None,
@@ -243,7 +277,8 @@ impl Verdict {
             queued_ms: run.queued_ms,
             stdout: run.stdout,
             stderr: run.stderr,
-            truncated: run.truncated,
+            truncated: !run.cut.is_empty(),
+            cut: run.cut,
             changed_files: run.changed_files,
             refusal: None,
             interruption: match (

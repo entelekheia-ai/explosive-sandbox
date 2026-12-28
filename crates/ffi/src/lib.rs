@@ -178,7 +178,9 @@ pub fn container_program() -> Result<String, CoreError> {
 pub fn status(data_dir: String, recent: u32) -> Result<Status, CoreError> {
     // On every target this is built for, a `u32` fits; what does not is over the limit anyway.
     let recent = usize::try_from(recent).unwrap_or(usize::MAX);
-    let status = core_status::read_on(absolute(&data_dir)?, recent, explosive_sandbox::machine)?;
+    let data = absolute(&data_dir)?;
+    let person = core_status::Reader::Person;
+    let status = core_status::read_for(person, data, recent, explosive_sandbox::machine)?;
     let entries = |of: Vec<_>| of.into_iter().map(Entry::from).collect();
     Ok(Status {
         format_version: status.format_version,

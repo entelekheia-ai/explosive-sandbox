@@ -38,7 +38,7 @@ use crate::spec::{BackendId, NetworkProfile};
 use crate::stage::Stage;
 use crate::state::Provenance;
 use crate::verdict::{
-    Enforced, FilesystemEnforcement, NetworkEnforcement, Observations, RunOutcome, Strength,
+    Cut, Enforced, FilesystemEnforcement, NetworkEnforcement, Observations, RunOutcome, Strength,
     TreeEnforcement,
 };
 
@@ -270,7 +270,7 @@ fn container_path_fn() -> Option<ContainerPathFn> {
 
 /// The user's home directory from the password database: `$HOME` is the caller's to change, and a
 /// host started with another `HOME` must still find the user's containers and lock.
-pub(super) fn user_home() -> Option<PathBuf> {
+pub(crate) fn user_home() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     // SAFETY: getpwuid_r writes only into `pw` and `buf`, both sized as passed; `out` is null or
     // points at `pw`, whose `pw_dir` points into `buf`, which outlives the read below.
@@ -889,7 +889,7 @@ impl Backend for NativeBackend {
                 queued_ms: 0,
                 stdout: String::from_utf8_lossy(&stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&stderr).into_owned(),
-                truncated: out_cut || err_cut || files_cut,
+                cut: Cut::of(out_cut, err_cut, files_cut),
                 changed_files,
             },
         })
@@ -1992,7 +1992,10 @@ mod acceptance {
         let before = rss();
         let (_s, r, took) = run_in(&rig, &run, "hostile");
         assert_eq!(r.observations.exit_code, Some(0), "{}", r.outcome.stderr);
-        assert!(r.outcome.truncated, "5000 files fit a cap of 100");
+        assert!(
+            r.outcome.cut.contains(&Cut::Files),
+            "5000 files fit a cap of 100"
+        );
         let bytes: usize = r.outcome.changed_files.iter().map(|c| c.path.len()).sum();
         assert!(bytes <= 100, "{bytes} bytes of paths");
         assert!(rss().saturating_sub(before) < 256 << 20, "host memory grew");

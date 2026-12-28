@@ -334,6 +334,9 @@ pub struct QueueData {
     /// or is prepared, and when it could not be written in time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
+    /// What the caller says the run is for ([`RunSpec::description`]); absent when it says nothing, or the run asked that no text of it be kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// The command, at most 8 KiB as JSON; absent when the run asked that no text of it be kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argv: Option<Vec<String>>,
@@ -417,6 +420,7 @@ impl QueueEntry {
                 waits_for: None,
                 timeout_ms: None,
                 started_at: None,
+                description: run.description.clone(),
                 argv: None,
                 argv_cut: None,
             },
@@ -446,12 +450,19 @@ pub struct JournalData {
     /// The backend; absent when the refusal came before one was chosen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<BackendId>,
+    /// What the caller says the run is for ([`RunSpec::description`]); absent when it says nothing, and with `omitted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// The spec's command; absent when the spec could not be read or the entry has `omitted`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argv: Option<Vec<String>>,
     /// The spec's project path; absent when it has none or could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<PathBuf>,
+    /// The project's folder, a canonical path, when a person let this one run use it though the policy did not admit it. Who may ask about
+    /// this run by that folder still may.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_once: Option<PathBuf>,
     /// The limits the spec asked for, before the policy filled the rest; absent when it could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<Limits>,
@@ -817,8 +828,10 @@ impl JournalEntry {
                 unnamed: run.unnamed,
                 ended_at: Timestamp::now().rfc3339(),
                 backend: verdict.backend,
+                description: run.description.clone(),
                 argv: spec.map(|s| s.argv.clone()),
                 project: spec.and_then(|s| s.project.clone()),
+                allowed_once: run.allowed_once.clone(),
                 limits: spec.map(|s| s.limits.clone()),
                 stage_ms: None,
                 files: None,
@@ -867,6 +880,7 @@ impl JournalEntry {
             stdout: String::new(),
             stderr: String::new(),
             truncated: verdict.truncated,
+            cut: verdict.cut.clone(),
             changed_files: Vec::new(),
             refusal: verdict.refusal.as_ref().map(|r| Refusal {
                 key: r.key.clone(),
@@ -881,6 +895,7 @@ impl JournalEntry {
         };
         let mut entry = JournalEntry::ended(run, spec, bare);
         entry.data.argv = None;
+        entry.data.description = None;
         entry.data.omitted = Some(omitted);
         entry
     }

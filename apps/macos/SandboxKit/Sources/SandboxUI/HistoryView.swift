@@ -184,6 +184,22 @@ public struct HistoryView: View {
   }
 }
 
+/// What the caller says a run is for and, under it, the command itself: never the one without the other.
+struct SaidView: View {
+  let entry: Entry
+
+  var body: some View {
+    let said = Shown.said(of: entry)
+    if !said.isEmpty, let argv = entry.argv {
+      VStack(alignment: .leading, spacing: 1) {
+        Small(said).lineLimit(1)
+        Text(verbatim: Shown.plain(Shown.command(argv), max: 200))
+          .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
+      }
+    }
+  }
+}
+
 /// A run in the list: its name, how it stands, and its command when the status has it.
 private struct HistoryRow: View {
   let entry: Entry
@@ -212,9 +228,10 @@ private struct HistoryRow: View {
         if isLive {
           let time = Shown.counting(isWaiting ? entry.elapsedMs : Shown.worked(entry, now: now))
           Small(joined(isWaiting ? "waiting" : Shown.work(of: entry).word, time, Shown.plain(entry.backend)))
+          SaidView(entry: entry)
         } else {
           OutcomeView(entry: entry)
-          command
+          if Shown.said(of: entry).isEmpty { command } else { SaidView(entry: entry) }
         }
       }
     }

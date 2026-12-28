@@ -113,9 +113,11 @@ public struct SaveRefusal: Equatable, Sendable {
     return RunFolder(run) == nil ? "The record does not say which run it is." : nil
   }
 
-  /// Opens the form for `target`. Does nothing while it is being saved.
+  /// Opens the form for `target`, what was tested being what its caller said of it, to be changed. Does nothing while it is being saved.
   public func open(_ target: RunFolder) {
-    if states[target.run] != .saving { states[target.run] = .editing(refusal: nil) }
+    guard states[target.run] != .saving else { return }
+    states[target.run] = .editing(refusal: nil)
+    if texts[target.run] == nil, let about = target.description { texts[target.run] = CertificateTexts(about: about) }
   }
 
   /// Closes the form, or takes what was saved from the screen. What was typed is kept.

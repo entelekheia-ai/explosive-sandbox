@@ -9,6 +9,7 @@ use schemars::JsonSchema;
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
+use crate::certificate::check_text;
 use crate::policy::Refusal;
 
 /// A sandbox backend a run can be sent to.
@@ -102,6 +103,9 @@ impl DiskMode {
     }
 }
 
+/// The most characters of a [`RunSpec::description`].
+pub const MAX_DESCRIPTION: usize = 120;
+
 /// One command to run in a disposable sandbox.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -128,6 +132,11 @@ pub struct RunSpec {
     /// Requested limits.
     #[serde(default)]
     pub limits: Limits,
+    /// What this run is for, in one plain sentence. The user sees it as yours, beside the command: in the queue, in the history and when
+    /// they are asked something about the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_DESCRIPTION))]
+    pub description: Option<String>,
     /// Keep no text of this run in the journal, only sizes: no command, output, or changed files. The
     /// verdict returned is complete. `false` turns off nothing the user's settings turned on.
     #[serde(default)]
@@ -157,6 +166,15 @@ fn unique_keys<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Strin
         }
     }
     d.deserialize_map(Unique)
+}
+
+impl RunSpec {
+    /// Refuses a description that is blank, too long, or has a character that is not seen as it is.
+    pub fn check_description(&self) -> Result<(), Refusal> {
+        let text = self.description.as_deref();
+        text.map_or(Ok(()), |text| check_text(text, MAX_DESCRIPTION))
+            .map_err(|why| Refusal::unkeyed(format!("the description {why}")))
+    }
 }
 
 fn has_parent_component(p: &Path) -> bool {
@@ -274,6 +292,7 @@ impl RunSpec {
     /// A `files` key and `cwd` are refused too when a component is `.git` in any letter case, and a key when it starts with
     /// [`TESTS`], or with its first folder, spelled as a disk that ignores case also takes it.
     pub fn check(&self) -> Result<(), Refusal> {
+        self.check_description()?;
         if self.argv.is_empty() {
             return Err(Refusal::unkeyed("argv must have at least one element"));
         }
@@ -346,6 +365,7 @@ mod tests {
 
     fn base() -> RunSpec {
         RunSpec {
+            description: None,
             secure: false,
             argv: vec!["true".into()],
             project: Some("/tmp/p".into()),

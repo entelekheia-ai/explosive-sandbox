@@ -93,6 +93,15 @@ function nameOf(e: Entry): string {
   return plain(e?.project) || '(unknown run)'
 }
 
+/** What the caller says the run is for, in quotes since it is the caller's word, and always beside the command itself; empty without either. */
+export function said(e: Entry): string {
+  const { description, argv, argvCut } = e?.envelope?.data ?? {}
+  const text = plain(description, 120)
+  if (!text || !Array.isArray(argv)) return ''
+  const command = plain(argv.filter(item => typeof item === 'string').join(' '), 80)
+  return command && `“${text}” · ${command}${argvCut === true && !command.endsWith('…') ? '…' : ''}`
+}
+
 const mib = (n: unknown) => (typeof n === 'number' ? `${n} MiB` : '')
 const join = (...parts: string[]) => parts.filter(p => p !== '').join(' · ')
 
@@ -302,6 +311,7 @@ function drawApp(
               {name(held)}
             </Text>
             {small(what(held))}
+            {small(said(held))}
           </Box>
         </Box>
         {line(
@@ -356,7 +366,12 @@ function drawApp(
       {waiters.length > 0 && (
         <Box flexDirection="column" gap={0.4}>
           <Text weight="semibold">{`${waiters.length} waiting`}</Text>
-          {longest.map(waiter => line(<Text wrap="truncate-end">{name(waiter)}</Text>, small(join(waitsFor(waiter), duration(waiter?.elapsedMs)))))}
+          {longest.map(waiter => (
+            <Box flexDirection="column">
+              {line(<Text wrap="truncate-end">{name(waiter)}</Text>, small(join(waitsFor(waiter), duration(waiter?.elapsedMs))))}
+              {small(said(waiter))}
+            </Box>
+          ))}
         </Box>
       )}
       <Box flexDirection="column" gap={0.5}>
@@ -392,6 +407,7 @@ function drawApp(
                 </Box>,
               )}
               {why && <Box paddingLeft={1.8}>{small(join(why, ago))}</Box>}
+              {said(run) && <Box paddingLeft={1.8}>{small(said(run))}</Box>}
             </Box>
           )
         })}
@@ -428,7 +444,7 @@ async function openIn($: EngineInterface, application: string, address: string):
 /** The status, from the app's program. A refusal is an answer, whatever the exit code. */
 async function ask($: EngineInterface): Promise<Answer> {
   try {
-    const argv = [program($), 'status', '--recent', String(RECENT)]
+    const argv = [program($), 'status', '--for-a-person', '--recent', String(RECENT)]
     return understand((await $.process.run(argv, { timeoutMs: READ_MS })).stdout)
   } catch {
     return undefined
@@ -593,6 +609,7 @@ export function registerPane(on: On): void {
         <Text dimColor wrap="truncate-end">
           {queued(held) || 'no details'}
         </Text>
+        {said(held) && <Text dimColor wrap="truncate-end">{said(held)}</Text>}
       </Box>
     )
     return (
@@ -631,6 +648,7 @@ export function registerPane(on: On): void {
                 <Text dimColor wrap="truncate-end">
                   {detail || 'no details'}
                 </Text>
+                {said(r) && <Text dimColor wrap="truncate-end">{said(r)}</Text>}
               </Box>
             )
           })}

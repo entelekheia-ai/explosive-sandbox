@@ -130,6 +130,9 @@ pub struct Policy {
     /// Whether a comparison may ask npm's registry, crates.io and the git hosts of Swift packages about a run's packages, which tells the first two their names and versions, and each host the address of the repository. Written only when it is not `allow`: a version that does not know the key refuses every run of a policy that has it.
     #[serde(default, skip_serializing_if = "VerifyNetwork::is_default")]
     pub verify_network: VerifyNetwork,
+    /// Folders that a person let one call use, canonical paths: each is admitted as itself, and nothing below it. Never in the file.
+    #[serde(skip)]
+    pub once: Vec<PathBuf>,
     /// The weakest disk enforcement a run may get: a spec may ask for `hard` under a `soft` floor,
     /// never for `soft` under a `hard` one. Absent in a policy file written before the key existed:
     /// `soft`.
@@ -240,6 +243,7 @@ impl Default for Policy {
     /// The safe default that `setup` writes: offline, one container backend, small limits.
     fn default() -> Self {
         Policy {
+            once: Vec::new(),
             memory_mib: Bound {
                 default: 512,
                 max: 2048,
@@ -342,21 +346,10 @@ fn check_bound<T: PartialOrd + Default + Display>(name: &str, b: &Bound<T>) -> R
 }
 
 impl Policy {
-    /// The keys that leave something to the user's word, for one who can ask for it: what a run would be refused, or do without,
-    /// unless the user says yes.
-    pub fn asks(&self) -> Vec<&'static str> {
-        let service = ContainerService::effective(self) == Ok(ContainerService::Refuse);
-        let network = self.verify_network == VerifyNetwork::Ask;
-        [("containerService", service), ("verifyNetwork", network)]
-            .into_iter()
-            .filter_map(|(key, is_open)| is_open.then_some(key))
-            .collect()
-    }
-
     /// Whether `real`, a canonical path, is under one of [`project_paths`](Policy::project_paths), compared by path
     /// component after the links of each entry are resolved. An entry that does not exist holds nothing.
     pub fn admits_project(&self, real: &Path) -> bool {
-        under_any(real, &self.project_paths)
+        under_any(real, &self.project_paths) || self.once.iter().any(|once| once == real)
     }
 
     /// Reads and validates the policy file at `path`.
@@ -860,6 +853,7 @@ mod tests {
 
     fn spec() -> RunSpec {
         RunSpec {
+            description: None,
             secure: false,
             argv: vec!["true".into()],
             project: None,
@@ -1411,29 +1405,6 @@ mod tests {
         v.as_object_mut().unwrap().remove("masks");
         let p = load_str(&v.to_string()).unwrap();
         assert!(p.project_paths.is_empty() && p.masks.is_empty());
-    }
-
-    #[test]
-    fn what_waits_for_the_users_word_is_what_the_policy_leaves_open() {
-        let asks = |service, network| {
-            let policy = Policy {
-                container_service: service,
-                verify_network: network,
-                ..Policy::default()
-            };
-            policy.asks()
-        };
-        use ContainerService as Service;
-        assert_eq!(
-            Policy::default().asks(),
-            ["containerService", "verifyNetwork"]
-        );
-        assert_eq!(asks(Service::Start, VerifyNetwork::Ask), ["verifyNetwork"]);
-        assert_eq!(
-            asks(Service::Refuse, VerifyNetwork::Never),
-            ["containerService"]
-        );
-        assert_eq!(asks(Service::Never, VerifyNetwork::Allow), [""; 0]);
     }
 
     /// Two versions share one policy file, and the older refuses a key it does not know: `setup` writes none that is new.

@@ -204,7 +204,7 @@ pub struct StatusEntry {
 /// The status of the data directory `data`, with at most `recent` runs that ended. Creates nothing in a
 /// directory that has no queue and no journal.
 ///
-/// The command of a run that holds a slot or waits is left out, and `clipped` does not say so:
+/// The command of a run that holds a slot or waits is left out, or is its first 512 bytes for a [`Reader::Person`], and `clipped` does not say so:
 /// [`run_data::read`](crate::run_data::read) gives it for one run.
 ///
 /// Refuses when `recent` is over [`MAX_READ`], when the data directory, the queue or the journal is one another user can change, when the
@@ -217,6 +217,25 @@ pub fn read(data: &Path, recent: usize) -> Result<Status, Refusal> {
 /// [`read`] with what `machine` says of the machine, and without it when that is `None`: runs are then said to go one at a time. It is asked
 /// after the queue and what the runs use are read, as an admission does, so that no memory is shown as free twice.
 pub fn read_on(
+    data: &Path,
+    recent: usize,
+    machine: impl FnOnce() -> Option<Machine>,
+) -> Result<Status, Refusal> {
+    read_for(Reader::Any, data, recent, machine)
+}
+
+/// Who reads a status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reader {
+    /// A model, a script, or what is not known: it is told neither the command nor the description of a run that lives.
+    Any,
+    /// The person at a screen of ours: it has the start of that command, with the description beside it.
+    Person,
+}
+
+/// [`read_on`] for `reader`.
+pub fn read_for(
+    reader: Reader,
     data: &Path,
     recent: usize,
     machine: impl FnOnce() -> Option<Machine>,
@@ -286,13 +305,13 @@ pub fn read_on(
             .zip(usage)
             .map(|(entry, usage)| StatusEntry {
                 usage,
-                ..queued(entry, &taken_at)
+                ..queued(entry, &taken_at, reader)
             })
             .collect(),
         waiters: queue
             .waiters
             .into_iter()
-            .map(|e| queued(Some(e), &taken_at))
+            .map(|e| queued(Some(e), &taken_at, reader))
             .collect(),
         recent: last.into_iter().map(with_answer).collect(),
     })
@@ -318,11 +337,44 @@ pub(crate) fn no_journal(e: std::io::Error) -> Refusal {
     Refusal::unkeyed(format!("cannot read the journal: {e}"))
 }
 
-/// The view of a run that holds a slot or waits, without its command, and with what it waits for beside its entry; `None` is a slot that cannot be read.
-pub(crate) fn queued(mut entry: Option<StoredEntry>, taken_at: &Timestamp) -> StatusEntry {
+/// The most bytes of the command of a live run that is shown beside its description.
+const MAX_LIVE_COMMAND: usize = 512;
+const MAX_LIVE_ITEMS: usize = 32;
+
+/// The view of a run that holds a slot or waits, for a person with the start of its command, for another without it and its description, which is never shown alone, and with what it waits for beside its entry; `None` is a slot that cannot be read.
+pub(crate) fn queued(
+    mut entry: Option<StoredEntry>,
+    taken_at: &Timestamp,
+    reader: Reader,
+) -> StatusEntry {
     if let Some(data) = entry.as_mut().and_then(|e| e.data.as_object_mut()) {
-        data.remove("argv");
-        data.remove("argvCut");
+        let argv = data.remove("argv");
+        let was_cut = data.remove("argvCut").is_some_and(|cut| cut != false);
+        if reader == Reader::Any {
+            data.remove("description");
+        } else if let Some(argv) = argv.as_ref().and_then(Value::as_array) {
+            let mut left = MAX_LIVE_COMMAND;
+            let mut shown = Vec::new();
+            for item in argv.iter().filter_map(Value::as_str) {
+                let kept = truncate(item, left);
+                left -= kept.len();
+                shown.push(kept);
+                // More items would be cut as a list, and the entry said not to be whole.
+                if kept.len() < item.len() || left == 0 || shown.len() == MAX_LIVE_ITEMS {
+                    break;
+                }
+            }
+            let whole = shown.iter().map(|item| item.len()).sum::<usize>()
+                == argv
+                    .iter()
+                    .map(|item| item.as_str().map_or(1, str::len))
+                    .sum::<usize>();
+            let is_cut = was_cut || !whole || shown.len() < argv.len();
+            data.insert("argv".into(), shown.into());
+            if is_cut {
+                data.insert("argvCut".into(), true.into());
+            }
+        }
     }
     let data = entry.as_mut().and_then(|e| e.data.as_object_mut());
     let waits_for = data.and_then(|d| d.remove("waitsFor"));
@@ -403,11 +455,15 @@ fn bare_packages(packages: &mut Value) -> bool {
 
 /// The output of `status` and `sandbox_status` over this process's data directory, and whether it is a
 /// document: a [`Status`] on `machine`, or [`refused`], which also answers a `recent` over [`MAX_RECENT`].
-pub fn output(recent: Option<usize>, machine: fn() -> Option<Machine>) -> (Value, bool) {
+pub fn output(
+    reader: Reader,
+    recent: Option<usize>,
+    machine: fn() -> Option<Machine>,
+) -> (Value, bool) {
     let recent = recent.unwrap_or(DEFAULT_RECENT);
     let read_checked = |dir: PathBuf| {
         check_recent(recent, MAX_RECENT)?;
-        read_on(&dir, recent, machine)
+        read_for(reader, &dir, recent, machine)
     };
     match data::data_dir().and_then(read_checked) {
         Ok(status) => (
@@ -904,6 +960,35 @@ mod tests {
             assert_eq!(data["startedAt"], "2026-12-10T14:03:13.123456789Z");
         }
         assert!(!serde_json::to_string(&status).unwrap().contains("SECRET"));
+    }
+
+    /// Class: what a caller says of its run, shown with nothing of what it runs.
+    #[test]
+    fn a_description_of_a_live_run_never_stands_without_its_command() {
+        let of = |argv: Value| {
+            let data = json!({"description": "Runs the tests", "argv": argv});
+            let entry = StoredEntry {
+                id: "ref:unknown:x".into(),
+                sets: None,
+                data,
+            };
+            queued(Some(entry), &Timestamp::now(), Reader::Person)
+                .envelope
+                .unwrap()
+                .data
+        };
+        let short = of(json!(["rm", "-rf", "x"]));
+        assert_eq!(short["argv"], json!(["rm", "-rf", "x"]));
+        assert_eq!(short.get("argvCut"), None);
+        for long in [json!(["sh", "é".repeat(4000)]), json!(vec!["ab"; 3000])] {
+            let long = of(long);
+            assert_eq!(long["argvCut"], true);
+            assert!(
+                (40..2000).contains(&long["argv"].to_string().len()),
+                "{long}"
+            );
+        }
+        assert_eq!(of(json!(null)).get("argv"), None);
     }
 
     #[test]
@@ -1439,7 +1524,7 @@ mod tests {
         for (word, want) in [("memory", json!("memory")), ("a later word", Value::Null)] {
             waiter["data"]["waitsFor"] = json!(word);
             let entry = serde_json::from_value(waiter.clone()).unwrap();
-            let shown = queued(Some(entry), &Timestamp::now());
+            let shown = queued(Some(entry), &Timestamp::now(), Reader::Any);
             assert!(
                 shown
                     .envelope

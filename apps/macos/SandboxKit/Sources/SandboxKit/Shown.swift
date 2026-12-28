@@ -283,6 +283,12 @@ public enum Shown {
     return "\(bytes / unit).\(bytes % unit * 10 / unit) \(name)"
   }
 
+  /// What the caller says the run is for, in quotes since it is the caller's word. Empty with no command to show beside it.
+  public static func said(of entry: Entry) -> String {
+    let text = plain(entry.description, max: 120)
+    return text.isEmpty || entry.argv?.isEmpty != false ? "" : "“\(text)”"
+  }
+
   /// The command as one text, as a shell would take it: an item that is empty or has more than letters, digits and
   /// `@%+=:,./_-` stands in single quotes, so that where each item ends can be seen. It still is to go through
   /// `plain` or `visible`.

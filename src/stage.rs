@@ -843,6 +843,7 @@ impl Stage {
                 path: rel.to_owned(),
                 content: None,
                 truncated: false,
+                bytes: Some(stat.size),
             };
             if kind != Kind::Link
                 && let Some((bytes, over)) = read_at(parent, name, left)

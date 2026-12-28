@@ -298,7 +298,7 @@ fn plugin_server_run(
             "clientInfo": {"name": "test", "version": "0"}}}),
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {"name": "sandbox_run", "arguments": spec}}),
+            "params": common::called("sandbox_run", spec)}),
     ] {
         writeln!(stdin, "{message}").unwrap();
     }

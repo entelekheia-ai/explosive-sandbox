@@ -135,9 +135,13 @@ fn a_spec_that_cannot_be_read_adds_one_line_without_a_command() {
 #[test]
 fn an_mcp_run_adds_one_line() {
     let rig = Rig::new();
-    let verdict = rig.run_mcp(&refused_spec("MARK"));
+    let mut verdict = rig.run_mcp(&refused_spec("MARK"));
     let lines = lines(&rig.data);
     assert_eq!(lines.len(), 1);
+    // The answer also says the run's name, by which its output is read.
+    let name = verdict.as_object_mut().unwrap().remove("run").unwrap();
+    assert_eq!(lines[0]["data"]["localName"], name);
+    assert_eq!(lines[0]["data"]["description"], "A test");
     assert_eq!(lines[0]["data"]["entry"], "mcp");
     assert_eq!(lines[0]["data"]["verdict"], verdict);
     assert_eq!(lines[0]["data"]["verdict"]["enforced"], Value::Null);
@@ -255,7 +259,7 @@ fn secure_mcp(data: &Path, spec: &Value) -> Value {
         }}),
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {"name": "sandbox_run", "arguments": spec}}),
+            "params": common::called("sandbox_run", spec)}),
     ] {
         writeln!(stdin, "{message}").unwrap();
     }
@@ -490,8 +494,15 @@ mod with_a_backend {
                 "{verdict}"
             );
             assert_eq!(line["data"]["verdict"]["enforced"], verdict["enforced"]);
-            assert_eq!(line["data"]["verdict"], verdict);
             assert_eq!(line["data"]["backend"], "macos-native");
+            // A tool's answer has the name of the run and leaves out what is in the files.
+            let (mut kept, mut said) = (line["data"]["verdict"].clone(), verdict);
+            if let Some(name) = said.as_object_mut().unwrap().remove("run") {
+                assert_eq!(line["data"]["localName"], name);
+                let file = kept["changedFiles"][0].as_object_mut().unwrap();
+                assert_eq!(file.remove("content").unwrap(), "MARK-content\n");
+            }
+            assert_eq!(kept, said);
         }
     }
 

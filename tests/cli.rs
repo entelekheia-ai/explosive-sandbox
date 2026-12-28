@@ -352,7 +352,7 @@ fn tools_names_every_folder_whose_files_change_with_the_queue_and_the_journal() 
     let said: serde_json::Value = serde_json::from_slice(&out.unwrap().stdout).unwrap();
     let folders = ["queue/waiting", "queue", "journal"].map(|f| data.join(f));
     assert_eq!(said["watch"], serde_json::json!(folders));
-    assert_eq!(said["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(said["tools"].as_array().unwrap().len(), 7);
 }
 
 /// What a model sends to a tool can have a secret, and a refusal goes into a conversation.
@@ -366,17 +366,23 @@ fn a_tool_that_cannot_be_called_so_says_it_without_what_it_was_given() {
         ("sandbox_certificate_save", r#"{"spec":"S3CRET"}"#),
         ("sandbox_certificate_check", "S3CRET"),
         ("sandbox_other", r#"{"a":"S3CRET"}"#),
-        ("sandbox_run", r#"{"argv":["true"],"verify":"S3CRET"}"#),
-        ("sandbox_run", r#"{"argv":["true"],"env":{"A":["S3CRET"]}}"#),
+        (
+            "sandbox_run",
+            r#"{"description":"d","argv":["true"],"verify":"S3CRET"}"#,
+        ),
+        (
+            "sandbox_run",
+            r#"{"description":"d","argv":["true"],"env":{"A":["S3CRET"]}}"#,
+        ),
         ("sandbox_run", r#"[{"argv":["true"],"env":{"A":"S3CRET"}}]"#),
         ("sandbox_run", r#""{\"env\":{\"A\":\"S3CRET\"}}""#),
         (
             "sandbox_run",
-            r#"{"argv":["true"],"secure":true,"certificate":{"about":["S3CRET"]}}"#,
+            r#"{"description":"d","argv":["true"],"secure":true,"certificate":{"about":["S3CRET"]}}"#,
         ),
         (
             "sandbox_run",
-            r#"{"secure":true,"argv":["echo","S3CRET"],"files":{"a":"b"},"secure":false}"#,
+            r#"{"description":"d","secure":true,"argv":["echo","S3CRET"],"files":{"a":"b"},"secure":false}"#,
         ),
     ] {
         let mut child = common::bin()

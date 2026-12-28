@@ -4,8 +4,10 @@
 mod backend;
 mod certificate;
 mod compose;
+mod consent;
 mod machine;
 mod mcp;
+mod output;
 mod packages;
 mod process;
 mod repo;
@@ -89,6 +91,9 @@ enum Command {
         /// Policy file; default `$EXPLOSIVE_SANDBOX_DATA/policy.json`, else the Application Support one.
         #[arg(long)]
         policy: Option<PathBuf>,
+        /// What the run is for, in one plain sentence, shown beside its command; in place of the spec's own.
+        #[arg(long, value_name = "TEXT")]
+        description: Option<String>,
         /// Keep no text of the run in the journal, only sizes; the printed verdict is complete.
         #[arg(long)]
         secure: bool,
@@ -125,6 +130,9 @@ enum Command {
         /// How many ended runs to show, 100 at most.
         #[arg(long, default_value_t = status::DEFAULT_RECENT)]
         recent: usize,
+        /// For a screen that a person looks at: with the start of the command of the runs that live, and what their callers say of them.
+        #[arg(long, hide = true)]
+        for_a_person: bool,
     },
     /// Compare the files a recorded run started from with a git commit, running no git, and print a report as JSON. The
     /// exit code is 0 when it is verified, 1 when something differs, 2 when there is no answer, and 3 when nothing differs
@@ -170,7 +178,25 @@ enum Command {
         /// `verifyNetwork` is `ask`.
         #[arg(long, value_name = "DIR")]
         network_approved: Option<PathBuf>,
+        /// The user let this one run use this folder, a canonical path, and no other, though the policy does not admit it.
+        #[arg(long, value_name = "DIR")]
+        folder_approved: Option<PathBuf>,
+        /// The user was shown the texts of the certificate and this folder, a canonical path, and let it be written there.
+        #[arg(long, value_name = "DIR")]
+        certificate_approved: Option<PathBuf>,
+        /// The run that is asked about was started by the session that asks.
+        #[arg(long)]
+        own_run: bool,
     },
+    /// Print what of one call of the tool `name`, whose arguments are the JSON on standard input, waits for the user's word, and what they are to be shown.
+    #[command(hide = true)]
+    Needs {
+        /// The tool, as `tools` names it.
+        name: String,
+    },
+    /// Add a folder, a canonical path, to the policy's `projectPaths`, once the user was shown it and said yes.
+    #[command(hide = true)]
+    AllowFolder { folder: PathBuf },
     /// Serve the `sandbox_run`, `sandbox_validate`, `sandbox_status`, `sandbox_verify`, `sandbox_certificate_save` and
     /// `sandbox_certificate_check` tools over MCP on standard input and output.
     Mcp {
@@ -312,6 +338,18 @@ fn read_spec(source: &str) -> Result<String, Refusal> {
 }
 
 /// Prints one line to standard output; `false` when it could not be written (a closed pipe).
+/// The spec `text` with this description. A text that is refused as it is stays as it is, one with a name twice too: read into a map it would lose one.
+fn with_description(text: String, description: &str) -> String {
+    let once = explosive_sandbox_core::certificate::has_each_name_once(&text);
+    match serde_json::from_str(&text) {
+        Ok(serde_json::Value::Object(mut spec)) if once => {
+            spec.insert("description".into(), description.into());
+            serde_json::Value::from(spec).to_string()
+        }
+        _ => text,
+    }
+}
+
 fn print_line(line: &str) -> bool {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
@@ -347,22 +385,14 @@ pub fn command() -> u8 {
             if print_line(&text) { 0 } else { 1 }
         }
         Command::Validate { spec, policy } => {
-            let mut asks = Vec::new();
             let result = read_spec(&spec).and_then(|t| {
                 let policy_path = match policy {
                     Some(p) => p,
                     None => default_policy_path()?,
                 };
-                validate_text(&t, &policy_path).map(|(policy, resolved)| {
-                    asks = policy.asks();
-                    resolved
-                })
+                validate_text(&t, &policy_path).map(|(_, resolved)| resolved)
             });
-            let (mut out, ok) = validate_output(result);
-            if ok {
-                // For what starts runs for a model and can ask the user: a tool's answer has no use for it.
-                out["asks"] = asks.into();
-            }
+            let (out, ok) = validate_output(result);
             let code = if ok { 0 } else { 1 };
             if print_line(&out.to_string()) {
                 code
@@ -391,6 +421,7 @@ pub fn command() -> u8 {
         Command::Run {
             spec,
             policy,
+            description,
             secure,
             verify,
             certificate,
@@ -407,11 +438,17 @@ pub fn command() -> u8 {
                     .map(|(about, reading)| Request { about, reading }),
                 offline,
                 asker: &|_| verify::Asker::User,
+                folder: None,
+                certificate_in: None,
                 policy,
                 with_parent,
             };
+            let text = read_spec(&spec).map(|text| match &description {
+                Some(description) => with_description(text, description),
+                None => text,
+            });
             let mut printed = true;
-            let answers = request::carry_out(read_spec(&spec), &asked, &mut |verdict| {
+            let answers = request::carry_out(text, &asked, &mut |_, verdict| {
                 let text = serde_json::to_string(verdict).expect("a verdict serializes");
                 printed = print_line(&text);
             });
@@ -432,14 +469,34 @@ pub fn command() -> u8 {
             name,
             secure,
             network_approved,
+            folder_approved,
+            certificate_approved,
+            own_run,
         } => {
             let secure = secure || journal::secure_from_env();
-            let approved = network_approved.as_deref();
-            let printed = mcp::answer(&name, read_spec("-"), secure, approved, &mut |answer| {
+            let word = consent::Word {
+                folder: folder_approved,
+                network: network_approved,
+                certificate: certificate_approved,
+                is_own_run: own_run,
+            };
+            let printed = mcp::answer(&name, read_spec("-"), secure, &word, &mut |answer| {
                 print_line(&answer.to_string())
             });
             if printed { 0 } else { 1 }
         }
+        Command::Needs { name } => {
+            let needs = read_spec("-").map(|text| consent::needs(&name, &text));
+            let needs = needs.unwrap_or_else(|refusal| status::refused(&refusal));
+            if print_line(&needs.to_string()) { 0 } else { 1 }
+        }
+        Command::AllowFolder { folder } => match consent::allow_always(&folder) {
+            Ok(()) => 0,
+            Err(refusal) => {
+                eprintln!("{}", refusal.reason);
+                2
+            }
+        },
         Command::Stop { run } => {
             let stopped =
                 data::data_dir().and_then(|data| stop::stop(&data::canonical(&data), &run));
@@ -453,9 +510,16 @@ pub fn command() -> u8 {
                 1
             }
         }
-        Command::Status { recent } => {
+        Command::Status {
+            recent,
+            for_a_person,
+        } => {
             say_age();
-            let (out, ok) = status::output(Some(recent), machine);
+            let reader = match for_a_person {
+                true => status::Reader::Person,
+                false => status::Reader::Any,
+            };
+            let (out, ok) = status::output(reader, Some(recent), machine);
             match (print_line(&out.to_string()), ok) {
                 (true, true) => 0,
                 (true, false) => 2,
@@ -588,6 +652,10 @@ fn certificate_command(action: CertificateAction) -> u8 {
                         .map_err(|_| Refusal::unkeyed("the spec is not a run spec"))
                 })
             });
+            let once = data::data_dir()
+                .ok()
+                .and_then(|data| certificate::allowed_once(&data::canonical(&data), &run));
+            let once = Vec::from_iter(once);
             let declared = spec.transpose().and_then(|spec| {
                 certificate::save(
                     &run,
@@ -600,6 +668,7 @@ fn certificate_command(action: CertificateAction) -> u8 {
                         folder,
                         by_policy: false,
                     }),
+                    &once,
                     &|| {
                         let asked = compared(&run, &repo, None, offline, policy.clone());
                         certificate::kept_of(Some(&asked))

@@ -2,7 +2,7 @@
 //! What a run is before it is validated or queued: its `ref:` identifier, its local name and the
 //! entrance it came through.
 
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ref_id::{BuildParts, FolderFacts, NameInput, NameUse, QualifierValue};
@@ -28,6 +28,10 @@ pub struct RunContext {
     /// Whether no text of the run is kept: its queue entry has no command, and its journal line has sizes in
     /// place of text.
     pub secure: bool,
+    /// What the caller says the run is for; `None` too for a run that keeps no text, and for a text that is refused.
+    pub description: Option<String>,
+    /// The folder that a person let this run use though the policy does not admit it, a canonical path; `None` from [`mint`](Self::mint).
+    pub allowed_once: Option<PathBuf>,
     /// When this process started, given by one that takes a signal as a request to end this run and owns no other; `None` from
     /// [`mint`](Self::mint).
     pub owner_start: Option<String>,
@@ -51,6 +55,7 @@ impl RunContext {
             },
         };
         let when = Timestamp::next();
+        let secure = secure || spec.is_some_and(|s| s.secure);
         RunContext {
             id: identify(parts, &when),
             local_name: format!(
@@ -61,7 +66,11 @@ impl RunContext {
             ),
             entry,
             unnamed,
-            secure: secure || spec.is_some_and(|s| s.secure),
+            secure,
+            description: spec
+                .filter(|spec| !secure && spec.check_description().is_ok())
+                .and_then(|spec| spec.description.clone()),
+            allowed_once: None,
             owner_start: None,
         }
     }
@@ -87,8 +96,12 @@ impl RunContext {
 /// Adds this reading's qualifiers to `parts` and builds the identifier.
 fn identify(mut parts: BuildParts, when: &Timestamp) -> String {
     let instrument = ref_id::build(&BuildParts {
-        r#type: "pkg".into(),
-        locator: concat!("cargo/explosive-sandbox@", env!("CARGO_PKG_VERSION")).into(),
+        r#type: "url".into(),
+        locator: concat!(
+            "entelekheia.ai/p/explosive-sandbox@",
+            env!("CARGO_PKG_VERSION")
+        )
+        .into(),
         ..Default::default()
     })
     .expect("this package's own name and version are well formed");
@@ -334,7 +347,7 @@ mod tests {
         assert!(!a.id.contains("s3cret"));
         assert_eq!(a.unnamed, None);
         let by = concat!(
-            ";by=ref:pkg:cargo/explosive-sandbox@",
+            ";by=ref:url:entelekheia.ai/p/explosive-sandbox@",
             env!("CARGO_PKG_VERSION"),
             ";when="
         );

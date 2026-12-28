@@ -31,7 +31,7 @@ use crate::spec::{BackendId, DiskMode, NetworkProfile};
 use crate::stage::{Stage, image};
 use crate::state::{ImageUsed, Provenance};
 use crate::verdict::{
-    Enforced, FilesystemEnforcement, NetworkEnforcement, Observations, RunOutcome, Strength,
+    Cut, Enforced, FilesystemEnforcement, NetworkEnforcement, Observations, RunOutcome, Strength,
     TreeEnforcement,
 };
 
@@ -1693,7 +1693,7 @@ impl Gated<'_, '_> {
                 queued_ms: 0,
                 stdout: String::from_utf8_lossy(&stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&stderr).into_owned(),
-                truncated: out_cut || err_cut || files_cut,
+                cut: Cut::of(out_cut, err_cut, files_cut),
                 changed_files,
             },
         })

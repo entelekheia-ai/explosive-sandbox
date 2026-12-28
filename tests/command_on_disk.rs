@@ -152,7 +152,7 @@ fn start_into(rig: &Rig, way: &Way, out: Stdio) -> Running {
             }}),
             json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                "params": {"name": "sandbox_run", "arguments": spec}}),
+            "params": common::called("sandbox_run", &spec)}),
         ]
         .map(|m| format!("{m}\n"))
         .concat()
@@ -201,11 +201,18 @@ fn files_with_the_secret(dir: &Path) -> Vec<String> {
     fn walk(dir: &Path, base: &Path, found: &mut Vec<String>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            let kind = path.symlink_metadata().unwrap().file_type();
+            // What a run uses is written anew each second, by a file that then takes the name of the old one.
+            let kind = match path.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                there => there.unwrap().file_type(),
+            };
             if kind.is_dir() {
                 walk(&path, base, found);
             } else if kind.is_file() {
-                let bytes = std::fs::read(&path).unwrap();
+                let bytes = match std::fs::read(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    read => read.unwrap(),
+                };
                 if bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()) {
                     let name = path.strip_prefix(base).unwrap();
                     found.push(name.display().to_string());

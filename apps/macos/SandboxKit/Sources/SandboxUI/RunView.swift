@@ -207,6 +207,8 @@ struct RunView: View {
     ScrollView {
       VStack(alignment: .leading, spacing: 16) {
         section("Command") {
+          let said = Shown.said(of: entry)
+          if !said.isEmpty { Text(verbatim: said).textSelection(.enabled) }
           if let command = run.command {
             let isLong = command.utf8.count > 400 || command.utf8.reduce(0) { $1 == 0x0A ? $0 + 1 : $0 } >= 6
             let isWhole = !isLong || unfolded == entry.id
@@ -265,6 +267,9 @@ struct RunView: View {
             let enforced = entry.enforced ?? []
             if enforced.isEmpty { Note("The record does not say what was enforced.") }
             facts(enforced.map { (Shown.plain($0.name), Shown.plain($0.value)) })
+            if enforced.contains(where: { $0.name == "disk" && $0.value == "soft" }) {
+              Note("The disk ceiling was soft: your Mac measured the folder and could be late. With “hard”, the system refuses the write.")
+            }
           }
         }
       }

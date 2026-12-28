@@ -146,6 +146,16 @@ impl Rig {
     }
 }
 
+/// A call of the tool `name`, with the description that a run of a model has to have, when `arguments` has none.
+#[allow(dead_code)]
+pub fn called(name: &str, arguments: &Value) -> Value {
+    let mut arguments = arguments.clone();
+    if name == "sandbox_run" && arguments.is_object() && arguments["description"].is_null() {
+        arguments["description"] = json!("A test");
+    }
+    json!({"name": name, "arguments": arguments})
+}
+
 /// A policy allowing both backends, projects under `root`, and the masks given.
 pub fn policy(root: &Path, masks: &[&str], image: &str) -> Value {
     json!({
@@ -392,7 +402,7 @@ impl McpClient {
 
     /// Sends a `tools/call` without waiting; see [`McpClient::send_request`].
     pub fn send_call(&mut self, name: &str, arguments: &Value) -> u64 {
-        self.send_request("tools/call", json!({"name": name, "arguments": arguments}))
+        self.send_request("tools/call", called(name, arguments))
     }
 
     /// The structured content of the next answer to arrive, whichever call it answers.
@@ -437,7 +447,7 @@ impl McpClient {
 
     /// `tools/call` of `name`; the structured content of its result, asserting it is not a tool error.
     pub fn call(&mut self, name: &str, arguments: &Value) -> Value {
-        let reply = self.request("tools/call", json!({"name": name, "arguments": arguments}));
+        let reply = self.request("tools/call", called(name, arguments));
         assert!(reply["error"].is_null(), "{reply}");
         assert_ne!(reply["result"]["isError"], json!(true), "{reply}");
         reply["result"]["structuredContent"].clone()
