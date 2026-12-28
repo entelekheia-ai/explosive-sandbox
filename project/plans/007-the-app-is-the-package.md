@@ -828,6 +828,12 @@ track either settles its items or says why not.
 - Decision: up to four runs at once, by the memory that is free, is the default, and is not looked at again.
   Rationale: the maintainer's word. It ends the sampling of a working day that Track 4 was to bring first.
   Date / Author: 2026-12-27, Danilo Borges.
+- Decision: the app saves the declaration of a run too, in the run's repository or in a folder the person picks,
+  always as `.explosive-sandbox/journal/` in it. The command does the writing, with a new `--to`, and so does
+  its tool, there only under `projectPaths`.
+  Rationale: the maintainer's, who wants the app to do what the command does. The app writes no public text by
+  itself: it asks for both, and says that they are public.
+  Date / Author: 2026-12-27, Danilo Borges.
 
 ## Outcomes & Retrospective
 

@@ -769,6 +769,39 @@ mod with_runs {
         assert!(none(&answer).contains("no such run"), "{answer}");
     }
 
+    #[test]
+    fn a_person_saves_in_any_folder_and_a_model_only_where_the_policy_says() {
+        let w = World::native();
+        let project = w.repo("p", &[("a", "1")]);
+        w.run(&spec(&project, "true"), &[]);
+        let run = last_run(&w);
+        let outside = tempfile::tempdir().unwrap();
+        let outside = outside.path().canonicalize().unwrap();
+        let mut client = w.mcp();
+        let mut asked =
+            json!({"run": run, "repo": project, "about": ABOUT, "reading": READING, "to": outside});
+        let answer = client.call("sandbox_certificate_save", &asked);
+        assert_eq!(answer["refusal"]["key"], "projectPaths", "{answer}");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        let inside = w.rig.root.join("kept");
+        std::fs::create_dir(&inside).unwrap();
+        asked["to"] = json!(inside);
+        let answer = client.call("sandbox_certificate_save", &asked);
+        assert!(file(&answer).starts_with(&inside), "{answer}");
+        client.finish();
+
+        let mut cmd = w.cmd();
+        cmd.args(["certificate", "save", "--run", &run, "--about", ABOUT]);
+        cmd.args(["--reading", READING, "--repo"]).arg(&project);
+        let (code, lines) = w.lines({
+            cmd.arg("--to").arg(&outside);
+            cmd
+        });
+        assert_eq!(code, 0, "{lines:?}");
+        assert!(file(&lines[0]).starts_with(outside.join(".explosive-sandbox/journal")));
+        assert_eq!(status(&project), "");
+    }
+
     /// Each way of saying that no text is to be kept holds for `save` too: a record is a copy of the text that no rotation removes.
     #[test]
     fn save_is_refused_where_secure_is_on() {

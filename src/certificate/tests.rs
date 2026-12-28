@@ -145,6 +145,7 @@ impl World {
             &request(),
             spec,
             &self.policy,
+            None,
             &|| self.ask(run, folder),
             &|| false,
         )
@@ -359,6 +360,68 @@ fn nothing_is_written_through_what_is_in_the_place_of_a_folder() {
     }
 }
 
+/// Class: a folder that whoever asks chose. It has the same folders in it as a repository, and the repository gets nothing.
+#[test]
+fn another_folder_has_the_declaration_and_only_what_the_policy_admits_when_a_model_names_it() {
+    use std::os::unix::fs::symlink;
+    let w = world();
+    let run = w.record(PASSED);
+    let to = |folder: &str, by_policy| {
+        let folder = w.rig.at(folder);
+        declare(
+            &w.data(),
+            &run,
+            &w.rig.at("p"),
+            &request(),
+            None,
+            &Policy {
+                project_paths: vec![w.rig.at("p"), w.rig.at("admitted")],
+                ..w.policy.clone()
+            },
+            Some(Destination {
+                folder: &folder,
+                by_policy,
+            }),
+            &|| w.ask(&run, "p"),
+            &|| false,
+        )
+    };
+    for folder in ["admitted", "elsewhere"] {
+        std::fs::create_dir(w.rig.at(folder)).unwrap();
+    }
+    symlink(w.rig.at("elsewhere"), w.rig.at("admitted/link")).unwrap();
+    for (folder, by_policy) in [
+        ("elsewhere", true),
+        ("admitted/link", true),
+        ("none", false),
+    ] {
+        let refusal = to(folder, by_policy).unwrap_err();
+        let is_policys = refusal.key.as_deref() == Some("projectPaths");
+        assert_eq!(is_policys, by_policy, "{folder}: {refusal:?}");
+    }
+    assert_eq!(names(&w.rig.at("elsewhere")), Vec::<String>::new());
+    w.wrote_nothing();
+
+    for (folder, by_policy, real) in [
+        ("admitted", true, "admitted"),
+        // A person can choose a link, and where it leads is what is said.
+        ("admitted/link", false, "elsewhere"),
+    ] {
+        let one = to(folder, by_policy).unwrap();
+        let journal = w.rig.at(real).join(FOLDER).join(JOURNAL);
+        assert_eq!(one.path.parent().unwrap(), journal.canonicalize().unwrap());
+        assert_eq!(names(&w.rig.at(real).join(FOLDER)), [PAGE, JOURNAL]);
+        assert_eq!(w.check(&one.path).exit_code(), 0);
+    }
+    assert!(w.rig.at("p").join(FOLDER).symlink_metadata().is_err());
+
+    // What is there already is theirs, as in a repository.
+    std::fs::remove_dir_all(w.rig.at("elsewhere").join(FOLDER)).unwrap();
+    symlink(w.rig.at("admitted"), w.rig.at("elsewhere").join(FOLDER)).unwrap();
+    assert!(to("elsewhere", false).is_err());
+    assert_eq!(names(&w.rig.at("admitted")), [FOLDER, "link"]);
+}
+
 #[test]
 fn a_name_that_is_taken_is_never_written_to() {
     let t = tempfile::tempdir().unwrap();
@@ -427,6 +490,7 @@ fn a_run_that_gets_no_declaration_writes_nothing() {
                 &request(),
                 None,
                 &w.policy,
+                None,
                 &|| panic!("an answer that differs is the end"),
                 &|| false,
             );
@@ -450,6 +514,7 @@ fn a_kept_answer_writes_nothing_in_a_repository_without_the_commit_or_the_folder
             &request(),
             None,
             &w.policy,
+            None,
             &never,
             &|| false,
         )
@@ -548,6 +613,7 @@ fn a_cancelled_call_writes_nothing() {
         &request(),
         None,
         &w.policy,
+        None,
         &|| w.ask(&run, "p"),
         &|| true,
     );
@@ -568,6 +634,7 @@ fn a_call_cancelled_while_the_record_is_made_leaves_neither() {
         &request(),
         None,
         &w.policy,
+        None,
         &|| w.ask(&run, "p"),
         &|| asked.replace(asked.get() + 1) > 0,
     );
@@ -606,6 +673,7 @@ fn a_folder_changed_for_another_while_it_was_compared_gets_nothing() {
         &request(),
         None,
         &policy,
+        None,
         &|| {
             let answer = w.ask(&run, "zone/p");
             std::fs::rename(at("zone"), at("moved")).unwrap();
@@ -742,6 +810,7 @@ fn a_text_that_is_not_seen_as_it_is_is_refused_before_anything() {
             &request,
             None,
             &w.policy,
+            None,
             &|| panic!("nothing is asked"),
             &|| false,
         );
@@ -1050,6 +1119,7 @@ fn a_kept_answer_without_the_counts_is_asked_again() {
         &request(),
         None,
         &w.policy,
+        None,
         &|| Ok(counted.clone()),
         &|| false,
     )

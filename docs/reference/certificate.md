@@ -9,10 +9,10 @@ repository, and keeps the full record on your machine. How the test was made sta
 |---|---|
 | With the run | `explosive-sandbox run --spec <file> --certificate "<about>" --reading "<reading>"` |
 | With the run, over MCP | `sandbox_run` with `"certificate": {"about": "…", "reading": "…"}` |
-| For a run already made | `explosive-sandbox certificate save --run <run> --repo <project> --about "…" --reading "…" [--spec <file>]` |
-| The same, over MCP | `sandbox_certificate_save` with `run`, `repo`, `about`, `reading` and `spec` |
+| For a run already made | `explosive-sandbox certificate save --run <run> --repo <project> --about "…" --reading "…" [--spec <file>] [--to <folder>]` |
+| The same, over MCP | `sandbox_certificate_save` with `run`, `repo`, `about`, `reading`, `spec` and `to` |
 
-Over MCP every `repo` is an absolute path under the policy's `projectPaths`, and so must be the project of the run.
+Over MCP `repo` and `to` are absolute paths under the policy's `projectPaths`, and so must be the project of the run.
 
 `about` is what was tested, in at most 200 characters. `reading` is what you concluded from the run, in at most 1000. Neither has a line break
 or another character that is not seen as it is, such as one that changes the direction of the text.
@@ -32,6 +32,10 @@ On the command line the last line is `{"certificate": {"file": "…"}}` or `{"ce
 compared as with `--verify`, and that answer is given too. `page` is there with the reason when the folder's `README.md` could not be written.
 
 `--spec` with `save` puts the spec and its test files in the record. It has to be the spec of that run; the values of its environment variables are not compared. Without it the record says that it has none.
+
+`--to` puts the declaration in another folder than the repository, with the same folders in it: `.explosive-sandbox/journal/`, and the `README.md` when there is none.
+The folder has to be there, and the repository then gets nothing. On the command line it is any folder of yours, and a link is followed to where it leads.
+What makes a run get a declaration is the same.
 
 ## What is written in the repository
 

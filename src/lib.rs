@@ -222,6 +222,9 @@ enum CertificateAction {
         /// The spec of that run, which the record then keeps with its test files; `-` for standard input.
         #[arg(long)]
         spec: Option<String>,
+        /// Another folder for the declaration than the repository's root. It gets the same `.explosive-sandbox/journal/` in it.
+        #[arg(long, value_name = "DIR")]
+        to: Option<PathBuf>,
         /// Ask no registry.
         #[arg(long)]
         offline: bool,
@@ -543,6 +546,7 @@ fn certificate_command(action: CertificateAction) -> u8 {
             about,
             reading,
             spec,
+            to,
             offline,
             policy,
         } => {
@@ -562,6 +566,10 @@ fn certificate_command(action: CertificateAction) -> u8 {
                     spec.as_ref(),
                     journal::secure_from_env(),
                     policy.clone().map_or_else(default_policy_path, Ok),
+                    to.as_deref().map(|folder| certificate::Destination {
+                        folder,
+                        by_policy: false,
+                    }),
                     &|| {
                         let asked = compared(&run, &repo, None, offline, policy.clone());
                         certificate::kept_of(Some(&asked))

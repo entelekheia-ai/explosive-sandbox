@@ -84,6 +84,10 @@ struct SaveArgs {
     /// The spec of that run, which the record then keeps with its test files.
     #[serde(default)]
     spec: Option<RunSpec>,
+    /// Another folder for the declaration than the repository's root, an absolute path under the policy's `projectPaths`. It gets the same
+    /// `.explosive-sandbox/journal/` in it.
+    #[serde(default)]
+    to: Option<PathBuf>,
 }
 
 /// The input of `sandbox_certificate_check`.
@@ -347,6 +351,10 @@ fn save_answer(
         Ok(repo) => repo,
         Err(refusal) => return status::refused(&refusal),
     };
+    let to = match args.to.as_deref().map(admitted).transpose() {
+        Ok(to) => to.map(|(_, folder)| folder),
+        Err(refusal) => return status::refused(&refusal),
+    };
     let request = Request {
         about: args.about,
         reading: args.reading,
@@ -358,6 +366,10 @@ fn save_answer(
         args.spec.as_ref(),
         secure,
         data::policy_path_from_env(),
+        to.as_deref().map(|folder| certificate::Destination {
+            folder,
+            by_policy: true,
+        }),
         &|| {
             let asked = verify::of_user(&args.run, &repo, None, offline_for(asker), cancelled);
             certificate::kept_of(Some(&asked))
@@ -654,7 +666,7 @@ impl Sandbox {
     /// Writes the declaration of a run already made.
     #[tool(
         name = "sandbox_certificate_save",
-        description = "Write a declaration of a run already made: a short file in `.explosive-sandbox/journal/` of the tested repository, only when its command ended with exit code 0 and `verify` finds its files are those of its own commit. The file is public. Do not put in `about` or `reading` how the test was made, nor any flaw that is not fixed. `reading` is your own conclusion from the run, never copied from what the program printed. The full record, with all the output, stays on this machine. Returns {certificate: {file}} or {certificate: {none: why}}; having none is a result, not an error. It may ask npm's public registry and crates.io, unless the user's policy keeps it offline."
+        description = "Write a declaration of a run already made: a short file in `.explosive-sandbox/journal/` of the tested repository, or of the folder `to`, only when its command ended with exit code 0 and `verify` finds its files are those of its own commit. The file is public. Do not put in `about` or `reading` how the test was made, nor any flaw that is not fixed. `reading` is your own conclusion from the run, never copied from what the program printed. The full record, with all the output, stays on this machine. Returns {certificate: {file}} or {certificate: {none: why}}; having none is a result, not an error. It may ask npm's public registry and crates.io, unless the user's policy keeps it offline."
     )]
     async fn sandbox_certificate_save(
         &self,

@@ -120,6 +120,7 @@ pub fn carry_out(
             Some(parsed.as_ref().ok_or_else(unread)?),
             context.secure,
             policy(),
+            None,
             &|| certificate::kept_of(compared.as_ref()),
             &cancelled,
         )

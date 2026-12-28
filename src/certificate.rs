@@ -71,6 +71,14 @@ pub(crate) fn spec_hash(spec: &RunSpec) -> String {
     format!("sha256:{}", hex(&Sha256::digest(spec_bytes(spec))))
 }
 
+/// Another folder than the repository's root for the declaration and its page. Whoever names it chose it for that.
+#[derive(Debug, Clone, Copy)]
+pub struct Destination<'a> {
+    pub folder: &'a Path,
+    /// Whether the policy has to admit it, as for one that a model names.
+    pub by_policy: bool,
+}
+
 /// What [`declare`] wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Declared {
@@ -163,6 +171,7 @@ pub fn save(
     spec: Option<&RunSpec>,
     secure: bool,
     policy: Result<PathBuf, Refusal>,
+    to: Option<Destination>,
     ask: &dyn Fn() -> Result<Verification, Refusal>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Declared, Refusal> {
@@ -172,7 +181,9 @@ pub fn save(
     let data = data::canonical(&data::data_dir()?);
     data::check_private(&data)?;
     let policy = Policy::load(&policy?)?;
-    declare(&data, run, project, request, spec, &policy, ask, cancelled)
+    declare(
+        &data, run, project, request, spec, &policy, to, ask, cancelled,
+    )
 }
 
 /// What `verify::of_user` gives: what a comparison answered, and what of it was kept.
@@ -188,7 +199,7 @@ pub fn kept_of(compared: Option<&Compared>) -> Result<Verification, Refusal> {
 }
 
 /// Writes the declaration of the run `run` of the journal under `data`, by its local name or its identifier: the full
-/// record in `data`, then one new file in the repository that holds `project`, at its root, and the page about them
+/// record in `data`, then one new file in the repository that holds `project`, at its root, or in the folder `to`, and the page about them
 /// when there is none. `spec`, when given, must be the one the run had, but for the values of the environment. The
 /// kept answer of `verify` that stands is used when it is `verified` about the run's own commit and counts the packages
 /// the run had, and else `ask` makes one and keeps it.
@@ -204,6 +215,7 @@ pub fn declare(
     request: &Request,
     spec: Option<&RunSpec>,
     policy: &Policy,
+    to: Option<Destination>,
     ask: &dyn Fn() -> Result<Verification, Refusal>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Declared, Refusal> {
@@ -222,10 +234,19 @@ pub fn declare(
         }
     }
     let (root, inside) = root_of(project)?;
-    admitted(&root, policy)?;
-    // Held from here on: what is written goes to the folder that was admitted, whatever its path leads to later.
-    let root_fd =
-        open_dir(&root).map_err(|e| no(&format!("the repository cannot be opened: {e}")))?;
+    let place = match to {
+        Some(to) => std::fs::canonicalize(to.folder),
+        None => Ok(root),
+    };
+    // Held from here on, and admitted by where it is once it is open: what is written goes to that folder, whatever its path led to before or
+    // leads to later.
+    let place_fd = place.and_then(|place| open_dir(&place));
+    let place = place_fd.and_then(|fd| Ok((path_of(&fd)?, fd)));
+    let (place, place_fd) =
+        place.map_err(|e| no(&format!("the folder for it cannot be opened: {e}")))?;
+    if to.is_none_or(|to| to.by_policy) {
+        admitted(&place, policy)?;
+    }
     let answer = answer(&data, &entry, ask)?;
     let commit = verify::has_run_commit(&entry, project)?;
     let folder = (!inside.is_empty()).then_some(inside.as_str());
@@ -250,7 +271,7 @@ pub fn declare(
             if cancelled() {
                 return Err(io::Error::other("the call was cancelled"));
             }
-            let folder = write_declaration(&root_fd, &name, &in_file(&declaration))?;
+            let folder = write_declaration(&place_fd, &name, &in_file(&declaration))?;
             Ok((name, folder))
         });
     let (name, folder) = match written {
@@ -259,12 +280,12 @@ pub fn declare(
             let _ = crate::stage::remove_in(&data::certificates_dir(&data), &digest);
             return Err(no(&format!(
                 "it cannot be written in {}: {e}",
-                root.join(FOLDER).join(JOURNAL).display()
+                place.join(FOLDER).join(JOURNAL).display()
             )));
         }
     };
     Ok(Declared {
-        path: root.join(FOLDER).join(JOURNAL).join(name),
+        path: place.join(FOLDER).join(JOURNAL).join(name),
         page_not_written: write_page(&folder),
         digest,
     })
@@ -510,6 +531,18 @@ fn root_of(project: &Path) -> Result<(PathBuf, String), Refusal> {
     Ok((root.to_owned(), inside))
 }
 
+/// The path of the open folder `dir`, as the kernel has it now.
+fn path_of(dir: &OwnedFd) -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut path = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: a valid descriptor; F_GETPATH writes at most PATH_MAX bytes, NUL-terminated, into `path`.
+    if unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let path = std::ffi::CStr::from_bytes_until_nul(&path).map_err(io::Error::other)?;
+    Ok(std::ffi::OsStr::from_bytes(path.to_bytes()).into())
+}
+
 fn admitted(root: &Path, policy: &Policy) -> Result<(), Refusal> {
     if policy.admits_project(root) {
         return Ok(());
@@ -517,7 +550,7 @@ fn admitted(root: &Path, policy: &Policy) -> Result<(), Refusal> {
     Err(Refusal::keyed(
         "projectPaths",
         format!(
-            "there is no declaration: its file goes to the repository's root, {}, which is not under `projectPaths`",
+            "there is no declaration: its file goes to {}, which is not under `projectPaths`",
             root.display()
         ),
     ))
