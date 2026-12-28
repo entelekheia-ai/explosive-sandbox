@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use explosive_sandbox_core::certificate::Request;
 
-use crate::certificate::{self, Compared, Declared};
+use crate::certificate::{self, Compared, Consent, Declared};
 use crate::context::RunContext;
 use crate::data;
 use crate::journal;
@@ -33,8 +33,8 @@ pub struct Asked<'a> {
     pub asker: &'a dyn Fn(&Path) -> Asker,
     /// The folder that a person let this run use, a canonical path. It counts only while the spec's project is that very folder.
     pub folder: Option<&'a Path>,
-    /// Who has to say yes to the certificate: `None` for a person's own command, and else the folder that a person let it be written in, if one did.
-    pub certificate_in: Option<Option<&'a Path>>,
+    /// On whose word the certificate is written.
+    pub consent: Consent<'a>,
     /// The policy file; the user's when `None`.
     pub policy: Option<PathBuf>,
     /// End the run when the process that started this one ends.
@@ -86,19 +86,20 @@ pub fn carry_out(
 
     // The certificate's folder is for the certificate alone: the run does not get it.
     let once: Vec<PathBuf> = { context.allowed_once.iter().cloned() }
-        .chain(asked.certificate_in.flatten().map(Path::to_owned))
+        .chain(match asked.consent {
+            Consent::Shown(shown) => Some(shown.to_owned()),
+            Consent::Own | Consent::Nobody => None,
+        })
         .collect();
-    let unasked = match (&asked.certificate, asked.certificate_in, project) {
-        (Some(_), Some(said), Some(project)) if !context.secure => {
-            // Where it can have none whatever they say, why is the answer.
-            asked
-                .certificate
-                .as_ref()
-                .is_some_and(|request| certificate::cannot(None, project, request).is_none())
-                && certificate::root(project).as_deref() != said
-        }
-        _ => false,
-    };
+    // One that was shown another folder than this project's is known before the run. `declare` holds the folder to it again.
+    let elsewhere = |shown: &Path| project.and_then(certificate::root).as_deref() != Some(shown);
+    let unasked = asked.certificate.is_some()
+        && !context.secure
+        && match asked.consent {
+            Consent::Own => false,
+            Consent::Shown(shown) => elsewhere(shown),
+            Consent::Nobody => true,
+        };
 
     // What would leave the run without its declaration refuses it before it starts.
     let barred = match (&asked.certificate, &parsed, &text) {
@@ -139,7 +140,10 @@ pub fn carry_out(
             return Err(refusal);
         }
         if unasked {
-            return Err(certificate::unasked());
+            // Where it can have none whatever they say, that is the reason.
+            return Err(
+                certificate::cannot(None, project, request).unwrap_or_else(certificate::unasked)
+            );
         }
         let unread = || Refusal::unkeyed("there is no declaration: the spec could not be read");
         certificate::save(
@@ -151,7 +155,7 @@ pub fn carry_out(
             policy(),
             None,
             &once,
-            asked.certificate_in.flatten(),
+            asked.consent,
             &|| certificate::kept_of(compared.as_ref()),
             &cancelled,
         )

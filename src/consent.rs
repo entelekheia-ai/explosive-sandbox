@@ -52,8 +52,14 @@ pub fn may_always(folder: &Path, home: &Path, data: &Path) -> bool {
             first.starts_with('.') || first.eq_ignore_ascii_case("library")
         })
     };
+    // Such a folder can be a link to one with a plain name.
+    let hidden = std::fs::read_dir(&home).into_iter().flatten().flatten();
+    let mut links = hidden
+        .map(|entry| entry.path())
+        .filter(|path| is_guarded(path) && path.is_symlink() && path.is_dir());
     !home.starts_with(folder)
         && !is_guarded(folder)
+        && !links.any(|link| touches(&link))
         && !touches(data)
         && !["/etc", "/System", "/Library", "/var/root"]
             .iter()
@@ -203,6 +209,11 @@ mod tests {
             Path::new("/private"),
         ] {
             assert!(!may(folder), "{folder:?}");
+        }
+        std::fs::create_dir_all(home.join("dotfiles/aws")).unwrap();
+        std::os::unix::fs::symlink(home.join("dotfiles/aws"), home.join(".aws")).unwrap();
+        for folder in ["dotfiles", "dotfiles/aws", "dotfiles/aws/x"] {
+            assert!(!may(&home.join(folder)), "{folder}");
         }
         for folder in ["work", "work/a", "work/.hidden", "Library-of-mine"] {
             assert!(may(&home.join(folder)), "{folder}");

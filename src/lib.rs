@@ -442,7 +442,7 @@ pub fn command() -> u8 {
                 offline,
                 asker: &|_| verify::Asker::User,
                 folder: None,
-                certificate_in: None,
+                consent: certificate::Consent::Own,
                 policy,
                 with_parent,
             };
@@ -673,7 +673,7 @@ fn certificate_command(action: CertificateAction) -> u8 {
                         by_policy: false,
                     }),
                     &once,
-                    None,
+                    certificate::Consent::Own,
                     &|| {
                         let asked = compared(&run, &repo, None, offline, policy.clone());
                         certificate::kept_of(Some(&asked))

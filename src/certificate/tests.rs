@@ -106,7 +106,7 @@ impl World {
             image: None,
             filled: None,
             spec_hash: ran.spec.map(spec_hash),
-            folder: None,
+            folder: ran.spec.and_then(|spec| spec.project.clone()),
         });
         let dir = self.rig.at("data/journal");
         let mut builder = std::fs::DirBuilder::new();
@@ -147,7 +147,7 @@ impl World {
             spec,
             &self.policy,
             None,
-            None,
+            Consent::Own,
             &|| self.ask(run, folder),
             &|| false,
         )
@@ -396,6 +396,38 @@ fn a_run_was_of_its_own_folder_and_of_no_other_that_has_its_commit() {
     }
 }
 
+/// Class: a declaration that nobody said yes to, whatever is resolved before it is written.
+#[test]
+fn it_is_written_only_where_a_person_said_yes_to_it() {
+    let w = world();
+    let run = w.record(PASSED);
+    let root = w.rig.at("p").canonicalize().unwrap();
+    let elsewhere = root.parent().unwrap().to_owned();
+    let by = |consent| {
+        declare(
+            &w.data(),
+            &run,
+            &w.rig.at("p"),
+            &request(),
+            None,
+            &w.policy,
+            None,
+            consent,
+            &|| w.ask(&run, "p"),
+            &|| false,
+        )
+    };
+    assert!(by(Consent::Nobody).unwrap_err().reason.contains("say yes"));
+    assert!(
+        by(Consent::Shown(&elsewhere))
+            .unwrap_err()
+            .reason
+            .contains("another one")
+    );
+    w.wrote_nothing();
+    assert!(by(Consent::Shown(&root)).unwrap().path.starts_with(&root));
+}
+
 /// Class: a folder that whoever asks chose. It has the same folders in it as a repository, and the repository gets nothing.
 #[test]
 fn another_folder_has_the_declaration_and_only_what_the_policy_admits_when_a_model_names_it() {
@@ -418,7 +450,7 @@ fn another_folder_has_the_declaration_and_only_what_the_policy_admits_when_a_mod
                 folder: &folder,
                 by_policy,
             }),
-            None,
+            Consent::Own,
             &|| w.ask(&run, "p"),
             &|| false,
         )
@@ -548,7 +580,7 @@ fn a_run_that_gets_no_declaration_writes_nothing() {
                 None,
                 &w.policy,
                 None,
-                None,
+                Consent::Own,
                 &|| panic!("an answer that differs is the end"),
                 &|| false,
             );
@@ -573,7 +605,7 @@ fn a_kept_answer_writes_nothing_in_a_repository_without_the_commit_or_the_folder
             None,
             &w.policy,
             None,
-            None,
+            Consent::Own,
             &never,
             &|| false,
         )
@@ -673,7 +705,7 @@ fn a_cancelled_call_writes_nothing() {
         None,
         &w.policy,
         None,
-        None,
+        Consent::Own,
         &|| w.ask(&run, "p"),
         &|| true,
     );
@@ -695,7 +727,7 @@ fn a_call_cancelled_while_the_record_is_made_leaves_neither() {
         None,
         &w.policy,
         None,
-        None,
+        Consent::Own,
         &|| w.ask(&run, "p"),
         &|| asked.replace(asked.get() + 1) > 0,
     );
@@ -735,7 +767,7 @@ fn a_folder_changed_for_another_while_it_was_compared_gets_nothing() {
         None,
         &policy,
         None,
-        None,
+        Consent::Own,
         &|| {
             let answer = w.ask(&run, "zone/p");
             std::fs::rename(at("zone"), at("moved")).unwrap();
@@ -873,7 +905,7 @@ fn a_text_that_is_not_seen_as_it_is_is_refused_before_anything() {
             None,
             &w.policy,
             None,
-            None,
+            Consent::Own,
             &|| panic!("nothing is asked"),
             &|| false,
         );
@@ -1183,7 +1215,7 @@ fn a_kept_answer_without_the_counts_is_asked_again() {
         None,
         &w.policy,
         None,
-        None,
+        Consent::Own,
         &|| Ok(counted.clone()),
         &|| false,
     )

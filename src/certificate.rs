@@ -92,6 +92,24 @@ pub(crate) fn spec_hash(spec: &RunSpec) -> String {
     format!("sha256:{}", hex(&Sha256::digest(spec_bytes(spec))))
 }
 
+/// On whose word a declaration is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Consent<'a> {
+    /// A person asks for it by a command of their own.
+    Own,
+    /// A model asks, and a person was shown the texts and this folder, a canonical path, and said yes. It is written there or nowhere.
+    Shown(&'a Path),
+    /// A model asks, and nobody said yes: none is written.
+    Nobody,
+}
+
+impl<'a> Consent<'a> {
+    /// That of a model's call, by the folder that a person said yes to, if one did.
+    pub fn of_model(shown: Option<&'a Path>) -> Consent<'a> {
+        shown.map_or(Consent::Nobody, Consent::Shown)
+    }
+}
+
 /// Another folder than the repository's root for the declaration and its page. Whoever names it chose it for that.
 #[derive(Debug, Clone, Copy)]
 pub struct Destination<'a> {
@@ -170,8 +188,12 @@ pub fn is_of(run: &str, repo: &Path, policy: &Policy) -> Result<(), Refusal> {
         return Ok(());
     };
     if has_project(&entry) {
-        let ran = folder_of(&entry);
-        let Some(ran) = ran.filter(|ran| policy.admits_project(ran)) else {
+        let ran = folder_of(&entry).ok_or_else(|| {
+            Refusal::unkeyed(
+                "the journal does not say which folder this run had, as for a run of an earlier version: ask about it in the app or in a terminal",
+            )
+        })?;
+        let Some(ran) = Some(ran).filter(|ran| policy.admits_project(ran)) else {
             return Err(Refusal::keyed(
                 "projectPaths",
                 "the run was of a project that is not under `projectPaths`",
@@ -224,13 +246,10 @@ pub fn has_project(entry: &StoredEntry) -> bool {
         .is_some_and(|project| !project.is_null())
 }
 
-/// The folder that the run `entry` had a copy of. An entry that does not say it is of an older version, or of a run with no copy: its project's path is then taken only while
-/// it leads to itself, since what a link led to then is not known.
+/// The folder that the run `entry` had a copy of. An entry of an older version does not say it, nor does one of a run with no copy, and what its project's path led to then is
+/// not known.
 pub fn folder_of(entry: &StoredEntry) -> Option<PathBuf> {
-    let path = |name: &str| entry.data.get(name)?.as_str().map(PathBuf::from);
-    path("folder").or_else(|| {
-        path("project").filter(|project| project.canonicalize().is_ok_and(|now| now == *project))
-    })
+    entry.data.get("folder")?.as_str().map(PathBuf::from)
 }
 
 /// Whether the run `run` of the journal under `data` was of the project at `dir`, a canonical folder, and that folder is still there.
@@ -242,8 +261,8 @@ pub fn ran_in(data: &Path, run: &str, dir: &Path) -> bool {
 
 /// [`declare`] in the data directory of this process, under the user's policy at `policy`. Refuses also when the data
 /// directory is not the user's alone or the policy cannot be read, and when `secure`, by which the user asked that no text of a run
-/// be kept: a record is one more copy of it. The declaration can go to a folder of `once` too. With `shown`, the
-/// folder that a person was shown, it goes to that one or nowhere.
+/// be kept: a record is one more copy of it. The declaration can go to a folder of `once` too. It goes
+/// only where `consent` lets it.
 #[allow(clippy::too_many_arguments)]
 pub fn save(
     run: &str,
@@ -254,7 +273,7 @@ pub fn save(
     policy: Result<PathBuf, Refusal>,
     to: Option<Destination>,
     once: &[PathBuf],
-    shown: Option<&Path>,
+    consent: Consent,
     ask: &dyn Fn() -> Result<Verification, Refusal>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Declared, Refusal> {
@@ -266,7 +285,7 @@ pub fn save(
     let mut policy = Policy::load(&policy?)?;
     policy.once.extend(once.iter().cloned());
     declare(
-        &data, run, project, request, spec, &policy, to, shown, ask, cancelled,
+        &data, run, project, request, spec, &policy, to, consent, ask, cancelled,
     )
 }
 
@@ -300,10 +319,14 @@ pub fn declare(
     spec: Option<&RunSpec>,
     policy: &Policy,
     to: Option<Destination>,
-    shown: Option<&Path>,
+    consent: Consent,
     ask: &dyn Fn() -> Result<Verification, Refusal>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Declared, Refusal> {
+    // Here, where the file is written, and not only where it was asked: nothing that is resolved before can then stand for a yes.
+    if matches!(consent, Consent::Nobody) {
+        return Err(unasked());
+    }
     request.check()?;
     let data = data::canonical(data);
     data::check_private(&data)?;
@@ -329,7 +352,7 @@ pub fn declare(
     let place = place_fd.and_then(|fd| Ok((path_of(&fd)?, fd)));
     let (place, place_fd) =
         place.map_err(|e| no(&format!("the folder for it cannot be opened: {e}")))?;
-    if shown.is_some_and(|shown| shown != place) {
+    if matches!(consent, Consent::Shown(shown) if shown != place) {
         return Err(no(
             "its folder is another one by now than the one that was shown",
         ));

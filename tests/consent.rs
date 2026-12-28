@@ -207,14 +207,19 @@ fn what_a_run_left_is_read_in_parts_and_only_where_it_may_be() {
     let link = admitted.join("link");
     std::os::unix::fs::symlink(&admitted, &link).unwrap();
     let text = [
-        line(&names[0], Some(&admitted), false, json!({})),
-        line(&names[1], Some(&project), false, json!({})),
-        line(&names[2], Some(&project), true, json!({})),
+        line(
+            &names[0],
+            Some(&admitted),
+            false,
+            json!({"folder": admitted}),
+        ),
+        line(&names[1], Some(&project), false, json!({"folder": project})),
+        line(&names[2], Some(&project), true, json!({"folder": project})),
         line(&names[3], None, false, json!({})),
         // Asked for by a link in an admitted folder: what it led to is what ran, whatever is there now.
         line(&names[4], Some(&link), false, json!({"folder": project})),
         line(&names[5], Some(&link), false, json!({})),
-        line(&names[6], Some(&admitted.join("gone")), false, json!({})),
+        line(&names[6], Some(&admitted), false, json!({})),
     ];
     // A run makes the journal and its lock.
     run(&rig, &[], &spec(&project));

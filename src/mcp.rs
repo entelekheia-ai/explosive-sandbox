@@ -19,7 +19,7 @@ use rmcp::model::{CallToolResult, ServerCapabilities, ServerConfig};
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 
-use crate::certificate;
+use crate::certificate::{self, Consent};
 use crate::consent::Word;
 use crate::context::RunContext;
 use crate::data;
@@ -425,7 +425,7 @@ fn save_answer(
             by_policy: true,
         }),
         &once,
-        said,
+        Consent::of_model(said),
         &|| {
             let asked = verify::of_user(&args.run, &repo, None, offline_for(asker), cancelled);
             certificate::kept_of(Some(&asked))
@@ -555,7 +555,7 @@ fn answer_run(
         offline: false,
         asker: &|project| asker_for(word.network.as_deref(), project),
         folder: word.folder.as_deref(),
-        certificate_in: Some(word.certificate.as_deref()),
+        consent: Consent::of_model(word.certificate.as_deref()),
         policy: None,
         with_parent: true,
     };
