@@ -251,6 +251,31 @@ final class ClaudeCodeTests: XCTestCase {
     XCTAssertNil(OldRule.all(in: path))
   }
 
+  /// Class: a guard on the old tools that stops nothing now and is not named.
+  func testAPatternThatReachesOnlyTheOldToolsIsListed() throws {
+    let old = "mcp__plugin_explosive-sandbox_explosive-sandbox"
+    for (matcher, isListed, new) in [
+      ("mcp__plugin_.*", true, nil), ("mcp__plugin_explosive.*", true, nil), ("mcp__.*sandbox_explosive-sandbox__.*", true, nil),
+      ("^mcp__plugin_", true, nil), ("\(old)__sandbox_run", true, "mcp__explosive-sandbox__sandbox_run"),
+      // As a list of names it is only the old one, and as a pattern both: Claude Code decides which it is.
+      ("\(old)__sandbox_run|sandbox_run", true, "mcp__explosive-sandbox__sandbox_run|sandbox_run"),
+      ("\(old)__sandbox_run, Bash", true, "mcp__explosive-sandbox__sandbox_run, Bash"),
+      ("", false, nil), ("*", false, nil), (".*", false, nil), ("mcp__.*", false, nil), (".*__sandbox_run", false, nil),
+      ("Bash|Edit", false, nil), ("mcp__plugin_other_other__.*", false, nil), ("mcp__(plugin_)?explosive-sandbox.*", false, nil),
+      ("\(old)__.*|mcp__explosive-sandbox__.*", false, nil),
+      // What is no pattern is named when it is about such tools.
+      ("mcp__plugin_[", true, nil), ("Bash(", false, nil),
+    ] as [(String, Bool, String?)] {
+      let rule = OldRule(.hook("PreToolUse"), matcher)
+      XCTAssertEqual(rule != nil, isListed, matcher)
+      XCTAssertEqual(rule?.new, new, matcher)
+    }
+    for (text, isListed) in [
+      ("mcp__plugin_*", true), ("\(old)__sandbox_r*", true), (old, true), ("\(old)__*", true), ("mcp__*", false), ("\(old)__sandbox_run(*)", true),
+      ("mcp__plugin_other_other", false), ("mcp__plugin_explosive-sandbox_explosive-sandbox_more", false), ("Bash(mcp *)", false),
+    ] { XCTAssertEqual(OldRule(.deny, text) != nil, isListed, text) }
+  }
+
   func testTheSessionsOfTheOldVersionAreCounted() throws {
     XCTAssertEqual(OldSessions.count(dataDir: root), 0)
     let release = "\(root)/release/.0.2.0.abc"

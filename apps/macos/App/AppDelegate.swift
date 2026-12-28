@@ -41,18 +41,20 @@ import SwiftUI
     choosing = dock.$choice.sink { [weak self] choice in self?.placeInDock(choice) }
   }
 
-  /// Edits of the policy that were not saved are not let go of without a word.
+  /// Neither a step at work nor edits of the policy are let go of without a word.
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    guard policy.isEdited else { return .terminateNow }
-    let alert = NSAlert()
-    alert.messageText = "Quit without saving the policy?"
-    alert.informativeText = "What you changed in the settings is lost."
-    alert.addButton(withTitle: "Cancel")
-    alert.addButton(withTitle: "Quit without saving").hasDestructiveAction = true
-    NSApp.activate(ignoringOtherApps: true)
-    guard alert.runModal() == .alertFirstButtonReturn else { return .terminateNow }
-    showSettings()
-    return .terminateCancel
+    for question in QuitQuestion.all(isConnecting: connection.isWorking, isEdited: policy.isEdited) {
+      let alert = NSAlert()
+      alert.messageText = question.title
+      alert.informativeText = question.detail
+      alert.addButton(withTitle: "Cancel")
+      alert.addButton(withTitle: question.yes).hasDestructiveAction = true
+      NSApp.activate(ignoringOtherApps: true)
+      guard alert.runModal() == .alertFirstButtonReturn else { continue }
+      if question == .edits { showSettings() }
+      return .terminateCancel
+    }
+    return .terminateNow
   }
 
   /// A check that nobody can read goes with the app. A certificate that is being saved is not cut in the middle.

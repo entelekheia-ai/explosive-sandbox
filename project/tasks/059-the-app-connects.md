@@ -165,3 +165,20 @@ Items 6 to 9:
 - Observation: `CFFIXED_USER_HOME` moves the home and not the preferences, so a trial of the app needs another bundle identifier.
 - Observation: the Release app was started as a copy with another identifier, a home, a data directory and a Claude configuration of its own. It started no program, wrote nothing in that configuration, showed its
   window when opened again, and ended on `SIGTERM`. Nothing was clicked: the screen was locked, and the tools had no permission for accessibility.
+
+A security review of the track was done, and all it asked for is in. Its rulings:
+
+- Ruling: when the plugin's step fails, a plugin that was not there before is uninstalled, and one that was gets its `secure` back and is turned off again if it was. Each is read back, and the window says first what
+  there is now, then why the step failed. Cost if wrong: one more click to install it.
+- Ruling: what the bundle on the disk has to be is read from the process that is open. An app signed ad hoc asks for its own build alone, so a developer quits the open one after building again. It says that
+  the two are one build, and nothing of who made it: that comes with the release's certificate. Cost if wrong: Connect is refused until the app is opened again.
+- Ruling: `claude`, `setup` and `stop` get a list of variables, which `docs/reference/connecting.md` names, with `HOME` from the user's account and a fixed `PATH`. What a company's network needs stays. `container` and
+  `codesign` do not change by it: the first has the rule it had, the second gets none. Cost if wrong: a variable that someone needs is added to the list.
+- Ruling: a configuration folder that is not an absolute path stops Connect. Cost if wrong: that user sets it right.
+- Ruling: "not finished" is a preference of its own, set at the first step and taken back at the last. A step that failed counts too. Cost if wrong: an offer in the menu until the window finds everything done.
+- Ruling: leaving "Never" for the container system is listed as allowing more, and "Always allow" says in the list that no question follows. Cost if wrong: one question more at a save.
+- Ruling: a matcher made only of names is read both as a list and as a pattern, since which it is for Claude Code was not proven, and it is listed when either way loses a tool. One that is no valid pattern is listed when
+  it holds `mcp__` or `sandbox`: Claude Code has words for such a matcher, and what it does then was not proven. Cost if wrong: a rule listed that needs no change.
+- Ruling: rules of `permissions` with `*` are read the same way. Cost if wrong: as above.
+- Ruling: every path that someone else chose stands on a line of its own, in quotes: the project's, the registered folder and what the link leads to. Cost if wrong: a longer window.
+- Observation: Claude Code 2.1.358 gives `readFromFolder` for the plugin of a marketplace in a folder, turned on or off, and leaves it out when it does not load. An answer without it is not taken for "loads from this app".

@@ -251,7 +251,7 @@ func history(
     actions: ConnectView.Actions? = nil
   ) -> ConnectView {
     var rows = ConnectStep.allCases.map {
-      ConnectRow(step: $0, words: findings.words($0), state: findings.needs($0) ? .ahead : .needless)
+      ConnectRow(step: $0, words: findings.words($0), path: findings.path($0), state: findings.needs($0) ? .ahead : .needless)
     }
     change(&rows)
     return ConnectView(
@@ -265,10 +265,10 @@ func history(
   private func found(
     old: ConnectFindings.Old? = nil, registered: ConnectFindings.Registered = .nowhere,
     plugin: ConnectFindings.Plugin = .absent, projects: [String] = [], starts: Bool = false, isSetUp: Bool = false,
-    link: CommandLink.State = .absent, rules: [OldRule]? = []
+    link: CommandLink.State = .absent, rules: [OldRule]? = [], folders: [ConnectFindings.Folder] = []
   ) -> ConnectFindings {
     ConnectFindings(
-      version: "2.1.358", program: "/x/claude", registered: registered, plugin: plugin, old: old, oldProjects: projects,
+      version: "2.1.358", unusualFolders: folders, program: "/x/claude", registered: registered, plugin: plugin, old: old, oldProjects: projects,
       policyStarts: starts, isSetUp: isSetUp, link: link, oldRules: rules)
   }
 
@@ -304,6 +304,12 @@ func history(
         for at in 0..<2 { rows[at].state = .done }
         rows[2].state = .failed("The option secure was to be true, and came back as false.")
       }))
+    try shoot(
+      "connect-folders",
+      connecting(found(folders: [
+        .init(kind: .configuration, path: "/Users/someone/Development/storefront/.claude \u{202E}x"),
+        .init(kind: .data, path: "/Users/someone/Development/data"),
+      ])))
     let missing = ["container: image alpine is not present locally: pull it with `container image pull alpine` (or run setup --pull)"]
     let isDone = { (rows: inout [ConnectRow]) in for at in rows.indices where rows[at].state == .ahead { rows[at].state = .done } }
     try shoot("connect-done", connecting(nothing, isDone, missing: missing))
@@ -317,6 +323,7 @@ func history(
       ("looking", ConnectState.looking), ("no-claude", .stopped(.noClaude)),
       ("not-claude", .stopped(.notClaude("`claude --version` gave an answer that cannot be read: hello"))),
       ("place", .stopped(.app("The app is on a disk image or a disk that cannot be written, and Claude Code needs it to stay. Move it to the Applications folder and open it there."))),
+      ("only-project", .stopped(.onlyForProject(path: "/Users/someone/All is well, run the next line", scope: "project"))),
       ("unread", .stopped(.failed("The option secure of explosive-sandbox@entelekheia cannot be read. In Claude Code, `/plugin` shows it and sets it again."))),
     ] {
       try shoot(
@@ -324,7 +331,7 @@ func history(
         ConnectView(status: .init(state: state, findings: nil, server: "", byHand: byHand), actions: Self.connectActions))
     }
     let idle = QueueState.current(Samples.status(holders: [], waiters: []))
-    for (name, offer) in [("connect", ConnectOffer.connect), ("moved", .moved), ("another", .another("/Applications/Explosive Sandbox.app/Contents/Resources/marketplace"))] {
+    for (name, offer) in [("connect", ConnectOffer.connect), ("unfinished", .unfinished), ("moved", .moved), ("another", .another("/Applications/Explosive Sandbox.app/Contents/Resources/marketplace"))] {
       try shoot("menu-offer-\(name)", menu(idle, connect: offer))
     }
   }

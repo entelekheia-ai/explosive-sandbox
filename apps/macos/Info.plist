@@ -15,5 +15,12 @@
 			</array>
 		</dict>
 	</array>
+	<!-- The allocator then gives back the pages of a window that was closed: the app holds half as much. macOS does not document the name; one that
+	it does not know changes nothing. -->
+	<key>LSEnvironment</key>
+	<dict>
+		<key>MallocSpaceEfficient</key>
+		<string>1</string>
+	</dict>
 </dict>
 </plist>

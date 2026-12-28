@@ -14,11 +14,28 @@ public enum ConnectStop: Error, Equatable, Sendable {
   case noClaude
   /// The program that is there did not answer as `claude`.
   case notClaude(String)
+  /// The old plugin is installed only for the project at `path`, where alone its options can be read. `scope` is a word of
+  /// `claude plugin uninstall`.
+  case onlyForProject(path: String, scope: String)
   case failed(String)
 }
 
 /// What was found on this Mac, on which the steps depend.
 public struct ConnectFindings: Equatable, Sendable {
+  /// A folder that Connect works in and that is not where it usually is.
+  public struct Folder: Equatable, Sendable {
+    public enum Kind: Equatable, Sendable { case configuration, data }
+    public let kind: Kind
+    public let path: String
+  }
+
+  static func unusual(home: String, configuration: String?, dataDir: String) -> [Folder] {
+    [
+      configuration.map { ($0, "\(home)/.claude", Folder.Kind.configuration) },
+      (dataDir, "\(home)/Library/Application Support/explosive-sandbox", .data),
+    ].compactMap { $0 }.filter { realPath($0.0) ?? $0.0 != realPath($0.1) ?? $0.1 }.map { Folder(kind: $0.2, path: $0.0) }
+  }
+
   /// The options of the plugin before the app.
   struct Old: Equatable, Sendable {
     let secure: ClaudeCode.Option
@@ -40,6 +57,8 @@ public struct ConnectFindings: Equatable, Sendable {
   }
 
   public let version: String
+  /// The folders of Claude Code's configuration and of the data that are not the usual ones.
+  public let unusualFolders: [Folder]
   let program: String
   let registered: Registered
   let plugin: Plugin
@@ -85,7 +104,7 @@ public struct ConnectFindings: Equatable, Sendable {
       switch registered {
       case .nowhere: return "It is a folder in the app, so an update of the app updates the plugin."
       case .here: return "Already there."
-      case .elsewhere(let path): return "It is registered at \(path ?? "another place"), and will point to this app."
+      case .elsewhere: return "It is registered at another place, and will point to this app."
       }
     case .plugin:
       if !needs(step) { return "Already installed, with secure \(secure?.value == "true" ? "on" : "off")." }
@@ -109,9 +128,20 @@ public struct ConnectFindings: Equatable, Sendable {
       switch link {
       case .absent: return "A link at ~/.local/bin/explosive-sandbox."
       case .ours: return "Already there."
-      case .toAnother(let target): return "~/.local/bin/explosive-sandbox leads to \(target), and will lead to this app."
+      case .toAnother: return "~/.local/bin/explosive-sandbox leads to another place, and will lead to this app."
       case .foreign: return "Something else is at ~/.local/bin/explosive-sandbox. It is left as it is."
       }
+    }
+  }
+}
+
+extension ConnectFindings {
+  /// The place that the words of the step speak of: a path that others chose, to be shown apart from the app's own words.
+  func path(_ step: ConnectStep) -> String? {
+    switch (step, registered, link) {
+    case (.marketplace, .elsewhere(let path), _): return path
+    case (.link, _, .toAnother(let target)): return target
+    default: return nil
     }
   }
 }
@@ -145,6 +175,10 @@ struct Connector: Sendable {
   }
 
   private func claude(_ chosen: String?) throws -> ClaudeCode {
+    // From another folder it would be another place for each program that is started.
+    if let configuration, !configuration.hasPrefix("/") {
+      throw ConnectStop.failed("CLAUDE_CONFIG_DIR, which this app was started with, is not an absolute path.")
+    }
     guard let program = ClaudeCode.find(chosen: chosen, places: places) else { throw ConnectStop.noClaude }
     return ClaudeCode(program: program, home: home, configuration: configuration)
   }
@@ -167,15 +201,11 @@ struct Connector: Sendable {
     let projects = plugins.filter { $0.id == ClaudeCode.oldPlugin && $0.scope != "user" }
     let plugin = try plugin(claude, plugins, isHere: registered == .here)
     if old == nil, plugin == .absent, let project = projects.first {
-      throw ConnectStop.failed(
-        "The old plugin is installed only for a project, \(project.projectPath ?? "with no name"), and its options can be "
-          + "read only there. In that folder, look at secure in `claude plugin configure \(ClaudeCode.oldPlugin) --json`, "
-          + "and remove the plugin with `claude plugin uninstall \(ClaudeCode.oldPlugin) --scope \(project.scope ?? "project")`. "
-          + "Then try again. If secure was true, turn it on again in the new plugin with `/plugin`: it is not taken over."
-      )
+      throw ConnectStop.onlyForProject(
+        path: project.projectPath ?? "a project with no path", scope: project.scope == "local" ? "local" : "project")
     }
     return ConnectFindings(
-      version: version, program: claude.program, registered: registered, plugin: plugin, old: old,
+      version: version, unusualFolders: ConnectFindings.unusual(home: home, configuration: configuration, dataDir: dataDir), program: claude.program, registered: registered, plugin: plugin, old: old,
       oldProjects: projects.map { $0.projectPath ?? "another scope" },
       policyStarts: old == nil ? false : try policyStarts(), isSetUp: isSetUp(with: setUpWith), link: linked.state(),
       oldRules: OldRule.all(in: settings))
@@ -221,7 +251,8 @@ struct Connector: Sendable {
 
   private func loads(_ plugin: ClaudeCode.Installed) -> Bool {
     plugin.enabled == true && plugin.errors?.isEmpty != false
-      && plugin.readFromFolder.map { isSame($0, "\(app.marketplace)/explosive-sandbox") } != false
+      // It says so of each plugin that it does not load from a copy.
+      && plugin.readFromFolder.map { isSame($0, "\(app.marketplace)/explosive-sandbox") } == true
   }
 
   private func policyStarts() throws -> Bool {
@@ -266,12 +297,52 @@ struct Connector: Sendable {
   private func install(_ claude: ClaudeCode) throws {
     let plugins = try claude.plugins()
     let old = try oldOptions(claude, plugins)?.secure
-    let mine = installed(ClaudeCode.plugin, plugins) == nil ? nil : try secure(claude)
+    let before = installed(ClaudeCode.plugin, plugins)
+    let mine = before == nil ? nil : try secure(claude)
     let wanted = ConnectFindings.stricter(old, mine)
     let isSaid = old?.isSet == true || mine?.isSet == true
-    try claude.install(ClaudeCode.plugin, options: isSaid ? ["secure": wanted?.value ?? "false"] : [:])
-    try check(claude, secure: wanted?.value ?? "false")
+    do {
+      try claude.install(ClaudeCode.plugin, options: isSaid ? ["secure": wanted?.value ?? "false"] : [:])
+      try check(claude, secure: wanted?.value ?? "false")
+    } catch let failure as ClaudeCode.Failure {
+      // It can be installed and without its options, and would then write what they keep out.
+      let left = mine.map { putBack(claude, secure: $0.value, isOn: before?.enabled == true) } ?? takeOut(claude)
+      throw ClaudeCode.Failure(reason: "\(left) \(failure.reason)")
+    }
   }
+
+  /// Takes out the plugin that was not there before, and says what there is now.
+  private func takeOut(_ claude: ClaudeCode) -> String {
+    let isTakenOut = (try? claude.uninstall(ClaudeCode.plugin)) != nil
+    guard let plugins = try? claude.plugins() else {
+      return "It is not known whether the new plugin is active. Look at it in Claude Code with `/plugin`."
+    }
+    guard let left = installed(ClaudeCode.plugin, plugins) else {
+      return isTakenOut ? "The new plugin was taken out again." : "The new plugin is not installed."
+    }
+    let secure = (try? secure(claude)).map { "with secure \(Self.word($0.value))" } ?? "and its options cannot be read"
+    return "The new plugin could not be taken out again: it is \(left.enabled == false ? "turned off" : "active"), \(secure). "
+      + "In Claude Code, `/plugin` turns it off."
+  }
+
+  /// Gives the plugin that was there before its `secure` back, turns it off when it was, and says what there is now.
+  private func putBack(_ claude: ClaudeCode, secure before: String, isOn: Bool) -> String {
+    if (try? secure(claude))?.value != before {
+      try? claude.install(ClaudeCode.plugin, options: ["secure": before])
+    }
+    if !isOn { try? claude.disable(ClaudeCode.plugin) }
+    guard let now = try? secure(claude).value, let plugins = try? claude.plugins(),
+      let left = installed(ClaudeCode.plugin, plugins)
+    else { return "It is not known how the plugin that was there is now. Look at it in Claude Code with `/plugin`." }
+    let isAsBefore = (left.enabled == true) == isOn
+    let state = "\(left.enabled == true ? "active" : "turned off")\(isAsBefore ? ", as before" : ", and was \(isOn ? "active" : "turned off")")"
+    return now == before
+      ? "The plugin that was there is \(state), and secure is \(Self.word(now)), as before."
+      : "The plugin that was there is \(state), but secure is \(Self.word(now)), and was \(Self.word(before)). "
+        + "In Claude Code, `/plugin` sets it."
+  }
+
+  private static func word(_ secure: String) -> String { secure == "true" ? "on" : "off" }
 
   /// Throws unless the plugin is installed, loads from this app and has this `secure`.
   private func check(_ claude: ClaudeCode, secure wanted: String) throws {
@@ -305,7 +376,7 @@ struct Connector: Sendable {
 
   private func setup() throws -> [String] {
     let answer = Program.ask(
-      app.command, ["--data", dataDir, "setup"], environment: Program.environment(), in: home, within: 120,
+      app.command, ["--data", dataDir, "setup"], environment: Program.environment(home: home), in: home, within: 120,
       errors: .apart)
     guard let answer else { throw ClaudeCode.Failure(reason: "The command did not start, or was not done in two minutes.") }
     let lines = String(decoding: answer.output, as: UTF8.self).split(separator: "\n").map(String.init)

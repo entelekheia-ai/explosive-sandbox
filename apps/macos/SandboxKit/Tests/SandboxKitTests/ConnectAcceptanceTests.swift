@@ -44,12 +44,13 @@ import XCTest
     return ClaudeCode(program: program, home: home, configuration: configuration)
   }
 
-  private func model() throws -> ConnectModel {
+  private func model(program: String? = nil) throws -> ConnectModel {
     let app = app
+    let program = try program ?? claude().program
     return ConnectModel(
       .success(
         Connector(
-          app: app, home: home, configuration: configuration, dataDir: data, places: [try claude().program],
+          app: app, home: home, configuration: configuration, dataDir: data, places: [program],
           refusal: { app.willGo() ?? app.signatureProblem() })), preferences: preferences)
   }
 
@@ -98,7 +99,7 @@ import XCTest
   func testVersion020WithItsOptionsConnectsAndIsThenMoved() async throws {
     try installOld(["secure": "true", "container_service": "refuse"])
     // The policy as 0.2.0 leaves it, with a start allowed.
-    _ = Program.ask(app.command, ["--data", data, "setup"], environment: Program.environment(), within: 120)
+    _ = Program.ask(app.command, ["--data", data, "setup"], environment: Program.environment(home: home), within: 120)
     let path = "\(data)/policy.json"
     let written = try String(contentsOfFile: path, encoding: .utf8)
     let policy = written.replacingOccurrences(of: #""containerService": "refuse""#, with: #""containerService": "start""#)
@@ -193,7 +194,7 @@ import XCTest
     guard ContainerProgram.systemState() == .running, ContainerProgram.images()?.has("alpine") == true else {
       throw XCTSkip("needs the container system and alpine")
     }
-    _ = Program.ask(app.command, ["--data", data, "setup"], environment: Program.environment(), within: 120)
+    _ = Program.ask(app.command, ["--data", data, "setup"], environment: Program.environment(home: home), within: 120)
     let policy = PolicyModel(dataDir: data)
     await policy.refresh()
     policy.edit { $0.setMostAtOnce(1) }
@@ -243,6 +244,49 @@ import XCTest
     await within(5, for: "both recorded") { status()?.recent.count == 2 }
     XCTAssertEqual(status()?.recent.map(\.verdict), ["interrupted", "refused"])
     XCTAssertEqual(status()?.holders, [])
+  }
+
+  /// The real `claude`, given a value it does not take, so that it installs the plugin without its options and says so.
+  private func claudeThatMissesSecure() throws -> String {
+    let program = "\(root)/claude"
+    let script = """
+      #!/bin/sh
+      for a in "$@"; do shift; [ "$a" = secure=true ] && a=secure=maybe; set -- "$@" "$a"; done
+      exec '\(try claude().program)' "$@"
+      """
+    XCTAssertTrue(
+      FileManager.default.createFile(atPath: program, contents: Data(script.utf8), attributes: [.posixPermissions: 0o755]))
+    return program
+  }
+
+  func testAPluginThatDidNotGetItsOptionsIsTakenOutAgain() async throws {
+    try installOld(["secure": "true"])
+    let model = try model(program: try claudeThatMissesSecure())
+    await model.look()
+    await model.connect()
+    XCTAssertTrue(failure(model).contains("was taken out again"), failure(model))
+    XCTAssertNil(try plugin(ClaudeCode.plugin))
+    XCTAssertEqual(try claude().options(of: ClaudeCode.oldPlugin, ["secure": ["true"]])["secure"]?.value, "true")
+    let right = try await connect()
+    XCTAssertTrue(right.isConnected, failure(right))
+    XCTAssertEqual(try claude().options(of: ClaudeCode.plugin, ["secure": ["true"]])["secure"]?.value, "true")
+  }
+
+  /// The same with the plugin there before, turned off by its user.
+  func testAPluginThatWasThereIsPutBackAsItWas() async throws {
+    let first = try await connect()
+    XCTAssertTrue(first.isConnected, failure(first))
+    try claude().install(ClaudeCode.plugin, options: ["secure": "false"])
+    try claude().disable(ClaudeCode.plugin)
+    XCTAssertEqual(try plugin(ClaudeCode.plugin)?.enabled, false)
+    try installOld(["secure": "true"])
+    let model = try model(program: try claudeThatMissesSecure())
+    await model.look()
+    await model.connect()
+    XCTAssertTrue(failure(model).contains("turned off, as before, and secure is off, as before"), failure(model))
+    XCTAssertEqual(try plugin(ClaudeCode.plugin)?.enabled, false)
+    XCTAssertEqual(try claude().options(of: ClaudeCode.plugin, ["secure": ["false"]])["secure"]?.value, "false")
+    XCTAssertNotNil(try plugin(ClaudeCode.oldPlugin))
   }
 
   func testABundleThatWasChangedIsRefused() async throws {

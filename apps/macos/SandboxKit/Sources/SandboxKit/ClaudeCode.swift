@@ -125,6 +125,8 @@ struct ClaudeCode: Sendable {
     }
   }
 
+  func disable(_ id: String) throws { try tell(["plugin", "disable", id, "--scope", "user", "--json"]) }
+
   func uninstall(_ id: String) throws { try tell(["plugin", "uninstall", id, "--scope", "user", "--json"]) }
 
   private struct Outcome: Decodable {
@@ -155,7 +157,7 @@ struct ClaudeCode: Sendable {
 
   /// What it prints when it exits with 0.
   private func ask(_ arguments: [String]) throws -> String {
-    var environment = Program.environment()
+    var environment = Program.environment(home: home)
     // An app has no `PATH` of the user's, and one kind of installation needs a `node` that is in these places.
     environment["PATH"] = "\((program as NSString).deletingLastPathComponent):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
     if let configuration { environment["CLAUDE_CONFIG_DIR"] = configuration }

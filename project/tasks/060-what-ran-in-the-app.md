@@ -147,3 +147,6 @@ change that gains less than 1 MB is not made.
 - Ruling: `RunModel` holds back an answer about a run that is no longer chosen by comparing the identifier, with no test — the reads and the questions go through one queue, so no
   fault planted there could be seen — cost if wrong: a guard that never works.
 - Observation: a file of answers that cannot be read when a run is first shown reads "not checked yet", since `run_data::read` takes it for none, as it did before. The next answer that can be read mends it.
+- Ruling: the app sets `MallocSpaceEfficient=1` for itself, in `LSEnvironment` — nearly all it holds beyond its start is nearly empty pages of the allocator,
+  and no code of ours holds them; the programs it starts get a short list of variables, without this one — cost if wrong: the app uses what it used before.
+

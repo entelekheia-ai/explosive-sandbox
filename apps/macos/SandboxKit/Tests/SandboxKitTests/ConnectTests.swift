@@ -112,6 +112,7 @@ import XCTest
       XCTAssertFalse(mac.changes.contains(uninstall), what)
       XCTAssertFalse(mac.changes.contains(setup), "what follows a failure is not done: \(what)")
       XCTAssertFalse(model.isConnected)
+      XCTAssertFalse(mac.has(ClaudeCode.plugin), "a plugin that would write what secure keeps out is active: \(what)")
       guard fault != nil else { continue }
 
       // Doing it again goes on from there.
@@ -122,6 +123,145 @@ import XCTest
       XCTAssertEqual(mac.option("secure", of: ClaudeCode.plugin), "true", what)
       XCTAssertFalse(mac.has(ClaudeCode.oldPlugin), what)
     }
+  }
+
+  /// Class: what a failed step leaves writes what was asked to be kept out, and nobody is told.
+  func testAPluginThatCannotBeTakenOutAgainIsSaidToBeActive() async throws {
+    for fault in ["not-applied", "other-value"] {
+      let mac = try MadeUpMac()
+      try mac.installOld(["secure": "true"])
+      try mac.fault(fault)
+      try mac.fault("uninstall")
+      let model = mac.model()
+      await model.look()
+      await model.connect()
+      XCTAssertTrue(mac.has(ClaudeCode.plugin))
+      XCTAssertTrue(failure(model).contains("active, with secure off"), failure(model))
+    }
+  }
+
+  func testAPluginThatWasThereGetsItsSecureBack() async throws {
+    for (fault, secure, isOn, words) in [
+      ("other-once", "true", true, "secure is on, as before"), ("other-value", "true", true, "secure is off, and was on"),
+      ("not-applied", "false", true, "secure is off, as before"), ("other-once", "true", false, "turned off, as before"),
+    ] {
+      let mac = try MadeUpMac()
+      try mac.installOld(["secure": "true"])
+      // It was connected with another copy of the app.
+      try mac.write("copy/explosive-sandbox/plugin", "")
+      try mac.write("claude/m/\(ClaudeCode.marketplace)", "\(mac.root)/copy")
+      try mac.write("claude/p/\(ClaudeCode.plugin)", "user")
+      try mac.write("claude/o/\(ClaudeCode.plugin)/secure", secure)
+      if !isOn { try mac.fault("disabled-\(ClaudeCode.plugin)") }
+      try mac.fault(fault)
+      let model = mac.model()
+      await model.look()
+      await model.connect()
+      XCTAssertFalse(model.isConnected)
+      XCTAssertTrue(failure(model).contains(words), "\(fault): \(failure(model))")
+      XCTAssertEqual(mac.option("secure", of: ClaudeCode.plugin), fault == "other-value" ? "false" : secure, fault)
+      XCTAssertEqual(mac.read("claude/f/disabled-\(ClaudeCode.plugin)") == nil, isOn)
+      XCTAssertTrue(mac.has(ClaudeCode.plugin) && mac.has(ClaudeCode.oldPlugin), fault)
+    }
+  }
+
+  func testAnAnswerThatDoesNotSayWhereItLoadsFromIsNotThisApp() async throws {
+    let mac = try MadeUpMac()
+    try mac.fault("no-folder")
+    let model = mac.model()
+    await model.look()
+    await model.connect()
+    XCTAssertTrue(failure(model).contains("does not load"), failure(model))
+    XCTAssertFalse(mac.has(ClaudeCode.plugin))
+  }
+
+  /// Class: a connect that was not done to its end, and that nothing speaks of again.
+  func testAConnectThatWasNotFinishedIsOfferedAgain() async throws {
+    let mac = try MadeUpMac()
+    try mac.installOld(["secure": "true"])
+    try mac.fault("setup")
+    let first = mac.model()
+    first.wasOpened()
+    await first.look()
+    await first.connect()
+    XCTAssertEqual(first.offer, .unfinished)
+    try mac.forgetLog()
+    let next = mac.model()
+    await next.start()
+    XCTAssertEqual(next.offer, .unfinished)
+    XCTAssertEqual(mac.read("claude/log"), "", "it takes no program to know it")
+    try mac.mend()
+    await next.look()
+    await next.connect()
+    XCTAssertTrue(next.isConnected, failure(next))
+    XCTAssertNil(next.offer)
+    let last = mac.model()
+    await last.start()
+    XCTAssertNil(last.offer)
+  }
+
+  /// It ends after its first step, as when the app quits then.
+  func testOneThatEndedInTheMiddleIsOfferedAgain() async throws {
+    let mac = try MadeUpMac()
+    try mac.installOld(["secure": "true"])
+    try mac.fault("wait-install")
+    let first = mac.model()
+    first.wasOpened()
+    await first.look()
+    let connecting = Task { await first.connect() }
+    await within(5, for: "the second step") { self.states(first)[2] == .working }
+    let next = mac.model()
+    await next.start()
+    XCTAssertEqual(next.offer, .unfinished)
+    try mac.mend()
+    await connecting.value
+  }
+
+  /// Class: what started the app decides what a program it starts loads, or where that one writes.
+  func testTheProgramsGetOnlyTheVariablesTheyNeed() async throws {
+    let bad = ["NODE_OPTIONS", "BUN_OPTIONS", "BASH_ENV", "CLAUDE_CONFIG_DIR", "EXPLOSIVE_SANDBOX_DATA", "GIT_CONFIG_GLOBAL", "ES_TEST"]
+    let good = ["HTTPS_PROXY", "no_proxy", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"]
+    let before = ProcessInfo.processInfo.environment
+    for name in bad + good { setenv(name, "/from-outside", 1) }
+    defer {
+      for name in bad + good { if let old = before[name] { setenv(name, old, 1) } else { unsetenv(name) } }
+    }
+    let mac = try MadeUpMac()
+    try mac.fault("say-variables")
+    let model = mac.model()
+    await model.look()
+    await model.connect()
+    XCTAssertTrue(model.isConnected, failure(model))
+    for who in ["claude", "app"] {
+      let said = try XCTUnwrap(mac.read("claude/variables-\(who)"), who)
+      let names = Set(said.split(separator: "\n").filter { $0.hasSuffix("/from-outside") }.map { $0.prefix { $0 != "=" } }.map(String.init))
+      XCTAssertEqual(names, Set(good), who)
+      XCTAssertTrue(said.contains("HOME=\(mac.home)\n"), who)
+    }
+  }
+
+  func testFoldersThatAreNotTheUsualOnesAreShownBefore() async throws {
+    let mac = try MadeUpMac()
+    let model = mac.model()
+    await model.look()
+    // A test has no usual data folder.
+    XCTAssertEqual(model.findings?.unusualFolders, [.init(kind: .data, path: mac.data.path)])
+    mac.configuration = "\(mac.root)/other"
+    let other = mac.model()
+    await other.look()
+    XCTAssertEqual(
+      other.findings?.unusualFolders,
+      [.init(kind: .configuration, path: "\(mac.root)/other"), .init(kind: .data, path: mac.data.path)])
+    XCTAssertEqual(ConnectFindings.unusual(home: "/h", configuration: "/h/.claude", dataDir: "/h/Library/Application Support/explosive-sandbox"), [])
+    mac.configuration = "relative"
+    let relative = mac.model()
+    await relative.look()
+    XCTAssertTrue(failure(relative).contains("CLAUDE_CONFIG_DIR"), failure(relative))
+    // Nor is it asked at a start, where a move is looked for.
+    mac.preferences.set("/x/before" as Any, forKey: "connectedMarketplace")
+    try mac.forgetLog()
+    await mac.model().start()
+    XCTAssertEqual(mac.read("claude/log"), "")
   }
 
   func testAPolicyThatCannotBeReadKeepsTheOldPlugin() async throws {
@@ -155,8 +295,7 @@ import XCTest
     try mac.installOld(["secure": "true"], scope: "project")
     let model = mac.model()
     await model.look()
-    XCTAssertTrue(failure(model).contains("/x/project"), "its options cannot be read from here")
-    XCTAssertTrue(failure(model).contains("turn it on again"), "it is not kept, and that is said")
+    XCTAssertEqual(model.state, .stopped(.onlyForProject(path: "/x/project", scope: "project")), "its options cannot be read from here")
     XCTAssertFalse(model.canConnect)
     // With the app's plugin there already, it only stays.
     try mac.write("claude/m/\(ClaudeCode.marketplace)", mac.app.marketplace)
@@ -285,7 +424,7 @@ import XCTest
     let mac = try MadeUpMac()
     let (image, mount) = ("\(mac.root)/a.dmg", "\(mac.root)/mount")
     func hdiutil(_ arguments: String...) -> Int32? {
-      Program.ask("/usr/bin/hdiutil", arguments, environment: Program.environment(), within: 60)?.status
+      Program.ask("/usr/bin/hdiutil", arguments, environment: Program.environment(home: NSHomeDirectory()), within: 60)?.status
     }
     guard hdiutil("create", "-size", "2m", "-fs", "HFS+", "-volname", "es-test", "-quiet", image) == 0,
       hdiutil("attach", image, "-nobrowse", "-mountpoint", mount, "-quiet") == 0
@@ -352,6 +491,12 @@ import XCTest
     await next.look()
     XCTAssertTrue(failure(next).contains("2.1.354"))
     XCTAssertFalse(next.canConnect)
+  }
+
+  func testQuittingAsksForEachThingThatIsLost() {
+    XCTAssertEqual(QuitQuestion.all(isConnecting: false, isEdited: false), [])
+    XCTAssertEqual(QuitQuestion.all(isConnecting: true, isEdited: true), [.connecting, .edits])
+    XCTAssertEqual(QuitQuestion.all(isConnecting: false, isEdited: true), [.edits])
   }
 
   func testASetupThatFailsStopsWithItsReason() async throws {

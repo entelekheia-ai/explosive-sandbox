@@ -73,11 +73,38 @@ enum Program {
   }
 
   /// This process's environment without what tells the loader what else to load, nor the names that start with `prefix`.
-  static func environment(without prefix: String? = nil) -> [String: String] {
+  static func environment(without prefix: String) -> [String: String] {
     ProcessInfo.processInfo.environment.filter { name, _ in
-      !name.hasPrefix("DYLD_") && !(prefix.map(name.hasPrefix) ?? false)
+      !name.hasPrefix("DYLD_") && !name.hasPrefix(prefix) && name != "MallocSpaceEfficient"
     }
   }
+
+  /// The home folder of the user's account. Not the one of the process, which a variable of whoever started it can move.
+  static func accountHome() -> String {
+    guard let account = getpwuid(geteuid()), let home = account.pointee.pw_dir else { return NSHomeDirectory() }
+    return String(cString: home)
+  }
+
+  /// What a program of Claude Code's or the app's own command gets of this process's environment. Whoever started the app
+  /// chose the rest of it, and some of it says what such a program loads or where it writes.
+  ///
+  /// Kept are who the user is and their language, and what a company's network needs: the proxies and the certificates to
+  /// trust or to show. `home` is the user's, whatever `HOME` says.
+  static func environment(home: String) -> [String: String] {
+    var kept = ProcessInfo.processInfo.environment.filter { name, _ in
+      allowed.contains(name) || name.hasPrefix("LC_") || proxies.contains(name.uppercased())
+    }
+    kept["HOME"] = home
+    kept["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+    return kept
+  }
+
+  private static let allowed: Set<String> = [
+    "USER", "LOGNAME", "TMPDIR", "LANG", "TZ", "__CF_USER_TEXT_ENCODING", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS", "CLAUDE_CODE_CERT_STORE", "CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_CLIENT_KEY",
+    "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
+  ]
+  private static let proxies: Set<String> = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]
 
   private final class Pipe {
     let read: Int32

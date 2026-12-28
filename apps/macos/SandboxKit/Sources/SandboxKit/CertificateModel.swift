@@ -139,7 +139,7 @@ public struct CertificateTexts: Equatable, Sendable {
     ]
     if let folder = request.folder { arguments.append("--to=\(folder)") }
     if request.isOffline { arguments.append("--offline") }
-    let said = Program.ask(command, arguments, environment: Program.environment(), within: seconds)
+    let said = Program.ask(command, arguments, environment: Program.environment(home: Program.accountHome()), within: seconds)
     let answer = said.flatMap { try? JSONDecoder().decode(Said.self, from: $0.output) }?.certificate
     if said?.status == 0, let file = answer?.file { return .saved(file: file, page: answer?.page) }
     return .refused(answer?.none ?? "The command did not answer, so it is not known whether a certificate was written.")

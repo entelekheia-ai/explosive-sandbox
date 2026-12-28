@@ -131,7 +131,7 @@ public struct RunFolder: Equatable, Sendable {
     let arguments = ["--data", dataDir, "verify", "--run", target.run, "--repo", target.path] + (isOffline ? ["--offline"] : [])
     // A whole report can be long, and only a refusal is read of it.
     let said = Program.ask(
-      command, arguments, environment: Program.environment(), within: seconds, errors: .apart, keepsEnd: true,
+      command, arguments, environment: Program.environment(home: Program.accountHome()), within: seconds, errors: .apart, keepsEnd: true,
       stopper: stopper)
     guard let said, let status = said.status else { return "The check did not end by itself, and no answer of it is known." }
     switch status {

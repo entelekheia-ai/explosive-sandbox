@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import Foundation
 
-/// A rule in the user's settings of Claude Code that names a tool of the version before the app, and so does nothing now.
+/// A rule in the user's settings of Claude Code that reached a tool of the version before the app and does not reach the tool that
+/// took its place.
 public struct OldRule: Equatable, Sendable {
   public enum Kind: Equatable, Sendable {
     case deny, ask, allow
@@ -11,18 +12,65 @@ public struct OldRule: Equatable, Sendable {
 
   public let kind: Kind
   public let text: String
-  /// The rule with the tool's new name; nothing when it names the tool by a part of the name.
+  /// The rule with the new names; nothing when that does not reach the new tools, as with a pattern of another part of
+  /// the name.
   public let new: String?
 
   private static let oldName = "mcp__plugin_explosive-sandbox_explosive-sandbox"
   private static let newName = "mcp__explosive-sandbox"
+  private static let tools = ["sandbox_run", "sandbox_validate", "sandbox_status"]
 
+  /// Nothing when the rule reaches no old tool, or each new one whose old one it reaches.
   init?(_ kind: Kind, _ text: String) {
-    guard text.contains("mcp__plugin_explosive-sandbox") else { return nil }
+    let readings: [Reading]
+    if case .hook = kind { readings = Reading.matcher(text) } else { readings = [Reading.rule(text)] }
+    // Which of two readings Claude Code takes is not known here, so one that loses a tool is enough.
+    guard readings.contains(where: { $0.loses(Self.tools) }) else { return nil }
     self.kind = kind
     self.text = text
     let new = text.replacingOccurrences(of: Self.oldName, with: Self.newName)
-    self.new = new.contains("mcp__plugin_explosive-sandbox") ? nil : new
+    let after: [Reading]
+    if case .hook = kind { after = Reading.matcher(new) } else { after = [Reading.rule(new)] }
+    self.new = new != text && after.contains { $0.reachesNew(Self.tools) } ? new : nil
+  }
+
+  /// One way to tell which names a text is about; nothing for a text that is no valid pattern.
+  private struct Reading {
+    let reaches: ((String) -> Bool)?
+    /// Whether a text that cannot be read as a pattern is about tools of this kind at all.
+    var isAboutTools = false
+
+    func loses(_ tools: [String]) -> Bool {
+      guard let reaches else { return isAboutTools }
+      return tools.contains { reaches("\(oldName)__\($0)") && !reaches("\(newName)__\($0)") }
+    }
+
+    func reachesNew(_ tools: [String]) -> Bool { reaches.map { reaches in tools.contains { reaches("\(newName)__\($0)") } } ?? false }
+
+    /// A rule of `permissions`: a name, a server's, or either with `*` for a part of it.
+    static func rule(_ text: String) -> Reading {
+      // What it says of the arguments does not change which tool it is about.
+      let text = text.prefix { $0 != "(" }
+      let pattern = text.split(separator: "*", omittingEmptySubsequences: false).map {
+        NSRegularExpression.escapedPattern(for: String($0))
+      }.joined(separator: ".*")
+      return Reading(reaches: { $0.range(of: "^(?:\(pattern))(?:__.*)?$", options: .regularExpression) != nil })
+    }
+
+    /// The matcher of a hook: everything when it is empty or `*`, else a pattern found anywhere in the name; one with nothing
+    /// but names can also be a list of them.
+    static func matcher(_ text: String) -> [Reading] {
+      if text.isEmpty || text == "*" { return [Reading(reaches: { _ in true })] }
+      let isAboutTools = text.contains("mcp__") || text.contains("sandbox")
+      let pattern = try? NSRegularExpression(pattern: text)
+      let anywhere = Reading(
+        reaches: pattern.map { pattern in
+          { name in pattern.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) != nil }
+        }, isAboutTools: isAboutTools)
+      guard text.range(of: "^[A-Za-z0-9_|, -]+$", options: .regularExpression) != nil else { return [anywhere] }
+      let names = Set(text.split { $0 == "|" || $0 == "," }.map { $0.trimmingCharacters(in: .whitespaces) })
+      return [Reading(reaches: { names.contains($0) }), anywhere]
+    }
   }
 
   /// Those of the settings file at `path`, `deny` first: it no longer stops what it was to stop. None when there is no

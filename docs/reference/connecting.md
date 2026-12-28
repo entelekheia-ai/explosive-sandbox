@@ -6,7 +6,8 @@ on this Mac and does it after a click. It needs Claude Code 2.1.354 or later.
 ## The steps
 
 A step that needs nothing says so. Each is read back, and the first that fails stops the rest and says why. What came before it stays, and trying again
-goes on from there.
+goes on from there. When the plugin does not get its options, a new one is taken out again, and one that was there gets its `secure` back; the window says so, or that it
+could not be done. A connect that was not done to its end is offered again in the menu, also at the next start, and quitting while a step is at work asks first.
 
 | Step | What it does |
 |---|---|
@@ -23,7 +24,12 @@ window shows two commands to run in a terminal. They install the plugin with its
 
 The link is made when nothing is there, or when what is there is a link to this command in an app. Anything else is left as it is.
 
-An app opened from the Dock does not see a `CLAUDE_CONFIG_DIR` set in a shell's profile: it connects the usual configuration, `~/.claude`.
+An app opened from the Dock does not see a `CLAUDE_CONFIG_DIR` set in a shell's profile: it connects the usual configuration, `~/.claude`. When the app was started with that
+variable, or with `EXPLOSIVE_SANDBOX_DATA`, the window shows the folders it will work in before the click.
+
+`claude` and the app's command get few of the variables the app was started with: the user, the language, the folder for temporary files, the time zone, the proxies (`HTTP_PROXY`,
+`HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`) and the certificates (`SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, `CLAUDE_CODE_CERT_STORE` and the three that start with
+`CLAUDE_CODE_CLIENT_`).
 
 Sessions that are already open change only when they are opened again.
 
@@ -31,7 +37,8 @@ Sessions that are already open change only when they are opened again.
 
 - **The app will not stay where it is**: on a disk image, on a disk that cannot be written, or in the temporary place from which macOS opens an app that was
   downloaded and not moved. Move it to the Applications folder and open it there.
-- **Its signature is not valid**, by the rules of `codesign --verify --deep --strict`, or the app on the disk is not the one that is open.
+- **Its signature is not valid**, by the rules of `codesign --verify --deep --strict`, or the app on the disk does not meet what the open one
+  asks of its own signature. An app signed ad hoc, as one you build, asks for exactly its own build: after building it again, quit the open one first.
 - **An option of the old plugin cannot be read.** Claude Code prints the default for a stored value it does not take, and leaves out an option that the
   installed version does not declare. Neither is taken for the value: nothing is removed, since removing the plugin deletes its options. Set the option again
   with `/plugin` in Claude Code.
@@ -50,8 +57,9 @@ stay. What Connect does not do for you:
 
 - **Rules that name the old tools.** `mcp__plugin_explosive-sandbox_explosive-sandbox__sandbox_run` is now `mcp__explosive-sandbox__sandbox_run`, and so for
   the others. A rule with the old name does not reach the new tool, so a `deny` stops nothing. Those of your own `settings.json`, under
-  `permissions` and in the matchers of hooks, are listed with the new names. The settings of projects are not searched.
-- **The old plugin installed for one project** is named and stays. Remove it in the project's folder, with
+  `permissions` and in the matchers of hooks, are listed with the new names. A pattern is listed when it reaches an old tool and not the new one, and so is a matcher about such tools
+  that is no valid pattern. The settings of projects are not searched.
+- **The old plugin installed for one project** is named and stays. A `secure` that is on for that project alone is not taken over. Remove it in the project's folder, with
   `claude plugin uninstall explosive-sandbox@entelekheia --scope project`. When it is installed only there, its options cannot be read from
   outside. Connect stops until it is removed, and does not take them over: if `secure` was `true`, turn it on in the new plugin with `/plugin`.
 - **Sessions of 0.2.0 that are open** keep that version until they are closed. The window says how many there are.

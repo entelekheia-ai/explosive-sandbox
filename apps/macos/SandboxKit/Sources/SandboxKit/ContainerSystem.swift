@@ -125,13 +125,12 @@ extension ContainerProgram {
 
   /// Whether the default kernel is where the container system keeps it, under the home of the user's account.
   static func hasKernel() -> Bool {
-    guard let account = getpwuid(geteuid()), let home = account.pointee.pw_dir else { return false }
     #if arch(arm64)
       let kernel = "default.kernel-arm64"
     #else
       let kernel = "default.kernel-amd64"
     #endif
     return FileManager.default.fileExists(
-      atPath: "\(String(cString: home))/Library/Application Support/com.apple.container/kernels/\(kernel)")
+      atPath: "\(Program.accountHome())/Library/Application Support/com.apple.container/kernels/\(kernel)")
   }
 }

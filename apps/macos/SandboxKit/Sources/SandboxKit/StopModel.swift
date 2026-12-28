@@ -76,7 +76,7 @@ import Foundation
   ) -> String? {
     guard isRunName(name: localName) else { return "That is not the name of a run." }
     let said = Program.ask(
-      command, ["--data", dataDir, "stop", localName], environment: Program.environment(), within: seconds)
+      command, ["--data", dataDir, "stop", localName], environment: Program.environment(home: Program.accountHome()), within: seconds)
     guard let said, let answer = try? JSONDecoder().decode(Answer.self, from: said.output) else {
       return "The command did not answer, so it is not known whether the run ends."
     }
