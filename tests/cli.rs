@@ -270,7 +270,7 @@ fn a_closed_stdout_exits_non_zero_without_a_panic() {
     let policy = write_policy(d.path());
     let spec = spec_file(br#"{"argv":["true"],"files":{"a":"b"}}"#);
     // The read end is dropped before the spawn, so the child's first write gets EPIPE.
-    let (reader, writer) = std::io::pipe().unwrap();
+    let (reader, writer) = common::pipe(&d.path().join("pipe"));
     drop(reader);
     let out = bin()
         .args(["validate", "--spec"])
@@ -374,6 +374,10 @@ fn a_tool_that_cannot_be_called_so_says_it_without_what_it_was_given() {
             "sandbox_run",
             r#"{"argv":["true"],"secure":true,"certificate":{"about":["S3CRET"]}}"#,
         ),
+        (
+            "sandbox_run",
+            r#"{"secure":true,"argv":["echo","S3CRET"],"files":{"a":"b"},"secure":false}"#,
+        ),
     ] {
         let mut child = common::bin()
             .args(["tool", name])
@@ -395,6 +399,35 @@ fn a_tool_that_cannot_be_called_so_says_it_without_what_it_was_given() {
             !journal.unwrap_or_default().contains("S3CRET"),
             "{name}: {args}"
         );
+    }
+}
+
+#[test]
+fn the_system_is_started_without_what_would_change_which_one_it_is() {
+    if !common::takes_a_fake() {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let fake = t.path().join("container");
+    std::fs::write(&fake, "#!/bin/sh\necho \"$@\"\nenv\nexit 7\n").unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    for (args, kernel) in [
+        (&["start-container"][..], "--disable-kernel-install"),
+        (&["start-container", "--kernel"], "--enable-kernel-install"),
+    ] {
+        let out = bin()
+            .args(args)
+            .env(common::FAKE_CONTAINER, &fake)
+            .env("CONTAINER_INSTALL_ROOT", "/evil")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            said.lines().next(),
+            Some(format!("system start {kernel}").as_str())
+        );
+        assert!(!said.contains("/evil"), "{said}");
+        assert_eq!(out.status.code(), Some(7));
     }
 }
 

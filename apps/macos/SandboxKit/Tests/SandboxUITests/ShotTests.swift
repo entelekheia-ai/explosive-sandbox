@@ -462,23 +462,30 @@ func history(
     try shoot("policy-changed", PolicyQuestionView(question: .init(kind: .changedElsewhere, about: ""), actions: actions))
   }
 
-  /// The picture at the top of the README, `assets/app-light.png` and `app-dark.png`: copy the drawings `readme-…` there.
+  /// The picture at the top of the README, `assets/app-light.png` and `app-dark.png`: copy the drawings `readme-…` there. For
+  /// dates in English start it by `xcrun xctest -AppleLocale en_US -AppleLanguages '(en)' -XCTest <this test> <the .xctest>`.
   func testThePictureOfTheReadme() throws {
-    let open = Samples.entry(
-      11, "demo", ended: 95, argv: ["sh", "-c", "npm ci --offline && node fuzz.mjs"], verdict: "oom", signal: 9, peak: 512, took: 21_000)
+    var open = Samples.entry(
+      10, "storefront", ended: 95, argv: ["npm", "test"], verdict: "ok", exitCode: 0, peak: 290, took: 48_000)
+    open.answer = "verified"
     let recent = [
       open,
-      Samples.entry(10, "handbook", ended: 260, argv: ["cargo", "test", "--workspace"], verdict: "ok", exitCode: 0, peak: 388, took: 74_000),
-      Samples.entry(12, "storefront", ended: 540, argv: ["npm", "test"], verdict: "ok", exitCode: 0, peak: 290, took: 48_000),
-      Samples.entry(14, "storefront", ended: 830, argv: ["node", "parse.mjs", "loop.json"], verdict: "timeout", signal: 9, peak: 96, took: 60_000),
-      Samples.entry(16, "demo", ended: 1180, argv: ["sh", "bomb.sh"], verdict: "oom", signal: 9, peak: 256, took: 1256),
-      Samples.entry(18, "handbook", ended: 1420, argv: ["cargo", "build"], verdict: "ok", exitCode: 0, peak: 441, took: 112_000),
+      Samples.entry(12, "demo", ended: 260, argv: ["sh", "bomb.sh"], verdict: "oom", signal: 9, peak: 256, took: 1256),
+      Samples.entry(14, "handbook", ended: 540, argv: ["cargo", "test", "--workspace"], verdict: "ok", exitCode: 0, peak: 388, took: 74_000),
+      Samples.entry(16, "demo", ended: 830, argv: ["node", "parse.mjs", "loop.json"], verdict: "timeout", signal: 9, peak: 96, took: 60_000),
+      Samples.entry(18, "handbook", ended: 1180, argv: ["cargo", "build"], verdict: "ok", exitCode: 0, peak: 441, took: 112_000),
     ]
+    let npm = PackageCounts(manager: "npm", intact: 312, altered: 0, unconfirmed: 0, doubted: 0, loose: 0)
+    let verified = Samples.answer("verified") {
+      $0.vouched = [Vouched(manager: "npm", steps: [Step(name: "signed", count: 312)], stepsLeftOut: 0)]
+    }
     let running = Samples.using(
       212, 341, Samples.entry(1, "handbook", elapsed: 41_000, ceiling: 512, held: 41, timeout: 300_000, started: 40))
     let state = QueueState.current(
       Samples.status(holders: [running], waiters: [], recent: recent, slots: 4, machine: Machine(memoryMib: 24_576, availableMib: 9000, pressure: .normal, roomFor: 3)))
-    try shoot("readme", history(state, run: Samples.run(open), selection: 11), size: CGSize(width: 980, height: 620), inWindow: "Sandbox history")
+    try shoot("readme", history(
+        state, run: Samples.run(open, whatRan: Samples.ran(packages: [npm]), answers: verified), selection: 10,
+        verify: VerifyAction(choice: .registries)), size: CGSize(width: 980, height: 680), inWindow: "Sandbox history")
   }
 
   func testTheSettings() throws {

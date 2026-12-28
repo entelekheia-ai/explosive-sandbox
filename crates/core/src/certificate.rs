@@ -202,8 +202,9 @@ impl Declaration {
             by: String,
         }
         let no = |why: &str| Refusal::unkeyed(format!("it is no declaration: {why}"));
-        serde_json::from_str::<Once>(text)
-            .map_err(|_| no("it is no JSON, or has a name twice in one place"))?;
+        if !has_each_name_once(text) {
+            return Err(no("it is no JSON, or has a name twice in one place"));
+        }
         let By { by } =
             serde_json::from_str(text).map_err(|_| no("it does not say who wrote it"))?;
         let own = by.strip_prefix(PROGRAM).and_then(version_of);
@@ -281,6 +282,11 @@ pub fn passed(entry: &StoredEntry) -> Result<(), Refusal> {
         ));
     }
     Ok(())
+}
+
+/// Whether `text` is JSON in which no object has a name twice, at any depth.
+pub fn has_each_name_once(text: &str) -> bool {
+    serde_json::from_str::<Once>(text).is_ok()
 }
 
 /// Any JSON in which no object has a name twice.

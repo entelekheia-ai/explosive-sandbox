@@ -35,10 +35,13 @@ export const START = 'Start it'
 export const START_WITH_KERNEL = 'Start it and download the kernel'
 export const NOT_NOW = 'Not now'
 
-/** The question names the folder as the program resolved it, whole: what the model wrote can be a link, or too long to be read. */
+/**
+ * The question names the folder as the program resolved it, whole: what the model wrote can be a link, or too long to be read. It is on a line of its
+ * own, in quotes that it cannot close, since the names of folders can read as a sentence of the question.
+ */
 export function networkQuestion(project: string): string {
   return (
-    `Claude asks to check the packages of ${project} with the places they come from. That sends the names and ` +
+    `Claude asks to check the packages of this folder with the places they come from:\n\n${JSON.stringify(project)}\n\nThat sends the names and ` +
     'versions of npm packages to registry.npmjs.org, those of vendored crates to crates.io, and the address of each Swift package\'s repository ' +
     'to its own host, and downloads the archives that are missing here. Allow it?'
   )
@@ -62,6 +65,9 @@ async function needs($: EngineInterface, spec: object): Promise<{ asks: Need[]; 
   if (said?.ok === false) return { asks: [] }
   return Array.isArray(said?.asks) ? { asks: said.asks, project: said.resolved?.project } : { asks: ['containerService'] }
 }
+
+/** What a call that was cancelled answers. It starts nothing more: nobody waits for it. */
+const CANCELLED = { deny: 'The call was cancelled.' }
 
 /** The folder whose packages the person let the network be asked about, if they did. One that cannot be shown whole and as it is, is not asked about. */
 async function approves($: EngineInterface, spec: object): Promise<string | undefined> {
@@ -119,26 +125,20 @@ export function startFor(verdict: Record<string, any>): 'system' | 'kernel' | un
 }
 
 /**
- * The start of the container system by the program at `container`, a whole path. A name would be looked up in the `PATH`, where a folder that
- * is not a whole path is one of the project's, and the project could answer.
+ * Asks to start the container system, and starts it on a yes, unless the call was cancelled meanwhile. The app's program does it: it finds `container`,
+ * checks its signature, and keeps from it what this session's environment says of another one.
  */
-export function startArguments(container: unknown, what: 'system' | 'kernel'): string[] | undefined {
-  if (typeof container !== 'string' || !container.startsWith('/')) return undefined
-  return [container, 'system', 'start', what === 'kernel' ? '--enable-kernel-install' : '--disable-kernel-install']
-}
-
-/** Asks to start the container system, and starts it on a yes. */
-async function starts($: EngineInterface, what: 'system' | 'kernel'): Promise<boolean> {
+async function starts($: EngineInterface, signal: AbortSignal, what: 'system' | 'kernel'): Promise<boolean> {
   const [question, yes] = what === 'kernel' ? [KERNEL_QUESTION, START_WITH_KERNEL] : [START_QUESTION, START]
-  if (!(await agrees($, question, yes, NOT_NOW))) return false
+  if (!(await agrees($, question, yes, NOT_NOW)) || signal.aborted) return false
   let why = ''
   try {
-    const offered = await offer($)
-    const argv = startArguments(offered?.container, what)
-    if (!argv) throw new Error(offered?.noContainer || '`container` is not installed')
-    const started = await $.process.run(argv, { timeoutMs: 600_000 })
-    if (started.exitCode === 0) return true
-    why = (started.stderr || started.stdout).trim().slice(0, 200)
+    // With no time limit: a kernel is about 680 MB, and `run` would end a slow download after ten minutes. A cancelled call ends it.
+    const child = $.process.spawn({ argv: [program($), 'start-container', ...(what === 'kernel' ? ['--kernel'] : [])] })
+    let said = ''
+    for await (const { text } of child) said = (said + text).slice(-2000)
+    if ((await child.result).code === 0) return true
+    why = said.trim().slice(-200)
   } catch (e) {
     why = String(e).slice(0, 200)
   }
@@ -162,7 +162,7 @@ export async function startTools($: EngineInterface): Promise<void> {
 export function registerTools(on: On, options: { isSecure: boolean }): void {
   let pending = 0
 
-  on('tool.run', { tool: RUN }, async ($, e) => {
+  on('tool.run', { tool: RUN }, async ($, e, next) => {
     if (pending >= MAX_PENDING) return { deny: `${MAX_PENDING} runs of this session are already waiting or at work; wait for one to end.` }
     pending += 1
     try {
@@ -171,12 +171,14 @@ export function registerTools(on: On, options: { isSecure: boolean }): void {
       // A declaration rests on a comparison. Asked before the run, which then holds no slot while the person thinks.
       const compares = verify === true || certificate !== undefined
       const approved = compares ? await approves($, rest) : undefined
+      if (next.signal.aborted) return CANCELLED
       const asked = { tool: 'sandbox_run', isSecure: options.isSecure, approved }
       let verdict = await carryOut($, args, asked)
       // Twice at most: a stopped system can also turn out to have no kernel.
       for (let turn = 0; turn < 2 && !('problem' in verdict); turn += 1) {
         const what = startFor(verdict)
-        if (!what || !(await needs($, rest)).asks.includes('containerService') || !(await starts($, what))) break
+        if (!what || !(await needs($, rest)).asks.includes('containerService') || !(await starts($, next.signal, what))) break
+        if (next.signal.aborted) return CANCELLED
         verdict = await carryOut($, args, asked)
       }
       return 'problem' in verdict ? { deny: verdict.problem } : { result: JSON.stringify(verdict) }
@@ -191,13 +193,14 @@ export function registerTools(on: On, options: { isSecure: boolean }): void {
     [CHECK, 'sandbox_certificate_check', false],
   ] as const) {
     let atWork = 0
-    on('tool.run', { tool }, async ($, e) => {
+    on('tool.run', { tool }, async ($, e, next) => {
       if (atWork >= MAX_PENDING_OTHERS) return { deny: `${MAX_PENDING_OTHERS} ${name} calls are already at work; wait for one to end.` }
       atWork += 1
       try {
         const args = argumentsOf(e)
         // As a run in that folder, which the program resolves and the policy admits, or not.
-        const approved = compares ? await approves($, { argv: ['true'], project: args.repo }) : undefined
+        const approved = compares ? await approves($, { argv: ['true'], project: args.repo, backend: 'apple-container' }) : undefined
+        if (next.signal.aborted) return CANCELLED
         const said = await carryOut($, args, { tool: name, isSecure: options.isSecure, approved })
         return 'problem' in said ? { deny: said.problem } : { result: JSON.stringify(said) }
       } finally {

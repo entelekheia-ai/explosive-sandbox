@@ -19,7 +19,8 @@
 	<string>https://github.com/entelekheia-ai/explosive-sandbox/releases/latest/download/appcast.xml</string>
 	<key>SUPublicEDKey</key>
 	<string>$(SPARKLE_PUBLIC_KEY)</string>
-	<!-- The feed, its notes and the archive are all signed, for this app alone, and checked before anything of them is opened. -->
+	<!-- The feed, its notes and the archive are signed, for this app alone, and checked before use. A feed that fails for 20 days is then read without
+		its texts and links, so that a lost key can be changed: the archive still needs this key or the Developer ID of this app. -->
 	<key>SURequireSignedFeed</key>
 	<true/>
 	<key>SURequireFeedBundleIdentifier</key>

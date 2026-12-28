@@ -179,6 +179,13 @@ pub fn is_of(run: &str, repo: &Path, policy: &Policy) -> Result<(), Refusal> {
     verify::has_run_commit(&entry, repo).map(|_| ())
 }
 
+/// Whether the run `run` of the journal under `data` was of the project at `dir`, a canonical folder, and that folder is still there.
+pub fn ran_in(data: &Path, run: &str, dir: &Path) -> bool {
+    let entry = journal::find(data, run).ok().flatten();
+    let ran = entry.and_then(|entry| Some(PathBuf::from(entry.data.get("project")?.as_str()?)));
+    ran.is_some_and(|ran| ran == dir && std::fs::canonicalize(&ran).is_ok_and(|now| now == ran))
+}
+
 /// [`declare`] in the data directory of this process, under the user's policy at `policy`. Refuses also when the data
 /// directory is not the user's alone or the policy cannot be read, and when `secure`, by which the user asked that no text of a run
 /// be kept: a record is one more copy of it.
@@ -270,6 +277,18 @@ pub fn declare(
         let is_repository = |dir: &&Path| dir.join(".git").symlink_metadata().is_ok();
         if above.find(is_repository).is_some_and(|other| other != root) {
             return Err(no("its folder is in another repository than the run's"));
+        }
+        // Nor in git's own folder, nor where ours is a repository of itself.
+        let is_git = |step: &std::ffi::OsStr| step.eq_ignore_ascii_case(".git");
+        let own = place.join(FOLDER);
+        if place.iter().any(is_git)
+            || [own.join(JOURNAL), own]
+                .iter()
+                .any(|dir| is_repository(&dir.as_path()))
+        {
+            return Err(no(
+                "its folder is a repository of its own, or in one's `.git`",
+            ));
         }
     }
     let answer = answer(&data, &entry, ask)?;

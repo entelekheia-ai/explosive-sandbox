@@ -258,6 +258,14 @@ fn a_version_has_the_commit_of_its_first_tag_that_is_there_or_none() {
             true,
         ),
         (
+            "one in other letters, over a packed one that is not there, and the second",
+            vec![
+                Loose("refs/Tags/1.0.0", own),
+                Packed(&[line(ONES, one.as_bytes()), line(&commit, v.as_bytes())].concat()),
+            ],
+            false,
+        ),
+        (
             "a branch",
             vec![Loose("refs/heads/refs/tags/1.0.0", own)],
             false,

@@ -81,9 +81,11 @@ jobs:
         with:
           persist-credentials: false
 
+      # Never over the checkout: what `build` made could then replace the scripts that run beside the keys.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: built
+          path: ${{ runner.temp }}/built
 
       # Sparkle's own archive, by the checksum its package has for the version in Package.resolved: its tools get the private key.
       - name: Fetch Sparkle's tools
@@ -96,7 +98,11 @@ jobs:
             "https://github.com/sparkle-project/Sparkle/releases/download/$version/Sparkle-for-Swift-Package-Manager.zip"
           echo "$SPARKLE_SHA256  $RUNNER_TEMP/sparkle.zip" | shasum -a 256 --check
           ditto -x -k "$RUNNER_TEMP/sparkle.zip" "$RUNNER_TEMP/sparkle"
-          ditto -x -k built.zip dist
+          # Only the app and its entitlements go on, whatever else is in there.
+          ditto -x -k "$RUNNER_TEMP/built/built.zip" "$RUNNER_TEMP/unpacked"
+          mkdir dist
+          mv "$RUNNER_TEMP/unpacked/Explosive Sandbox.app" "$RUNNER_TEMP/unpacked/entitlements" dist/
+          echo "IMAGE=dist/Explosive-Sandbox-${GITHUB_REF_NAME#v}.dmg" >> "$GITHUB_ENV"
 
       - name: Import the Developer ID certificate
         env:
@@ -135,10 +141,10 @@ jobs:
           notarize "$RUNNER_TEMP/app.zip"
           xcrun stapler staple "$app"
           scripts/package-app.sh image dist
-          notarize dist/*.dmg
-          xcrun stapler staple dist/*.dmg
+          notarize "$IMAGE"
+          xcrun stapler staple "$IMAGE"
           spctl --assess --type execute --verbose "$app"
-          spctl --assess --type open --context context:primary-signature --verbose dist/*.dmg
+          spctl --assess --type open --context context:primary-signature --verbose "$IMAGE"
 
       - name: Write the feed of updates
         env:
@@ -155,7 +161,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/*.dmg dist/appcast.xml --draft --verify-tag \
+          gh release create "$GITHUB_REF_NAME" "$IMAGE" dist/appcast.xml --draft --verify-tag \
             --title "Explosive Sandbox ${GITHUB_REF_NAME#v}" --notes-file "docs/releases/${GITHUB_REF_NAME#v}.md"
 
       - name: Forget the certificate

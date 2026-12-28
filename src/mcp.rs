@@ -411,6 +411,19 @@ fn asker_for(approved: Option<&Path>, repo: &Path) -> Asker {
     }
 }
 
+/// [`asker_for`] the run `run`, whose packages are the ones asked about: the user's word only when it is also that run's folder. Another folder can have
+/// the run's commit, a clone of it, and the user was shown that one.
+fn asker_of(approved: Option<&Path>, run: &str, repo: &Path) -> Asker {
+    let ran_there = || {
+        let data = data::data_dir().map(|data| data::canonical(&data));
+        approved.is_some_and(|dir| data.is_ok_and(|data| certificate::ran_in(&data, run, dir)))
+    };
+    match asker_for(approved, repo) {
+        Asker::User if ran_there() => Asker::User,
+        _ => Asker::Client,
+    }
+}
+
 /// Answers one call of the tool `name` in a process of its own, with the arguments `text`, and gives whether `print` could print all of
 /// it. `sandbox_run` prints its verdict as soon as there is one, and then, when more was asked, one line with everything; every other
 /// tool prints one line. The process that started this one ends the call when it ends.
@@ -431,12 +444,12 @@ pub fn answer(
     let answered = text.and_then(|text| match name {
         "sandbox_verify" => {
             let args: VerifyArgs = arguments(&text)?;
-            let asker = asker_for(approved, &args.repo);
+            let asker = asker_of(approved, &args.run, &args.repo);
             Ok(verify_answer(&args, asker, &cancelled))
         }
         "sandbox_certificate_save" => {
             let args: SaveArgs = arguments(&text)?;
-            let asker = asker_for(approved, &args.repo);
+            let asker = asker_of(approved, &args.run, &args.repo);
             Ok(save_answer(args, secure, asker, &cancelled))
         }
         "sandbox_certificate_check" => Ok(check_answer(&arguments(&text)?)),
@@ -460,7 +473,13 @@ fn answer_run(
     // What is no object goes on as it is, for the refusal of a spec that cannot be read.
     let text = text.and_then(|text| match serde_json::from_str(&text) {
         Ok(serde_json::Value::Object(mut all)) => {
-            (verify, certificate) = beside(&mut all).map_err(|why| {
+            // Of a name that is there twice only the last would be left, and the first can be `secure`.
+            let once = match explosive_sandbox_core::certificate::has_each_name_once(&text) {
+                true => Ok(()),
+                false => Err("the arguments have a name twice in one place".into()),
+            };
+            let asked = once.and_then(|()| beside(&mut all));
+            (verify, certificate) = asked.map_err(|why| {
                 // Its record quotes nothing for one who asked for that.
                 is_secure |= journal::unreadable_asks_for_secure(&text);
                 Refusal::unkeyed(why)

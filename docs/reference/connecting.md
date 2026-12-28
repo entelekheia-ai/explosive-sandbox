@@ -51,9 +51,24 @@ Claude Code loads the plugin from inside the app, so it stops when the app is mo
 from, it asks Claude Code what is registered, and the menu offers to repair it. The same steps then point the marketplace and the link to the new
 place, and the options stay. An app that did not move asks nothing when it starts.
 
+## Taking it out
+
+1. Remove the plugin and its marketplace:
+
+   ```bash
+   claude plugin uninstall explosive-sandbox@entelekheia-explosive-sandbox
+   ```
+
+   ```bash
+   claude plugin marketplace remove entelekheia-explosive-sandbox
+   ```
+2. Delete the link `~/.local/bin/explosive-sandbox`, and the app.
+3. The policy, the journal and the records are in the [data directory](data-directory.md). They stay until you delete them.
+
 ## Coming from 0.2.0
 
-The policy, the journal and the queue are used as they are, and no key that 0.2.0 cannot read is written. The other plugins of the marketplace `entelekheia`
+The policy, the journal and the queue are used as they are. Connect writes nothing in the policy that 0.2.0 cannot read, and the Permissions tab warns
+before it does. The other plugins of the marketplace `entelekheia`
 stay. What Connect does not do for you:
 
 - **Rules that name the old tools.** `mcp__plugin_explosive-sandbox_explosive-sandbox__sandbox_run` is now `mcp__explosive-sandbox__sandbox_run`, and so for

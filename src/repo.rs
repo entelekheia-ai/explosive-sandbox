@@ -147,17 +147,13 @@ impl Repo {
     /// The commit that the first of the full references `names` that is there has, an annotated tag being the commit it is of. Each is what has that very
     /// name. An error when none is there, and when the first cannot be read or is of no commit: no other stands in for it.
     pub fn first_reference(&self, names: &[String]) -> Got<Id> {
-        // A disk can open a file by its name in other letters, and that one is another reference.
-        let names: Vec<String> = { names.iter() }
-            .filter(|name| !self.is_misspelled(name))
-            .cloned()
-            .collect();
-        let first = self.first_of(&names, |_| true)?;
+        // A disk can open a file by its name in other letters, and that one is another reference: the one asked for can only be packed.
+        let first = self.first_among(names, |_| true, |name| !self.is_misspelled(name))?;
         self.commit_of(first.ok_or_else(|| self.not_there())?)
     }
 
-    /// Whether the file that the disk opens for the reference `name` has another name, to the letter. It is then no such reference, and beside it there can be
-    /// none.
+    /// Whether the file that the disk opens for the reference `name` has another name, to the letter. It is then no such reference, which can still be
+    /// packed.
     fn is_misspelled(&self, name: &str) -> bool {
         let Some(file) = open(&self.at.common.join(name)) else {
             return false;
@@ -254,13 +250,23 @@ impl Repo {
     /// The object of the first of the full references `names` that is there and that `decides`; `None` when there is none. An error of that one, and of
     /// `packed-refs` when a name before it can be there alone and it cannot be read whole.
     fn first_of(&self, names: &[String], decides: fn(&Got<Id>) -> bool) -> Got<Option<Id>> {
+        self.first_among(names, decides, |_| true)
+    }
+
+    /// [`Repo::first_of`], a name being looked for by itself only when `is_loose` lets it.
+    fn first_among(
+        &self,
+        names: &[String],
+        decides: fn(&Got<Id>) -> bool,
+        is_loose: impl Fn(&str) -> bool,
+    ) -> Got<Option<Id>> {
         let plain = |part: &str| !matches!(part, "" | "." | "..");
         let names: Vec<&str> = { names.iter().map(String::as_str) }
             .filter(|name| name.starts_with("refs/") && name.split('/').all(plain))
             .collect();
         let loose: Vec<_> = names
             .iter()
-            .map(|name| self.loose_reference(name))
+            .map(|name| is_loose(name).then(|| self.loose_reference(name))?)
             .collect();
         let is_it = |found: &Option<Got<Id>>| found.as_ref().is_some_and(decides);
         let end = loose.iter().position(is_it).unwrap_or(loose.len());

@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 
@@ -43,9 +44,12 @@ fn bundled_beside(exe: &Path) -> Option<PathBuf> {
     Some(contents.join("Helpers/launchers")).filter(|d| d.is_dir())
 }
 
-/// The launchers of the app this process is.
+/// The launchers of the app this process is, by where it was when this was first asked, which the command does as it starts. An app that is moved or
+/// deleted while a run waits leaves the run with none, and it is refused: the ones in the data directory can be of another version.
 pub fn bundled() -> Option<PathBuf> {
-    bundled_beside(&std::env::current_exe().ok()?)
+    static BUNDLED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let find = || bundled_beside(&std::env::current_exe().ok()?);
+    BUNDLED.get_or_init(find).clone()
 }
 
 /// Whether the app's launchers serve the data directory `data_dir`, a canonical path: it is the usual one of the user's home, and no link leads to
@@ -54,8 +58,8 @@ pub fn app_serves(data_dir: &Path) -> bool {
     user_home().is_some_and(|home| data::canonical(&home).join(USUAL_IN_HOME) == data_dir)
 }
 
-/// The folder of the launchers for `data_dir`: the app's own when they serve it, so that they are always of the version that runs, and else those that
-/// `setup` signed.
+/// The folder of the launchers for `data_dir`: the app's own when they serve it, and else those that `setup` signed. The app's are of the version that is
+/// installed: a run that waited while the app was updated starts the new one's, so a launcher has to take the arguments of the version before.
 pub(super) fn of(data_dir: &Path) -> PathBuf {
     bundled()
         .filter(|_| app_serves(data_dir))

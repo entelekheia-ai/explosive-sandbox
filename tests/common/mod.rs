@@ -43,6 +43,23 @@ pub fn takes_a_fake() -> bool {
     std::env::var_os("EXPLOSIVE_SANDBOX_TEST_BIN").is_none()
 }
 
+/// The two ends of a pipe made at `path`, for a test that closes the first and needs it closed everywhere. On macOS a nameless pipe is marked
+/// to be closed in other programs only after it is made, and one that another test starts meanwhile keeps its ends open.
+#[allow(dead_code)]
+pub fn pipe(path: &std::path::Path) -> (std::fs::File, std::fs::File) {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a valid path that ends in a NUL.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let mut reading = std::fs::OpenOptions::new();
+    // Else it would wait for the other end.
+    let reader = reading.read(true).custom_flags(libc::O_NONBLOCK);
+    let reader = reader.open(path).unwrap();
+    let writer = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    (reader, writer)
+}
+
 /// One test's world: a canonical temporary root holding the data directory and the projects.
 pub struct Rig {
     _tmp: tempfile::TempDir,

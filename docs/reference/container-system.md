@@ -36,7 +36,6 @@ was built. It is used all the same: `setup` prints which file is used and whethe
 ## In Claude Code
 
 When a run is refused with a refusal naming `containerService` — the container system is stopped and
-the policy or the plugin's `container_service` setting does not allow starting it — the plugin asks in the session whether to start it; on yes it runs
-`container system start` (which installs a missing kernel, about 680 MB) and repeats the run once. In a
-session that cannot ask — `claude -p`, or a client that does not load plugin modules — the refusal
-arrives as it is, naming the command.
+the policy says neither `start` nor `never` — the plugin asks in the session whether to start it. On a yes it starts the system without a kernel and repeats the run. When the
+system then has no Linux kernel, that is a question of its own, since it is a download of about 680 MB. With `never`, and in a
+session where nobody can answer, such as `claude -p`, the refusal arrives as it is, naming the command.

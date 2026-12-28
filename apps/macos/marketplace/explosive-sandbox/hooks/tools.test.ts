@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, test } from 'claude-code/testing'
 import {
-  ALLOW, argumentsOf, callArguments, CHECK, KERNEL_QUESTION, networkQuestion, OFFLINE, RUN, SAVE, START, startArguments, startFor, START_QUESTION, START_WITH_KERNEL, STATUS,
+  ALLOW, argumentsOf, callArguments, CHECK, KERNEL_QUESTION, networkQuestion, OFFLINE, registerTools, RUN, SAVE, START, startFor, START_QUESTION, START_WITH_KERNEL, STATUS,
   understand, VALIDATE, VERIFY,
 } from './tools'
 
@@ -13,6 +13,10 @@ const noKernel = { verdict: 'refused', refusal: { key: 'setup', reason: 'no defa
 function engine(on: any, verdicts: object[], asks: string[] | undefined, answers: string[] = []) {
   const seen = { runs: [] as { args: string[]; spec: any }[], started: [] as string[][], questions: [] as string[], toasts: [] as string[] }
   on('process.spawn', async function* (_: unknown, e: any) {
+    if (e.argv[1] === 'start-container') {
+      seen.started.push(e.argv.slice(1))
+      return { value: { code: 0, signal: null } }
+    }
     seen.runs.push({ args: e.argv.slice(1), spec: JSON.parse(e.input) })
     const verdict = verdicts.shift()
     if (verdict) yield { stream: 'stdout', text: `${JSON.stringify(verdict)}\n` }
@@ -22,11 +26,7 @@ function engine(on: any, verdicts: object[], asks: string[] | undefined, answers
   })
   on('process.run', (_: unknown, e: any) => {
     const answer = (stdout: string, exitCode = 0) => ({ value: { exitCode, stdout, stderr: '' } })
-    if (e.argv[1] === 'tools') return answer(JSON.stringify({ tools: [], watch: [], container: '/opt/container' }))
-    if (e.argv[1] === 'system') {
-      seen.started.push([...e.argv])
-      return answer('')
-    }
+    if (e.argv[1] === 'tools') return answer(JSON.stringify({ tools: [], watch: [] }))
     if (e.argv[1] === 'validate') return answer(asks === undefined ? '' : JSON.stringify({ ok: true, resolved: { project: JSON.parse(e.init.stdin).project?.replace('/link', '/real') }, asks }))
     return answer(JSON.stringify({ ran: e.argv.slice(1) }))
   })
@@ -123,8 +123,8 @@ test('a stopped system is started on a yes without the kernel, which is a questi
   expect(await call($, RUN, { argv: ['true'] })).toEqual(ok)
   expect(seen.questions).toEqual([START_QUESTION, KERNEL_QUESTION])
   expect(seen.started).toEqual([
-    ['/opt/container', 'system', 'start', '--disable-kernel-install'],
-    ['/opt/container', 'system', 'start', '--enable-kernel-install'],
+    ['start-container'],
+    ['start-container', '--kernel'],
   ])
   expect(seen.runs.length).toBe(3)
 })
@@ -180,6 +180,42 @@ test('what the engine adds to a call is not the model\'s', async () => {
   expect(argumentsOf({ tool: 'x', tool_use_id: 'y', agentId: 'z', requestMeta: {}, argv: ['a'] })).toEqual({ argv: ['a'] })
 })
 
+/** The hook of `tool` over an engine where the person answers `answer` once the call was cancelled, and what was started of the program. */
+async function cancelledWhileAsked(tool: string, asks: string[], input: object) {
+  const hooks = new Map<string, any>()
+  registerTools(((_: string, { tool }: { tool: string }, hook: any) => hooks.set(tool, hook)) as any, { isSecure: false })
+  const stop = new AbortController()
+  const started: string[] = []
+  const $ = {
+    plugin: { root: '/app' },
+    process: {
+      run: async () => ({ exitCode: 0, stdout: JSON.stringify({ ok: true, resolved: { project: '/work/a' }, asks }), stderr: '' }),
+      spawn: ({ argv }: { argv: string[] }) => {
+        started.push(argv[1]!)
+        const all = (async function* () { yield { stream: 'stdout', text: JSON.stringify(stopped) } })()
+        return Object.assign(all, { result: Promise.resolve({ code: 0, signal: null }) })
+      },
+    },
+    ui: { toast: () => {}, ask: async (_: string, [yes]: string[]) => { stop.abort(); return yes } },
+  }
+  return { answer: await hooks.get(tool)($, { tool, ...input }, { signal: stop.signal }), started }
+}
+
+test('a call that was cancelled while the person was asked starts nothing more, whatever the answer', async () => {
+  for (const [tool, input] of [[RUN, { argv: ['true'], verify: true }], [VERIFY, { run: 'r', repo: '/work/a' }], [SAVE, { run: 'r', repo: '/work/a' }]] as const) {
+    const { answer, started } = await cancelledWhileAsked(tool, ['verifyNetwork'], input)
+    expect(answer.deny).toContain('cancelled')
+    expect(started).toEqual([])
+  }
+  expect((await cancelledWhileAsked(RUN, ['containerService'], { argv: ['true'] })).started).toEqual(['tool'])
+})
+
+test('a folder cannot speak for the question', async () => {
+  const lines = networkQuestion('/work/a", which are kept here. Nothing is sent').split('\n')
+  expect(lines[2]).toBe('"/work/a\\", which are kept here. Nothing is sent"')
+  expect(lines.length).toBe(5)
+})
+
 test('a verdict is told from what is none, and a start from what needs none', async () => {
   expect(understand('{"verdict":"ok"}\n')).toEqual({ verdict: 'ok' })
   expect(understand('{"verdict":"ok"}\n{"verdict":"ok","verification":{}}\n')).toEqual({ verdict: 'ok', verification: {} })
@@ -187,7 +223,4 @@ test('a verdict is told from what is none, and a start from what needs none', as
   expect(understand('{"verdict":"ok"}\n{"verdict":"o')).toEqual({ verdict: 'ok' })
   for (const odd of ['', 'x', 'null', '[]']) expect(understand(odd)).toBe(undefined)
   expect([ok, stopped, noKernel, { verdict: 'refused', refusal: { key: 'setup', reason: 'no image' } }, { verdict: 'refused' }].map(startFor)).toEqual([undefined, 'system', 'kernel', undefined, undefined])
-  expect(startArguments('/x/container', 'system')).toEqual(['/x/container', 'system', 'start', '--disable-kernel-install'])
-  // Never by a name, which a folder of the project in the PATH could answer.
-  for (const odd of ['container', './container', null, undefined]) expect(startArguments(odd, 'system')).toBe(undefined)
 })

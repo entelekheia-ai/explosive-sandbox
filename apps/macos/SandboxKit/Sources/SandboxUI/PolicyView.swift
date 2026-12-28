@@ -564,7 +564,7 @@ extension PolicyPermission {
         + "its own host. Archives that are missing here are downloaded."
     case .containerService:
       return "Apple's container system stops at every logout, and no run works in a container until it is started. A Linux "
-        + "kernel is never downloaded for a run. The Start button of this app works whatever you choose."
+        + "kernel is never downloaded for a run without asking you. The Start button of this app works whatever you choose."
     }
   }
 

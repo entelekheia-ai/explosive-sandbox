@@ -360,6 +360,27 @@ fn nothing_is_written_through_what_is_in_the_place_of_a_folder() {
     }
 }
 
+/// Class: a yes about one folder that lets another's packages be asked about.
+#[test]
+fn a_run_was_of_its_own_folder_and_of_no_other_that_has_its_commit() {
+    let w = world();
+    let project = w.rig.at("p").canonicalize().unwrap();
+    let spec: RunSpec = serde_json::from_value(json!({"argv": ["x"], "project": project})).unwrap();
+    let run = w.record(Ran {
+        spec: Some(&spec),
+        ..PASSED
+    });
+    assert!(ran_in(&w.data(), &run, &project));
+    assert!(!ran_in(&w.data(), "none", &project));
+    let clone = project.with_file_name("clone");
+    std::fs::rename(&project, &clone).unwrap();
+    assert!(!ran_in(&w.data(), &run, &clone));
+    std::os::unix::fs::symlink(&clone, &project).unwrap();
+    for dir in [&project, &clone] {
+        assert!(!ran_in(&w.data(), &run, dir), "{dir:?}");
+    }
+}
+
 /// Class: a folder that whoever asks chose. It has the same folders in it as a repository, and the repository gets nothing.
 #[test]
 fn another_folder_has_the_declaration_and_only_what_the_policy_admits_when_a_model_names_it() {
@@ -394,6 +415,14 @@ fn another_folder_has_the_declaration_and_only_what_the_policy_admits_when_a_mod
     let why = to("admitted/other/in", true).unwrap_err().reason;
     assert!(why.contains("another repository"), "{why}");
     std::fs::remove_dir_all(w.rig.at("admitted/other")).unwrap();
+    for own in [FOLDER.to_string(), format!("{FOLDER}/{JOURNAL}")] {
+        std::fs::create_dir_all(w.rig.at("admitted").join(own).join(".git")).unwrap();
+        let why = to("admitted", true).unwrap_err().reason;
+        assert!(why.contains("of its own"), "{why}");
+        std::fs::remove_dir_all(w.rig.at("admitted").join(FOLDER)).unwrap();
+    }
+    let why = to("p/.git", true).unwrap_err().reason;
+    assert!(why.contains("`.git`"), "{why}");
     symlink(w.rig.at("elsewhere"), w.rig.at("admitted/link")).unwrap();
     for (folder, by_policy) in [
         ("elsewhere", true),

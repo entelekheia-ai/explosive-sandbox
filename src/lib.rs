@@ -182,6 +182,13 @@ enum Command {
     /// A run starts it once it has answered.
     #[command(hide = true)]
     EmptyTrash,
+    /// Start Apple's container system, once the user was asked and said yes. It is the word of what starts this command, and the policy is not read.
+    #[command(hide = true)]
+    StartContainer {
+        /// Download a Linux kernel too, when there is none.
+        #[arg(long)]
+        kernel: bool,
+    },
     /// Print the entitlements that the build of the app signs one of its launchers with.
     #[command(hide = true)]
     LauncherEntitlements {
@@ -331,6 +338,8 @@ pub fn command() -> u8 {
         // which applies the same checks to this value as to one set by the caller.
         unsafe { std::env::set_var("EXPLOSIVE_SANDBOX_DATA", dir) };
     }
+    // Before anything waits: the app can be moved or replaced meanwhile.
+    backend::native::launchers::bundled();
     match cli.command {
         Command::Schema { document } => {
             let text = serde_json::to_string_pretty(&schema_of(document.into()))
@@ -474,14 +483,9 @@ pub fn command() -> u8 {
                 let queue = data::queue_dir(&data);
                 [queue::waiting_dir(&queue), queue, data::journal_dir(&data)]
             });
-            // Its signature is checked before its path is told.
-            let container = backend::container::installed_container();
             let out = serde_json::json!({
                 "tools": mcp::tools(),
                 "watch": watch.unwrap_or_default(),
-                // Only a path that is text: the plugin starts what this names.
-                "container": container.as_ref().ok().and_then(|c| c.path.to_str()),
-                "noContainer": container.as_ref().err(),
             });
             if print_line(&out.to_string()) { 0 } else { 1 }
         }
@@ -514,6 +518,10 @@ pub fn command() -> u8 {
                     2
                 }
             }
+        }
+        Command::StartContainer { kernel } => {
+            eprintln!("{}", backend::container::become_start(kernel));
+            2
         }
         Command::LauncherEntitlements { launcher } => {
             match backend::native::launchers::entitlements_in_app(&launcher) {

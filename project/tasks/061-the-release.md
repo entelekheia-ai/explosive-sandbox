@@ -95,3 +95,13 @@ the release and the push. This track makes all of it ready, tried with ad hoc si
 - Observation: with a private key that is not the app's, `generate_appcast` warns, exits 0 and leaves the image unsigned in the feed. The step `feed` refuses that.
 - Deferred minor: the workflow itself has not run; its scripts passed shellcheck, and its steps `build`, `sign`, `image` and `feed` ran on this Mac, ad hoc. The label `xcode-27`
   and its Xcode 27.3 are from the runner's published list.
+- Reviewed: f233b5c..db8b00e for the release, and 42df948..db8b00e as a whole for the core and for the app with its plugin, by three reviewers on the strongest model. Every
+  finding that stood was fixed in one commit, with a test but for the one about an app moved while a run waits; the two spots of the packages that only their author had read are right.
+- Ruling: the plugin starts the container system through the app's own command, with no time limit, and no longer by the path of `container` — the command finds it, checks it and cleans its
+  environment in one place, and a slow download of the kernel is not cut after ten minutes — cost if wrong: a start that hangs waits until the call is cancelled.
+- Ruling: a yes to the network about a folder counts only for a run of that very folder — cost if wrong: a run compared from a clone stays offline when a model asks.
+- Observation: on macOS the end of a nameless pipe can be inherited by a program that another thread starts at that moment, so a test that closes it is not sure that it is closed. Two tests
+  failed for that under load, and use a named pipe now.
+- Deferred minor: "Open in app" in the pane opens the app in `/Applications` alone.
+- Deferred minor: the tag of a release is checked to be on the default branch only by the workflow that the tag brings; the approval of the `release` environment is the gate.
+

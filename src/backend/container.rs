@@ -449,11 +449,29 @@ pub fn installed_container() -> Result<Container, String> {
 /// environment without what would change which system it talks to or what it loads ([`is_kept_from_container`]). `Err`
 /// as in [`installed_container`].
 pub fn container_command() -> Result<Command, String> {
+    let mut command = clean_command()?;
+    // A key in the terminal ends the run, which then ends these: it is not for them, or the run would lose what it still asks.
+    command.process_group(0);
+    Ok(command)
+}
+
+/// Becomes `container system start`, with a Linux kernel or without, and so returns only when it cannot, with why.
+pub fn become_start(with_kernel: bool) -> String {
+    let kernel = match with_kernel {
+        true => "--enable-kernel-install",
+        false => "--disable-kernel-install",
+    };
+    match clean_command() {
+        Ok(mut command) => command.args(["system", "start", kernel]).exec().to_string(),
+        Err(why) => why,
+    }
+}
+
+/// [`container_command`] in this process's own group.
+fn clean_command() -> Result<Command, String> {
     let mut command = Command::new(installed_container()?.path);
     // The name a person sees in a list of processes, whatever the place it was found in.
     command.arg0("container");
-    // A key in the terminal ends the run, which then ends these: it is not for them, or the run would lose what it still asks.
-    command.process_group(0);
     for (name, _) in std::env::vars_os().filter(|(n, _)| is_kept_from_container(n)) {
         command.env_remove(name);
     }

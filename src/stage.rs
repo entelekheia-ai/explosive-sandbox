@@ -1461,8 +1461,8 @@ impl Sweep {
 
     /// A [`Sweep`] that also clears every entry's ACL by path, which undoes an ACL denying the owner
     /// `list`, `search`, `read` or `delete` — what no descriptor-based call can, since such an entry
-    /// cannot be opened. For the cleanups between native runs only: they run under the native lock
-    /// after a sweep found the launchers' containers empty, so no component of a path changes.
+    /// cannot be opened. Only where no component of a path can change: between native runs, under the native lock after a sweep found the
+    /// launchers' containers empty, and in the trash, which no launcher lets its command write in.
     fn unlocking(root: &OwnedFd) -> std::io::Result<Sweep> {
         let mut sweep = Sweep::new(root)?;
         sweep.by_path = true;

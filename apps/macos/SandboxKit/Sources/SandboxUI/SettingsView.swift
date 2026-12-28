@@ -124,7 +124,7 @@ public struct SettingsView: View {
         } header: {
           Text(verbatim: "Updates")
         } footer: {
-          Note("Looking asks github.com, which sees your address and the app's version, and nothing of your runs. The app looks only while it is open.")
+          Note("Looking asks GitHub, which sees your address and the app's version, and nothing of your runs. The app looks only while it is open.")
             .frame(maxWidth: .infinity, alignment: .leading)
         }
       }

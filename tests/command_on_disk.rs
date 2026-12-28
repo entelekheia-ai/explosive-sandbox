@@ -120,6 +120,11 @@ fn hold_slot(rig: &Rig) -> Running {
 
 /// Starts a run whose command holds [`SECRET`], asked for as `way` says.
 fn start(rig: &Rig, way: &Way) -> Running {
+    start_into(rig, way, Stdio::piped())
+}
+
+/// [`start`], with what it prints going to `out`.
+fn start_into(rig: &Rig, way: &Way, out: Stdio) -> Running {
     let mut spec = json!({
         "argv": ["work", format!("--token={SECRET}")],
         "files": {"a": "b"},
@@ -135,7 +140,7 @@ fn start(rig: &Rig, way: &Way) -> Running {
         .env("ES_FAKE_RIG", &rig.root)
         .envs(way.env.iter().copied())
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(out)
         .spawn()
         .unwrap();
     let input = if way.args[0] == "mcp" {
@@ -322,11 +327,12 @@ fn a_run_whose_reader_has_gone_cleans_up_and_exits_by_itself() {
         return;
     }
     let rig = rig();
-    let mut run = start(&rig, &WAYS[0]);
+    let (reader, writer) = common::pipe(&rig.root.join("pipe"));
+    let mut run = start_into(&rig, &WAYS[0], writer.into());
     wait_for("the container to be started", || {
         rig.root.join("up").exists()
     });
-    drop(run.0.stdout.take());
+    drop(reader);
     std::fs::write(rig.root.join("gate"), "").unwrap();
     let status = run.0.wait().unwrap();
     assert_eq!(status.code(), Some(1), "not ended by a signal: {status:?}");
