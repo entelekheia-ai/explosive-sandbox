@@ -360,6 +360,19 @@ fn nothing_is_written_through_what_is_in_the_place_of_a_folder() {
     }
 }
 
+#[test]
+fn the_hash_of_a_spec_is_of_the_test_and_not_of_the_words_about_it() {
+    let of = |more: Value| {
+        let mut spec = json!({"argv": ["x"], "files": {"a": "b"}});
+        spec.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        spec_hash(&serde_json::from_value(spec).unwrap())
+    };
+    assert_eq!(of(json!({})), of(json!({"description": "Tests it"})));
+    assert_ne!(of(json!({})), of(json!({"cwd": "a"})));
+}
+
 /// Class: a yes about one folder that lets another's packages be asked about.
 #[test]
 fn a_run_was_of_its_own_folder_and_of_no_other_that_has_its_commit() {

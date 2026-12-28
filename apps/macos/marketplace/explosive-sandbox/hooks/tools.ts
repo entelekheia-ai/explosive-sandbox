@@ -31,7 +31,7 @@ export function argumentsOf(e: object): Record<string, unknown> {
 type Needs = {
   folder?: { folder: string; always: boolean }
   network?: { folder: string }
-  certificate?: { folder: string; about: string; reading: string }
+  certificate?: { folder: string; elsewhere?: boolean; about: string; reading: string }
   /** Whether a stopped container system may be asked about. */
   container?: boolean
 }
@@ -42,51 +42,65 @@ export const HEADER = '💥 Sandbox'
 export const ONCE = 'Allow once'
 export const ALWAYS = 'Always allow'
 export const DENY = "Don't allow"
-export const ALLOW = 'Allow this time'
 export const OFFLINE = 'Stay offline'
-export const SAVE_IT = 'Save it'
-export const NO_CERTIFICATE = 'No certificate'
-export const START = 'Start it'
-export const START_WITH_KERNEL = 'Start it and download the kernel'
-export const NOT_NOW = 'Not now'
-
-/** A text of a model or a project inside a question: on a line of its own, in quotes that it cannot close, since it can read as a sentence of the question. */
-const quoted = (text: string) =>
-  JSON.stringify(text).replace(/[\p{C}\p{Zl}\p{Zp}\p{DI}\u2800]/gu, c => `\\u{${c.codePointAt(0)!.toString(16)}}`)
+export const SAVE_IT = 'Save'
+export const NO_CERTIFICATE = "Don't save"
+export const START = 'Start'
+export const NOT_NOW = "Don't start"
+export const START_WITH_KERNEL = 'Download and start'
+export const NO_KERNEL = "Don't download"
 
 /** The most characters of a command that a question shows. */
-const MAX_COMMAND = 300
+const MAX_COMMAND = 1000
 
-/** What the model says of the run, always with the command itself. */
-function describes(args: Record<string, unknown>): string {
-  const argv = Array.isArray(args.argv) ? args.argv.filter(item => typeof item === 'string').join(' ') : ''
-  const all = [...argv]
-  const cut = all.length > MAX_COMMAND ? ` and ${all.length - MAX_COMMAND} more characters` : ''
-  return `Claude says: ${quoted(plain(args.description, 120))}\nCommand: ${quoted(all.slice(0, MAX_COMMAND).join(''))}${cut}`
+/**
+ * `text` as one line of a question, or nothing when it cannot be shown there whole and as it is, in at most `most` characters: the person would then say yes to another
+ * one, and a text that breaks the line could pass for a line of the question.
+ */
+export function line(text: unknown, most: number): string | undefined {
+  if (typeof text !== 'string') return undefined
+  const spaced = text.replace(/ +/g, ' ').trim()
+  return spaced !== '' && plain(spaced, most) === spaced ? spaced : undefined
 }
 
-export function folderQuestion(folder: string, args: Record<string, unknown>): string {
-  return `Claude wants to run a command on a copy of this folder:\n\n${quoted(folder)}\n\n${describes(args)}\n\nAllow it?`
+/** The command in one line, as a shell would take it. What is not seen in it is written as an escape. */
+export function commandLine(argv: unknown): string | undefined {
+  if (!Array.isArray(argv) || !argv.every(item => typeof item === 'string')) return undefined
+  const all = argv.map(item => (/^[\w@%+=:,./-]+$/.test(item) ? item : `'${item.replace(/'/g, "'\\''")}'`)).join(' ')
+  const escaped = all.replace(/\n/g, '\\n').replace(/[\p{C}\p{Zl}\p{Zp}\p{DI}\u2800]/gu, c => `\\u{${c.codePointAt(0)!.toString(16)}}`)
+  return line(escaped, MAX_COMMAND)
 }
-export function networkQuestion(project: string): string {
+
+/** Each question is nothing when a text in it cannot be shown whole. The answer is then a no. */
+export function folderQuestion(folder: string, args: Record<string, unknown>): string | undefined {
+  const [place, run, command] = [line(folder, 400), line(args.description, 120), commandLine(args.argv)]
+  if (!place || !run || !command) return undefined
+  return `Allow access to this folder?\n"${place}"\n\nRun: ${run}\nCommand: ${command}\n\nIt runs on a copy, and Claude reads the result.`
+}
+export function networkQuestion(folder: string): string | undefined {
+  const place = line(folder, 400)
   return (
-    `Claude wants to check the packages of this folder with the places they come from:\n\n${quoted(project)}\n\nThe names and ` +
-    "versions of npm packages go to registry.npmjs.org, those of vendored crates to crates.io, and the address of each Swift package's repository " +
-    'to its own host. Archives that are missing here are downloaded.\n\nAllow it?'
+    place &&
+    `Check the packages of this folder?\n"${place}"\n\nIt sends package names and versions to registry.npmjs.org and crates.io, and each Swift package's address to its own host.\n` +
+      'It also downloads missing archives.'
   )
 }
-export function certificateQuestion({ folder, about, reading }: { folder: string; about: string; reading: string }): string {
-  return (
-    `Claude wants to save a certificate in this folder:\n\n${quoted(folder)}\n\nWhat was tested: ${quoted(about)}\nWhat it concludes: ${quoted(reading)}` +
-    '\n\nThe file is public once you commit it. Save it if the run passes?'
-  )
+export function certificateQuestion(asked: NonNullable<Needs['certificate']>): string | undefined {
+  const [place, about, reading] = [line(asked.folder, 400), line(asked.about, 200), line(asked.reading, 1000)]
+  if (!place || !about || !reading) return undefined
+  const where = asked.elsewhere ? 'the folder' : 'the repository'
+  return `Save this certificate? Anyone who sees ${where} can read it.\n\nTested: ${about}\nConclusion: ${reading}\n\nFolder: "${place}"`
 }
-export const START_QUESTION = "Apple's container system is stopped.\n\nStart it and run again?"
-export const KERNEL_QUESTION = "Apple's container system needs a Linux kernel, a download of about 680 MB.\n\nDownload it and start?"
+export const START_QUESTION = "Start Apple's container system?\nThis run needs it, and it is stopped."
+export const KERNEL_QUESTION = "Download the Linux kernel?\nApple's container system needs it to run. It is about 680 MB."
 
-/** The option that the person chose. Whatever is none of them is the last, which is a no: another answer, a dismissal, nobody there. */
-async function chooses<T extends string>($: EngineInterface, question: string, options: readonly [T, ...T[]]): Promise<T> {
+/** The option that the person chose. Whatever is none of them is the last, which is a no: another answer, a dismissal, nobody there, and no question to ask. */
+async function chooses<T extends string>($: EngineInterface, question: string | undefined, options: readonly [T, ...T[]]): Promise<T> {
   const no = options[options.length - 1]!
+  if (!question) {
+    $.ui.toast('The sandbox did not ask you: a text of the run is too long to show, or hides something. The answer was no.')
+    return no
+  }
   try {
     const said = await $.ui.ask(question, { header: HEADER, options })
     return options.find(option => option === said) ?? no
@@ -103,9 +117,6 @@ async function needs($: EngineInterface, tool: string, args: object): Promise<Ne
 /** What a call that was cancelled answers. It starts nothing more: nobody waits for it. */
 const CANCELLED = { deny: 'The call was cancelled.' }
 
-/** Whether a question can show `text` whole and as it is. What it cannot is not asked, and goes on without the yes. */
-const isShown = (text: unknown, most = 400): text is string => typeof text === 'string' && plain(text, most) === text
-
 /**
  * Asks the person what the call waits for, in turn, and gives what they said yes to as options of the program; nothing when the call was cancelled
  * meanwhile. The words are this module's own: no argument of the model's is one.
@@ -114,7 +125,6 @@ async function words($: EngineInterface, signal: AbortSignal, tool: string, args
   const { folder, network, certificate } = await needs($, tool, args)
   const all: string[] = []
   if (folder) {
-    if (!isShown(folder.folder)) return all
     const said = await chooses($, folderQuestion(folder.folder, args), folder.always ? [ONCE, ALWAYS, DENY] : [ONCE, DENY])
     if (signal.aborted) return undefined
     // Without its folder there is no run, and nothing more to ask.
@@ -122,11 +132,11 @@ async function words($: EngineInterface, signal: AbortSignal, tool: string, args
     if (said === ALWAYS) await admits($, folder.folder)
     all.push(`--folder-approved=${folder.folder}`)
   }
-  if (network && isShown(network.folder)) {
-    if ((await chooses($, networkQuestion(network.folder), [ALLOW, OFFLINE])) === ALLOW) all.push(`--network-approved=${network.folder}`)
+  if (network) {
+    if ((await chooses($, networkQuestion(network.folder), [ONCE, OFFLINE])) === ONCE) all.push(`--network-approved=${network.folder}`)
     if (signal.aborted) return undefined
   }
-  if (certificate && isShown(certificate.folder) && isShown(certificate.about, 200) && isShown(certificate.reading, 1000)) {
+  if (certificate) {
     if ((await chooses($, certificateQuestion(certificate), [SAVE_IT, NO_CERTIFICATE])) === SAVE_IT) all.push(`--certificate-approved=${certificate.folder}`)
   }
   return signal.aborted ? undefined : all
@@ -194,8 +204,8 @@ export function startFor(verdict: Record<string, any>): 'system' | 'kernel' | un
  * checks its signature, and keeps from it what this session's environment says of another one.
  */
 async function starts($: EngineInterface, signal: AbortSignal, what: 'system' | 'kernel'): Promise<boolean> {
-  const [question, yes] = what === 'kernel' ? [KERNEL_QUESTION, START_WITH_KERNEL] : [START_QUESTION, START]
-  if ((await chooses($, question, [yes, NOT_NOW])) !== yes || signal.aborted) return false
+  const [question, yes, no] = what === 'kernel' ? [KERNEL_QUESTION, START_WITH_KERNEL, NO_KERNEL] : [START_QUESTION, START, NOT_NOW]
+  if ((await chooses($, question, [yes, no])) !== yes || signal.aborted) return false
   let why = ''
   try {
     // With no time limit: a kernel is about 680 MB, and `run` would end a slow download after ten minutes. A cancelled call ends it.

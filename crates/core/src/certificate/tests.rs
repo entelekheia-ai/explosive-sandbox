@@ -329,4 +329,6 @@ fn what_is_not_in_the_form_is_no_declaration() {
         assert!(!why.contains("MARK"), "{why}");
     }
     assert!(Declaration::parse(&good.to_string(), V).is_ok());
+    // As a build of 0.3.0 wrote it before the release.
+    assert!(Declaration::parse(&with("by", json!("explosive-sandbox 0.3.0")), V).is_ok());
 }

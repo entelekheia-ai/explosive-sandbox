@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
+use explosive_sandbox_core::certificate::Request;
+
 use crate::backend::native;
 use crate::certificate;
 use crate::data;
@@ -114,7 +116,12 @@ pub fn needs(name: &str, text: &str) -> serde_json::Value {
     };
     let mut out = serde_json::Map::new();
     let network = policy.verify_network == VerifyNetwork::Ask;
-    let certificate = |folder: PathBuf, request: &explosive_sandbox_core::certificate::Request| serde_json::json!({"folder": folder, "about": request.about, "reading": request.reading});
+    // `elsewhere`: in another folder than the root of the project's repository.
+    let certificate = |folder: PathBuf, elsewhere: bool, request: &Request| {
+        serde_json::json!({
+            "folder": folder, "elsewhere": elsewhere, "about": request.about, "reading": request.reading,
+        })
+    };
     match name {
         "sandbox_run" => {
             let Some(asked) = mcp::run_asked(text) else {
@@ -150,7 +157,7 @@ pub fn needs(name: &str, text: &str) -> serde_json::Value {
             if let Some(request) = request
                 && let Some(folder) = asked.spec.project.as_deref().and_then(certificate::root)
             {
-                out.insert("certificate".into(), certificate(folder, request));
+                out.insert("certificate".into(), certificate(folder, false, request));
             }
             if (asked.verify || request.is_some())
                 && network
@@ -166,7 +173,11 @@ pub fn needs(name: &str, text: &str) -> serde_json::Value {
                 return nothing();
             };
             if let Some((folder, request)) = saved {
-                out.insert("certificate".into(), certificate(folder, &request));
+                let elsewhere = certificate::root(&repo).as_ref() != Some(&folder);
+                out.insert(
+                    "certificate".into(),
+                    certificate(folder, elsewhere, &request),
+                );
             }
             if network {
                 out.insert("network".into(), serde_json::json!({"folder": repo}));

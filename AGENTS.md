@@ -21,6 +21,8 @@ shaped for Linux and Windows later.
 | Where the stage of an ended run goes, and who deletes it after the answer | `src/stage/trash.rs`; `src/request.rs` starts the hidden command `empty-trash`. Nothing reads from `work/trash/`, and no path in it is given to a run |
 | One run as it is asked for, from its spec to every answer about it; what a tool of a model may ask | `src/request.rs`, and `answer` in `src/mcp.rs`, which the command `tool` and the MCP server share |
 | How many runs are at work at once, and what each uses | the rule is `crates/core/src/admission.rs`, applied in `crates/core/src/queue.rs`; `src/machine.rs` reads the machine; the samples are in `usage/` of the data directory |
+| What waits for a person's word before a model's call goes on, how the yes reaches the command, and which folder may be admitted for good | `src/consent.rs`; the texts of the questions, approved by the maintainer, in the plugin's `hooks/tools.ts` |
+| What of an ended run a tool may read, and by whom | `src/output.rs` |
 | How a run is asked to end, and by whom; the proof that a pid is a run's | `Stop` and `Caller` in `crates/core/src/backend.rs`, `src/process.rs`, `src/stop.rs`, `signal_owner` in `crates/core/src/queue.rs`; why each run is a process is [ADR-0003](project/adr/0003-a-process-for-each-run-and-none-at-rest.md) |
 | The Claude Code plugin that the app carries: its tools and what it asks the person | `apps/macos/marketplace/explosive-sandbox/hooks/`; the tools' names, descriptions and schemas come from `src/mcp.rs`, printed by `explosive-sandbox tools` |
 | Where `container` is started from, that its signature is valid, and whether it is Apple's | `crates/core/src/program.rs` |
@@ -48,7 +50,8 @@ shaped for Linux and Windows later.
   removes no masks and exists for tests, so a new entry point that calls it lets a masked file into the
   run.
 - **Policy is the user's.** Caller input — CLI flag, spec file, MCP argument — can only tighten the
-  policy file's limits; a looser request is `refused` naming the policy key.
+  policy file's limits; a looser request is `refused` naming the policy key. A person's yes in the plugin's own question is no caller input: it opens one resolved folder for one run, and only the
+  hidden commands take it. No tool has an argument that says yes, or writes the policy.
 - **What a native launcher lets its command write in is in its signature.** The app's launchers are signed with the app, for the usual data directory of
   whichever home, and run from inside it (`src/backend/native/launchers.rs`); a link that leads there, or any other data directory, gets copies that
   `setup` signs on the machine, and a copy made from another version is refused. A launcher without an embedded `Info.plist` dies at start

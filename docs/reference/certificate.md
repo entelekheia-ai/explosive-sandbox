@@ -13,7 +13,10 @@ repository, and keeps the full record on your machine. How the test was made sta
 | The same, in the app | "Save certificate…" in the run's view: "Save in the repository", or "Save as…" for `--to` |
 | The same, over MCP | `sandbox_certificate_save` with `run`, `repo`, `about`, `reading`, `spec` and `to` |
 
-Over MCP `repo` and `to` are absolute paths under the policy's `projectPaths`, and so must be the project of the run.
+Over MCP `repo` and `to` are absolute paths under the policy's `projectPaths`, and so must be the project of the run, unless you [allowed it for that run](permissions.md#a-folder).
+
+When an agent asks for one, Claude Code shows you both texts and the folder, and saves it on your yes. With the run, the question comes before it starts. With nobody to answer, or in
+another harness, none is saved: save it in the app.
 
 `about` is what was tested, in at most 200 characters. `reading` is what you concluded from the run, in at most 1000. Neither has a line break
 or another character that is not seen as it is, such as one that changes the direction of the text.
@@ -40,7 +43,7 @@ repository that ran. On the command line it is any folder of yours, and a link i
 What makes a run get a declaration is the same. Over MCP it is no folder of another repository: the page there would speak of a project that did not run.
 
 The app runs the same command and writes no file itself. Its button works for a run that ended with exit code 0, has a project and an answer that [stands](./verify.md#answers-that-are-kept) and is
-`verified`; else it says why. It fills in neither text. After a refusal what you typed is still there. Saving the same run again makes a second
+`verified`; else it says why. What was tested starts as the run's description, when it has one, for you to change. After a refusal what you typed is still there. Saving the same run again makes a second
 file. The app commits nothing.
 
 ## What is written in the repository
@@ -56,7 +59,7 @@ file. The app commits nothing.
   "packages": { "npm": { "signed": 117 } },
   "excepted": 1,
   "enforced": { "memory": "hard", "network": "blocked", "filesystem": "clone", "pids": "hard", "disk": "soft", "tree": "contained" },
-  "by": "explosive-sandbox 0.3.0",
+  "by": "ref:url:entelekheia.ai/p/explosive-sandbox@0.3.0",
   "record": "sha256:…"
 }
 ```

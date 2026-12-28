@@ -105,6 +105,19 @@ import XCTest
     XCTAssertEqual(Shown.ends("a\nb", max: 3), "a b")
   }
 
+  func testWhatTheCallerSaidOfTheRunIsAFirstDraftOfWhatWasTested() throws {
+    var run = endedRun()
+    run.entry.description = "Hostile input to the parser"
+    let target = try XCTUnwrap(RunFolder(ShownRun(run)))
+    let model = CertificateModel { _ in .unknown }
+    model.open(target)
+    XCTAssertEqual(model.texts[target.run], CertificateTexts(about: "Hostile input to the parser"))
+    model.edit(target.run, texts)
+    model.close(target.run)
+    model.open(target)
+    XCTAssertEqual(model.texts[target.run], texts, "what was typed is kept")
+  }
+
   func testASaveThatDidNotAnswerIsNeitherSavedNorRefused() async throws {
     let target = try target()
     let model = CertificateModel { _ in .unknown }

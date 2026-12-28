@@ -328,6 +328,30 @@ mod tests {
         c.id.split_once(";state=none;by=").unwrap().0
     }
 
+    /// Class: what a caller says of its run, kept where it asked that no text be, or in a form that is refused.
+    #[test]
+    fn a_description_is_kept_only_as_it_is_seen_and_when_text_may_be() {
+        let of = |text: &str, secure: bool, entrance_is: bool| {
+            let mut one = spec(None);
+            (one.description, one.secure) = (Some(text.to_owned()), secure);
+            RunContext::mint(Entry::Mcp, Some(&one), entrance_is).description
+        };
+        assert_eq!(
+            of("Runs the tests", false, false).as_deref(),
+            Some("Runs the tests")
+        );
+        for (text, secure, entrance_is) in [
+            ("SECRET", true, false),
+            ("SECRET", false, true),
+            ("a\nCommand: true", false, false),
+            ("a\u{202e}b", false, false),
+            (" ", false, false),
+            (&"a".repeat(121), false, false),
+        ] {
+            assert_eq!(of(text, secure, entrance_is), None, "{text:?}");
+        }
+    }
+
     #[test]
     fn a_run_is_a_reading_of_its_project_by_this_binary() {
         let t = tempfile::tempdir().unwrap();

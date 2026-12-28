@@ -563,8 +563,8 @@ extension PolicyPermission {
         + "registry.npmjs.org, those of its vendored crates to crates.io, and the address of each Swift package's repository to "
         + "its own host. Archives that are missing here are downloaded."
     case .containerService:
-      return "Apple's container system stops at every logout, and no run works in a container until it is started. A Linux "
-        + "kernel is never downloaded for a run without asking you. The Start button of this app works whatever you choose."
+      return "Apple's container system stops at every logout, and no run works in a container until it is started. Claude Code asks "
+        + "you before it downloads a Linux kernel. The Start button of this app works whatever you choose."
     }
   }
 

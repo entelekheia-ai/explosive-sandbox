@@ -1,7 +1,31 @@
-# The two permissions
+# What an agent needs your word for
 
-Two things need a person's word before an agent's run does them. Each has three choices, in the app's settings under Permissions, and is a key of
-`policy.json`.
+Claude Code asks you in a window of its own. An agent cannot answer it, and no argument of a tool counts as a yes. With nobody to answer, as in `claude -p` or in another
+harness, the answer is no.
+
+| Before | You are shown | You can answer |
+|---|---|---|
+| a run in a folder that `projectPaths` does not admit | the folder, what the agent says the run is for, and the command | Allow once, Always allow, Don't allow |
+| a check of packages on the network | the folder and what is sent | Allow once, Stay offline |
+| a start of Apple's container system | why | Start, Don't start |
+| a download of the Linux kernel | its size | Download and start, Don't download |
+| a certificate | its two texts and the folder | Save, Don't save |
+
+A text that cannot be shown whole, or that has a character you would not see, is not shown: the answer is then no, and a notice says so.
+
+## A folder
+
+"Allow once" is for that folder, for that run, and for what is asked later about that run: its output, `verify` and its certificate. The folder is resolved again when the run starts. When
+its path leads elsewhere by then, the run is refused.
+
+"Always allow" adds the folder to `projectPaths` in `policy.json`. It is not offered for the root of the disk, your home, what holds it, `~/Library`, `~/.config` and the folders of keys
+and credentials such as `~/.ssh`, nor for a folder in one of them or that holds one. Take a folder out again in the app, under Permissions.
+
+`macos-native` also needs the folder in `nativePaths`, which no question opens.
+
+## The two permissions in the settings
+
+Two of these have three choices in the app's settings under Permissions, and each is a key of `policy.json`.
 
 | | "Ask me" | "Always allow" | "Never" |
 |---|---|---|---|
@@ -13,8 +37,8 @@ Two things need a person's word before an agent's run does them. Each has three 
   archives. Under "Ask me" Claude Code asks before
   each check. Where nobody can answer, the check stays offline and says so. A person who types the command has asked already, so on the command line only
   "Never" keeps it offline. See [Verifying a run](verify.md).
-- **Start the container system.** Under "Ask me" Claude Code asks when a run finds it stopped. Where nobody can answer, the run is refused. No choice downloads
-  a Linux kernel for a run. The app's Start button works under every choice: the click is a person's word. See [Apple's container system](container-system.md).
+- **Start the container system.** Under "Ask me" Claude Code asks when a run finds it stopped. Where nobody can answer, the run is refused. The Linux
+  kernel is always a question of its own. The app's Start button works under every choice: the click is a person's word. See [Apple's container system](container-system.md).
 
 A choice is saved with the rest of the policy. One that allows more than the file does is listed and confirmed first.
 

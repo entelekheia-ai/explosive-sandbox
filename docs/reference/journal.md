@@ -10,7 +10,7 @@ chose for the data passes an access control list on to them), and nothing is
 redacted: a password on a command line or a token a program prints is stored as it is.
 
 A line holds the run's identifier and start and end times, the entrance (`cli` or `mcp`), the command
-(`argv`), the project's path, the limits the spec asked for, and the whole verdict: `stdout`, `stderr`,
+(`argv`), what its caller said it was for (`description`), the project's path, that folder again as `allowedOnce` when you allowed it for this run alone, the limits the spec asked for, and the whole verdict: `stdout`, `stderr`,
 the paths and contents of changed files, and the reason of a refusal. It says which files the run started
 from too: the commit the project is at and what differs from it, each with its hash, which installed packages are
 as they were published, and the names and hashes of the files the run

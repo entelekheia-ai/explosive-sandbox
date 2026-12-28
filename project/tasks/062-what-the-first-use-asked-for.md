@@ -70,11 +70,17 @@ Reversible details, by the coordination of the work or by this task:
 
 ## Implementation order
 
-- [ ] P0 — items 9, 10, 3 and 4
-- [ ] P0 — items 5, 2 and 6
-- [ ] P0 — items 1, 8 and 11
+- [x] P0 — items 9, 10, 3 and 4
+- [x] P0 — items 5, 2 and 6
+- [x] P0 — items 1, 8 and 11
 - [ ] P0 — items 7 and 12
 
 ## Surprises & Discoveries
 
-*(none yet)*
+- Ruling: the status that a model reads says neither the command nor the description of a run that lives; the app and the pane, which a person looks at, show both — a model of one project
+  could else read the command of another's run at work — cost if wrong: a model asks the person what is running.
+- Ruling: a certificate or a folder whose text cannot be shown whole is answered no, with a notice, and a command over 1000 characters is one — cost if wrong: a script in the command has to
+  move to a file.
+- Ruling: a certificate that nobody said yes to does not stop its run: the run goes on and leaves none — cost if wrong: a run made for nothing but its certificate.
+- Ruling: the plugin asks the program what a call needs (`needs`), and passes each yes with the folder that was shown — cost if wrong: one more start of the program for each call.
+- Observation: the engine's question has a chip of 12 characters at most; "💥 Sandbox" is 10 as JavaScript counts. It was not seen in the real window yet.

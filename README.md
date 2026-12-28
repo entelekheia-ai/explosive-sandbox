@@ -108,7 +108,7 @@ explosive-sandbox [--data <dir>] <command>
   schema <run-spec|verdict|policy|queue-entry|journal-entry|status|declaration>
                                      print a document's JSON Schema
   validate --spec <file|->           check a run spec against the policy without running it
-  run --spec <file|-> [--secure] [--verify [--offline]] [--certificate <text> --reading <text>]
+  run --spec <file|-> [--description <text>] [--secure] [--verify [--offline]] [--certificate <text> --reading <text>]
                                      run a spec and print the verdict as JSON
   status [--recent <n>]              print the queue and the last ended runs as JSON
   stop <run>                         stop a run, waiting or at work
@@ -129,8 +129,8 @@ read the verdict, not the exit code. Only with `--certificate` it exits 4 when t
 
 ### Running a project
 
-Out of the box only code passed inline, in the spec's `files`, runs. To run a project, list its folder under
-`projectPaths` in `policy.json`, in the [data directory](https://github.com/entelekheia-ai/explosive-sandbox/blob/main/docs/reference/data-directory.md), and name it as `project` in the spec.
+Out of the box only code passed inline, in the spec's `files`, runs. For a project, Claude Code [asks you](https://github.com/entelekheia-ai/explosive-sandbox/blob/main/docs/reference/permissions.md), once or for good. On the
+command line, list its folder under `projectPaths` in `policy.json`, in the [data directory](https://github.com/entelekheia-ai/explosive-sandbox/blob/main/docs/reference/data-directory.md), and name it as `project` in the spec.
 The run works on a copy. On `macos-native`, keeping it from the original is best effort, as `enforced.filesystem` says.
 
 To test the project with a script of your own, put the script in the spec's `files` under `.explosive-sandbox/tests/`. `verify` tells the

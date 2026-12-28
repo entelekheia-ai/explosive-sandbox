@@ -16,14 +16,14 @@ Every file in `journal/` is the declaration of one test that passed.
 
 1. Look up the commit in this repository's history.
 2. Ask the author for the full record: the command, what it printed and, when they were kept, the test files.
-   `record` is its SHA-256 fingerprint, so you can tell that you got the original.
+   `record` is its SHA-256 fingerprint. If the fingerprints match, you have the original.
 3. Put the record's folder in `certificates/` of your explosive-sandbox data directory, and run
    `explosive-sandbox certificate check <file> --repo .` to compare the two.
 
 ## How to read a pass
 
-A pass means that the test command finished with exit code 0 on that commit. Each declaration is a statement
-by the person who ran the test, in the same way as a changelog entry. The test itself stays private,
-so that a security test does not become a recipe for an attack.
+A pass means the test command finished with exit code 0 on that commit.
+The person who ran the test writes the declaration, like a changelog entry.
+It shows the result. Ask the author how the test works.
 
 [Every field explained](https://github.com/entelekheia-ai/explosive-sandbox/blob/v{version}/docs/reference/certificate.md)
