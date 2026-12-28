@@ -23,7 +23,7 @@ shaped for Linux and Windows later.
 | How many runs are at work at once, and what each uses | the rule is `crates/core/src/admission.rs`, applied in `crates/core/src/queue.rs`; `src/machine.rs` reads the machine; the samples are in `usage/` of the data directory |
 | How a run is asked to end, and by whom; the proof that a pid is a run's | `Stop` and `Caller` in `crates/core/src/backend.rs`, `src/process.rs`, `src/stop.rs`, `signal_owner` in `crates/core/src/queue.rs`; why each run is a process is [ADR-0003](project/adr/0003-a-process-for-each-run-and-none-at-rest.md) |
 | The Claude Code plugin that the app carries: its tools and what it asks the person | `apps/macos/marketplace/explosive-sandbox/hooks/`; the tools' names, descriptions and schemas come from `src/mcp.rs`, printed by `explosive-sandbox tools` |
-| Where `container` is started from, that its signature is valid, and whether it is Apple's | `crates/core/src/program.rs`; `hooks/register.ts`, of the plugin released before the app, has the same two places, since it runs without the binary |
+| Where `container` is started from, that its signature is valid, and whether it is Apple's | `crates/core/src/program.rs` |
 | What the macOS app calls of the core, and the shape it gets it in | `crates/ffi/src/`, the one crate that knows UniFFI; the Swift source and the XCFramework under `crates/ffi/swift/generated/` are built from it, never edited or committed |
 | What the macOS app knows and decides: reading the state, untrusted text, its link, the notice, Orchard, the connection to Claude Code (`Connector.swift` has the steps, `ClaudeCode.swift` what `claude` answers), stopping a run (`StopModel.swift`) the permissions (`PolicyDraft.swift`), and what ran, checking it and its certificate (`WhatRan.swift`, `VerifyModel.swift`, `CertificateModel.swift`) | the library `SandboxKit` of the Swift package `apps/macos/SandboxKit`; its library `SandboxUI` draws, and the app target in `apps/macos/App` only wires |
 | Decisions | [`project/adr/`](project/adr/) |
@@ -56,11 +56,9 @@ shaped for Linux and Windows later.
 - **`container` is started from two fixed places and never by its name** (`crates/core/src/program.rs`): the `PATH` can start
   with a folder of the project, as under `npm run`, and what is found there would run on the host.
 - **Timeouts are enforced by the host**, never trusted to the guest.
-- **`bin/explosive-sandbox` is a committed `sh` shim, never a built binary.** It downloads the release
-  tarball for its `VERSION` and execs it only if the tarball's sha256 is pinned in `bin/release.sha256`
-  and `codesign` and `spctl` accept the binary. Never hand-edit `release.sha256`: the release workflow
-  commits its lines. `VERSION`, `Cargo.toml` (`[workspace.package]`, the one version of every crate) and `.claude-plugin/plugin.json` carry one version, and the
-  tag `v<version>` must match all three or the release fails.
+- **The plugin at the repository's root is a notice**, which the public marketplace serves from the default branch: no program, no tool, and the two options of
+  0.2.0, whose values Claude Code shows only while a manifest declares them. `Cargo.toml` (`[workspace.package]`, the one version of every crate), that manifest, the
+  app's plugin and the app carry one version, and the tag `v<version>` must match them all or the release fails.
 - **The data directory has one resolver, `data::data_dir`.** `--data <dir>` (global flag) sets
   `EXPLOSIVE_SANDBOX_DATA` for the process; add no other way to find it. It must be absolute: a relative
   path is refused so a planted policy in the working directory is never read.
@@ -80,11 +78,8 @@ shaped for Linux and Windows later.
   (`--lib`, `--test <name>`) to leave it out. The tests that say "free space fell" sample
   the whole disk. They wait for the other container tests, and still fail when another program writes: run one alone before believing it.
 - `claude plugin test apps/macos/marketplace/explosive-sandbox` — the tests of the hooks module of the app's plugin: its tools, its
-  questions and the `/sandbox-status` pane. The plugin at the repository's root, under `hooks/`, is the one released before the app. It is
-  left as it is, and tested from a copy, since the command also takes every test below the folder:
-  `t=$(mktemp -d) && git archive HEAD .claude-plugin hooks | tar -xC "$t" && claude plugin test "$t"`.
-- `scripts/package-plugin.sh [out-dir]` builds the release tree (real binary under `bin/`), not the
-  plugin tree the repository holds; `.github/workflows/release.yml` runs it on a `v*` tag.
+  questions and the `/sandbox-status` pane. The notice at the root is tested from a copy, since the command also takes every test below the folder:
+  `t=$(mktemp -d) && git archive HEAD .claude-plugin hooks README.md | tar -xC "$t" && claude plugin test "$t"`.
 - `scripts/build-xcframework.sh`, then `swift test --package-path crates/ffi/swift` — the binding as Swift
   calls it; needs Xcode and the Rust target `aarch64-apple-darwin`. Run the script
   again after any change to `src`, `crates/core` or `crates/ffi`: the Swift tests run over what it last built.

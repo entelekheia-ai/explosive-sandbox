@@ -1,12 +1,11 @@
 # Data directory
 
-Where the policy, the queue, the journal and the release live, and how to choose another place.
+Where the policy, the queue and the journal live, and how to choose another place.
 
 All state lives in one directory: `--data <dir>`, else `EXPLOSIVE_SANDBOX_DATA`, else
-`~/Library/Application Support/explosive-sandbox`. The CLI and the plugin use that same directory, so they
+`~/Library/Application Support/explosive-sandbox`. The app, the command and the plugin use that same directory, so they
 share one policy, queue and journal. If you set `EXPLOSIVE_SANDBOX_DATA`, set it where both see it: an app
-opened from the Dock does not read your shell's profile. The `explosive-sandbox` command runs the release it finds in that
-directory, so `EXPLOSIVE_SANDBOX_DATA` and `HOME` decide which binary that is, and are trusted.
+opened from the Dock does not read your shell's profile. What decides it, `EXPLOSIVE_SANDBOX_DATA` and `HOME`, is trusted.
 
 `setup --adopt-policy-from <dir>` copies `<dir>/policy.json` when the data directory has none, and never
 changes one that is there: it names the old one when the two differ, and copying from it is then up to
@@ -17,7 +16,7 @@ writes no default in its place.
 | Path | Holds |
 |---|---|
 | `policy.json` | The limits and allow-lists you set. Edit it to list your `projectPaths`; a request can only tighten it. |
-| `release/<version>/` | The verified release the shim downloaded: the binary and the unsigned launchers. |
+| `release/` | What 0.2.0 downloaded, the version before the app. Once no session of it is open you can delete it. |
 | `launchers/` | The launchers signed by `setup` for this machine, and the hash of what each was made from. The app needs none for the usual data directory: it runs its own. |
 | `work/native/`, `work/container/` | Per-run working directories. |
 | `work/trash/` | The working directories of runs that ended, until they are deleted. |
@@ -36,11 +35,7 @@ not be moved, or that left a process behind. Nothing reads what is in the trash,
 A directory that cannot be deleted gets a name that starts with `stuck-`, and each run says on standard error where it is. There are four of
 these at the most: past them, such a directory stays in the trash under its own name and takes the place of one that could be deleted later.
 
-## When to run setup in Claude Code
+## When to run setup
 
-Run `/explosive-sandbox:setup` before the first sandbox call: the release is downloaded and checked then, which needs a
-network, and a first download inside the MCP server's startup can outlast the client's timeout.
-
-Run it again after an update from a plugin version that had a data directory of its own. Until then the shared directory
-may hold no policy, launchers or release, and runs are refused. It copies the policy you edited in the old directory, if
-the shared one has none.
+The app runs it when you connect it to Claude Code. Run `explosive-sandbox setup` by hand for a data directory of your own, and again after an update of the
+app: the native launchers of such a directory are signed for it on your Mac, and those of another version are refused.

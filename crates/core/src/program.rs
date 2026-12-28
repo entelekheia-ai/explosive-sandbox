@@ -249,15 +249,6 @@ mod tests {
         }
     }
 
-    /// The plugin's hook runs without this crate.
-    #[test]
-    fn the_hook_has_the_same_places() {
-        let hook = include_str!("../../../hooks/register.ts");
-        for place in PLACES {
-            assert!(hook.contains(&format!("'{place}'")), "{place}");
-        }
-    }
-
     /// Class: every way the file at the place can become another one after it was accepted.
     #[test]
     fn an_accepted_file_is_checked_again_only_when_it_is_another_one() {
