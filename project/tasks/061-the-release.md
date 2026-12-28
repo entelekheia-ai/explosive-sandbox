@@ -62,7 +62,7 @@ the release and the push. This track makes all of it ready, tried with ad hoc si
 - [x] P0 — items 1 and 2
 - [x] P0 — items 3 to 6
 - [x] P0 — items 7 to 10
-- [ ] P0 — items 11 and 12
+- [x] P0 — items 11 and 12, of which what is the maintainer's to do is left
 
 ## Surprises & Discoveries
 
