@@ -87,7 +87,7 @@ sign_app() {
     # Without a team macOS does not take Sparkle for the app's own. A release has one, and nothing of this.
     adhoc=$(mktemp)
     trap 'rm -f "$adhoc"' EXIT
-    /usr/libexec/PlistBuddy -c 'Clear dict' -c 'Add :com.apple.security.cs.disable-library-validation bool true' "$adhoc" >/dev/null
+    echo '<plist version="1.0"><dict><key>com.apple.security.cs.disable-library-validation</key><true/></dict></plist>' > "$adhoc"
     sign --options runtime --entitlements "$adhoc" "$APP"
   else
     sign --options runtime "$APP"
@@ -104,7 +104,7 @@ app)
   sign_app
   ;;
 image)
-  [ -d "$APP" ] || fail "no app in $OUT: run the step app first"
+  codesign --verify --deep --strict "$APP" || fail "no app in $OUT whose signature is valid: run the step sign first"
   staged=$(mktemp -d)
   trap 'rm -rf "$staged"' EXIT
   ditto "$APP" "$staged/Explosive Sandbox.app"
