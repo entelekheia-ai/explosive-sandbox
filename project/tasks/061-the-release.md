@@ -1,0 +1,72 @@
+---
+vibe-ops-template: task@3
+---
+
+<!--
+ Copyright (c) 2026 Danilo Borges (https://github.com/daniloborges)
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+ https://www.apache.org/licenses/LICENSE-2.0
+-->
+
+# Task: The release of the app
+
+| Field | Value |
+|---|---|
+| Status | Planned |
+| Created | 2026-12-27 |
+| Author | Danilo Borges |
+| Issue | pending |
+| Plan | [Plan-007](../plans/007-the-app-is-the-package.md), Track 7 |
+
+---
+
+## Context
+
+The track is "The release" in the plan. Its design is in "Packaging and updating" and "Who has a version before the app", and its acceptance is the
+track's own text. It settles the plan's "Carried" items for Track 7.
+
+**Everything that is public or signs as the maintainer is theirs**: the signature with the Developer ID, the notarisation, the key of the updates, the tag,
+the release and the push. This track makes all of it ready, tried with ad hoc signatures and a feed on this machine, and stops there.
+
+## Work items
+
+| # | Priority | Item | Effort |
+|---|---|---|---|
+| 1 | P0 | Proof that a launcher inside a signed bundle, with the exception relative to the home, isolates as the copied one does | M |
+| 2 | P0 | The launchers: signed as the bundle is, run from it for the default data directory, compared by hash for another | L |
+| 3 | P0 | One version, in `Cargo.toml`, the plugin's manifest and the app | S |
+| 4 | P0 | Sparkle, its feed, and an update while a run works, over a feed on this machine | L |
+| 5 | P0 | The disk image, and the script that makes, signs and checks the whole | M |
+| 6 | P0 | The release workflow: the Swift tests, the app, the image, the feed | M |
+| 7 | P0 | The notice in the place of the plugin at the repository's root; the shim, its pins, `install.sh` and their tests removed | M |
+| 8 | P0 | The notices of the crates and libraries in the app, and no path of the machine that built it | S |
+| 9 | P0 | The age of a version, in the status, the pane and the command | S |
+| 10 | P0 | `README.md` with the picture, `AGENTS.md`, the release's notes | M |
+| 11 | P0 | The security review on the strongest model | M |
+| 12 | P0 | What the maintainer does, step by step, with what each step should show | S |
+
+## Decided for it
+
+- **The order** is that of the table: the first proof decides item 2, and the plan has the other way if it fails.
+- **The version is 0.3.0**, the first after the published one, unless the maintainer says another.
+- **The work of the plan on package managers comes in before item 3**, so that one tree is reviewed and released.
+- **Nothing here runs with the maintainer's identity.** A script takes the identity as an argument, and without one signs ad hoc. No secret is read, asked for
+  or written.
+
+## Implementation order
+
+- [ ] P0 — items 1 and 2
+- [ ] P0 — items 3 to 6
+- [ ] P0 — items 7 to 10
+- [ ] P0 — items 11 and 12
+
+## Surprises & Discoveries
+
+- Observation: a launcher inside a signed bundle (`Contents/Helpers/launchers`), signed ad hoc with the hardened runtime and with its exception relative to the
+  home, was compared with the copied one of today over fifteen attempts: writing in and out of the work folder, reading outside it, the home, another's
+  preferences and the app's own files, the network, a signal to another process. The answers were the same in all, and the bundle was still sealed. A launcher reads
+  the folder it is in, wherever that is, so it stays in one that has nothing else. A signature with the Developer ID was not tried: it is the maintainer's.
