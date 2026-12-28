@@ -4,6 +4,9 @@ import ExplosiveSandboxCore
 import SandboxKit
 import SwiftUI
 
+/// The parts of the policy's settings. Both edit the one draft, and a save writes what was edited in either.
+enum PolicyPart: Sendable { case permissions, limits }
+
 /// The policy as a form, with what the core says of the edits, and the save.
 public struct PolicyView: View {
   /// What the form shows besides the policy.
@@ -53,25 +56,23 @@ public struct PolicyView: View {
     }
   }
 
+  private let part: PolicyPart
   private let state: PolicyState
   private let status: Status
   private let actions: Actions
-  /// What was typed for a list and not added to it.
-  @State private var pending: [PolicyList: Exact]
+  /// What was typed for a list and not added to it, in either part: nothing is saved before it is added or cleared.
+  @Binding private var pending: [PolicyList: Exact]
   /// The list whose field is being typed in.
   @FocusState private var focused: PolicyList?
   /// Whether the menu under the field of the images is open, for as long as that field has the keyboard.
   @State private var isSuggesting = false
 
-  public init(state: PolicyState, status: Status, actions: Actions) {
-    self.init(state: state, status: status, actions: actions, pending: [:])
-  }
-
-  init(state: PolicyState, status: Status, actions: Actions, pending: [PolicyList: Exact]) {
+  init(_ part: PolicyPart, state: PolicyState, status: Status, actions: Actions, pending: Binding<[PolicyList: Exact]>) {
+    self.part = part
     self.state = state
     self.status = status
     self.actions = actions
-    _pending = State(initialValue: pending)
+    _pending = pending
   }
 
   public var body: some View {
@@ -88,13 +89,11 @@ public struct PolicyView: View {
           Message(
             title: "This version of the app cannot read the policy file.",
             detail: Shown.plain(reason, max: 600) + "\nIt is left as it is. Mend it in an editor, or update the app if a newer version wrote it.", isWarning: true))
-      case .open(let draft): form(draft).disabled(status.isSaving)
+      case .open(let draft):
+        Group { if part == .limits { form(draft) } else { permissions(draft) } }.disabled(status.isSaving)
       }
       Divider()
       footer
-    }
-    .sheet(isPresented: Binding(get: { status.question != nil }, set: { if !$0 { actions.keepEditing() } })) {
-      if let question = status.question { PolicyQuestionView(question: question, isSaving: status.isSaving, actions: actions) }
     }
   }
 
@@ -108,11 +107,11 @@ public struct PolicyView: View {
     HStack(alignment: .firstTextBaseline, spacing: 10) {
       Button(action: actions.showFile) { Text(verbatim: "Show the file") }
       if draft?.unreadable.isEmpty == false {
-        Message(title: "A marked field is not a number.", isWarning: true).font(.callout)
+        Message(title: part == .limits ? "A marked field is not a number." : "In Policy, a marked field is not a number.", isWarning: true).font(.callout)
       } else if let refusal = status.refusal {
         Message(title: Shown.plain(refusal, max: 600), isWarning: true).font(.callout).textSelection(.enabled)
       } else if draft != nil, isPending {
-        Message(title: "Add what you typed in a list, or clear it.", isWarning: true).font(.callout)
+        Message(title: part == .limits ? "Add what you typed in a list, or clear it." : "In Policy, add what you typed in a list, or clear it.", isWarning: true).font(.callout)
       }
       Spacer(minLength: 0)
       if let draft {
@@ -164,6 +163,7 @@ public struct PolicyView: View {
         } label: {
           Text(verbatim: "Memory for all runs together")
         }
+        atOnce(draft)
       }
       folders(draft, .projectPaths, "Folders a project may come from", "With none, no project is copied into a run.")
       wordList(draft, .masks, prompt: "Another name or pattern") {
@@ -196,14 +196,42 @@ public struct PolicyView: View {
       }
       Section {
         word(draft, .disk, on: "hard", off: "soft", "Accept only a strict limit of the disk")
-        VStack(alignment: .leading, spacing: 2) {
-          word(draft, .containerService, on: "start", off: "refuse", "Let a run start the container system")
-          Note("The plugin's own setting must allow it too.")
-        }
       }
     }
     .formStyle(.grouped)
     .onChange(of: focused) { isSuggesting = focused == .images }
+  }
+
+  private func permissions(_ draft: PolicyDraft) -> some View {
+    Form {
+      ForEach(PolicyPermission.allCases, id: \.self) { permission in
+        let choice = draft.choice(of: permission)
+        Section {
+          Picker(selection: Binding(get: { choice }, set: { to in if let to { actions.edit { $0.set(permission, to: to) } } })) {
+            ForEach(PolicyPermission.Choice.allCases, id: \.self) { Text(verbatim: $0.words).tag(Optional($0)) }
+          } label: {
+            Text(verbatim: permission.title)
+          }
+          .pickerStyle(.segmented)
+          if let choice { Note(permission.words(of: choice)) }
+        } footer: {
+          note(permission.about)
+        }
+      }
+    }
+    .formStyle(.grouped)
+  }
+
+  private func atOnce(_ draft: PolicyDraft) -> some View {
+    let now = draft.mostAtOnce
+    let numbers = Set((1...UInt64(mostAtOnce())) + (now.map { [$0] } ?? [])).sorted()
+    return Picker(selection: Binding(get: { now }, set: { number in actions.edit { $0.setMostAtOnce(number) } })) {
+      Text(verbatim: "Automatic").tag(UInt64?.none)
+      ForEach(numbers, id: \.self) { Text(verbatim: "\($0)").tag(Optional($0)) }
+    } label: {
+      Text(verbatim: "Runs at once, at the most")
+      Text(verbatim: "Automatic is as many as the memory of this Mac allows, and \(mostAtOnce()) at the most.")
+    }
   }
 
   private var isPending: Bool { pending.values.contains { !$0.text.trimmed.isEmpty } }
@@ -430,28 +458,42 @@ struct PolicyQuestionView: View {
           Button { actions.confirm(question) } label: { Text(verbatim: "Write mine") }
         }
       case .loosens(let more):
+        list(more)
+        answers("Allow and save")
+      case .locksOut(let sessions, let more):
+        if !more.isEmpty { list(more) }
         Message(
-          title: "Allow more than before?", detail: "Any run on this Mac can use it, whoever starts it.",
-          isWarning: true)
-        ScrollView {
-          VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(more.enumerated()), id: \.offset) { _, one in
-              Text(verbatim: one.words).fixedSize(horizontal: false, vertical: true)
-            }
-          }
-          .frame(maxWidth: .infinity, alignment: .leading).padding(10)
-        }
-        .frame(height: min(240, CGFloat(20 + more.reduce(0) { $0 + 22 * max(1, $1.words.count / 48 + 1) })))
-        .background(RoundedRectangle(cornerRadius: 8).fill(.quaternary.opacity(0.5)))
-        HStack {
-          Spacer(minLength: 0)
-          cancel
-          Button { actions.confirm(question) } label: { Text(verbatim: "Allow and save") }
-        }
+          title: sessions == 1
+            ? "One open session of version 0.2.0 cannot read this." : "\(sessions) open sessions of version 0.2.0 cannot read this.",
+          detail: "Their runs are refused until they are opened again.", isWarning: true)
+        answers(more.isEmpty ? "Save" : "Allow and save")
       }
     }
     .disabled(isSaving)
     .padding(20).frame(width: 420)
+  }
+
+  @ViewBuilder private func list(_ more: [PolicyLoosening]) -> some View {
+    Message(
+      title: "Allow more than before?", detail: "Any run on this Mac can use it, whoever starts it.", isWarning: true)
+    ScrollView {
+      VStack(alignment: .leading, spacing: 6) {
+        ForEach(Array(more.enumerated()), id: \.offset) { _, one in
+          Text(verbatim: one.words).fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+    }
+    .frame(height: min(240, CGFloat(20 + more.reduce(0) { $0 + 22 * max(1, $1.words.count / 48 + 1) })))
+    .background(RoundedRectangle(cornerRadius: 8).fill(.quaternary.opacity(0.5)))
+  }
+
+  private func answers(_ yes: String) -> some View {
+    HStack {
+      Spacer(minLength: 0)
+      cancel
+      Button { actions.confirm(question) } label: { Text(verbatim: yes) }
+    }
   }
 
   /// The answer to Return too: a yes takes a click.
@@ -494,6 +536,48 @@ extension PolicyNumber {
     switch self {
     case .usual(let limit), .most(let limit): return text(of: value) + (limit.unit.isEmpty ? "" : " \(limit.unit)")
     case .budget: return "\(text(of: value)) MiB"
+    }
+  }
+}
+
+extension PolicyPermission.Choice {
+  var words: String {
+    switch self {
+    case .ask: return "Ask me"
+    case .allow: return "Always allow"
+    case .never: return "Never"
+    }
+  }
+}
+
+extension PolicyPermission {
+  var title: String {
+    self == .verifyNetwork ? "Check packages on the network" : "Start the container system"
+  }
+
+  /// What it is that is asked, allowed or refused.
+  var about: String {
+    switch self {
+    case .verifyNetwork:
+      return "Comparing a run with the published packages sends the names and versions of its npm packages to "
+        + "registry.npmjs.org, and those of its vendored crates to crates.io. Archives that are missing here are downloaded "
+        + "from there."
+    case .containerService:
+      return "Apple's container system stops at every logout, and no run works in a container until it is started. A Linux "
+        + "kernel is never downloaded for a run. The Start button of this app works whatever you choose."
+    }
+  }
+
+  func words(of choice: Choice) -> String {
+    switch (self, choice) {
+    case (.verifyNetwork, .ask):
+      return "Claude Code asks you before each check. Where nobody can answer, the check stays offline and says so."
+    case (.verifyNetwork, .allow): return "An agent's check uses the network without a question."
+    case (.verifyNetwork, .never): return "Every check stays offline and says so, also one that you start in a terminal."
+    case (.containerService, .ask):
+      return "Claude Code asks you when a run finds it stopped. Where nobody can answer, the run is refused."
+    case (.containerService, .allow): return "A run that finds it stopped starts it."
+    case (.containerService, .never): return "A run that finds it stopped is refused, and nobody is asked."
     }
   }
 }

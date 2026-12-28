@@ -7,22 +7,22 @@ import XCTest
 @testable import SandboxUI
 
 func menu(
-  _ state: QueueState, offered: Set<String> = [], note: String? = nil, maxHeight: CGFloat = 900,
+  _ state: QueueState, offered: Set<String> = [], note: String? = nil, stop: StopAction = StopAction(), maxHeight: CGFloat = 900,
   system: StartOffer? = nil, connect: ConnectOffer? = nil, actions: MenuView.Actions? = nil
 ) -> MenuView {
   MenuView(
-    state: state, system: system, connect: connect, now: Samples.now, offered: offered, note: note, maxHeight: maxHeight, isAnimated: false,
+    state: state, system: system, connect: connect, now: Samples.now, offered: offered, note: note, stop: stop, maxHeight: maxHeight, isAnimated: false,
     actions: actions ?? .init(openRun: { _ in }, openInOrchard: { _ in }, openHistory: {}, openSettings: {}, openConnect: {}, startSystem: { _ in }, quit: {}))
 }
 
 func history(
   _ state: QueueState = .current(Samples.status()), run: RunState = .none, selection: Int? = nil,
-  range: TimelineRange = .halfHour, part: RunPart = .details, orchard: OrchardAction = OrchardAction(),
+  range: TimelineRange = .halfHour, part: RunPart = .details, orchard: OrchardAction = OrchardAction(), stop: StopAction = StopAction(),
   system: StartOffer? = nil
 ) -> HistoryView {
   HistoryView(
     state: state, system: system, run: run, selection: selection.map(Samples.name), now: Samples.now, range: range, part: part,
-    orchard: orchard)
+    orchard: orchard, stop: stop)
 }
 
 /// Every view over made-up data. Each is drawn; the images are written where SANDBOX_SHOTS says.
@@ -59,6 +59,32 @@ func history(
       waiters: (0..<40).map { Samples.entry($0 + 200, "waiter \($0)", elapsed: UInt64($0) * 1000) }, slots: 13)
     try shoot("menu-many", menu(.current(many), maxHeight: 700))
     for (name, state) in states { try shoot("menu-\(name)", menu(state)) }
+  }
+
+  func testStoppingARun() throws {
+    let names = [1, 2, 3].map(Samples.name)
+    let refusal = "\(names[1]) is of an older version, whose process can own other runs and cannot end one: it ends by itself, or with the session that started it"
+    let states: [(String, [String: StopModel.State])] = [
+      ("asked", [names[0]: .asked, names[2]: .asked]), ("working", [names[0]: .stopping]),
+      ("refused", [names[1]: .refused(refusal)]),
+    ]
+    for (name, states) in states {
+      try shoot("menu-stop-\(name)", menu(.current(Samples.status()), offered: [names[0]], stop: StopAction(states: states)))
+      let (at, entry) = name == "refused" ? (2, Samples.running[1]) : (1, Samples.running[0])
+      try shoot(
+        "window-stop-\(name)",
+        history(run: Samples.run(entry, argv: ["cargo", "test"]), selection: at, stop: StopAction(states: states)),
+        size: CGSize(width: 760, height: 560))
+    }
+  }
+
+  func testWhatTheSandboxUses() throws {
+    let critical = Machine(memoryMib: 8192, availableMib: 300, pressure: .critical, roomFor: 0)
+    let all = [WaitsFor.slot, .budget, .memory, .pressure, .native].enumerated().map { at, what in
+      Samples.waits(what, Samples.entry(300 + at, "waits \(at)", elapsed: UInt64(5 - at) * 9000, ceiling: 512))
+    }
+    try shoot("menu-waits", menu(.current(Samples.status(waiters: all, machine: critical))))
+    try shoot("menu-no-machine", menu(.current(Samples.status(holders: [], waiters: [], machine: nil))))
   }
 
   func testTheWindow() throws {
@@ -198,6 +224,7 @@ func history(
     ]
     for (name, state) in [
       ("looking", ConnectState.looking), ("no-claude", .stopped(.noClaude)),
+      ("not-claude", .stopped(.notClaude("`claude --version` gave an answer that cannot be read: hello"))),
       ("place", .stopped(.app("The app is on a disk image or a disk that cannot be written, and Claude Code needs it to stay. Move it to the Applications folder and open it there."))),
       ("unread", .stopped(.failed("The option secure of explosive-sandbox@entelekheia cannot be read. In Claude Code, `/plugin` shows it and sets it again."))),
     ] {
@@ -265,7 +292,7 @@ func history(
         "queue": {"memoryBudgetMiB": 4096}, "backends": {"default": "apple-container", "allowed": ["apple-container"]},
         "images": {"default": "alpine", "allowed": ["alpine", "debian:trixie-slim"]}, "networks": ["offline"],
         "projectPaths": ["/Users/someone/Development"], "nativePaths": [], "masks": [".env", "**/*.pem"],
-        "containerService": "refuse", "disk": "soft" }
+        "containerService": "never", "disk": "soft" }
       """
     let draft = try XCTUnwrap(PolicyDraft(opened: text, applied: text))
     var bad = draft
@@ -279,16 +306,28 @@ func history(
       ("unreadable", .open(bad), .init()), ("invalid", .invalid(reason: refusal), .init()),
       ("none", .refused(key: "setup", reason: "no policy file at /x/policy.json: `setup` has not run"), .init()),
     ] {
-      try shoot("policy-\(name)", PolicyView(state: state, status: status, actions: actions), size: size)
+      try shoot("policy-\(name)", PolicyView(.limits, state: state, status: status, actions: actions, pending: .constant([:])), size: size)
     }
     try shoot(
       "policy-pending",
       PolicyView(
-        state: .open(draft), status: .init(canSave: true), actions: actions, pending: [.masks: ".npmrc"]), size: size)
+        .limits, state: .open(draft), status: .init(canSave: true), actions: actions, pending: .constant([.masks: ".npmrc"])), size: size)
+    var allowing = draft
+    allowing.set(.verifyNetwork, to: .allow)
+    for (name, draft) in [("permissions", draft), ("permissions-allow", allowing)] {
+      try shoot(
+        name, PolicyView(.permissions, state: .open(draft), status: .init(canSave: true), actions: actions, pending: .constant([:])),
+        size: size)
+    }
+    try shoot(
+      "permissions-pending",
+      PolicyView(
+        .permissions, state: .open(draft), status: .init(canSave: true), actions: actions,
+        pending: .constant([.masks: ".npmrc"])), size: size)
     let images = ImageList(names: ["alpine:latest", "node:22-alpine", "node:24-trixie-slim"])
     try shoot(
       "policy-long", PolicyView(
-        state: .open(draft), status: .init(images: images), actions: actions, pending: [.images: "no"]),
+        .limits, state: .open(draft), status: .init(images: images), actions: actions, pending: .constant([.images: "no"])),
       size: CGSize(width: 580, height: 1900))
     XCTAssertEqual(
       PolicyView.suggestions(images, allowed: ["alpine"], typed: ""), ["node:22-alpine", "node:24-trixie-slim"])
@@ -311,6 +350,10 @@ func history(
       "New folder for projects: /a  b⟨U+200B⟩⟨U+202E⟩⟨U+000A⟩")
     XCTAssertEqual((" a\u{A0}b c " as Exact).shown, "⟨U+0020⟩a⟨U+00A0⟩b c⟨U+0020⟩")
     try shoot("policy-loosens", PolicyQuestionView(question: .init(kind: .loosens(more), about: ""), actions: actions))
+    for (name, more) in [("policy-locks-out", []), ("policy-locks-out-allows", [.asksRegistry])] as [(String, [PolicyLoosening])] {
+      try shoot(
+        name, PolicyQuestionView(question: .init(kind: .locksOut(sessions: 2, and: more), about: ""), actions: actions))
+    }
     try shoot("policy-changed", PolicyQuestionView(question: .init(kind: .changedElsewhere, about: ""), actions: actions))
   }
 
@@ -322,6 +365,16 @@ func history(
     }
     try shoot("settings", settings(false, isRefused: false))
     try shoot("settings-refused", settings(true, isRefused: true))
+  }
+
+  /// The one that glows is drawn by layers, and is to look as the other.
+  func testTheBurstThatGlows() throws {
+    try shoot(
+      "burst",
+      HStack(spacing: 12) {
+        BurstMark(isRunning: true, isAnimated: false)
+        BurstMark(isRunning: true, isAnimated: true)
+      }.padding(12))
   }
 
   func testTheBarIconSaysWhatIsKnownInItsFormAndInWords() throws {

@@ -96,6 +96,10 @@ public struct ConnectView: View {
       Message(title: "The app cannot be connected from here.", detail: Shown.plain(reason, max: 600), isWarning: true)
     case .stopped(.failed(let reason)):
       Message(title: "It cannot be connected yet.", detail: Shown.plain(reason, max: 900), isWarning: true)
+    case .stopped(.notClaude(let reason)):
+      Message(
+        title: "The program there does not answer as Claude Code.", detail: Shown.plain(reason, max: 900),
+        isWarning: true)
     case .stopped(.noClaude):
       Message(
         title: "Claude Code was not found.",
@@ -189,8 +193,8 @@ public struct ConnectView: View {
       Spacer(minLength: 8)
       switch status.state {
       case .looking: EmptyView()
-      case .stopped:
-        Button(action: actions.chooseProgram) { Text(verbatim: "Choose claude…") }
+      case .stopped(let stop):
+        if stop.isAboutClaude { Button(action: actions.chooseProgram) { Text(verbatim: "Choose claude…") } }
         lookAgain
       case .steps(let rows):
         if status.isWorking {
@@ -210,6 +214,16 @@ public struct ConnectView: View {
 
   private var lookAgain: some View {
     Button(action: actions.lookAgain) { Text(verbatim: "Try again") }.keyboardShortcut(.defaultAction)
+  }
+}
+
+extension ConnectStop {
+  /// Whether another file for `claude` can help.
+  fileprivate var isAboutClaude: Bool {
+    switch self {
+    case .noClaude, .notClaude: return true
+    case .app, .failed: return false
+    }
   }
 }
 

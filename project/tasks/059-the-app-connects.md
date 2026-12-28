@@ -86,8 +86,8 @@ user's own configuration is never touched.
 ## Implementation order
 
 - [x] P0 — items 1 to 5
-- [ ] P0 — items 6 to 8
-- [ ] P1 — item 9
+- [x] P0 — items 6 to 8
+- [x] P1 — item 9
 - [ ] P0 — item 10
 
 ## Surprises & Discoveries
@@ -134,3 +134,34 @@ Items 1 to 5:
   `src/policy.rs` at the tag `v0.2.0`, and it writes `start` or `refuse`), so the warning of item 8 has nothing to warn of before the permissions are there.
 - Observation: the acceptance of items 1 to 5 is `ConnectAcceptanceTests`, with `SANDBOX_TEST_CLAUDE=<folder>` over the Release app of `apps/macos/build` and the
   real `claude`. Not tried: a click in the window of the app that runs, and the signature after an interactive session.
+
+Items 6 to 9:
+
+- Ruling: a sample of use is read with the state, every two seconds while the menu or a window can be seen, by the clock that was there. `usage/` is not watched, so with
+  nothing open a sample causes no read. Measured in a debug build with the menu open, one container at work and 60 ended runs: 1.3 to 1.5% of a core. Cost if wrong: a number up to
+  four seconds old.
+- Ruling: whether the container system runs is asked when the menu or a window comes into sight and when the app comes to the front, and no longer every ten seconds, since the app starts no program at
+  intervals. Cost if wrong: a system started elsewhere is seen at the next look.
+- Ruling: "Open in Orchard" is offered for a run whose command works in a container, and `container list` is asked at the click alone, as the plan has it. Cost if wrong: a click that says the
+  container is gone.
+- Ruling: the burst's glow is Core Animation's. As SwiftUI's it took 95% of a core in the measurement, whose display was asleep, so its cost on a lit one is less and not known. It was there before
+  this track; the limit is on the menu as a whole. Cost if wrong: a view of forty lines.
+- Ruling: what is reserved counts 128 MiB for each holder not known to be native, as `claim` of the core does, and none for a slot that cannot be read, which counts as the whole budget already. The pane does the
+  same. Cost if wrong: 128 MiB in a line of text.
+- Ruling: pressure `warning` is said as "high". Cost if wrong: a word.
+- Ruling: the question before stopping stands in the menu itself, since a dialog closes the menu. For a run that waits or is prepared it says that the run is recorded as refused, which is what
+  happens. Cost if wrong: words.
+- Ruling: the app gives `stop` 45 s, more than its own 30, and says when it does not know the outcome. Cost if wrong: fifteen seconds.
+- Ruling: "Ask me" takes the key `verifyNetwork` out also when the file had it: `ask` is what applies without it, and 0.2.0 reads no value of it. For `containerService` it writes `refuse` where the file
+  had the key. A file that says `ask` and is not edited stays. Cost if wrong: a key the user wrote is gone, with the same meaning.
+- Ruling: open sessions are asked about only when the save is what locks them out, and one more or one less between the question and the yes is no other question. Cost if wrong: one warning too few.
+- Ruling: the pane leaves the line on the Mac out once it is ten seconds old, which happens only with no run: asking again would start a process at rest. Cost if wrong: an idle pane does not say
+  how many runs would fit.
+- Ruling: both parts of the policy's settings edit one draft, with one question and one memory of what is typed and not added, and Save in either saves all. Cost if wrong: an edit in the other part is saved with it, and is listed when it allows more.
+- Ruling: quitting asks when there are edits, with "Cancel" as the answer to Return. A word typed for a list and not added is no edit, and is not asked about. Cost if wrong: one word is typed again.
+- Ruling: the leftover temporary policy is removed in `SandboxKit`, before a save, and not in the core. Cost if wrong: one that the command line leaves stays until the app saves.
+- Observation: a key taken out of a draft read back as the value it had, from the policy the core had made of the opened file. "Automatic" would have shown the old number. Found by its test and mended in
+  the draft.
+- Observation: `CFFIXED_USER_HOME` moves the home and not the preferences, so a trial of the app needs another bundle identifier.
+- Observation: the Release app was started as a copy with another identifier, a home, a data directory and a Claude configuration of its own. It started no program, wrote nothing in that configuration, showed its
+  window when opened again, and ended on `SIGTERM`. Nothing was clicked: the screen was locked, and the tools had no permission for accessibility.

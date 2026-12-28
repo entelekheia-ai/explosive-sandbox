@@ -6,34 +6,33 @@ import XCTest
 
 @MainActor final class OrchardTests: XCTestCase {
   private let vm = "es-" + runName
-  private var held: Entry { entry(backend: "apple-container", containerName: vm) }
+  private var held: Entry { entry(backend: "apple-container", containerName: vm, startedAt: "2026-12-10T14:03:12Z") }
 
-  func testItIsOfferedOnlyWhenAllHold() async {
+  /// Class: a program started to draw a view. Only a click asks `container`.
+  func testItIsOfferedOnlyWhenAllHoldAndAsksNoProgram() {
     let vm = vm
-    let here = Orchard(hasApplication: { true }, running: { [vm, "es-other"] })
-    let offered = await here.offered(among: [held])
-    XCTAssertEqual(offered, [runName])
-
-    let native = entry(backend: "macos-native", containerName: vm)
-    let unnamed = entry(backend: "apple-container")
-    let hostile = entry(localName: "x/../stop?a", backend: "apple-container", containerName: "es-x/../stop?a")
-    let refused = await Orchard(hasApplication: { true }, running: { [vm, "es-x/../stop?a"] })
-      .offered(among: [native, unnamed, hostile])
-    XCTAssertEqual(refused, [])
-    for orchard in [
-      Orchard(hasApplication: { false }, running: { [vm] }),
-      Orchard(hasApplication: { true }, running: { ["es-r1", vm + "x"] }),
-      Orchard(hasApplication: { true }, running: { nil }),
-    ] {
-      let none = await orchard.offered(among: [held])
-      XCTAssertEqual(none, [])
+    let asked = Locked(0)
+    let running: @Sendable () -> Set<String>? = {
+      asked.with { $0 += 1 }
+      return [vm]
     }
+    XCTAssertEqual(Orchard(hasApplication: { true }, running: running).offered(among: [held]), [runName])
+    let start = "2026-12-10T14:03:12Z"
+    let others = [
+      entry(backend: "macos-native", containerName: vm, startedAt: start),
+      entry(backend: "apple-container", startedAt: start),
+      // It is prepared, and has no container yet.
+      entry(backend: "apple-container", containerName: vm),
+      entry(localName: "x/../stop?a", backend: "apple-container", containerName: "es-x/../stop?a", startedAt: start),
+    ]
+    XCTAssertEqual(Orchard(hasApplication: { true }, running: running).offered(among: others), [])
+    XCTAssertEqual(Orchard(hasApplication: { false }, running: running).offered(among: [held]), [])
+    XCTAssertEqual(asked.now, 0)
   }
 
-  func testTheClickAsksAgain() async {
+  func testTheClickAsks() async {
     let running = Locked<Set<String>?>([vm])
     let orchard = Orchard(hasApplication: { true }, running: { running.now })
-    _ = await orchard.offered(among: [held])
     let there = await orchard.answer(for: held)
     XCTAssertEqual(there, .address(URL(string: "orchard://container/\(vm)")!))
     running.with { $0 = [] }
@@ -42,42 +41,6 @@ import XCTest
     running.with { $0 = nil }
     let unknown = await orchard.answer(for: held)
     XCTAssertEqual(unknown, .unavailable)
-  }
-
-  /// A program that does not answer holds one thread, whoever asks and how often.
-  func testAskingOftenRunsTheProgramOnceAtATime() async {
-    let calls = Locked(0)
-    let gate = DispatchSemaphore(value: 0)
-    let vm = vm
-    let orchard = Orchard(
-      hasApplication: { true },
-      running: {
-        calls.with { $0 += 1 }
-        gate.wait()
-        return [vm]
-      })
-    let held = held
-    let asked = (0..<5).map { _ in Task { await orchard.offered(among: [held]) } }
-    await within(2, for: "the first call") { calls.now == 1 }
-    try? await Task.sleep(nanoseconds: 100_000_000)
-    XCTAssertEqual(calls.now, 1)
-    for _ in 0..<5 { gate.signal() }
-    for task in asked {
-      let offered = await task.value
-      XCTAssertEqual(offered, [runName])
-    }
-  }
-
-  func testNothingIsAskedForNoContainer() async {
-    let calls = Locked(0)
-    let orchard = Orchard(
-      hasApplication: { true },
-      running: {
-        calls.with { $0 += 1 }
-        return []
-      })
-    _ = await orchard.offered(among: [entry(backend: "macos-native")])
-    XCTAssertEqual(calls.now, 0)
   }
 }
 

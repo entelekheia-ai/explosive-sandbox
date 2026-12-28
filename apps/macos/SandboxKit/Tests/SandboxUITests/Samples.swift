@@ -44,12 +44,24 @@ enum Samples {
   }
 
   static let running = [
-    entry(1, "handbook", elapsed: 162_000, ceiling: 512, held: 160, timeout: 300_000, started: 154),
+    using(212, 341, entry(1, "handbook", elapsed: 162_000, ceiling: 512, held: 160, timeout: 300_000, started: 154)),
     entry(2, long, elapsed: 9000, backend: "macos-native", ceiling: 1024, held: 8, timeout: 60_000),
   ]
   /// A slot that `queue-hold` holds, or a run of version 0.2.
   static let reserved = entry(4, "unreadable-spec", elapsed: 41_000, unnamed: "unreadable-spec", ceiling: 512, held: 41)
-  static let waiting = [entry(3, "storefront", elapsed: 41_000, ceiling: 512, timeout: 60_000)]
+  static let waiting = [waits(.memory, entry(3, "storefront", elapsed: 41_000, ceiling: 512, timeout: 60_000))]
+
+  static func using(_ memory: UInt64, _ host: UInt64, _ entry: Entry) -> Entry {
+    var entry = entry
+    entry.usage = Usage(memoryMib: memory, hostMib: host, at: time(1))
+    return entry
+  }
+
+  static func waits(_ what: WaitsFor, _ entry: Entry) -> Entry {
+    var entry = entry
+    entry.waitsFor = what
+    return entry
+  }
 
   static let ended: [Entry] = [
     entry(
@@ -81,14 +93,14 @@ enum Samples {
     entry(19, "handbook", ended: 40_000, argv: ["true"], verdict: "disk_limit", peak: 12, took: 7_200_000),
   ]
 
-  static func status(holders: [Entry] = running, waiters: [Entry] = waiting, recent: [Entry] = ended, slots: UInt32 = 2)
-    -> Status
-  {
+  static func status(holders: [Entry] = running, waiters: [Entry] = waiting, recent: [Entry] = ended, slots: UInt32 = 2,
+    machine: Machine? = Machine(memoryMib: 24_576, availableMib: 9000, pressure: .normal, roomFor: 0)
+  ) -> Status {
     Status(
       formatVersion: 1, takenAt: time(0),
       budget: Budget(
         memoryBudgetMib: 4096, maxConcurrent: slots, heldMib: holders.reduce(0) { $0 + ($1.ceilingMib ?? 4096) }),
-      holders: holders, waiters: waiters, recent: recent)
+      machine: machine, holders: holders, waiters: waiters, recent: recent)
   }
 
   static func run(

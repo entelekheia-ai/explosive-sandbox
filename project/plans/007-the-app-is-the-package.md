@@ -362,9 +362,9 @@ The default is one slot and the machine is never asked. The rule becomes:
 Under a warning, level 2, runs go one at a time. That is the maintainer's choice, made twice. On the Mac
 measured, a few readings on two days all gave a warning, with 32 to 44% of the memory available. One reading a
 minute for two hours, in an evening, then gave normal pressure in 107 of 120, with 41 to 56% available, and a
-warning in 13. So the rule leaves room for several runs, and holds at one for a part of the time. A working day
-was not sampled: Track 4 does that first, and brings the numbers to the maintainer if a warning is most of the
-day.
+warning in 13. So the rule leaves room for several runs, and holds at one for a part of the time. Another 209
+readings, one a minute on a Sunday from the afternoon into the evening, all gave normal pressure, with 58 to 71%
+available. They say nothing of a working day, and the rule does not wait for one.
 
 **Native runs go one at a time**, by a lock of the user that a run takes today after its slot. Three of them
 would hold the slots that container runs could use. The lock is now taken before the slot, by every run in that
@@ -587,13 +587,12 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
   the next run; four runs in a loop for ten minutes never leave more than four stages in the trash; a link to
   another version than the lockfile's leaves a doubt in the record; and a link planted in a stage is not
   followed by the deletion. A security review on the strongest model reads it before it merges.
-- [x] **Track 4 — Admission and usage.** ([dossier](../tasks/058-admission-and-usage.md); that a policy with no
-  number means the rule is settled by a working day's numbers of memory, still being taken) The rule, the
-  optional `maxConcurrent`, the published sample, the status document. It starts with a working day's numbers of
-  memory. At the end, with room, four container runs work at once and a fifth waits; native runs waiting for
-  each other hold no slot, and a container run enters beside them; with too little memory for it a second waits
-  and says so, and so does it under a warning, whatever is available; an existing policy with `maxConcurrent: 1`
-  still means one; and the usage shown is within 10% of what macOS reports for the virtual machines.
+- [x] **Track 4 — Admission and usage.** ([dossier](../tasks/058-admission-and-usage.md)) The rule, the optional
+  `maxConcurrent`, the published sample, the status document. At the end, with room, four container runs work at
+  once and a fifth waits; native runs waiting for each other hold no slot, and a container run enters beside
+  them; with too little memory for it a second waits and says so, and so does it under a warning, whatever is
+  available; an existing policy with `maxConcurrent: 1` still means one; and the usage shown is within 10% of
+  what macOS reports for the virtual machines.
 - [ ] **Track 5 — The app, setup and Claude Code.** The usage panel, stopping, the two permissions in the
       settings, setup, Connect, the repair of the path, the migration. At the end, an account with 0.2.0 and one
       that already has the notice connect with one click and keep their policy, history and options; options
@@ -826,6 +825,9 @@ track either settles its items or says why not.
   its length or a null character, and the module would have had to know every field of every tool. Now the
   program alone reads them.
   Date / Author: 2026-12-27, Claude Opus 5.6.
+- Decision: up to four runs at once, by the memory that is free, is the default, and is not looked at again.
+  Rationale: the maintainer's word. It ends the sampling of a working day that Track 4 was to bring first.
+  Date / Author: 2026-12-27, Danilo Borges.
 
 ## Outcomes & Retrospective
 

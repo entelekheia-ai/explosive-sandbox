@@ -10,5 +10,6 @@ no opinions. Mirror the code; when they diverge, the code wins.
 - [Data directory](data-directory.md): where the state lives, and moving a policy into it.
 - [Disk ceiling](disk-ceiling.md): `soft` and `hard`, what each costs and which backend has it.
 - [Journal](journal.md): what a run leaves on your disk, when it goes, and how to keep its text out.
+- [The two permissions](permissions.md): checking packages on the network and starting the container system, and what 0.2.0 makes of them.
 - [Queue and last runs](queue-and-status.md): what `status` and the pane show.
 - [Stopping a run](stopping-a-run.md): the ways a run ends before its time, `stop`, and what the verdict then says.

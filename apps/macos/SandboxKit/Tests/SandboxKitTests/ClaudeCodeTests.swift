@@ -131,7 +131,7 @@ final class ClaudeCodeTests: XCTestCase {
       XCTFail("it did not fail", line: line)
       return ""
     } catch {
-      return (error as? ClaudeCode.Failure)?.reason ?? "\(error)"
+      return (error as? ClaudeCode.Failure)?.reason ?? (error as? ClaudeCode.TooOld)?.reason ?? "\(error)"
     }
   }
 

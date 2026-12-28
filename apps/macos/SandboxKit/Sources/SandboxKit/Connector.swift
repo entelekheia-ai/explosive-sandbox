@@ -12,6 +12,8 @@ public enum ConnectStop: Error, Equatable, Sendable {
   /// The app cannot be registered from where it is, or as it is.
   case app(String)
   case noClaude
+  /// The program that is there did not answer as `claude`.
+  case notClaude(String)
   case failed(String)
 }
 
@@ -151,7 +153,14 @@ struct Connector: Sendable {
   func look(chosen: String?, setUpWith: String?) throws -> ConnectFindings {
     if let refusal = refusal() { throw ConnectStop.app(refusal) }
     let claude = try claude(chosen)
-    let version = try claude.version()
+    let version: String
+    do {
+      version = try claude.version()
+    } catch let old as ClaudeCode.TooOld {
+      throw ConnectStop.failed(old.reason)
+    } catch let failure as ClaudeCode.Failure {
+      throw ConnectStop.notClaude(failure.reason)
+    }
     let registered = try registered(claude)
     let plugins = try claude.plugins()
     let old = try oldOptions(claude, plugins)

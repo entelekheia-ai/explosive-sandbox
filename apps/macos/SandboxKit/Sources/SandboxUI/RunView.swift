@@ -28,12 +28,13 @@ struct RunStateView: View {
   let state: RunState
   let now: Date
   let orchard: OrchardAction
+  let stop: StopAction
   @Binding var part: RunPart
 
   var body: some View {
     switch state {
     case .found(let run):
-      RunView(run: run, now: now, orchard: orchard, part: $part)
+      RunView(run: run, now: now, orchard: orchard, stop: stop, part: $part)
     case .none:
       centred { Text(verbatim: "Choose a run to see it.").foregroundStyle(.secondary) }
     case .loading:
@@ -81,6 +82,7 @@ struct RunView: View {
   let run: ShownRun
   let now: Date
   let orchard: OrchardAction
+  let stop: StopAction
   @Binding var part: RunPart
   /// The chosen file, by its place.
   @State private var file: Int?
@@ -158,13 +160,19 @@ struct RunView: View {
     if !isWaiting, Shown.work(of: entry) == .unknown {
       Note("The slot does not say whether a command runs in it. It is reserved, or an earlier version holds it.")
     }
-    if let name = entry.localName, orchard.offered.contains(name) {
-      Button {
-        orchard.open(entry)
-      } label: {
-        Text(verbatim: "Open in Orchard")
+    if isWaiting, !Shown.waitsFor(entry).isEmpty { Note("It waits \(Shown.waitsFor(entry)).") }
+    if let name = entry.localName {
+      HStack(alignment: .top) {
+        if orchard.offered.contains(name) {
+          Button {
+            orchard.open(entry)
+          } label: {
+            Text(verbatim: "Open in Orchard")
+          }
+          .controlSize(.small)
+        }
+        StopView(name: name, isStarted: !isWaiting && Shown.work(of: entry) == .running, action: stop)
       }
-      .controlSize(.small)
     }
     if let note = orchard.note { Message(title: note, isWarning: true).font(.callout) }
   }
@@ -222,6 +230,8 @@ struct RunView: View {
           facts([
             ("Duration", took),
             ("Waited for a slot", Shown.duration(entry.queuedMs)),
+            ("Memory now", entry.usage?.memoryMib.map { "\($0) MiB" } ?? ""),
+            ("Of the Mac's memory", entry.usage.map { "\($0.hostMib) MiB" } ?? ""),
             ("Memory peak", run.isLive ? "" : Shown.peak(entry.peakMib)),
             ("Disk peak", run.isLive ? "" : Shown.peak(entry.diskPeakMib)),
             ("Memory reserved", entry.ceilingMib.map { "\($0) MiB" } ?? ""),

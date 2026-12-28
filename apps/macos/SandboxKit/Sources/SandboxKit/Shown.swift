@@ -197,6 +197,53 @@ public enum Shown {
     return UInt64(Swift.max(0, now.timeIntervalSince(start) * 1000))
   }
 
+  /// `510 MiB`, `1.3 GiB`, rounded down.
+  public static func memory(_ mib: UInt64) -> String {
+    mib < 1024 ? "\(mib) MiB" : mib % 1024 == 0 ? "\(mib / 1024) GiB" : "\(mib / 1024).\(mib % 1024 * 10 / 1024) GiB"
+  }
+
+  /// What the runs at work use of the Mac's memory, as far as they said.
+  public static func inUse(_ holders: [Entry]) -> String {
+    let known = holders.compactMap(\.usage?.hostMib)
+    guard !known.isEmpty else { return "use not measured yet" }
+    let sum = memory(known.reduce(0) { $0 &+ min($1, 1 << 40) })
+    return known.count == holders.count ? "\(sum) in use" : "at least \(sum) in use"
+  }
+
+  /// What the runs at work reserve, as the queue compares it with the budget: with the 128 MiB that a virtual machine is
+  /// given beyond the ceiling of its run. A run counts as in one unless it says otherwise, as in `claim` of the core; one that
+  /// cannot be read has the whole budget already.
+  public static func reserved(_ status: Status) -> UInt64 {
+    let machines = status.holders.count { $0.id != nil && $0.backend != "macos-native" }
+    let (sum, isOver) = status.budget.heldMib.addingReportingOverflow(128 * UInt64(machines))
+    return isOver ? .max : sum
+  }
+
+  /// The memory of the Mac, and what it leaves for runs.
+  public static func mac(_ machine: Machine?) -> String {
+    guard let machine else { return "its memory cannot be read, so runs go one at a time" }
+    let pressure: String
+    switch machine.pressure {
+    case .normal: pressure = "normal"
+    case .warning: pressure = "high"
+    case .critical: pressure = "critical"
+    }
+    return "\(memory(machine.memoryMib)) · memory pressure \(pressure) · "
+      + (machine.roomFor == 0 ? "no room for another run now" : "room for \(machine.roomFor) more")
+  }
+
+  /// What a run that waits is waiting for; empty when it did not say.
+  public static func waitsFor(_ entry: Entry) -> String {
+    switch entry.waitsFor {
+    case .slot: return "for a run to end: no more may work at once"
+    case .budget: return "for a run to end: they reserve all the memory they may"
+    case .memory: return "for this Mac to have more memory available"
+    case .pressure: return "for macOS to be less short of memory"
+    case .native: return "for the macos-native run at work to end"
+    case nil: return ""
+    }
+  }
+
   /// When a run in the queue began to work, or got its slot; nothing for one that waits.
   static func began(_ entry: Entry) -> Date? { moment(entry.startedAt) ?? moment(entry.heldSince) }
 

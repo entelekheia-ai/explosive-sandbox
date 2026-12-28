@@ -15,25 +15,26 @@ public struct HistoryView: View {
   private let selection: String?
   private let now: Date
   private let orchard: OrchardAction
+  private let stop: StopAction
   private let choose: (String) -> Void
   @State private var range: TimelineRange
   @State private var part: RunPart
   /// The last run chosen in the list itself, which then needs no scrolling.
   @State private var chosenInList: String?
 
-  /// `orchard` is for the run that is shown. `choose` is given the name of the run a person chose in the list or the timeline, which `selection` then is.
+  /// `orchard` and `stop` are for the run that is shown. `choose` is given the name of the run a person chose in the list or the timeline, which `selection` then is.
   public init(
-    state: QueueState, system: StartOffer?, run: RunState, selection: String?, now: Date, orchard: OrchardAction,
+    state: QueueState, system: StartOffer?, run: RunState, selection: String?, now: Date, orchard: OrchardAction, stop: StopAction,
     startSystem: @escaping (_ installsKernel: Bool) -> Void, choose: @escaping (String) -> Void
   ) {
     self.init(
       state: state, system: system, run: run, selection: selection, now: now, range: .halfHour, part: .details,
-      orchard: orchard, startSystem: startSystem, choose: choose)
+      orchard: orchard, stop: stop, startSystem: startSystem, choose: choose)
   }
 
   init(
     state: QueueState, system: StartOffer? = nil, run: RunState, selection: String?, now: Date, range: TimelineRange,
-    part: RunPart, orchard: OrchardAction = OrchardAction(),
+    part: RunPart, orchard: OrchardAction = OrchardAction(), stop: StopAction = StopAction(),
     startSystem: @escaping (_ installsKernel: Bool) -> Void = { _ in }, choose: @escaping (String) -> Void = { _ in }
   ) {
     self.state = state
@@ -43,6 +44,7 @@ public struct HistoryView: View {
     self.selection = selection
     self.now = now
     self.orchard = orchard
+    self.stop = stop
     self.choose = choose
     _range = State(initialValue: range)
     _part = State(initialValue: part)
@@ -59,7 +61,7 @@ public struct HistoryView: View {
       } else {
         HSplitView {
           list.frame(minWidth: 260, maxWidth: 420, maxHeight: .infinity)
-          RunStateView(state: run, now: now, orchard: orchard, part: $part)
+          RunStateView(state: run, now: now, orchard: orchard, stop: stop, part: $part)
             .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
             // The list begins at its least width, and the run has the rest.
             .layoutPriority(1)
@@ -67,6 +69,8 @@ public struct HistoryView: View {
       }
       Divider()
       if case .current(let status) = state, !isEmpty {
+        UseView(status: status).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.vertical, 8)
+        Divider()
         timeline(status).padding(.horizontal, 16).padding(.vertical, 10)
         Divider()
       }

@@ -11,7 +11,7 @@ Or let a run do it: set `"containerService": "start"` in `policy.json` (the defa
 a stopped system then comes back as `refused`, naming `containerService`). A run then starts a stopped
 system with `container system start --disable-kernel-install` and never downloads the kernel: on a
 machine without one the run is `refused`, naming `setup`. With `"never"` a stopped system is `refused` too,
-and Claude Code does not ask to start it. The plugin mirrors the key as its
+and Claude Code does not ask to start it. The app's settings have the three as [a permission](permissions.md). The plugin of version 0.2.0 mirrors the key as its
 `container_service` setting (`refuse` or `start`, default `refuse`), passed to the server as
 `EXPLOSIVE_SANDBOX_CONTAINER_SERVICE`; the stricter of the two wins, so `start` needs both, and any other
 value in the variable is refused naming it.

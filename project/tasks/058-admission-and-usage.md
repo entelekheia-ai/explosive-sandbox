@@ -83,7 +83,7 @@ that stays and prints the value takes its place, and past that too the workload'
 
 ## Implementation order
 
-- [ ] P0 — items 1 and 2 (2 is done; 1, the sampling of a day, is under way)
+- [x] P0 — items 1 and 2 (1 was ended by the maintainer, who settled the rule without it; the 209 readings taken are in the plan)
 - [x] P0 — items 3, 4 and 5
 - [x] P0 — item 6
 - [x] P0 — item 7

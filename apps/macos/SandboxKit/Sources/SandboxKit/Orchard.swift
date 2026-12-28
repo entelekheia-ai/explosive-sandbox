@@ -5,7 +5,7 @@ import ExplosiveSandboxCore
 /// When "Open in Orchard" is offered for a run, and the address it opens. Orchard shows Apple's containers; given
 /// the name of one that is gone it reports nothing and selects another.
 ///
-/// `container` is asked off the main thread and once at a time, however many ask here.
+/// `container` is asked at a click, off the main thread.
 @MainActor public final class Orchard {
   /// What a click gives.
   public enum Answer: Equatable, Sendable {
@@ -20,8 +20,6 @@ import ExplosiveSandboxCore
   private let hasApplication: @MainActor () -> Bool
   private let running: @Sendable () -> Set<String>?
   private let queue = DispatchQueue(label: "explosive-sandbox.container-list", qos: .userInitiated)
-  /// The question `offered` is waiting on, shared by all who ask meanwhile.
-  private var asking: Task<Set<String>?, Never>?
 
   /// Asks macOS which application opens the links, and the `container` program which containers run.
   public convenience init() {
@@ -39,19 +37,14 @@ import ExplosiveSandboxCore
     self.running = running
   }
 
-  /// The `localName` of each of `entries` whose container runs and can be opened now.
-  public func offered(among entries: [Entry]) async -> Set<String> {
-    let candidates = entries.filter { container(of: $0) != nil }
-    guard !candidates.isEmpty, hasApplication() else { return [] }
-    let question = asking ?? Task { await ask() }
-    asking = question
-    let names = await question.value
-    if asking == question { asking = nil }
-    guard let names else { return [] }
-    return Set(candidates.filter { names.contains(container(of: $0)!) }.compactMap(\.localName))
+  /// The `localName` of each of `entries` whose command works in a container. Whether that is still there is asked at the
+  /// click, since no program is started to draw a view.
+  public func offered(among entries: [Entry]) -> Set<String> {
+    let candidates = entries.filter { $0.startedAt != nil && container(of: $0) != nil }
+    return candidates.isEmpty || !hasApplication() ? [] : Set(candidates.compactMap(\.localName))
   }
 
-  /// Asks again for one run, at the click.
+  /// The address of the run's container, once `container` said that it runs.
   public func answer(for entry: Entry) async -> Answer {
     guard let name = container(of: entry), hasApplication(), let names = await ask(),
       let address = URL(string: "orchard://container/\(name)")

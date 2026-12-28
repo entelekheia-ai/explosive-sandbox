@@ -25,7 +25,7 @@ shaped for Linux and Windows later.
 | The Claude Code plugin that the app carries: its tools and what it asks the person | `apps/macos/marketplace/explosive-sandbox/hooks/`; the tools' names, descriptions and schemas come from `src/mcp.rs`, printed by `explosive-sandbox tools` |
 | Where `container` is started from, that its signature is valid, and whether it is Apple's | `crates/core/src/program.rs`; `hooks/register.ts`, of the plugin released before the app, has the same two places, since it runs without the binary |
 | What the macOS app calls of the core, and the shape it gets it in | `crates/ffi/src/`, the one crate that knows UniFFI; the Swift source and the XCFramework under `crates/ffi/swift/generated/` are built from it, never edited or committed |
-| What the macOS app knows and decides: reading the state, untrusted text, its link, the notice, Orchard, and the connection to Claude Code (`Connector.swift` has the steps, `ClaudeCode.swift` what `claude` answers) | the library `SandboxKit` of the Swift package `apps/macos/SandboxKit`; its library `SandboxUI` draws, and the app target in `apps/macos/App` only wires |
+| What the macOS app knows and decides: reading the state, untrusted text, its link, the notice, Orchard, the connection to Claude Code (`Connector.swift` has the steps, `ClaudeCode.swift` what `claude` answers), stopping a run (`StopModel.swift`) and the permissions (`PolicyDraft.swift`) | the library `SandboxKit` of the Swift package `apps/macos/SandboxKit`; its library `SandboxUI` draws, and the app target in `apps/macos/App` only wires |
 | Decisions | [`project/adr/`](project/adr/) |
 | Work in flight | [`project/plans/`](project/plans/) and [`project/tasks/`](project/tasks/) |
 

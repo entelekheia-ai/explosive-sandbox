@@ -23,10 +23,14 @@ type Entry = {
   project?: unknown
   elapsedMs?: unknown
   envelope?: { data?: Record<string, any> | null }
+  usage?: { hostMiB?: unknown } | null
+  waitsFor?: unknown
 }
 
 export type Status = {
   budget: { memoryBudgetMiB: number; maxConcurrent: number; heldMiB: number }
+  /** The Mac's memory; missing when it cannot be read, and in the document of an older version. */
+  machine?: { memoryMiB?: unknown; pressure?: unknown; roomFor?: unknown } | null
   holders: Entry[]
   waiters: Entry[]
   recent: Entry[]
@@ -90,10 +94,56 @@ function nameOf(e: Entry): string {
 const mib = (n: unknown) => (typeof n === 'number' ? `${n} MiB` : '')
 const join = (...parts: string[]) => parts.filter(p => p !== '').join(' · ')
 
+/** `510 MiB`, `1.3 GiB`, rounded down; empty for what is no size. */
+export function memory(n: unknown): string {
+  if (typeof n !== 'number' || !(n >= 0) || !Number.isFinite(n)) return ''
+  return n < 1024 ? `${Math.floor(n)} MiB` : `${Math.floor((n / 1024) * 10) / 10} GiB`
+}
+
+/**
+ * What the runs at work reserve, as the queue compares it with the budget: 128 MiB more for each virtual machine. A slot that cannot be
+ * read counts as the whole budget already.
+ */
+export function reserved({ budget, holders }: Status): number {
+  const machines = holders.filter(held => held?.envelope && held.envelope.data?.backend !== 'macos-native')
+  return budget.heldMiB + 128 * machines.length
+}
+
+/** What the runs at work use of the Mac's memory; empty when none has said. */
+export function inUse(holders: Entry[]): string {
+  const known = holders.map(held => held?.usage?.hostMiB).filter((n): n is number => typeof n === 'number' && n >= 0)
+  if (known.length === 0) return ''
+  return `${known.length < holders.length ? 'at least ' : ''}${memory(known.reduce((a, b) => a + b, 0))} in use`
+}
+
+const PRESSURE: Record<string, string> = { normal: 'normal', warning: 'high', critical: 'critical' }
+
+/** The memory of the Mac and what it leaves for runs; empty when the document does not say. */
+export function mac(machine: Status['machine']): string {
+  const size = memory(machine?.memoryMiB)
+  const { pressure, roomFor } = machine ?? {}
+  if (size === '' || typeof pressure !== 'string' || !Object.hasOwn(PRESSURE, pressure) || typeof roomFor !== 'number') return ''
+  return `Mac ${size} · memory pressure ${PRESSURE[pressure]} · ${roomFor > 0 ? `room for ${roomFor} more` : 'no room for another now'}`
+}
+
+const WAITS_FOR: Record<string, string> = {
+  slot: 'for a run to end',
+  budget: 'for reserved memory',
+  memory: 'for free memory',
+  pressure: 'for less memory pressure',
+  native: 'for the native run to end',
+}
+
+/** What a run that waits is waiting for; empty when it did not say, or for something this version does not know. */
+export function waitsFor(e: Entry): string {
+  const what = e?.waitsFor
+  return typeof what === 'string' && Object.hasOwn(WAITS_FOR, what) ? WAITS_FOR[what]! : ''
+}
+
 /** What stands after the name of a run that holds a slot or waits for one. */
 export function queued(e: Entry): string {
   const data = e?.envelope?.data
-  return join(duration(e?.elapsedMs), plain(data?.backend), mib(data?.ceilingMiB))
+  return join(duration(e?.elapsedMs), waitsFor(e), plain(data?.backend), mib(data?.ceilingMiB))
 }
 
 /** How a run ended, and the colour that says it. */
@@ -288,13 +338,15 @@ function drawApp(
         )}
         {line(
           small(`${holders.length} of ${budget.maxConcurrent} slots`),
-          small(`${atMost}${budget.heldMiB} of ${budget.memoryBudgetMiB} MiB`),
+          small(`${atMost}${reserved(status)} of ${budget.memoryBudgetMiB} MiB`),
         )}
+        {small(inUse(holders))}
+        {small(mac(status.machine))}
       </Box>
       {waiters.length > 0 && (
         <Box flexDirection="column" gap={0.4}>
           <Text weight="semibold">{`${waiters.length} waiting`}</Text>
-          {longest.map(waiter => line(<Text wrap="truncate-end">{name(waiter)}</Text>, small(duration(waiter?.elapsedMs))))}
+          {longest.map(waiter => line(<Text wrap="truncate-end">{name(waiter)}</Text>, small(join(waitsFor(waiter), duration(waiter?.elapsedMs)))))}
         </Box>
       )}
       <Box flexDirection="column" gap={0.5}>
@@ -385,13 +437,17 @@ async function filesNow($: EngineInterface, folders: string[]): Promise<string> 
   return (await Promise.all(folders.map(of))).join('\n')
 }
 
-/** The status `ms` later, with the time that passed added to every run's. */
+/**
+ * The status `ms` later, with the time that passed added to every run's. What it said of the Mac goes once it is old: with no run
+ * nothing asks again, and the memory of the Mac changes all the same.
+ */
 export function aged(status: Status, ms: number): Status {
   const older = (runs: Entry[]) =>
     runs.map(run => (typeof run?.elapsedMs === 'number' ? { ...run, elapsedMs: run.elapsedMs + ms } : run))
   const takenAt = typeof status.takenAt === 'string' ? Date.parse(status.takenAt) : NaN
   return {
     ...status,
+    ...(ms >= AGAIN_MS ? { machine: undefined } : {}),
     ...(Number.isNaN(takenAt) ? {} : { takenAt: new Date(takenAt + ms).toISOString() }),
     holders: older(status.holders),
     waiters: older(status.waiters),
@@ -532,7 +588,13 @@ export function registerPane(on: On): void {
     return (
       <Box flexDirection="column" gap={1}>
         <Text dimColor tabular>
-          {`${holders.length} of ${budget.maxConcurrent} slots · ${atMost}${budget.heldMiB} of ${budget.memoryBudgetMiB} MiB`}
+          {[
+            `${holders.length} of ${budget.maxConcurrent} slots · ${atMost}${reserved(answer.status)} of ${budget.memoryBudgetMiB} MiB`,
+            inUse(holders),
+            mac(answer.status.machine),
+          ]
+            .filter(Boolean)
+            .join('\n')}
         </Text>
         <Box flexDirection="column">
           <Text weight="semibold">{`Running (${holders.length})`}</Text>

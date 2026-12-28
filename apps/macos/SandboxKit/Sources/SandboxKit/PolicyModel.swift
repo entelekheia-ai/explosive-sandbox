@@ -19,6 +19,9 @@ public struct PolicyQuestion: Equatable, Sendable {
     case changedElsewhere
     /// The draft allows more than the file does: each run on this Mac could use it.
     case loosens([PolicyLoosening])
+    /// This many open sessions of version 0.2.0 refuse every run once it is written. The draft may allow more too, which
+    /// is then in the list: a save asks one question.
+    case locksOut(sessions: Int, and: [PolicyLoosening])
   }
 
   public let kind: Kind
@@ -36,6 +39,8 @@ public struct PolicyQuestion: Equatable, Sendable {
     /// The policy a text holds, with every key.
     var check: @Sendable (_ text: String) throws -> String
     var write: @Sendable (_ text: String) throws -> Void
+    /// How many sessions of version 0.2.0 are open.
+    var oldSessions: @Sendable () -> Int = { 0 }
   }
 
   @Published public private(set) var state: PolicyState = .reading
@@ -61,13 +66,31 @@ public struct PolicyQuestion: Equatable, Sendable {
   /// The policy of the data directory at the absolute path `dataDir`.
   public convenience init(dataDir: String) {
     let path = "\(dataDir)/policy.json"
-    self.init(Self.core(path), path: path)
+    var core = Self.core(path)
+    core.oldSessions = { OldSessions.count(dataDir: dataDir) }
+    self.init(core, path: path)
   }
 
   nonisolated static func core(_ path: String) -> Core {
     Core(
       read: { try readPolicy(path: path) }, check: { try checkPolicy(text: $0) },
-      write: { try writePolicy(path: path, text: $0) })
+      write: {
+        removeLeftovers(of: path)
+        try writePolicy(path: path, text: $0)
+      })
+  }
+
+  /// Removes what a process that was killed while it wrote the policy at `path` left beside it: `.policy.json.<pid>.<nanos>`, of
+  /// a process that is no more.
+  nonisolated private static func removeLeftovers(of path: String) {
+    let folder = (path as NSString).deletingLastPathComponent
+    for name in (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? [] {
+      guard let match = name.wholeMatch(of: #/\.policy\.json\.([0-9]+)\.[0-9]+/#), let pid = pid_t(match.1), pid > 0,
+        kill(pid, 0) != 0, errno == ESRCH
+      else { continue }
+      // A folder of that name is none, and a link is not followed.
+      unlink("\(folder)/\(name)")
+    }
   }
 
   /// Whether the file lets a run start the container system; no when there is no file. Fails when that cannot be read.
@@ -185,16 +208,14 @@ public struct PolicyQuestion: Equatable, Sendable {
   /// written over.
   public func save() async {
     guard canSave, case .open(let draft) = state else { return }
-    await write(draft, over: draft.opened, allowing: [])
+    await write(draft, over: draft.opened, after: nil)
   }
 
   /// A yes to `asked`, the question that was shown. Does nothing when another one stands by now. Another one can
   /// follow, as when the file changed meanwhile.
   public func confirm(_ asked: PolicyQuestion) async {
     guard asked == question, !isSaving, case .open(let draft) = state else { return }
-    var allowed: [PolicyLoosening] = []
-    if case .loosens(let more) = asked.kind { allowed = more }
-    await write(draft, over: asked.about, allowing: allowed)
+    await write(draft, over: asked.about, after: asked.kind)
   }
 
   /// Goes back to the draft, which is kept, with nothing written.
@@ -214,7 +235,8 @@ public struct PolicyQuestion: Equatable, Sendable {
     case saved(Result<PolicyState, any Error>)
   }
 
-  private func write(_ draft: PolicyDraft, over expected: Exact, allowing allowed: [PolicyLoosening]) async {
+  /// `yes` is the question that was answered with one.
+  private func write(_ draft: PolicyDraft, over expected: Exact, after yes: PolicyQuestion.Kind?) async {
     isSaving = true
     refusal = nil
     let core = core
@@ -225,7 +247,15 @@ public struct PolicyQuestion: Equatable, Sendable {
       if let refusal = file.refusal { throw Unreadable(reason: refusal.reason) }
       guard there == expected else { return .asks(PolicyQuestion(kind: .changedElsewhere, about: there)) }
       let more = try Self.loosened(from: there.text, by: draft, core)
-      guard more.isEmpty || more == allowed else { return .asks(PolicyQuestion(kind: .loosens(more), about: there)) }
+      let old = OldPolicy.refuses(draft.text) && !OldPolicy.refuses(there.text) ? core.oldSessions() : 0
+      var kind: PolicyQuestion.Kind?
+      switch yes {
+      // One more session, or one less, is no other question.
+      case .locksOut(_, let allowed)? where allowed == more: break
+      case .loosens(let allowed)? where allowed == more && old == 0: break
+      default: kind = old > 0 ? .locksOut(sessions: old, and: more) : more.isEmpty ? nil : .loosens(more)
+      }
+      if let kind { return .asks(PolicyQuestion(kind: kind, about: there)) }
       try core.write(draft.text)
       return .saved(Result { try Self.open(core) })
     }

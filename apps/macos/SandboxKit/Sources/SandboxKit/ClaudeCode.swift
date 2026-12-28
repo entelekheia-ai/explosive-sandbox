@@ -5,6 +5,8 @@ import Foundation
 struct ClaudeCode: Sendable {
   /// Why a call gave no answer to go on with. The reason is text to show through `Shown.plain`.
   struct Failure: Error, Equatable { let reason: String }
+  /// The version there is older than `least`.
+  struct TooOld: Error, Equatable { let reason: String }
 
   /// The oldest version the app's plugin was tried with.
   static let least = [2, 1, 354]
@@ -37,14 +39,14 @@ struct ClaudeCode: Sendable {
       && FileManager.default.isExecutableFile(atPath: path)
   }
 
-  /// Its version, as `2.1.358`. Fails for one older than `least`.
+  /// Its version, as `2.1.358`. Throws `TooOld` for one older than `least`, and `Failure` when it does not say one.
   func version() throws -> String {
     let said = try ask(["--version"])
     let version = said.prefix { $0.isNumber || $0 == "." }
     let numbers = version.split(separator: ".", omittingEmptySubsequences: false).map { Int($0) }
     guard numbers.count == 3, !numbers.contains(nil) else { throw unread(["--version"], said) }
     guard !numbers.compactMap({ $0 }).lexicographicallyPrecedes(Self.least) else {
-      throw Failure(
+      throw TooOld(
         reason: "Claude Code is version \(version), and the plugin needs \(Self.words(Self.least)) or later. "
           + "Update it, and try again.")
     }

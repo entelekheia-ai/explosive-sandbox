@@ -18,6 +18,7 @@ import SwiftUI
   let container = ContainerSystem()
   let images = LocalImages()
   let connection = ConnectModel()
+  let stopper = StopModel()
   private let poster = SystemNotices()
   private(set) lazy var notices = NoticeModel(poster: poster)
 
@@ -36,6 +37,20 @@ import SwiftUI
     queue.start()
     Task { await connection.start() }
     choosing = dock.$choice.sink { [weak self] choice in self?.placeInDock(choice) }
+  }
+
+  /// Edits of the policy that were not saved are not let go of without a word.
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    guard policy.isEdited else { return .terminateNow }
+    let alert = NSAlert()
+    alert.messageText = "Quit without saving the policy?"
+    alert.informativeText = "What you changed in the settings is lost."
+    alert.addButton(withTitle: "Cancel")
+    alert.addButton(withTitle: "Quit without saving").hasDestructiveAction = true
+    NSApp.activate(ignoringOtherApps: true)
+    guard alert.runModal() == .alertFirstButtonReturn else { return .terminateNow }
+    showSettings()
+    return .terminateCancel
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -74,7 +89,7 @@ import SwiftUI
     let window =
       history
       ?? window(
-        "Sandbox history", HistoryRoot(app: self, queue: queue, run: run, policy: policy, container: container), size: CGSize(width: 960, height: 680),
+        "Sandbox history", HistoryRoot(app: self, queue: queue, run: run, policy: policy, container: container, stopper: stopper), size: CGSize(width: 960, height: 680),
         name: "history")
     history = window
     queue.setOpen(.history, true)
@@ -115,7 +130,10 @@ import SwiftUI
 
   private func changed(_ state: QueueState) {
     if history != nil { run.stateChanged(state) }
-    if case .current(let status) = state { notices.saw(status) }
+    if case .current(let status) = state {
+      notices.saw(status)
+      stopper.saw(status)
+    }
   }
 
   /// A window that outlives its closing for as long as it is referred to, as large as what it holds when it has no `size`.
@@ -172,16 +190,18 @@ private struct HistoryRoot: View {
   @ObservedObject var run: RunModel
   @ObservedObject var policy: PolicyModel
   @ObservedObject var container: ContainerSystem
+  @ObservedObject var stopper: StopModel
   @StateObject private var clock = SecondClock()
   @StateObject private var orchard: OrchardOffer
   @State private var isSeen = false
 
-  init(app: AppDelegate, queue: QueueModel, run: RunModel, policy: PolicyModel, container: ContainerSystem) {
+  init(app: AppDelegate, queue: QueueModel, run: RunModel, policy: PolicyModel, container: ContainerSystem, stopper: StopModel) {
     self.app = app
     self.queue = queue
     self.run = run
     self.policy = policy
     self.container = container
+    self.stopper = stopper
     _orchard = StateObject(wrappedValue: OrchardOffer(app.orchard))
   }
 
@@ -191,7 +211,7 @@ private struct HistoryRoot: View {
     HistoryView(
       state: queue.state, system: StartOffer(container, isUsed: policy.usesContainers), run: run.state,
       selection: run.selection, now: clock.now,
-      orchard: OrchardAction(offered: orchard.names, note: note, open: orchard.open),
+      orchard: OrchardAction(offered: orchard.names, note: note, open: orchard.open), stop: StopAction(stopper),
       startSystem: { installsKernel in Task { await container.start(installsKernel: installsKernel) } },
       choose: app.choose
     )
@@ -202,25 +222,41 @@ private struct HistoryRoot: View {
         queue.setCovered(.history, !isSeen)
       }
     )
-    .task(id: OrchardQuestion(isSeen: isSeen, state: queue.state)) { await orchard.ask(queue.state, isSeen: isSeen) }
-    .task(id: isSeen) { if isSeen { await watch(container, policy) } }
+    .task(id: OrchardQuestion(isSeen: isSeen, state: queue.state)) { orchard.look(queue.state, isSeen: isSeen) }
+    .task(id: isSeen) { if isSeen { await look(container, policy) } }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      if isSeen { Task { await look(container, policy) } }
+    }
     .onChange(of: run.selection) { orchard.forgetNote() }
   }
 }
 
-/// The settings over the app's preferences.
+/// The settings over the app's preferences and the policy file.
 private struct SettingsRoot: View {
   @ObservedObject var notices: NoticeModel
   let app: AppDelegate
   @ObservedObject var dock: DockModel
-  let policy: PolicyModel
-  let images: LocalImages
+  @ObservedObject var policy: PolicyModel
+  @ObservedObject var images: LocalImages
 
   var body: some View {
-    SettingsTabs {
+    SettingsTabs(
+      state: policy.state,
+      status: .init(
+        refusal: policy.refusal, question: policy.question, isSaving: policy.isSaving, canSave: policy.canSave,
+        images: images.list),
+      actions: .init(
+        edit: policy.edit, save: { Task { await policy.save() } },
+        confirm: { asked in Task { await policy.confirm(asked) } }, keepEditing: policy.keepEditing,
+        reopen: { Task { await policy.reopen() } }, showFile: showFile, chooseFolder: chooseFolder)
+    ) {
       general
-    } policy: {
-      PolicyRoot(model: policy, images: images)
+    }
+    .background(WindowSight { isSeen, _ in if isSeen { refresh() } })
+    // Back from System Settings, from an editor, or from a terminal that downloaded an image, which need not have covered
+    // this window. The file is not read again over an edit.
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      refresh()
     }
   }
 
@@ -234,46 +270,16 @@ private struct SettingsRoot: View {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!)
       }, openConnect: app.showConnect
     )
-    .background(WindowSight { isSeen, _ in if isSeen { refresh() } })
-    // Back from System Settings, which need not have covered this window.
-    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-      refresh()
-    }
-  }
-
-  private func refresh() { Task { await notices.refreshPermission() } }
-}
-
-/// The policy's editor over the file.
-private struct PolicyRoot: View {
-  @ObservedObject var model: PolicyModel
-  @ObservedObject var images: LocalImages
-
-  var body: some View {
-    PolicyView(
-      state: model.state,
-      status: .init(
-        refusal: model.refusal, question: model.question, isSaving: model.isSaving, canSave: model.canSave,
-        images: images.list),
-      actions: .init(
-        edit: model.edit, save: { Task { await model.save() } }, confirm: { asked in Task { await model.confirm(asked) } },
-        keepEditing: model.keepEditing, reopen: { Task { await model.reopen() } }, showFile: showFile,
-        chooseFolder: chooseFolder)
-    )
-    .background(WindowSight { isSeen, _ in if isSeen { refresh() } })
-    // Back from an editor, or from a terminal that downloaded an image. The file is not read again over an edit.
-    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-      refresh()
-    }
   }
 
   private func refresh() {
-    Task { await model.refresh() }
+    Task { await notices.refreshPermission() }
+    Task { await policy.refresh() }
     Task { await images.ask() }
   }
 
   private func showFile() {
-    guard let path = model.path else { return }
+    guard let path = policy.path else { return }
     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
   }
 
@@ -320,7 +326,11 @@ private struct ConnectRoot: View {
         })
     )
     .background(WindowSight { isSeen, _ in self.isSeen = isSeen })
-    .task(id: isSeen) { if isSeen { await watch(container, policy) } }
+    .task(id: isSeen) { if isSeen { await look(container, policy) } }
+    // Back from a terminal, where an image was downloaded or the system started.
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      if isSeen { Task { await look(container, policy) } }
+    }
   }
 
   private func chooseProgram() {
@@ -334,11 +344,16 @@ private struct ConnectRoot: View {
   }
 }
 
-/// Asks whether the container system runs, every ten seconds until cancelled, when the policy lets a run use it.
-@MainActor func watch(_ container: ContainerSystem, _ policy: PolicyModel) async {
-  while !Task.isCancelled {
-    await policy.refresh()
-    if policy.usesContainers { await container.ask() }
-    try? await Task.sleep(nanoseconds: 10_000_000_000)
+/// Asks whether the container system runs, when the policy lets a run use it. Once each time a window is seen, and not at
+/// intervals: it starts a program.
+@MainActor func look(_ container: ContainerSystem, _ policy: PolicyModel) async {
+  await policy.refresh()
+  if policy.usesContainers { await container.ask() }
+}
+
+extension StopAction {
+  @MainActor init(_ model: StopModel) {
+    self.init(
+      states: model.states, ask: model.ask, cancel: model.cancel, confirm: { name in Task { await model.confirm(name) } })
   }
 }

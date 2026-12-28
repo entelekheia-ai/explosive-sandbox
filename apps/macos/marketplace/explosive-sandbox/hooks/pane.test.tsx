@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, mock, test } from 'claude-code/testing'
-import { aged, appAddress, COMMAND, duration, ended, mark, orchardAddress, PANE, plain, queued, share, times, understand } from './pane'
+import { aged, appAddress, COMMAND, duration, ended, inUse, mac, mark, memory, orchardAddress, PANE, plain, queued, reserved, share, times, understand, waitsFor } from './pane'
 
 const SURFACES = ['terminal', 'desktop', 'vscode', 'mobile'] as const
 
@@ -130,12 +130,12 @@ test('a run moves from the waiters to the holders to the last runs, one look aft
   expect(seen.runs[0]![0]!.endsWith('/../../../MacOS/explosive-sandbox')).toBe(true)
   expect(seen.limits[0]).toBe(10_000)
   expect(await words($)).toBe(
-    '1 of 1 slots · 512 of 4096 MiB\nRunning (1)\nfirst\n22 s · apple-container · 512 MiB\n' +
+    '1 of 1 slots · 640 of 4096 MiB\nRunning (1)\nfirst\n22 s · apple-container · 512 MiB\n' +
       'Waiting (1)\nsecond\n22 s · apple-container · 256 MiB\nLast runs\nNo run has ended yet.',
   )
   for (const surface of APPS) {
     expect(await words($, surface)).toBe(
-      'first\napple-container · 512 MiB\n22 s\n1 of 1 slots\n512 of 4096 MiB\n' +
+      'first\napple-container · 512 MiB\n22 s\n1 of 1 slots\n640 of 4096 MiB\n' +
         '1 waiting\nsecond\n22 s\nLast runs\nNo run has ended yet.',
     )
   }
@@ -370,7 +370,7 @@ test('in an app the slots are drawn one by one, a mark stands beside its word an
     await ui.unmount()
     const text = await words($, surface)
     expect(text).toContain('one\napple-container · 512 MiB\n42 s\nwaited 17 s\ntwo\napple-container · 512 MiB\n22 s')
-    expect(text).toContain('2 of 3 slots\n1024 of 4096 MiB\n3 waiting\nolder\n1 min\nnewer\n5 s\nnewest\n1 s')
+    expect(text).toContain('2 of 3 slots\n1280 of 4096 MiB\n3 waiting\nolder\n1 min\nnewer\n5 s\nnewest\n1 s')
     expect(text).toContain('Last runs\n●\nfine\nok · 1 min ago\n●\nstopped\nrefused\nmemoryMiB.max')
     expect(text).toContain('●\nfull\noom\nran 4 s · 512 MiB · 1 h ago\n●\nlater\na-later-kind')
   }
@@ -476,4 +476,48 @@ test('twelve slots are drawn one by one, and more as one level', async ($, on) =
     await ui.unmount()
   }
   expect(drawn).toEqual([[12, undefined], [2, '46%'], [2, '100%']])
+})
+
+test('what the runs use, the Mac and what is waited for are in the pane, and an older document is drawn without them', async ($, on) => {
+  const machine = { memoryMiB: 24576, availableMiB: 9000, pressure: 'normal', roomFor: 2 }
+  const now = {
+    ...empty,
+    budget: { ...budget, maxConcurrent: 4, automatic: true, heldMiB: 1024 },
+    machine,
+    holders: [{ ...run('p', slot), usage: { memoryMiB: 212, hostMiB: 400, at } }, { ...run('q', { ...slot, backend: 'macos-native' }), usage: { hostMiB: 110, at } }],
+    waiters: [{ ...run('w', slot), waitsFor: 'memory' }],
+  }
+  const { seen, clock } = engine(on, now)
+  await openPane($)
+  await clock.advance(0)
+  expect(await words($)).toContain('2 of 4 slots · 1152 of 4096 MiB\n510 MiB in use\nMac 24 GiB · memory pressure normal · room for 2 more\nRunning (2)')
+  expect(await words($)).toContain('Waiting (1)\nw\n22 s · for free memory · apple-container · 512 MiB')
+  for (const surface of APPS) {
+    expect(await words($, surface)).toContain('2 of 4 slots\n1152 of 4096 MiB\n510 MiB in use\nMac 24 GiB · memory pressure normal · room for 2 more\n1 waiting\nw\nfor free memory · 22 s')
+  }
+  const { machine: _, ...older } = { ...now, holders: [run('p', slot)], waiters: [run('w', slot)] }
+  seen.files += 1
+  seen.binary = older
+  await clock.advance(2000)
+  expect(await words($)).toContain('MiB\nRunning (1)')
+})
+
+test('with no run what was said of the Mac goes once it is old, and nothing is asked for it', async ($, on) => {
+  const { seen, clock } = engine(on, { ...empty, machine: { memoryMiB: 24576, pressure: 'normal', roomFor: 4 } })
+  await openPane($)
+  await clock.advance(8000)
+  for (const surface of SURFACES) expect(await words($, surface)).toContain('room for 4 more')
+  await clock.advance(52_000)
+  for (const surface of SURFACES) expect(await words($, surface)).not.toContain('Mac')
+  expect(seen.runs.length).toBe(1)
+})
+
+test('what is odd in the new fields is left out, never drawn', async () => {
+  expect([510, 1331, 24576, -1, NaN, '5', undefined].map(memory)).toEqual(['510 MiB', '1.2 GiB', '24 GiB', '', '', '', ''])
+  expect(inUse([run('p', slot), { ...run('q', slot), usage: { hostMiB: 5 } }, null as any])).toBe('at least 5 MiB in use')
+  expect(inUse([{ usage: { hostMiB: '\u001b' } }, { usage: null }])).toBe('')
+  for (const odd of [undefined, null, {}, { memoryMiB: 1, pressure: 'constructor', roomFor: 1 }, { memoryMiB: 1, pressure: 'normal', roomFor: 'x' }]) expect(mac(odd as any)).toBe('')
+  expect(mac({ memoryMiB: 1024, pressure: 'warning', roomFor: 0 })).toBe('Mac 1 GiB · memory pressure high · no room for another now')
+  expect(['constructor', 7, null].map(w => waitsFor({ waitsFor: w }))).toEqual(['', '', ''])
+  expect(reserved({ ...empty, budget: { ...budget, heldMiB: 4096 }, holders: [{}] })).toBe(4096)
 })

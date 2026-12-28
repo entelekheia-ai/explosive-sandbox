@@ -344,6 +344,10 @@ import XCTest
     let next = mac.model()
     await next.look()
     XCTAssertTrue(next.canConnect, "the choice is kept")
+    try mac.fault("version", "hello")
+    await next.look()
+    guard case .stopped(.notClaude(let reason)) = next.state else { return XCTFail(failure(next)) }
+    XCTAssertTrue(reason.contains("hello"))
     try mac.fault("version", "2.1.353 (Claude Code)")
     await next.look()
     XCTAssertTrue(failure(next).contains("2.1.354"))

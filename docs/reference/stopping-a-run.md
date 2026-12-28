@@ -6,6 +6,7 @@ Each run is a process of its own, and ends in one of these ways before its time:
 |---|---|
 | Whoever started it | `SIGTERM`, `SIGINT` (Ctrl-C) or `SIGHUP` to its process; in Claude Code, Escape; over MCP, a cancelled call |
 | You, from anywhere | `explosive-sandbox stop <name>`, with the run's local name as `status` shows it |
+| You, in the app | "Stop…" on a run at work or waiting, in the menu or in its view, and a yes |
 | Nobody | the process that started it ended, for a run that the plugin or the MCP server started, or one with `--with-parent` |
 
 A run whose command had started ends as `interrupted`: the verdict says who asked and has what the command had printed. One that
@@ -23,5 +24,7 @@ container could not be seen to end the verdict says that too, and the next run s
 - its process is not proven to be the run's, by the time it started;
 - it does not end within thirty seconds. It is not killed, which would leave its sandbox behind: its own timeout still
   ends it.
+
+The app runs the same command, says the same reasons, and sends no signal itself.
 
 A process that is killed outright (`SIGKILL`) ends no sandbox and writes no line. The next run removes what it left.

@@ -51,11 +51,20 @@ import XCTest
   /// Clicks at `point`, counted from the top left. A window that is ordered out takes no click, so it is ordered in
   /// for as long as that takes, clear and far from any screen.
   func click(_ point: CGPoint) {
+    showUnseen { send(point) }
+  }
+
+  /// Does `work` while the window is ordered in.
+  func showUnseen(_ work: () -> Void) {
     window.alphaValue = 0
     window.setFrameOrigin(CGPoint(x: -9000, y: -9000))
     window.orderFrontRegardless()
     settle()
     defer { window.orderOut(nil) }
+    work()
+  }
+
+  private func send(_ point: CGPoint) {
     let place = host.convert(host.isFlipped ? point : CGPoint(x: point.x, y: host.bounds.height - point.y), to: nil)
     for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
       window.sendEvent(

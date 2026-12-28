@@ -121,7 +121,7 @@ import XCTest
     await within(2, for: "a file in the queue") { reads.now >= 2 }
     try await Task.sleep(nanoseconds: 500_000_000)
     let before = reads.now
-    try data.shell("mkdir runs queue-old; for i in 1 2 3 4 5; do echo $i > runs/$i; echo > queue-old/$i; done")
+    try data.shell("mkdir runs queue-old usage; echo > usage/a.json; for i in 1 2 3 4 5; do echo $i > runs/$i; echo > queue-old/$i; done")
       .waitUntilExit()
     try await Task.sleep(nanoseconds: 1_000_000_000)
     XCTAssertEqual(reads.now, before)

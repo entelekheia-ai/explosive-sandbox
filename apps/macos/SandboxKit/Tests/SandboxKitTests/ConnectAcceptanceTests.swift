@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import ExplosiveSandboxCore
 import XCTest
 
 @testable import SandboxKit
@@ -183,6 +184,65 @@ import XCTest
     let right = try await connect()
     XCTAssertTrue(right.isConnected, failure(right))
     XCTAssertEqual(try claude().options(of: ClaudeCode.plugin, ["secure": ["true"]])["secure"]?.value, "true")
+  }
+
+  /// Two real runs in containers, one at work and one that waits: what they use is seen only with a surface open, and the
+  /// app's command ends both. Needs the container system with `alpine`.
+  func testWhatRunsUseIsSeenAndTheyAreStopped() async throws {
+    let (command, data) = (app.command, data)
+    guard ContainerProgram.systemState() == .running, ContainerProgram.images()?.has("alpine") == true else {
+      throw XCTSkip("needs the container system and alpine")
+    }
+    _ = Program.ask(app.command, ["--data", data, "setup"], environment: Program.environment(), within: 120)
+    let policy = PolicyModel(dataDir: data)
+    await policy.refresh()
+    policy.edit { $0.setMostAtOnce(1) }
+    await within(2, for: "the check") { policy.canSave }
+    await policy.save()
+    XCTAssertFalse(policy.isEdited, policy.refusal ?? "")
+    var runs: [Process] = []
+    defer { runs.forEach { $0.terminate() } }
+    func start() throws {
+      let run = Process()
+      run.executableURL = URL(fileURLWithPath: app.command)
+      run.arguments = ["--data", data, "run", "--spec", "-"]
+      let input = Pipe()
+      run.standardInput = input
+      run.standardOutput = FileHandle.nullDevice
+      try run.run()
+      input.fileHandleForWriting.write(Data(#"{"argv":["sleep","60"],"files":{"a":"b"}}"#.utf8))
+      try input.fileHandleForWriting.close()
+      runs.append(run)
+    }
+    let queue = QueueModel(dataDir: data)
+    queue.start()
+    func status() -> Status? { if case .current(let status) = queue.state { return status } else { return nil } }
+    try start()
+    await within(20, for: "the first at work") { status()?.holders.first?.startedAt != nil }
+    try start()
+    await within(20, for: "the second waiting") { status()?.waiters.first?.localName != nil }
+    try await Task.sleep(nanoseconds: 5_000_000_000)
+    let seen = queue.state
+    try await Task.sleep(nanoseconds: 3_000_000_000)
+    XCTAssertEqual(queue.state, seen, "with nothing open no sample is read")
+    queue.setOpen(.menu, true)
+    let took = await within(5, for: "a sample") { status()?.holders.first?.usage != nil }
+    let now = try XCTUnwrap(status())
+    print("a sample after \(took) s: \(Shown.inUse(now.holders)) of \(Shown.reserved(now)) MiB reserved; \(Shown.mac(now.machine))")
+    XCTAssertEqual(now.waiters.first?.waitsFor, .slot)
+    XCTAssertEqual(Shown.reserved(now), now.budget.heldMib + 128)
+    let first = now.holders.first?.usage?.at
+    await within(5, for: "the next sample") { status()?.holders.first?.usage?.at != first }
+
+    let stopper = StopModel { StopModel.stop($0, command, dataDir: data) }
+    for name in [now.waiters[0].localName!, now.holders[0].localName!] {
+      stopper.ask(name)
+      await stopper.confirm(name)
+      XCTAssertEqual(stopper.states, [:])
+    }
+    await within(5, for: "both recorded") { status()?.recent.count == 2 }
+    XCTAssertEqual(status()?.recent.map(\.verdict), ["interrupted", "refused"])
+    XCTAssertEqual(status()?.holders, [])
   }
 
   func testABundleThatWasChangedIsRefused() async throws {

@@ -7,7 +7,8 @@ budget and slots, the machine's memory, the runs that hold a slot and what they 
 newest first (20, or `--recent <n>` up to 100). It covers every run that shares the data directory, whichever project or session started it.
 What a run printed and changed is left out and its sizes are given; the [journal](journal.md) has the text, unless it was kept out.
 In Claude Code the plugin's `/sandbox-status` command shows the queue and the last 10 runs in a pane beside the
-chat, read again every two seconds until you close it. Outside the terminal, a run in a container has a button that
+chat until you close it. It looks at the files of the queue and the journal every two seconds, and asks again when one changed, or after ten seconds while a run is at
+work or waits. With no run it does not ask again, and leaves out what it knew of the Mac's memory once that is ten seconds old. Outside the terminal, a run in a container has a button that
 opens it in [Orchard](https://github.com/andrew-waters/orchard), if you have that app in `/Applications`.
 `explosive-sandbox schema status` prints the document's shape. When the state cannot be read, the answer is
 `{"ok": false, "refusal": …}` and the command exits 2.
@@ -46,3 +47,18 @@ A run that waited for as long as its timeout, and a minute at the least, is `ref
 | `machine` | `memoryMiB`, `availableMiB`, `pressure` (`normal`, `warning` or `critical`), and `roomFor`: how many more runs of the policy's default ceiling would enter now. Absent when the machine cannot be read. |
 | `usage`, of a run at work | `memoryMiB`, what the workload uses, counted as `peakMiB` in its verdict; `hostMiB`, what the run takes of the Mac's memory; and `at`, when that was measured. Measured every two seconds, and absent when the last time is over ten seconds ago. |
 | `waitsFor`, of a run that waits | `slot`, `budget`, `memory`, `pressure`, or `native` for the native run at work. |
+
+## In the app and in the pane
+
+| | What it says |
+|---|---|
+| Sandbox | how many runs are at work and how many at the most; what they take of the Mac's memory (`hostMiB`), "at least" while one has not said; and what they reserve, of the budget |
+| Mac | its memory, the pressure (`warning` reads "high"), and how many more runs fit now |
+| A run that waits | what it waits for |
+
+What is reserved has the 128 MiB of each virtual machine, as the queue compares it with the budget, so it is more than `budget.heldMiB`. In the app a run's own view has what its
+workload uses now.
+
+The app reads the state again every two seconds while its menu or its window can be seen, and with it the last sample of each run, which is a file. With neither in sight it reads only
+when a file of the queue or the journal changes, and never for a sample. It starts no program for any of this. Whether the container system runs is asked once each time the menu or a window comes into
+sight, or the app to the front.

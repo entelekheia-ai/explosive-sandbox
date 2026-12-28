@@ -66,6 +66,51 @@ final class PolicyDraftTests: XCTestCase {
     }
   }
 
+  /// Class: a key or a value that an open session of 0.2.0 does not know, written where it need not be.
+  func testAPermissionIsWrittenOnlyWhenItIsNotWhatAppliesAnyway() throws {
+    func draft(_ text: String) throws -> PolicyDraft { try XCTUnwrap(PolicyDraft(opened: text, applied: applied)) }
+    var asks = try draft("{}")
+    for permission in PolicyPermission.allCases {
+      XCTAssertEqual(asks.choice(of: permission), .ask)
+      asks.set(permission, to: .ask)
+      XCTAssertFalse(asks.isEdited)
+      asks.set(permission, to: .never)
+      XCTAssertEqual(asks.choice(of: permission), .never)
+      XCTAssertTrue(OldPolicy.refuses(asks.text))
+      asks.set(permission, to: .ask)
+      XCTAssertFalse(asks.isEdited, "a choice taken back is no edit")
+    }
+    let words = #"{"verifyNetwork": "never", "containerService": "start"}"#
+    var said = try XCTUnwrap(PolicyDraft(opened: words, applied: words))
+    XCTAssertEqual(said.choice(of: .verifyNetwork), .never)
+    XCTAssertEqual(said.choice(of: .containerService), .allow)
+    for permission in PolicyPermission.allCases { said.set(permission, to: .ask) }
+    XCTAssertEqual(try object(said.text), ["containerService": "refuse"])
+    XCTAssertEqual(PolicyPermission.allCases.map(said.choice), [.ask, .ask])
+    said.set(.verifyNetwork, to: .allow)
+    said.set(.containerService, to: .allow)
+    XCTAssertEqual(try object(said.text), ["containerService": "start", "verifyNetwork": "allow"])
+  }
+
+  /// The Start button is offered by what runs use, and a click is the person's word whatever a run may do.
+  func testNeverTakesNoStartButtonAway() throws {
+    let text = #"{"containerService": "never", "backends": {"default": "apple-container", "allowed": ["apple-container"]}}"#
+    XCTAssertTrue(try XCTUnwrap(PolicyDraft(opened: text, applied: text)).usesContainers)
+  }
+
+  func testAutomaticIsNoNumber() throws {
+    let text = #"{"queue": {"memoryBudgetMiB": 4096, "maxConcurrent": 2}}"#
+    var draft = try XCTUnwrap(PolicyDraft(opened: text, applied: text))
+    XCTAssertEqual(draft.mostAtOnce, 2)
+    XCTAssertFalse(OldPolicy.refuses(draft.text))
+    draft.setMostAtOnce(nil)
+    XCTAssertNil(draft.mostAtOnce)
+    XCTAssertEqual(try object(draft.text), ["queue": ["memoryBudgetMiB": 4096]])
+    XCTAssertTrue(OldPolicy.refuses(draft.text))
+    draft.setMostAtOnce(3)
+    XCTAssertEqual(try object(draft.text), ["queue": ["memoryBudgetMiB": 4096, "maxConcurrent": 3]])
+  }
+
   func testWhatIsNotANumberIsKeptAndNamed() throws {
     var draft = try draft()
     for text in ["", "x", "-1", "1,5", "1e3", "0.0001", "18446744073709551616", "+1", "1.", String(repeating: "9", count: 60)] {
@@ -485,6 +530,74 @@ final class PolicyLooseningTests: XCTestCase {
     await confirm(model)
     XCTAssertNil(model.question)
     XCTAssertTrue(try String(contentsOf: file, encoding: .utf8).contains("3072"))
+  }
+
+  /// A model over a policy that 0.2.0 reads, with `sessions` of it open.
+  private func opened(sessions: Locked<Int>) async throws -> PolicyModel {
+    var core = PolicyModel.core(file.path)
+    core.oldSessions = { sessions.now }
+    let model = PolicyModel(core)
+    await model.refresh()
+    return model
+  }
+
+  func testWhatLocksOpenSessionsOutIsAskedInTheOneQuestion() async throws {
+    let first = try String(contentsOf: file, encoding: .utf8)
+    for (what, change, more) in [
+      ("tighter", { $0.set(.containerService, to: .never) }, []), ("a key", { $0.set(.verifyNetwork, to: .allow) }, [.asksRegistry]),
+      ("no number", { $0.setMostAtOnce(nil) }, [.moreAtOnce(from: 2, to: nil)]),
+    ] as [(String, (inout PolicyDraft) -> Void, [PolicyLoosening])] {
+      try write(first)
+      let sessions = Locked(2)
+      let model = try await opened(sessions: sessions)
+      model.edit(change)
+      await within(2, for: "the check") { model.canSave }
+      await model.save()
+      XCTAssertEqual(model.question?.kind, .locksOut(sessions: 2, and: more), what)
+      XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), first)
+      // One was closed meanwhile, which is no other question.
+      sessions.with { $0 = 1 }
+      await confirm(model)
+      XCTAssertNil(model.question, what)
+      XCTAssertTrue(OldPolicy.refuses(try String(contentsOf: file, encoding: .utf8)), what)
+      // They are out already.
+      model.edit { $0.type("1024", for: .most(.memory)) }
+      await within(2, for: "the check") { model.canSave }
+      await model.save()
+      XCTAssertNil(model.question, what)
+    }
+    // With none open only what allows more is asked about.
+    try write(first)
+    let model = try await opened(sessions: Locked(0))
+    model.edit { $0.set(.verifyNetwork, to: .allow) }
+    await within(2, for: "the check") { model.canSave }
+    await model.save()
+    XCTAssertEqual(model.question?.kind, .loosens([.asksRegistry]))
+    model.keepEditing()
+    model.edit { $0.set(.verifyNetwork, to: .never) }
+    await within(2, for: "the check") { model.canSave }
+    await model.save()
+    XCTAssertNil(model.question)
+    XCTAssertFalse(model.isEdited)
+  }
+
+  func testASaveRemovesWhatAProcessThatIsGoneLeft() async throws {
+    let gone = Process()
+    gone.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+    try gone.run()
+    gone.waitUntilExit()
+    let left = ".policy.json.\(gone.processIdentifier).1798000000000000000"
+    let kept = [
+      ".policy.json.\(getpid()).1798000000000000000", ".policy.json.0.1", ".policy.json.1.1798000000000000000", ".policy.json.\(gone.processIdentifier)",
+      "a.policy.json.\(gone.processIdentifier).1", ".policy.json.\(gone.processIdentifier).1.txt",
+    ]
+    for name in kept + [left] { try Data().write(to: URL(fileURLWithPath: "\(data.path)/\(name)")) }
+    let model = try await opened()
+    model.edit { $0.type("1024", for: .most(.memory)) }
+    await within(2, for: "the check") { model.canSave }
+    XCTAssertTrue(FileManager.default.fileExists(atPath: "\(data.path)/\(left)"))
+    await model.save()
+    XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: data.path)), Set(kept + ["policy.json"]))
   }
 
   func testAFileThatIsGoneIsNotMadeAgain() async throws {
