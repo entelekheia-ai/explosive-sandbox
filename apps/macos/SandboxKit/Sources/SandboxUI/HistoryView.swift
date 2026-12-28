@@ -16,25 +16,29 @@ public struct HistoryView: View {
   private let now: Date
   private let orchard: OrchardAction
   private let stop: StopAction
+  private let verify: VerifyAction
+  private let certificate: CertificateAction
   private let choose: (String) -> Void
   @State private var range: TimelineRange
   @State private var part: RunPart
   /// The last run chosen in the list itself, which then needs no scrolling.
   @State private var chosenInList: String?
 
-  /// `orchard` and `stop` are for the run that is shown. `choose` is given the name of the run a person chose in the list or the timeline, which `selection` then is.
+  /// `orchard`, `stop`, `verify` and `certificate` are for the run that is shown. `choose` is given the name of the run a person chose in the list or the timeline, which `selection` then is.
   public init(
     state: QueueState, system: StartOffer?, run: RunState, selection: String?, now: Date, orchard: OrchardAction, stop: StopAction,
+    verify: VerifyAction, certificate: CertificateAction,
     startSystem: @escaping (_ installsKernel: Bool) -> Void, choose: @escaping (String) -> Void
   ) {
     self.init(
       state: state, system: system, run: run, selection: selection, now: now, range: .halfHour, part: .details,
-      orchard: orchard, stop: stop, startSystem: startSystem, choose: choose)
+      orchard: orchard, stop: stop, verify: verify, certificate: certificate, startSystem: startSystem, choose: choose)
   }
 
   init(
     state: QueueState, system: StartOffer? = nil, run: RunState, selection: String?, now: Date, range: TimelineRange,
     part: RunPart, orchard: OrchardAction = OrchardAction(), stop: StopAction = StopAction(),
+    verify: VerifyAction = VerifyAction(), certificate: CertificateAction = CertificateAction(),
     startSystem: @escaping (_ installsKernel: Bool) -> Void = { _ in }, choose: @escaping (String) -> Void = { _ in }
   ) {
     self.state = state
@@ -45,6 +49,8 @@ public struct HistoryView: View {
     self.now = now
     self.orchard = orchard
     self.stop = stop
+    self.verify = verify
+    self.certificate = certificate
     self.choose = choose
     _range = State(initialValue: range)
     _part = State(initialValue: part)
@@ -61,7 +67,9 @@ public struct HistoryView: View {
       } else {
         HSplitView {
           list.frame(minWidth: 260, maxWidth: 420, maxHeight: .infinity)
-          RunStateView(state: run, now: now, orchard: orchard, stop: stop, part: $part)
+          RunStateView(
+            state: run, now: now, orchard: orchard, stop: stop, verify: verify, certificate: certificate, part: $part
+          )
             .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
             // The list begins at its least width, and the run has the rest.
             .layoutPriority(1)
@@ -205,7 +213,7 @@ private struct HistoryRow: View {
           let time = Shown.counting(isWaiting ? entry.elapsedMs : Shown.worked(entry, now: now))
           Small(joined(isWaiting ? "waiting" : Shown.work(of: entry).word, time, Shown.plain(entry.backend)))
         } else {
-          Small(MenuView.outcome(entry))
+          OutcomeView(entry: entry)
           command
         }
       }

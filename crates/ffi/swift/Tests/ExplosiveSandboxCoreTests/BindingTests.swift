@@ -164,6 +164,39 @@ final class BindingTests: XCTestCase {
       refusal(of: try oneRun(dataDir: data.path, localName: "../journal")).reason.contains("name"))
   }
 
+  /// Class: what a later version, or a damaged file, can have in the line of an answer. The run and the other answers stand.
+  func testTheAnswerThatStandsArrivesWithTheRunAndInTheList() throws {
+    try write("", to: "journal/journal.lock")
+    try write(Self.line(10, verdict: "ok", peak: "48", diskPeak: "3"), to: "journal/runs.jsonl")
+    let name = "r4242-10-20261210T140310123456789Z"
+    func answer(_ result: String, own: Bool = true) -> String {
+      """
+      {"formatVersion":1,"run":"\(Self.id(10))","localName":"\(name)","at":"2026-12-10T14:05:00Z","by":"0.3.0","offline":false,\
+      "commit":"2d00fbf","ownCommit":\(own),"result":"\(result)","summary":"s","later":{"a":1},\
+      "reasons":[{"why":"later-why","count":2,"in":[{"path":"src","count":2}]}],"vouched":{"swift":{"attested":3}}}
+
+      """
+    }
+    func kept(_ lines: String) throws -> (Answers, String?) {
+      try write(lines, to: "journal/verifications.jsonl")
+      let run = try XCTUnwrap(try oneRun(dataDir: data.path, localName: name))
+      let answers = try ExplosiveSandboxCore.answers(dataDir: data.path, id: Self.id(10))
+      XCTAssertEqual(run.answers, answers)
+      XCTAssertNotNil(run.whatRan?.noAnswer, "an entry with no list of files")
+      return (answers, try status(dataDir: data.path, recent: 1).recent.first?.answer)
+    }
+    var (answers, word) = try kept(answer("verified", own: false) + "not json\n")
+    XCTAssertEqual(answers, Answers(standing: nil, count: 1))
+    XCTAssertNil(word)
+    (answers, word) = try kept(answer("differs") + answer("verified"))
+    XCTAssertEqual([answers.standing?.result, word], ["differs", "differs"])
+    XCTAssertEqual(answers.standing?.reasons.first?.why, "later-why")
+    XCTAssertEqual(answers.standing?.vouched.first?.steps, [Step(name: "attested", count: 3)])
+    (answers, word) = try kept(answer("attested"))
+    XCTAssertEqual([answers.standing?.result, word], ["none", "none"])
+    XCTAssertNil(answers.standing?.refusal)
+  }
+
   func testALiveRunHasItsTimeInTheStatusAndItsCommandOnlyAlone() throws {
     let name = "r4242-0-20261210T140310123456789Z"
     try write(

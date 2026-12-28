@@ -19,6 +19,8 @@ import SwiftUI
   let images = LocalImages()
   let connection = ConnectModel()
   let stopper = StopModel()
+  let verifier = VerifyModel()
+  let certificates = CertificateModel()
   private let poster = SystemNotices()
   private(set) lazy var notices = NoticeModel(poster: poster)
 
@@ -52,6 +54,9 @@ import SwiftUI
     showSettings()
     return .terminateCancel
   }
+
+  /// A check that nobody can read goes with the app. A certificate that is being saved is not cut in the middle.
+  func applicationWillTerminate(_ notification: Notification) { verifier.stopAll() }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
@@ -89,7 +94,10 @@ import SwiftUI
     let window =
       history
       ?? window(
-        "Sandbox history", HistoryRoot(app: self, queue: queue, run: run, policy: policy, container: container, stopper: stopper), size: CGSize(width: 960, height: 680),
+        "Sandbox history",
+        HistoryRoot(
+          app: self, queue: queue, run: run, policy: policy, container: container, stopper: stopper, verifier: verifier,
+          certificates: certificates), size: CGSize(width: 960, height: 680),
         name: "history")
     history = window
     queue.setOpen(.history, true)
@@ -191,17 +199,24 @@ private struct HistoryRoot: View {
   @ObservedObject var policy: PolicyModel
   @ObservedObject var container: ContainerSystem
   @ObservedObject var stopper: StopModel
+  @ObservedObject var verifier: VerifyModel
+  @ObservedObject var certificates: CertificateModel
   @StateObject private var clock = SecondClock()
   @StateObject private var orchard: OrchardOffer
   @State private var isSeen = false
 
-  init(app: AppDelegate, queue: QueueModel, run: RunModel, policy: PolicyModel, container: ContainerSystem, stopper: StopModel) {
+  init(
+    app: AppDelegate, queue: QueueModel, run: RunModel, policy: PolicyModel, container: ContainerSystem, stopper: StopModel,
+    verifier: VerifyModel, certificates: CertificateModel
+  ) {
     self.app = app
     self.queue = queue
     self.run = run
     self.policy = policy
     self.container = container
     self.stopper = stopper
+    self.verifier = verifier
+    self.certificates = certificates
     _orchard = StateObject(wrappedValue: OrchardOffer(app.orchard))
   }
 
@@ -212,6 +227,7 @@ private struct HistoryRoot: View {
       state: queue.state, system: StartOffer(container, isUsed: policy.usesContainers), run: run.state,
       selection: run.selection, now: clock.now,
       orchard: OrchardAction(offered: orchard.names, note: note, open: orchard.open), stop: StopAction(stopper),
+      verify: VerifyAction(verifier, isNever: policy.asksNoRegistry, run: run), certificate: certificate,
       startSystem: { installsKernel in Task { await container.start(installsKernel: installsKernel) } },
       choose: app.choose
     )
@@ -228,6 +244,32 @@ private struct HistoryRoot: View {
       if isSeen { Task { await look(container, policy) } }
     }
     .onChange(of: run.selection) { orchard.forgetNote() }
+  }
+
+  private var certificate: CertificateAction {
+    CertificateAction(
+      states: certificates.states, texts: certificates.texts, open: certificates.open, close: certificates.close,
+      edit: certificates.edit, save: save,
+      show: { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: $0)]) })
+  }
+
+  private func save(_ target: RunFolder, to place: CertificateAction.Place) {
+    var folder: String?
+    if place == .chosenFolder {
+      let panel = NSOpenPanel()
+      panel.canChooseFiles = false
+      panel.canChooseDirectories = true
+      panel.canCreateDirectories = true
+      panel.prompt = "Save"
+      panel.message = "Choose the folder that gets .explosive-sandbox/journal and the certificate in it."
+      guard panel.runModal() == .OK, let path = panel.url?.path else { return }
+      folder = path
+    }
+    Task {
+      await certificates.save(target, to: folder, isOffline: verifier.isOffline)
+      // The certificate is one of the facts of the run, and the check it may have made is kept.
+      run.readAgain()
+    }
   }
 }
 
@@ -355,5 +397,25 @@ extension StopAction {
   @MainActor init(_ model: StopModel) {
     self.init(
       states: model.states, ask: model.ask, cancel: model.cancel, confirm: { name in Task { await model.confirm(name) } })
+  }
+}
+
+extension VerifyAction {
+  /// `run` shows the answer, which it is told of as soon as a check ends.
+  @MainActor init(_ model: VerifyModel, isNever: Bool, run: RunModel) {
+    self.init(
+      states: model.states, choice: model.choice, isNever: isNever,
+      verify: { target in
+        Task {
+          await model.verify(target, isNever: isNever)
+          run.askAgain()
+        }
+      },
+      answer: { target, choice in
+        Task {
+          await model.answer(target, choice)
+          run.askAgain()
+        }
+      }, choose: model.choose, cancel: model.cancel, stop: model.stop)
   }
 }

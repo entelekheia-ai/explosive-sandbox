@@ -57,8 +57,8 @@ A run that waited for as long as its timeout, and a minute at the least, is `ref
 | A run that waits | what it waits for |
 
 What is reserved has the 128 MiB of each virtual machine, as the queue compares it with the budget, so it is more than `budget.heldMiB`. In the app a run's own view has what its
-workload uses now.
+workload uses now, and one that ended has [what ran](verify.md#in-the-app).
 
-The app reads the state again every two seconds while its menu or its window can be seen, and with it the last sample of each run, which is a file. With neither in sight it reads only
+The app reads the state again every two seconds while its menu or its window can be seen, and with it the last sample of each run, which is a file, and what `verify` answered of the run that is shown. With neither in sight it reads only
 when a file of the queue or the journal changes, and never for a sample. It starts no program for any of this. Whether the container system runs is asked once each time the menu or a window comes into
 sight, or the app to the front.

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! One run with its command and what it printed, as the app gets it.
 
-use explosive_sandbox_core::run_data::{FileText, RunData, Text};
+use explosive_sandbox_core::run_data::{self, FileText, RunData, Text};
 
 use crate::entry::Entry;
+use crate::what_ran::{Answers, WhatRan};
 
 /// One run of the queue or the journal, with the text the status leaves out. That text was written by the
 /// caller or the workload: show it as plain text.
@@ -29,6 +30,12 @@ pub struct Run {
     pub changed_files: Vec<ChangedFile>,
     /// How many changed files of the entry are not in `changed_files`, for their size.
     pub changed_files_left_out: u64,
+    /// What it started from and what it changed; absent for a run that has not ended.
+    #[uniffi(default = None)]
+    pub what_ran: Option<WhatRan>,
+    /// What `verify` answered about it; absent for a run that has not ended. `answers` gives it again.
+    #[uniffi(default = None)]
+    pub answers: Option<Answers>,
 }
 
 /// A text a run printed, at most 1 MiB.
@@ -54,6 +61,10 @@ pub struct ChangedFile {
 
 impl From<RunData> for Run {
     fn from(run: RunData) -> Self {
+        let answers = run_data::Answers {
+            standing: run.verification,
+            count: run.verifications,
+        };
         Run {
             entry: run.entry.into(),
             is_live: run.is_live,
@@ -68,6 +79,8 @@ impl From<RunData> for Run {
                 .map(ChangedFile::from)
                 .collect(),
             changed_files_left_out: run.changed_files_left_out,
+            what_ran: run.what_ran.map(WhatRan::from),
+            answers: (!run.is_live).then(|| answers.into()),
         }
     }
 }

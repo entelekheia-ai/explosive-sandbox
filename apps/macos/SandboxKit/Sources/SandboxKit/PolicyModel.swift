@@ -137,6 +137,11 @@ public struct PolicyQuestion: Equatable, Sendable {
     if case .open(let draft) = state { return draft.usesContainers } else { return false }
   }
 
+  /// Whether the file keeps every check of packages offline, as it was read.
+  public var asksNoRegistry: Bool {
+    if case .open(let draft) = state { return draft.asksNoRegistry } else { return false }
+  }
+
   /// Whether the draft has edits and the core accepts it.
   public var canSave: Bool {
     guard case .open(let draft) = state else { return false }

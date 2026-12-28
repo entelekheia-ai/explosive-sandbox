@@ -111,6 +111,11 @@ public struct PolicyDraft: Equatable, Sendable {
   /// Whether a run could work in a container before the edits.
   public var usesContainers: Bool { applied[PolicyList.backends.path]?.words?.contains("apple-container") == true }
 
+  /// Whether every check of packages stayed offline before the edits.
+  var asksNoRegistry: Bool {
+    applied[PolicyPermission.verifyNetwork.path]?.word == PolicyPermission.verifyNetwork.word(.never)
+  }
+
   /// The text that was opened.
   let opened: Exact
   private let before: JSON

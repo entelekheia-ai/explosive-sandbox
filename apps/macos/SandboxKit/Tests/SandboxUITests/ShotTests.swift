@@ -18,11 +18,11 @@ func menu(
 func history(
   _ state: QueueState = .current(Samples.status()), run: RunState = .none, selection: Int? = nil,
   range: TimelineRange = .halfHour, part: RunPart = .details, orchard: OrchardAction = OrchardAction(), stop: StopAction = StopAction(),
-  system: StartOffer? = nil
+  verify: VerifyAction = VerifyAction(), certificate: CertificateAction = CertificateAction(), system: StartOffer? = nil
 ) -> HistoryView {
   HistoryView(
     state: state, system: system, run: run, selection: selection.map(Samples.name), now: Samples.now, range: range, part: part,
-    orchard: orchard, stop: stop)
+    orchard: orchard, stop: stop, verify: verify, certificate: certificate)
 }
 
 /// Every view over made-up data. Each is drawn; the images are written where SANDBOX_SHOTS says.
@@ -129,6 +129,97 @@ func history(
     try shoot("window-unanswered-run", history(run: .unanswered, selection: 10), size: least)
     try shoot("window-loading", history(run: .loading, selection: 10), size: least)
     for (name, state) in states { try shoot("window-\(name)", history(state), size: least) }
+  }
+
+  /// What ran, in each state of it, and what is asked and said beside its two buttons.
+  func testWhatRan() throws {
+    let name = Samples.name(10)
+    let npm = PackageCounts(manager: "npm", intact: 711, altered: 1, unconfirmed: 47, doubted: 2, loose: 0)
+    func answers(_ result: String, _ change: (inout Answer) -> Void = { _ in }) -> Answers { Samples.answer(result, change) }
+    let vouched = [
+      Vouched(manager: "npm", steps: [Step(name: "signed", count: 734), Step(name: "locked", count: 25)], stepsLeftOut: 0),
+      Vouched(manager: "cargo", steps: [Step(name: "published", count: 12)], stepsLeftOut: 0),
+    ]
+    let good = answers("verified") {
+      $0.vouched = vouched
+      ($0.excepted, $0.testFiles, $0.outsideLockfile) = (2, 1, 3)
+      $0.summary = "verified, with 1 test file beside the project, packages: 734 npm signed, 25 npm locked, 12 cargo published, except 2 files not checked, .package-lock.json in \"node_modules\", .DS_Store: every other file of the project is the commit's or of one of these packages."
+    }
+    let differs = answers("differs") {
+      $0.reasons = [
+        Reason(why: "tracked-differ", manager: nil, count: 3, places: [Place(path: "src", count: 2), Place(path: "README.md", count: 1)], placesLeftOut: 0),
+        Reason(why: "packages-altered", manager: "npm", count: 1, places: [Place(path: "node_modules", count: 1)], placesLeftOut: 0),
+        Reason(why: "other-files", manager: nil, count: 41, places: [Place(path: "dist", count: 41)], placesLeftOut: 0),
+      ]
+      $0.vouched = [Vouched(manager: "npm", steps: [Step(name: "contradicted", count: 1), Step(name: "signed", count: 758)], stepsLeftOut: 0)]
+      ($0.offline, $0.offlineBecause) = (true, "requested")
+    }
+    let later = answers("unconfirmed") {
+      $0.reasons = [Reason(why: "later-reason", manager: "swift", count: 3, places: [], placesLeftOut: 0)]
+      $0.vouched = [
+        Vouched(manager: "swift", steps: [Step(name: "signed", count: 3)], stepsLeftOut: 0),
+        Vouched(manager: "npm", steps: [Step(name: "attested", count: 4), Step(name: "none", count: 2)], stepsLeftOut: 0),
+      ]
+    }
+    let hostile = Self.hostile
+    let noCommit = Samples.ran(commit: nil, noAnswer: "Its folder was in no git repository.")
+    let declared = Samples.ran(declarations: [Declared(testedAt: "2026-12-10", file: "2026-12-10-2d00fbf00000-02f7bce9.json")])
+    let texts = CertificateTexts(about: "The build of the handbook", reading: "It builds offline, in a sandbox, from its own commit.")
+    let refusal = "there is no declaration: the root of the repository is not under the policy's `projectPaths`"
+    let file = "/Users/someone/Development/handbook/.explosive-sandbox/journal/2026-12-10-2d00fbf00000-02f7bce9.json"
+    let states: [(String, WhatRan, Answers?, VerifyAction, CertificateAction)] = [
+      ("unchecked", Samples.ran(others: 3, packages: [npm]), nil, VerifyAction(), CertificateAction()),
+      ("verified", Samples.ran(packages: [npm]), good, VerifyAction(choice: .registries), CertificateAction()),
+      ("differs", Samples.ran(others: 4), differs, VerifyAction(choice: .offline), CertificateAction()),
+      ("later", Samples.ran(), later, VerifyAction(isNever: true), CertificateAction()),
+      ("other-commit", noCommit, Answers(standing: nil, count: 1), VerifyAction(), CertificateAction()),
+      ("no-commit", noCommit, nil, VerifyAction(), CertificateAction()),
+      ("none", Samples.ran(), answers("none") { ($0.refusal, $0.commit) = ("the list of the run's files is not one this version reads", nil) }, VerifyAction(choice: .offline), CertificateAction()),
+      ("asked", Samples.ran(), nil, VerifyAction(states: [name: .asked]), CertificateAction()),
+      ("working", Samples.ran(packages: [npm]), good, VerifyAction(states: [name: .working]), CertificateAction()),
+      ("failed", Samples.ran(), nil, VerifyAction(states: [name: .failed("the commit the run started from cannot be read, or is not in the repository\u{202E}")], choice: .registries), CertificateAction()),
+      ("ended", Samples.ran(), good, VerifyAction(states: [name: .ended], choice: .offline), CertificateAction()),
+      ("hostile", hostile.0, hostile.1, VerifyAction(), CertificateAction()),
+      ("form", Samples.ran(), answers("verified"), VerifyAction(choice: .offline), CertificateAction(states: [name: .editing(refusal: nil)])),
+      ("form-refused", Samples.ran(), answers("verified"), VerifyAction(choice: .offline), CertificateAction(states: [name: .editing(refusal: refusal)], texts: [name: texts])),
+      ("form-long", Samples.ran(), answers("verified"), VerifyAction(choice: .offline), CertificateAction(states: [name: .editing(refusal: nil)], texts: [name: CertificateTexts(about: String(repeating: "a word ", count: 40), reading: "x")])),
+      ("saving", Samples.ran(), answers("verified"), VerifyAction(choice: .offline), CertificateAction(states: [name: .saving])),
+      ("saved", declared, answers("verified"), VerifyAction(choice: .offline), CertificateAction(states: [name: .saved(file: file, page: nil)])),
+    ]
+    for (state, ran, answers, verify, certificate) in states {
+      let run = Samples.run(Samples.ended[0], whatRan: ran, answers: answers)
+      try shoot(
+        "ran-\(state)", history(run: run, selection: 10, verify: verify, certificate: certificate),
+        size: CGSize(width: 860, height: 900))
+    }
+  }
+
+  /// As much as the binding lets through, each text of it as long and as hostile as it can be.
+  static let hostile: (WhatRan, Answers) = {
+    let bad = Samples.hostile + String(repeating: "\u{202E}x\u{301}\u{301}\u{301}", count: 100)
+    let many = UInt64.max
+    let steps = (0..<8).map { Step(name: "\($0)\(bad)", count: many) }
+    let places = (0..<10).map { Place(path: "\($0)\(bad)", count: many) }
+    let ran = Samples.ran(
+      others: many, packages: (0..<8).map { PackageCounts(manager: "m\($0)", intact: many, altered: many, unconfirmed: many, doubted: many, loose: many) },
+      declarations: (0..<50).map { _ in Declared(testedAt: bad, file: bad) })
+    let answers = Samples.answer("differs") {
+      ($0.at, $0.by, $0.commit, $0.summary, $0.offline, $0.offlineBecause) = (bad, bad, bad, bad, true, bad)
+      ($0.excepted, $0.testFiles, $0.outsideLockfile) = (many, many, many)
+      $0.reasons = (0..<20).map { Reason(why: "\($0)\(bad)", manager: bad, count: many, places: places, placesLeftOut: many) }
+      $0.vouched = (0..<8).map { Vouched(manager: "\($0)\(bad)", steps: steps, stepsLeftOut: many) }
+      ($0.reasonsLeftOut, $0.managersLeftOut) = (many, many)
+    }
+    return (ran, answers)
+  }()
+
+  func testAHostileAnswerIsDrawnAtOnce() {
+    let run = Samples.run(Samples.ended[0], whatRan: Self.hostile.0, answers: Self.hostile.1)
+    let start = Date()
+    _ = Drawing(history(run: run, selection: 10), size: CGSize(width: 760, height: 560)).image()
+    let time = Date().timeIntervalSince(start)
+    print("a hostile answer is drawn in \(time) s")
+    XCTAssertLessThan(time, 2)
   }
 
   func testTheOfferToStartTheContainerSystem() throws {

@@ -2,21 +2,26 @@
 //! The core as the macOS app calls it, through UniFFI, and the command line, which its executable is when it is started as
 //! `explosive-sandbox`.
 //!
-//! Every function but [`is_run_name`], [`most_at_once`] and [`data_dir`] blocks: on the disk, and [`status`] and [`run`] on the
+//! Every function but [`is_run_name`], [`most_at_once`], [`check_certificate_texts`] and [`data_dir`] blocks: on the disk, and [`status`], [`run`] and [`answers`] on the
 //! locks of the queue and the journal too, [`container_program`] on the check of a signature. The doc comments are copied into the Swift source.
 
 mod command;
 mod entry;
 mod run;
+mod what_ran;
 
 use std::path::Path;
 
 use explosive_sandbox_core::{
-    admission, context, data, document, policy, program, run_data, status as core_status,
+    admission, certificate, context, data, document, policy, program, run_data,
+    status as core_status,
 };
 
 pub use entry::{Enforcement, Entry, Omitted, Usage, WaitsFor};
 pub use run::{ChangedFile, Run, RunText};
+pub use what_ran::{
+    Answer, Answers, Changes, Declared, PackageCounts, Place, Reason, Step, Vouched, WhatRan,
+};
 
 uniffi::setup_scaffolding!();
 
@@ -219,6 +224,22 @@ pub fn run(data_dir: String, local_name: String) -> Result<Option<Run>, CoreErro
     Ok(run_data::read(absolute(&data_dir)?, &local_name)?.map(Run::from))
 }
 
+/// The answers of `verify` kept in the data directory `data_dir` about the run with the identifier `id`, its whole one. It reads no run: `run` gives
+/// the same with one.
+///
+/// Refuses when `data_dir` is not absolute, when another user can change it or the journal, or when the journal cannot be read.
+#[uniffi::export]
+pub fn answers(data_dir: String, id: String) -> Result<Answers, CoreError> {
+    Ok(run_data::answers(absolute(&data_dir)?, &id)?.into())
+}
+
+/// Refuses, saying why, what `certificate save` does not take as the two texts of a declaration: an empty one, one that is too long, and one with a
+/// line break or another character that is not seen as it is. Does not block.
+#[uniffi::export]
+pub fn check_certificate_texts(about: String, reading: String) -> Result<(), CoreError> {
+    Ok(certificate::Request { about, reading }.check()?)
+}
+
 /// Whether `name` has the form of a run's `local_name`, of this version or an older one. It does not say that
 /// there is such a run. Such a name has only ASCII letters, digits and `-`. Does not block.
 #[uniffi::export]
@@ -290,6 +311,7 @@ mod tests {
                     "run",
                     run(p(), "r1-0-20261210T140311123456789Z".into()).err(),
                 ),
+                ("answers", answers(p(), "ref:folder:a".into()).err()),
                 ("validate", validate(spec.into(), p()).err()),
                 ("read_policy", read_policy(p()).err()),
                 ("write_policy", write_policy(p(), valid_policy()).err()),

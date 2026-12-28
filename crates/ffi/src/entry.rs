@@ -12,6 +12,8 @@ use explosive_sandbox_core::status::StatusEntry;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::what_ran::word;
+
 /// One run of the queue or the journal. Its text was written by the caller or the workload: show it as
 /// plain text. A name (a verdict, a backend, an enforcement) can be one this version does not know.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -86,6 +88,10 @@ pub struct Entry {
     /// What a run that waits is waiting for; absent until it knows, and for a run of an older version.
     #[uniffi(default = None)]
     pub waits_for: Option<WaitsFor>,
+    /// The result of the answer of `verify` that stands for a run that ended: `verified`, `differs`, `unconfirmed`, or `none` when it has no
+    /// answer. Absent when none stands.
+    #[uniffi(default = None)]
+    pub answer: Option<String>,
 }
 
 /// The memory a run at work uses.
@@ -201,6 +207,7 @@ impl From<StatusEntry> for Entry {
                 admission::WaitsFor::Pressure => WaitsFor::Pressure,
                 admission::WaitsFor::Native => WaitsFor::Native,
             }),
+            answer: from.verification.map(|v| word(v.result).to_owned()),
             data_json: data.as_ref().map(Value::to_string),
             id,
         }
@@ -252,7 +259,15 @@ mod tests {
                 changed_files_bytes: 4,
             }),
             clipped: true,
-            verification: None,
+            verification: Some(state::VerificationBrief {
+                result: state::VerifyResult::Differs,
+                at: "2026-12-10T14:04:00Z".into(),
+                offline: false,
+                commit: None,
+                vouched: Default::default(),
+                outside_lockfile: Default::default(),
+                test_files: 0,
+            }),
             usage: Some(admission::Usage {
                 memory_mib: Some(48),
                 host_mib: 300,
@@ -361,6 +376,7 @@ mod tests {
                     at: "2026-12-10T14:03:20Z".into(),
                 }),
                 waits_for: Some(WaitsFor::Memory),
+                answer: Some("differs".into()),
             }
         );
     }

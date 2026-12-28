@@ -14,13 +14,39 @@ enum Program {
   /// Where standard error goes.
   enum Errors { case nowhere, withOutput, apart }
 
+  /// Ends from any thread what one `ask` starts, before it has started too.
+  final class Stopper: @unchecked Sendable {
+    private let lock = NSLock()
+    /// The program's process group, for as long as its number can be no other's.
+    private var group: pid_t?
+    private var wasStopped = false
+
+    var isStopped: Bool { lock.withLock { wasStopped } }
+
+    /// Kills the program and everything it started that is still in its group.
+    func stop() {
+      lock.withLock {
+        wasStopped = true
+        if let group { kill(-group, SIGKILL) }
+      }
+    }
+
+    fileprivate func hold(_ pid: pid_t?) {
+      lock.withLock {
+        group = pid
+        if wasStopped, let pid { kill(-pid, SIGKILL) }
+      }
+    }
+  }
+
   /// Starts `program` in a process group of its own and blocks until it has ended and closed its output.
   ///
   /// Nothing when it cannot start, prints more than `bytes`, of which `keepsEnd` keeps the last instead, or is not done
-  /// after `seconds`. It and everything it started that is still in its group are killed then, before this returns.
+  /// after `seconds`. One that `stopper` ended has no `status`. It and everything it started that is still in its group are killed then, before this returns.
   static func ask(
     _ program: String, _ arguments: [String], environment: [String: String], in folder: String? = nil,
-    within seconds: TimeInterval, atMost bytes: Int = 1 << 20, errors: Errors = .nowhere, keepsEnd: Bool = false
+    within seconds: TimeInterval, atMost bytes: Int = 1 << 20, errors: Errors = .nowhere, keepsEnd: Bool = false,
+    stopper: Stopper? = nil
   ) -> Answer? {
     let end = DispatchTime.now() + seconds
     guard let output = Pipe(), let apart = Pipe() else { return nil }
@@ -29,6 +55,7 @@ enum Program {
         program, arguments, environment, in: folder, output: output.write,
         errors: errors == .apart ? apart.write : errors == .withOutput ? output.write : nil)
     else { return nil }
+    stopper?.hold(pid)
     output.closeWriting()
     apart.closeWriting()
     // It is not collected before the last use of its number: until then no other process or group can have it.
@@ -36,9 +63,11 @@ enum Program {
       hasEnded(pid, by: end)
     else {
       kill(-pid, SIGKILL)
+      stopper?.hold(nil)
       _ = collect(pid)
       return nil
     }
+    stopper?.hold(nil)
     let status = collect(pid)
     return Answer(status: status & 0x7f == 0 ? (status >> 8) & 0xff : nil, output: read[0], errors: read[1])
   }

@@ -13,6 +13,7 @@ use crate::policy::Refusal;
 use crate::queue;
 use crate::state::{StoredEntry, Verification, VerificationBrief, bounded_argv};
 use crate::status::{self, StatusEntry, truncate};
+use crate::what_ran::{self, WhatRan};
 
 /// The most bytes of one text of a run, and of the paths of its changed files together.
 const MAX_TEXT_BYTES: usize = 1 << 20;
@@ -54,6 +55,31 @@ pub struct RunData {
     pub verification: Option<Verification>,
     /// How many answers are kept about the run, those about other commits too: [`journal::verifications`] gives them.
     pub verifications: u64,
+    /// What the run started from and what it changed; `None` for a run that has not ended.
+    pub what_ran: Option<WhatRan>,
+}
+
+/// The answers of `verify` that are kept about one run.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Answers {
+    /// The one that stands for the run ([`Verification::standing`]).
+    pub standing: Option<Verification>,
+    /// How many there are, those about other commits too.
+    pub count: u64,
+}
+
+/// The answers kept in the data directory `data` about the run with the whole identifier `id`. Creates nothing.
+///
+/// Refuses a data directory or a journal that another user can change, a file that cannot be read, and a journal another process holds for over
+/// [`journal::LOCK_WAIT`].
+pub fn answers(data: &Path, id: &str) -> Result<Answers, Refusal> {
+    data::check_private(&data::canonical(data))?;
+    let all = journal::verifications(data, &[id]).map_err(status::no_journal)?;
+    let all: Vec<_> = all.into_values().flatten().collect();
+    Ok(Answers {
+        standing: Verification::standing(&all).cloned(),
+        count: all.len() as u64,
+    })
 }
 
 /// A text a run printed.
@@ -109,13 +135,13 @@ pub fn read(data: &Path, local_name: &str) -> Result<Option<RunData>, Refusal> {
     let Some(ended) = ended else {
         return Ok(None);
     };
-    let all = journal::verifications(data, &[&ended.id]).unwrap_or_default();
-    let all: Vec<_> = all.into_values().flatten().collect();
-    let verification = Verification::standing(&all).cloned();
+    let Answers { standing, count } = answers(data, &ended.id).unwrap_or_default();
+    let what_ran = what_ran::of(data, &ended);
     let mut run = ended_run(ended);
-    run.entry.verification = verification.as_ref().map(VerificationBrief::from);
-    run.verification = verification;
-    run.verifications = all.len() as u64;
+    run.entry.verification = standing.as_ref().map(VerificationBrief::from);
+    run.verification = standing;
+    run.verifications = count;
+    run.what_ran = Some(what_ran);
     Ok(Some(run))
 }
 
@@ -133,6 +159,7 @@ fn live_run(entry: StoredEntry, is_waiting: bool) -> RunData {
         changed_files_left_out: 0,
         verification: None,
         verifications: 0,
+        what_ran: None,
     }
 }
 
@@ -184,6 +211,7 @@ fn ended_run(entry: StoredEntry) -> RunData {
         changed_files_left_out: left_out,
         verification: None,
         verifications: 0,
+        what_ran: None,
     }
 }
 
@@ -259,6 +287,38 @@ mod tests {
         let (_t, data) = data();
         write_journal(&data, "runs.jsonl", &[line(change)]);
         read(&data, NAME).unwrap().expect("a run")
+    }
+
+    /// Class: answers that say nothing of the run, about another commit or another run. They are counted or not there, and none stands.
+    #[test]
+    fn an_answer_about_another_commit_is_counted_and_stands_for_nothing() {
+        let (_t, data) = data();
+        let line = line(|_| {});
+        let id = line["id"].as_str().unwrap().to_owned();
+        write_journal(&data, "runs.jsonl", &[line]);
+        let answer = |run: &str, own: bool| {
+            json!({"formatVersion": 1, "run": run, "localName": NAME, "at": "2026-12-10T14:05:00Z", "by": "0.3.0",
+                "offline": false, "commit": "c", "ownCommit": own, "result": "verified"})
+        };
+        let all = [answer(&id, false), answer("ref:folder:other", true)];
+        write_journal(&data, "verifications.jsonl", &all);
+        let run = read(&data, NAME).unwrap().unwrap();
+        assert_eq!(
+            (run.verification, run.entry.verification, run.verifications),
+            (None, None, 1)
+        );
+        let one = answers(&data, &id).unwrap();
+        assert_eq!((one.standing, one.count), (None, 1));
+        write_journal(
+            &data,
+            "verifications.jsonl",
+            &[answer(&id, true), answer(&id, false)],
+        );
+        let one = answers(&data, &id).unwrap();
+        assert_eq!(
+            (one.standing.map(|v| v.own_commit), one.count),
+            (Some(true), 2)
+        );
     }
 
     fn hold(data: &Path) -> Slot {

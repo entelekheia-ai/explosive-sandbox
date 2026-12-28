@@ -29,12 +29,14 @@ struct RunStateView: View {
   let now: Date
   let orchard: OrchardAction
   let stop: StopAction
+  let verify: VerifyAction
+  let certificate: CertificateAction
   @Binding var part: RunPart
 
   var body: some View {
     switch state {
     case .found(let run):
-      RunView(run: run, now: now, orchard: orchard, stop: stop, part: $part)
+      RunView(run: run, now: now, orchard: orchard, stop: stop, verify: verify, certificate: certificate, part: $part)
     case .none:
       centred { Text(verbatim: "Choose a run to see it.").foregroundStyle(.secondary) }
     case .loading:
@@ -83,6 +85,8 @@ struct RunView: View {
   let now: Date
   let orchard: OrchardAction
   let stop: StopAction
+  let verify: VerifyAction
+  let certificate: CertificateAction
   @Binding var part: RunPart
   /// The chosen file, by its place.
   @State private var file: Int?
@@ -226,7 +230,10 @@ struct RunView: View {
                 ? "The command was not stored." : "The command was never stored: the run asked for that.")
           }
         }
-        section("Run") {
+        if let ran = run.whatRan {
+          section("What ran") { WhatRanView(run: run, ran: ran, verify: verify, certificate: certificate) }
+        }
+        section("What happened") {
           facts([
             ("Duration", took),
             ("Waited for a slot", Shown.duration(entry.queuedMs)),

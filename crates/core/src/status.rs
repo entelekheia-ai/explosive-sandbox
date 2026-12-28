@@ -545,7 +545,7 @@ fn cut(value: &mut Value, bytes: usize, items: usize) -> bool {
 }
 
 /// The start of `text` that is at most `bytes` long and ends at a character.
-pub(crate) fn truncate(text: &str, bytes: usize) -> &str {
+pub fn truncate(text: &str, bytes: usize) -> &str {
     let mut end = bytes.min(text.len());
     while !text.is_char_boundary(end) {
         end -= 1;

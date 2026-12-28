@@ -63,7 +63,15 @@ enum Samples {
     return entry
   }
 
-  static let ended: [Entry] = [
+  static let ended: [Entry] = zip(
+    sampled, ["verified", "differs", "unconfirmed", nil, "none", "a-later-word", nil, "verified", nil, nil]
+  ).map { entry, answer in
+    var entry = entry
+    entry.answer = answer
+    return entry
+  }
+
+  private static let sampled: [Entry] = [
     entry(
       10, "handbook", ended: 70, argv: ["cargo", "test", "--workspace"], verdict: "ok", exitCode: 0, peak: 212,
       took: 48_000),
@@ -105,7 +113,7 @@ enum Samples {
 
   static func run(
     _ entry: Entry, stdout: String? = "", stderr: String? = "", whole: Bool = true, files: [ChangedFile] = [],
-    leftOut: UInt64 = 0, argv: [String]? = nil
+    leftOut: UInt64 = 0, argv: [String]? = nil, whatRan: WhatRan? = nil, answers: Answers? = nil
   ) -> RunState {
     let isStored = entry.neverStored == nil && entry.verdict != nil
     return .found(
@@ -115,7 +123,34 @@ enum Samples {
           isWaiting: entry.endedAt == nil && entry.heldSince == nil, argv: argv ?? entry.argv, argvCut: entry.clipped,
           stdout: isStored ? stdout.map { RunText(text: $0, whole: whole) } : nil,
           stderr: isStored ? stderr.map { RunText(text: $0, whole: whole) } : nil, changedFiles: files,
-          changedFilesLeftOut: leftOut)))
+          changedFilesLeftOut: leftOut, whatRan: whatRan ?? (entry.endedAt == nil ? nil : ran(entry)),
+          answers: answers ?? Answers(standing: nil, count: 0))))
+  }
+
+  /// What the core says of `entry`, which has not to be asked about.
+  private static func ran(_ entry: Entry) -> WhatRan {
+    if entry.verdict == "refused" { return ran(commit: nil, noAnswer: "The run was refused, so no command ran on any file.", files: nil) }
+    if entry.neverStored != nil { return ran(commit: nil, noAnswer: "The run was secure: no list of its files was kept.") }
+    return ran()
+  }
+
+  static func ran(
+    commit: String? = "2d00fbf0000000000000000000000000000000ab", others: UInt64 = 0, noAnswer: String? = nil,
+    files: UInt64? = 1204, packages: [PackageCounts] = [], declarations: [Declared] = []
+  ) -> WhatRan {
+    WhatRan(
+      commit: commit, notTheCommits: others, noAnswer: noAnswer, project: "/Users/someone/Development/handbook", files: files,
+      testFiles: 0, packages: packages, changed: files.map { _ in Changes(created: 1, modified: 0, deleted: 1, isWhole: true) },
+      declarations: declarations)
+  }
+
+  static func answer(_ result: String, _ change: (inout Answer) -> Void = { _ in }) -> Answers {
+    var one = Answer(
+      result: result, refusal: nil, at: time(50), by: "0.3.0", offline: false, offlineBecause: nil,
+      commit: "2d00fbf0000000000000000000000000000000ab", summary: "", reasons: [], reasonsLeftOut: 0, vouched: [],
+      managersLeftOut: 0, outsideLockfile: 0, excepted: 0, testFiles: 0)
+    change(&one)
+    return Answers(standing: one, count: 1)
   }
 
   static let output = """

@@ -229,7 +229,7 @@ public struct MenuView: View {
             Spacer(minLength: 0)
             Small(Shown.ago(row.entry, now: now)).fixedSize()
           }
-          Small(Self.outcome(row.entry))
+          OutcomeView(entry: row.entry)
         }
       }
     }

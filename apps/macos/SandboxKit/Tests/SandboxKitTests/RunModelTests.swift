@@ -177,6 +177,40 @@ func oneRun(_ entry: Entry, stdout: String? = nil, argv: [String]? = nil) -> Run
     gate.signal()
   }
 
+  /// Class: an answer that is kept meanwhile, as by a command in a terminal. The run's texts are read once.
+  func testAnAnswerKeptMeanwhileIsShownWithoutAClick() async {
+    let reads = Locked(0)
+    let kept = Locked<Result<Answers, any Error>>(.success(Answers(standing: nil, count: 0)))
+    let model = RunModel(
+      read: { _ in
+        reads.with { $0 += 1 }
+        return endedRun()
+      },
+      ask: { id in
+        XCTAssertEqual(id, "ref:folder:handbook")
+        return try kept.now.get()
+      })
+    func headline() -> String? {
+      if case .found(let run) = model.state { return run.whatRan?.headline }
+      return nil
+    }
+    model.select(runName)
+    await within(2, for: "the run") { headline() == "not checked yet" }
+    kept.with { $0 = .success(Answers(standing: keptAnswer("verified"), count: 1)) }
+    model.stateChanged(answered)
+    await within(2, for: "the answer") { headline() == "verified" }
+    // One that cannot be read says nothing, and one that stands before it takes its place.
+    kept.with { $0 = .failure(CoreError.Refused(key: nil, reason: "locked")) }
+    model.stateChanged(answered)
+    await pause(0.1)
+    XCTAssertEqual(headline(), "verified")
+    kept.with { $0 = .success(Answers(standing: keptAnswer("differs"), count: 2)) }
+    model.askAgain()
+    model.askAgain()
+    await within(2, for: "the next answer") { headline() == "differs" }
+    XCTAssertEqual(reads.now, 1)
+  }
+
   func testARunLetGoOfDoesNotComeBack() async {
     answer.with { $0 = .success(ended) }
     let model = model()

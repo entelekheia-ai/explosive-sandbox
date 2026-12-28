@@ -45,6 +45,7 @@ Gate: that of [Track 4](./058-admission-and-usage.md).
 | 5 | P0 | What the app's memory holds, and the least that brings it near 25 MB with no window open | M |
 | 6 | P0 | The acceptance over real runs | M |
 | 7 | P0 | A review of Tracks 5 and 6, with the security lens | M |
+| 8 | P0 | The certificate of a run, saved from its view: in the repository, or in a folder that the person picks | M |
 
 ## Decided for it
 
@@ -57,7 +58,20 @@ makes no judgement of its own: `verified` is on the screen only when a kept answ
 package manager that a later version adds needs no change here.
 
 **What it lets through is said beside "verified"**, not under it: excepted files, test files, packages outside the lockfile, no registry asked and why. A
-declaration of the run, when the record of one is there, is a line with its date and the file. The app writes none: that is a public text, and the command's.
+declaration of the run, when the record of one is there, is a line with its date and the file. The app saves one too, by item 8: decided by the maintainer on
+2026-12-27, relayed by the coordinating session, in place of "the app writes none".
+
+**Saving a certificate** (the same decision). A button in the run's view opens two choices: "Save in the repository", at the root of the run's repository, and
+"Save as…", a folder picked in the system's panel. In both the folders are the same: `.explosive-sandbox/journal/<day>-<commit>-<record>.json`, and the README in
+`.explosive-sandbox/` when there is none.
+
+- The app writes no file. It starts `explosive-sandbox certificate save --run <name> --repo <project> --about=<text> --reading=<text> [--to <folder>]` through
+  `Program`, with `--offline` when the person chose to stay offline. The answer is `{"certificate": {"file", "page"?}}` or `{"certificate": {"none"}}`, with exit
+  code 0 or 4. `--to` is added to the command elsewhere, and is tested here over a stand-in until then.
+- It asks for `about` (one line, 200 characters at most) and `reading` (one line, 1000 at most) and says that both are public. Neither is filled in or suggested.
+- The button is active only when the run ended with exit code 0, a kept answer that stands says `verified` about its own commit, the run is not `secure` and it has
+  a project. Else it says why. A refusal of the command is shown, as untrusted text.
+- Then it shows the file, with "Show in Finder". It makes no commit, and says that adding the file to the repository is the person's.
 
 **Verify** starts `explosive-sandbox verify` over the run's own commit and folder through `Program`, one at a time for a run, with a way to stop it. It uses the
 network by a person's click, unless the policy says never. Before the first time, and until the person answered once, it says what is sent and where, with
@@ -71,11 +85,65 @@ change that gains less than 1 MB is not made.
 
 ## Implementation order
 
-- [ ] P0 — items 1 to 4
-- [ ] P0 — item 5
-- [ ] P0 — item 6
+- [x] P0 — items 1 to 4
+- [x] P0 — item 8
+- [x] P0 — item 5: found and measured, the aim not met by code
+- [x] P0 — item 6
 - [ ] P0 — item 7
 
 ## Surprises & Discoveries
 
-- *(none yet)*
+- Observation: the brief says that `run_data::read` gives "the reasons it can have none". It gave the answer and a count only: those reasons are in
+  `src/verify.rs`, private and closed to this track. The commit of a run was not in what it gave either: it is the first member of `sets.over`, which the status view
+  takes out, and `files.git` is the hash of the `.git` folder.
+- Ruling: `crates/core/src/what_ran.rs` reads both from the journal's line, in the order `verify` looks — the app may judge nothing itself — cost if wrong: two lists of
+  reasons to keep the same. One that this one lacks is still said by `verify` when it is asked.
+- Ruling: the binding cuts an answer, not the app: 20 reasons, 10 places, 8 managers, 8 words, each with how many are left out, and `contradicted` first — a line of the
+  journal has no bound of its own — cost if wrong: a reason past the twentieth is only counted.
+- Ruling: a result that this version does not know is said as "no answer", with "a word that this one does not know", and not by its name — the core reads any other word as `none`
+  (`VerifyResult` in `state.rs`) and the word is lost there — cost if wrong: one word less on the screen. A reason, a step and a manager are shown by
+  their names.
+- Ruling: `answers(data, id)` in the core and the binding gives the answers alone, and the app asks it each time the state is read while a run that ended is shown — the
+  status has only a word, for 250 runs, and nothing of an answer about another commit; reading the run again would read its megabytes — cost if wrong: one more read of
+  `verifications.jsonl` each two seconds while the window is seen.
+- Ruling: "What ran" stands above "What happened" in the details, which was "Run" — what happened is in the header already, and below the facts of the run the answer would be out
+  of sight — cost if wrong: the order of two sections.
+- Ruling: a run nobody checked has nothing in the lists — "not checked yet" on each line says nothing — cost if wrong: a word to add.
+- Ruling: `unconfirmed` and "no answer" have the neutral mark, `differs` the red one — nothing is known against the first two — cost if wrong: a colour.
+- Ruling: with no choice made and under the policy's "never", the app passes `--offline` itself, so the answer says "as was chosen" and not "by the policy" — else a policy changed between its read
+  and the command would ask the network before the notice — cost if wrong: the reason in that one case.
+- Ruling: the choice is `verifyNetworkChoice` in the app's preferences. A word there that is not known is no choice, and the notice comes again.
+- Ruling: "Stop" and quitting the app kill the check. A certificate being saved is left to end when the app quits — cut in the middle it would leave a record with no
+  file — cost if wrong: a process that outlives the app for the length of a save.
+- Ruling: the two texts are checked by the core's own `Request::check`, through the binding, before the buttons work — one rule and not two.
+- Ruling: `Program.ask` takes a `Stopper` — it had no way to be ended early — it kills the process group while its number cannot be another's.
+- Observation: a saved certificate asks `verify` again when the kept answer does not count the packages of the run, so it gets `--offline` as a check does: also when no choice was made.
+- Observation: a test of this track built its input with `vec![value; n]` of a JSON value that held a megabyte, and took some 120 GB of memory in 30 s before the code under test began. It was
+  killed from outside. A clone of a value clones its texts. The input is now one more than each bound: 1.9 MB for that test, 7.4 MB for the suite.
+- Observation: over real runs in containers, in a data directory and projects made for it, the Release app under another identifier said for each kind: `verified`, `verified` with a test file, `verified` with three npm packages
+  signed (asked after the notice), `differs`, `unconfirmed`, checked only against another commit, no repository, inline files, secure, refused, not checked. An answer made by the
+  command in a terminal was on the screen within 2 s with no click.
+- Observation: `certificate save` over the real command: in the repository, the same run again (a second file), in another folder, in a link (the path that comes back is
+  where it leads), in a folder that is not there (refused, with the reason shown), and of a run that `differs` (refused). The system's panel was opened and not proven to
+  the end: driven from outside it did not take the folder.
+- Observation: the app's memory, `footprint` of the Release build under another identifier, before this track and after it, and after it with `MallocSpaceEfficient=1` in its environment:
+
+  | MB | Before | After | With the variable |
+  |---|---|---|---|
+  | Started and never looked at | 24, 23 | 24, 23 | 15 |
+  | The menu opened and closed | 38, 37 | 35, 41 | 23 |
+  | The window too, on a run with 1 MB of output, and closed | 63, 60 | 67, 60 | 34 |
+  | The window five times | 60, 50 | 54, 62 | 34 |
+  | Only the window, in a new process | 54, 55 | 55, 53 | 29 |
+
+- Observation: what it is made of, by `vmmap -summary` and `heap`. After the window, 51 MB of 63 are the allocator's: 19 in use and 32 in pages that hold little and are not given back.
+  The other 12 are the data of the system's libraries, tables of pages and layers. Of what is in use, 7 MB are there when the app starts and 8 more come with the first window: metadata of Swift, tables of
+  Objective-C, SwiftUI, symbols and formats of numbers. Of the app's own objects less than 50 KB are left once the window is closed, and the run and its text are gone. `malloc_zone_pressure_relief` gave back 0
+  bytes, and left the footprint as it was.
+- Ruling: no code was changed for the memory — nothing of the app's own is worth 1 MB, and what is left is the allocator's — cost if wrong: the aim is met by none of the states after a window.
+- Observation: `MallocSpaceEfficient=1` takes 9 to 31 MB off. As `LSEnvironment` in the app's `Info.plist` it reaches the app that `open` starts, with the hardened runtime too: 14 MB at rest.
+  It is a variable of Apple's allocator that `man malloc` does not list, the app's commands inherit it, and `apps/macos/Info.plist` is not in this track's files. It is left for the coordinating session.
+- Ruling: what a record or an answer of a later form leaves unknown is said, "what differs from it is not known", and its words of what vouches are not shown — silence would read as all being well.
+- Ruling: `RunModel` holds back an answer about a run that is no longer chosen by comparing the identifier, with no test — the reads and the questions go through one queue, so no
+  fault planted there could be seen — cost if wrong: a guard that never works.
+- Observation: a file of answers that cannot be read when a run is first shown reads "not checked yet", since `run_data::read` takes it for none, as it did before. The next answer that can be read mends it.
