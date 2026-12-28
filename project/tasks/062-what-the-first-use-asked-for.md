@@ -73,7 +73,7 @@ Reversible details, by the coordination of the work or by this task:
 - [x] P0 — items 9, 10, 3 and 4
 - [x] P0 — items 5, 2 and 6
 - [x] P0 — items 1, 8 and 11
-- [ ] P0 — items 7 and 12
+- [x] P0 — items 7 and 12
 
 ## Surprises & Discoveries
 
@@ -93,4 +93,8 @@ Reversible details, by the coordination of the work or by this task:
 - Ruling: no hidden folder of the home can be admitted for good, in place of a list of the known ones — cost if wrong: a project kept in one is allowed once each time, or by hand in the app.
 - Observation: the first use of the skill by an agent that knew only its text found four gaps, and that a project with no repository was told that nobody had said yes.
 - Open: whether the question about a folder also names the files, the network, the variables and the native backend that the model asked for. Its text is the maintainer's.
+- Reviewed: d306961..e305795, in two more passes by the same reviewer. The first found that a fix let a certificate be written with no yes when a link moved at the right moment. `declare` itself
+  takes on whose word it writes now, and refuses nobody's; a hundred tries of the same attack wrote none.
+- Deferred minor: after the project is copied, its repository is still read by its path, so a folder swapped at that moment puts another commit in the journal. No certificate comes of it.
+- Deferred minor: a hidden file of the home that is a link, as `~/.netrc` into a folder of dotfiles, does not keep that folder from "Always allow".
 
