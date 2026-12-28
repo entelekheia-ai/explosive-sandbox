@@ -87,6 +87,7 @@ pydantic, poetry and pdm, in Linux containers with Python 3.14 and 3.15, uv 0.14
 - The tenth wheel has a script of its own that starts with `#!python`: uv, pip and poetry write the path of a Python in that line.
 - pip's cache has each wheel whole, 145 of 145 with the lockfile's hash. poetry's has whole wheels too. pdm's is a database, which was not opened.
 - pip's `.pyc`, made again by the same Python, have the same code, and 3% have other bytes.
+- Of 60 packages that have both a wheel for every platform and a source archive, in 58 every file outside `.dist-info` is in both, the same. Of the files in `.dist-info` 164 are, and 144 are not.
 - Only a source archive: 27 of 2,704 entries of eleven public `uv.lock` files, and 4 of the 1,000 most used packages.
 
 What runs and is no package's file, planted in a folder on `PYTHONPATH`:
