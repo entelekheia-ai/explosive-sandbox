@@ -1,0 +1,80 @@
+---
+vibe-ops-template: task@3
+---
+
+<!--
+ Copyright (c) 2026 Danilo Borges (https://github.com/daniloborges)
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+ https://www.apache.org/licenses/LICENSE-2.0
+-->
+
+# Task: What the first use asked for
+
+| Field | Value |
+|---|---|
+| Status | In Progress |
+| Created | 2026-12-28 |
+| Author | Danilo Borges |
+| Issue | pending |
+| Plan | [Plan-007](../plans/007-the-app-is-the-package.md), Track 7 |
+
+---
+
+## Context
+
+The maintainer installed a local build of 0.3.0, a long round of hostile tests was run with it on another project, and its certificate was saved from the app. This is what that
+use asked for. All of it goes into 0.3.0, before the release. The maintainer's word is of 2026-12-28.
+
+## Work items
+
+| # | Priority | Item | Effort |
+|---|---|---|---|
+| 1 | P0 | A folder that `projectPaths` does not admit is asked about: once, always, or no | L |
+| 2 | P0 | `sandbox_run` answers with the names and sizes of the files that changed, and with their contents only when asked | S |
+| 3 | P0 | What was cut is said: standard output, standard error, or files | S |
+| 4 | P0 | That the disk ceiling is `soft` when nothing was asked is said by the tool, by the answer and by the app | S |
+| 5 | P0 | A description of the run: required from a model, optional on the command line, shown beside the command | L |
+| 6 | P0 | A tool that reads what a run left, by its name and in parts | M |
+| 7 | P0 | A short skill in the plugin | M |
+| 8 | P0 | A certificate that a model asks for is saved on the person's yes, over its two texts and its folder | M |
+| 9 | P0 | The program's identifier is `ref:url:entelekheia.ai/p/explosive-sandbox@<version>` in new certificates and new runs; the old ones are read | M |
+| 10 | P0 | The page about the declarations, in the maintainer's words | S |
+| 11 | P0 | The texts of the questions, in the maintainer's words | S |
+| 12 | P0 | The full gate, a security review, and a local build to install | M |
+
+## Decided for it
+
+By the maintainer:
+
+- The eleven items, and that they come before the release.
+- **`Always allow` puts the folder in `projectPaths`.** With nobody to ask, the refusal is as before.
+- **A certificate that a model asks for needs a person's yes.** With nobody there, none is saved. In `sandbox_run` the question comes before the run.
+- **The description is required from a model.** It is shown as the model's text and never without the command itself.
+- **The tone** of the questions, of the app's screens and of the skill: direct, active, affirmative, one idea a line.
+
+Reversible details, by the coordination of the work or by this task:
+
+- A yes is for the resolved folder and for no other, not even one below it. The plugin passes it to the command as it passes that of the network, and the command resolves the folder
+  again: one that leads elsewhere by then is refused.
+- The run's entry in the journal says that its folder was allowed once. `verify`, the certificate and the reading of that run rest on that, for that folder and that run.
+- `Always allow` is not offered, nor written when asked for, for `/`, the home, what contains it, and the folders of keys and credentials, with what is above or below them.
+- `nativePaths` is not opened by any question.
+- The policy is written by a hidden command that the plugin starts after the yes. No tool writes it, and no argument of a tool is a yes.
+- With `secure` no description is kept. It is short, and has no character that is not seen.
+- A run is read when its project is one that the policy admits, or was allowed for that run. One with no project is read by the session that made it and by no other, since the
+  journal has those of every session.
+
+## Implementation order
+
+- [ ] P0 — items 9, 10, 3 and 4
+- [ ] P0 — items 5, 2 and 6
+- [ ] P0 — items 1, 8 and 11
+- [ ] P0 — items 7 and 12
+
+## Surprises & Discoveries
+
+*(none yet)*
