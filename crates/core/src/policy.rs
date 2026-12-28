@@ -79,8 +79,10 @@ pub struct QueuePolicy {
     /// Total memory, in MiB, that concurrent runs may hold.
     #[serde(rename = "memoryBudgetMiB")]
     pub memory_budget_mib: u64,
-    /// How many runs may execute at once.
-    pub max_concurrent: u32,
+    /// The most runs at work at once, a limit below the one the machine gives: four, and fewer with little memory or few processors.
+    /// That one applies alone when this is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<u32>,
 }
 
 /// The user's policy file. Caller input can only tighten it.
@@ -270,7 +272,7 @@ impl Default for Policy {
             masks: Vec::new(),
             queue: QueuePolicy {
                 memory_budget_mib: 4096,
-                max_concurrent: 1,
+                max_concurrent: None,
             },
             container_service: ContainerService::Refuse,
             verify_network: VerifyNetwork::Ask,
@@ -424,7 +426,7 @@ impl Policy {
         for m in &self.masks {
             compile_mask(m).map_err(|why| bad_policy(format!("masks entry {m:?} {why}")))?;
         }
-        if self.queue.max_concurrent == 0 {
+        if self.queue.max_concurrent == Some(0) {
             return Err(bad_policy("queue.maxConcurrent must be above zero"));
         }
         if self.networks.is_empty() {
@@ -1265,10 +1267,22 @@ mod tests {
         assert_names(p, "nativePaths");
     }
 
+    /// 0.2.0 refuses a policy without the key, so it is left out only where there was no file.
+    #[test]
+    fn the_default_policy_leaves_the_number_of_runs_to_the_machine() {
+        let written = serde_json::to_value(Policy::default()).unwrap();
+        assert_eq!(
+            written["queue"],
+            serde_json::json!({"memoryBudgetMiB": 4096})
+        );
+        let read: Policy = serde_json::from_value(written).unwrap();
+        assert_eq!(read, Policy::default());
+    }
+
     #[test]
     fn zero_max_concurrent_is_a_policy_refusal() {
         let mut p = Policy::default();
-        p.queue.max_concurrent = 0;
+        p.queue.max_concurrent = Some(0);
         assert_names(p, "queue.maxConcurrent");
     }
 

@@ -3,8 +3,8 @@
 //! journal live.
 //!
 //! Layout under the directory, all created mode 0700: `policy.json`, `launchers/`, `work/native/` (the
-//! launchers' read-write exception), `work/container/`, `queue/` and `journal/`; `work/trash/` and `certificates/` are made when there is
-//! the first of what they hold. The queue, the journal and the certificates are never under `work/`, which a native workload can write.
+//! launchers' read-write exception), `work/container/`, `queue/` and `journal/`; `work/trash/`, `usage/` and `certificates/` are made when there is
+//! the first of what they hold. The queue, what the runs use, the journal and the certificates are never under `work/`, which a native workload can write.
 
 use std::ffi::CString;
 use std::ffi::{OsStr, OsString};

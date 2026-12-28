@@ -94,9 +94,13 @@ pub fn read(data: &Path, local_name: &str) -> Result<Option<RunData>, Refusal> {
     let named =
         |e: &StoredEntry| e.data.get("localName").and_then(Value::as_str) == Some(local_name);
     // The queue first: a run that ends between the two reads is then found in one of them.
-    let queue = queue::snapshot(&data::queue_dir(data)).map_err(status::no_queue)?;
+    let queue_dir = data::queue_dir(data);
+    let queue = queue::snapshot(&queue_dir).map_err(status::no_queue)?;
     if let Some(entry) = queue.holders.into_iter().flatten().find(named) {
-        return Ok(Some(live_run(entry, false)));
+        let usage = queue::usage(&queue_dir, &entry, &Timestamp::now());
+        let mut run = live_run(entry, false);
+        run.entry.usage = usage;
+        return Ok(Some(run));
     }
     if let Some(entry) = queue.waiters.into_iter().find(named) {
         return Ok(Some(live_run(entry, true)));
@@ -260,7 +264,11 @@ mod tests {
     fn hold(data: &Path) -> Slot {
         let run = RunContext::mint(Entry::Cli, None, false);
         let entry = QueueEntry::waiting(&run, crate::spec::BackendId::AppleContainer, 1);
-        let queue = Queue::new(data::queue_dir(data), 4096, 1);
+        let queue = Queue::new(
+            data::queue_dir(data),
+            &crate::policy::Policy::default().queue,
+            || None,
+        );
         queue.acquire(&entry, None).unwrap().0
     }
 

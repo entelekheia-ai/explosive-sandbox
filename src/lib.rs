@@ -4,6 +4,7 @@
 mod backend;
 mod certificate;
 mod compose;
+mod machine;
 mod mcp;
 mod packages;
 mod process;
@@ -18,14 +19,16 @@ mod stop;
 mod testkit;
 mod verify;
 
+pub use machine::machine;
+
 use std::io::Read;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 // At the root, so every module here names a core module as `crate::<module>`.
 use explosive_sandbox_core::{
-    capture, context, data, dirs, document, drive, journal, policy, program, project_name, queue,
-    spec, state, status, verdict,
+    admission, capture, context, data, dirs, document, drive, journal, policy, program,
+    project_name, queue, spec, state, status, verdict,
 };
 
 use explosive_sandbox_core::certificate::Request;
@@ -431,7 +434,7 @@ pub fn command() -> u8 {
             }
         }
         Command::Status { recent } => {
-            let (out, ok) = status::output(Some(recent));
+            let (out, ok) = status::output(Some(recent), machine);
             match (print_line(&out.to_string()), ok) {
                 (true, true) => 0,
                 (true, false) => 2,
@@ -507,7 +510,11 @@ pub fn command() -> u8 {
             ceiling_mib,
             hold_ms,
         } => {
-            let queue = queue::Queue::new(dir, budget_mib, max_concurrent);
+            let policy = policy::QueuePolicy {
+                memory_budget_mib: budget_mib,
+                max_concurrent: Some(max_concurrent),
+            };
+            let queue = queue::Queue::new(dir, &policy, machine);
             let context = RunContext::mint(Entry::Cli, None, false);
             let entry = QueueEntry::waiting(&context, BackendId::AppleContainer, ceiling_mib);
             match queue.acquire(&entry, None) {

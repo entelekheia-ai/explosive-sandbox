@@ -2,6 +2,9 @@
 //! The contract every backend implements. A backend runs one resolved spec inside a stage and
 //! reports what it observed; the verdict is built from that report by the caller.
 
+use std::fs::File;
+use std::time::Duration;
+
 use crate::policy::{Refusal, ResolvedRun};
 use crate::spec::BackendId;
 use crate::state::Provenance;
@@ -13,6 +16,18 @@ pub struct RunReport {
     pub observations: Observations,
     pub outcome: RunOutcome,
 }
+
+/// The memory a run takes at one moment, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Used {
+    /// What the workload uses; `None` when it could not be asked.
+    pub memory: Option<u64>,
+    /// What the host gives for it, as the host measures it.
+    pub host: u64,
+}
+
+/// How often a backend tells its caller what a run uses.
+pub const USED_EVERY: Duration = Duration::from_secs(2);
 
 /// Who asked that a run end before its time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +81,9 @@ pub trait Caller {
     fn stop(&self) -> Option<Stop> {
         None
     }
+
+    /// What the run uses now. Told every [`USED_EVERY`] while the command runs, and not at all for a run that is shorter.
+    fn uses(&self, _used: Used) {}
 }
 
 impl<F: Fn()> Caller for F {
@@ -82,6 +100,11 @@ pub trait Backend {
     fn id(&self) -> BackendId;
     /// Refuses, naming `setup`, when the backend cannot run on this machine as configured.
     fn probe(&self) -> Result<(), Refusal>;
+    /// The file whose lock a run of this backend holds, before it has a slot, until it ends; `None` when such runs do not wait
+    /// for each other. It is given open and not locked.
+    fn lock_first(&self) -> Result<Option<File>, Refusal> {
+        Ok(None)
+    }
     /// What this backend guarantees for this run; copied into the verdict.
     fn enforced(&self, run: &ResolvedRun) -> Enforced;
     /// Runs to completion, enforcing the timeout and the ceiling from the host.

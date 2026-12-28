@@ -107,6 +107,12 @@ final class PolicyLooseningTests: XCTestCase {
     }
     check(["queue", "maxConcurrent"], .unsigned(3), .moreAtOnce(from: 2, to: 3))
     check(["queue", "maxConcurrent"], nil, .moreAtOnce(from: 2, to: nil))
+    // Four is the most there is, with a number and without.
+    let four = try [UInt64(4), 9].map { try XCTUnwrap(JSON(text: "{\"queue\": {\"maxConcurrent\": \($0)}}")) }
+    let absent = try XCTUnwrap(JSON(text: "{\"queue\": {}}"))
+    for (before, after) in [(four[0], four[1]), (four[0], absent), (absent, four[1]), (four[1], absent)] {
+      XCTAssertEqual(PolicyLoosening.all(from: before, to: after), [])
+    }
     for list in [PolicyList.backends, .networks, .images, .projectPaths, .nativePaths] {
       let old = try XCTUnwrap(base[list.path]?.words)
       check(list.path, .array((["c"] + old.reversed()).map(JSON.string)), .added(list, ["c"]))

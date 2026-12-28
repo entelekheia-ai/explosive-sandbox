@@ -4,55 +4,17 @@
 
 mod common;
 
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
-use common::{Rig, policy};
+use common::{Rig, Running, fake_rig, left_in, quick, run, status, wait_for};
 use serde_json::{Value, json};
-
-/// Answers the probe, and then takes as long to start a container as `gate` is absent.
-const FAKE: &str = r#"#!/bin/sh
-case "$1 $2" in
-"system status") echo "status running" ;;
-"image ls") echo alpine:latest ;;
-"run -d")
-  : > "$ES_FAKE_RIG/up"
-  until [ -e "$ES_FAKE_RIG/gate" ] || [ ! -d "$ES_FAKE_RIG" ]; do sleep 0.02; done
-  exit 0 ;;
-"stop --time")
-  [ ! -e "$ES_FAKE_RIG/nostop" ] ;;
-esac
-"#;
-
-/// Killed when dropped, so a failed test leaves no process behind.
-struct Running(Child);
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(30);
-    while !done() {
-        assert!(Instant::now() < end, "waited 30 s for {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
 
 fn signal(pid: u32, signal: &str) {
     let done = Command::new("/bin/kill")
         .args([signal, &pid.to_string()])
         .status();
     assert!(done.unwrap().success());
-}
-
-fn status(rig: &Rig) -> Value {
-    let out = rig.cmd().arg("status").output().unwrap();
-    serde_json::from_slice(&out.stdout).unwrap()
 }
 
 /// The data of the only run of `list`, `holders` or `waiters`, once there is one for which `is_it` holds.
@@ -74,54 +36,12 @@ fn recorded(rig: &Rig) -> Value {
     serde_json::from_str::<Value>(&text).unwrap()["data"]["verdict"].clone()
 }
 
-fn left_in(dir: &Path) -> usize {
-    std::fs::read_dir(dir).map_or(0, |d| d.count())
-}
-
 fn stop(rig: &Rig, name: &str) -> (Value, Option<i32>) {
     let out = rig.cmd().args(["stop", name]).output().unwrap();
     (
         serde_json::from_slice(&out.stdout).unwrap(),
         out.status.code(),
     )
-}
-
-fn fake_rig(slots: u32) -> Rig {
-    use std::os::unix::fs::PermissionsExt;
-    let rig = Rig::new();
-    let mut policy = policy(&rig.root, &[], "alpine");
-    policy["queue"]["maxConcurrent"] = json!(slots);
-    rig.write_policy(&policy);
-    let set = |path: &Path, mode| {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
-    };
-    set(&rig.data, 0o700);
-    let bin = rig.root.join("bin");
-    std::fs::create_dir(&bin).unwrap();
-    std::fs::write(bin.join("container"), FAKE).unwrap();
-    set(&bin.join("container"), 0o755);
-    rig
-}
-
-/// `run` of `spec` in `rig`, not started.
-fn run(rig: &Rig, spec: &Value) -> Command {
-    let file = rig.root.join(format!("spec-{}.json", left_in(&rig.root)));
-    std::fs::write(&file, spec.to_string()).unwrap();
-    let mut c = rig.cmd();
-    let fake = rig.root.join("bin/container");
-    if fake.exists() {
-        c.env(common::FAKE_CONTAINER, fake);
-    }
-    c.args(["run", "--spec"])
-        .arg(file)
-        .env("ES_FAKE_RIG", &rig.root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped());
-    c
-}
-
-fn quick() -> Value {
-    json!({"argv": ["true"], "files": {"a": "b"}, "limits": {"timeoutMs": 60000}})
 }
 
 /// Class: every signal that asks. The container was being started, so nothing ran.
@@ -136,7 +56,7 @@ fn a_run_stopped_before_its_command_is_refused_recorded_and_cleaned() {
         ("-HUP", "its caller interrupted it"),
         ("-USR1", "the user stopped it"),
     ] {
-        let rig = fake_rig(1);
+        let rig = fake_rig(Some(1));
         let mut child = Running(run(&rig, &quick()).spawn().unwrap());
         wait_for("the container to be started", || {
             rig.root.join("up").exists()
@@ -161,7 +81,7 @@ fn a_stop_that_fails_with_no_machine_left_is_an_end() {
     if !common::takes_a_fake() {
         return;
     }
-    let rig = fake_rig(1);
+    let rig = fake_rig(Some(1));
     std::fs::write(rig.root.join("nostop"), "").unwrap();
     let mut child = Running(run(&rig, &quick()).spawn().unwrap());
     wait_for("the container to be started", || {
@@ -184,7 +104,7 @@ fn a_signal_that_was_ignored_from_the_start_ends_no_run() {
     if !common::takes_a_fake() {
         return;
     }
-    let rig = fake_rig(1);
+    let rig = fake_rig(Some(1));
     let command = run(&rig, &quick());
     let mut nohup = Command::new("/bin/sh");
     nohup
@@ -210,7 +130,7 @@ fn stop_takes_a_waiting_run_out_of_the_queue_and_leaves_the_one_at_work() {
     if !common::takes_a_fake() {
         return;
     }
-    let rig = fake_rig(1);
+    let rig = fake_rig(Some(1));
     let mut first = Running(run(&rig, &quick()).spawn().unwrap());
     wait_for("the container to be started", || {
         rig.root.join("up").exists()
@@ -237,7 +157,7 @@ fn stop_never_kills_a_run_that_does_not_answer() {
     if !common::takes_a_fake() {
         return;
     }
-    let rig = fake_rig(1);
+    let rig = fake_rig(Some(1));
     let mut child = Running(run(&rig, &quick()).spawn().unwrap());
     wait_for("the container to be started", || {
         rig.root.join("up").exists()
@@ -276,7 +196,7 @@ fn nothing_that_ends_one_run_of_a_server_touches_another() {
     if !common::takes_a_fake() {
         return;
     }
-    let rig = fake_rig(4);
+    let rig = fake_rig(Some(4));
     let root = rig.root.to_str().unwrap().to_owned();
     let fake = format!("{root}/bin/container");
     let env = [
@@ -348,6 +268,7 @@ mod at_work {
     use std::os::unix::process::CommandExt;
 
     use super::*;
+    use common::policy;
 
     /// One rig for each backend, with a run at work in it: it has printed, and a process of its own outlives the shell.
     fn at_work(native: bool) -> Option<(Rig, Value)> {

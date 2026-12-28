@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
+import ExplosiveSandboxCore
 import Foundation
 
 /// One thing a policy allows and the one before it did not. A usual value that is higher is none: a run could have
 /// asked for it.
 public enum PolicyLoosening: Equatable, Sendable {
   case more(PolicyNumber, from: UInt64, to: UInt64)
-  /// More runs at once; nothing is no limit of their count.
+  /// More runs at once; nothing is as many as the machine has room for.
   case moreAtOnce(from: UInt64, to: UInt64?)
   case added(PolicyList, [Exact])
   /// Files that were left out of every run and no longer are.
@@ -32,7 +33,10 @@ public enum PolicyLoosening: Equatable, Sendable {
       }
     }
     let atOnce = ["queue", "maxConcurrent"]
-    if let old = before[atOnce]?.whole, after[atOnce]?.whole.map({ $0 > old }) ?? true {
+    // The core lets no more in, whatever the number, and that many where there is none.
+    let limit = UInt64(mostAtOnce())
+    func most(_ policy: JSON) -> UInt64 { min(policy[atOnce]?.whole ?? limit, limit) }
+    if let old = before[atOnce]?.whole, most(after) > most(before) {
       all.append(.moreAtOnce(from: old, to: after[atOnce]?.whole))
     }
     for list in [PolicyList.backends, .networks, .images, .projectPaths, .nativePaths] {

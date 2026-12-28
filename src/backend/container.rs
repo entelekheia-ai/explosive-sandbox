@@ -11,15 +11,17 @@
 //! `scripts/probe-container.sh` that proves it, as `probe: <id>`.
 
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read};
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use super::openfiles::{ProcError, VmProcess, is_held_by_a_vm, kill_vm};
-use super::{Backend, Caller, RunReport, Stop};
+use super::{Backend, Caller, RunReport, Stop, USED_EVERY, Used};
 use crate::capture::{capped_reader, collect};
 use crate::context::{RunContext, container_name};
 use crate::journal::tell;
@@ -64,7 +66,7 @@ pub const GUEST_ROOT: &str = "/work";
 /// The unprivileged uid and gid the workload runs as.
 pub const WORKLOAD_USER: &str = "1000:1000";
 /// MiB added to `--memory` beyond the ceiling, so the reader in `sup` survives an OOM in `work`.
-pub const MEMORY_HEADROOM_MIB: u64 = 128;
+pub const MEMORY_HEADROOM_MIB: u64 = crate::admission::HEADROOM_MIB;
 /// Process cap of the supervisor cgroup `sup`, which holds the reader.
 const SUP_PIDS: u32 = 64;
 /// Seconds the supervisor outlives the timeout, as a backstop if the host never stops it.
@@ -1363,6 +1365,82 @@ fn reap(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// The `exec` that prints what the workload uses every [`USED_EVERY`], in the cgroup whose peak the verdict reports. It is root's, and in
+/// `sup` as every `exec`, so the workload cannot end it and it counts in none of the workload's limits.
+fn memory_invocation(name: &str) -> Vec<String> {
+    let script = format!(
+        "cd /sys/fs/cgroup/work; while read v < memory.current; do echo $v; sleep {}; done",
+        USED_EVERY.as_secs()
+    );
+    ["container", "exec", name, "sh", "-c", &script]
+        .map(str::to_owned)
+        .into()
+}
+
+/// One client of [`memory_invocation`], for as long as this lives. One for each number would write in the virtual machine each time, which
+/// has the whole clone walked ([`Pace`]). Nothing here waits for it: a client that hangs, ends or prints something else costs the number alone.
+struct WorkloadMemory {
+    client: Child,
+    told: Receiver<u64>,
+    last: Option<(Instant, u64)>,
+}
+
+impl WorkloadMemory {
+    fn ask(name: &str) -> Option<WorkloadMemory> {
+        let mut client = command_of(&memory_invocation(name))
+            .ok()?
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let printed = client.stdout.take().expect("piped");
+        let (tell, told) = channel();
+        std::thread::spawn(move || {
+            let mut printed = BufReader::new(printed);
+            while let Some(number) = next_number(&mut printed) {
+                if tell.send(number).is_err() {
+                    return;
+                }
+                // Half the time between two numbers: one that floods waits for its pipe, and keeps no processor here.
+                std::thread::sleep(USED_EVERY / 2);
+            }
+        });
+        Some(WorkloadMemory {
+            client,
+            told,
+            last: None,
+        })
+    }
+
+    /// What it said last, in bytes; `None` when that is over two turns ago.
+    fn now(&mut self) -> Option<u64> {
+        if let Some(number) = self.told.try_iter().last() {
+            self.last = Some((Instant::now(), number));
+        }
+        let (at, number) = self.last?;
+        (at.elapsed() <= 2 * USED_EVERY).then_some(number)
+    }
+}
+
+impl Drop for WorkloadMemory {
+    fn drop(&mut self) {
+        reap(&mut self.client);
+    }
+}
+
+/// The number that is the next line of `printed`; `None` at its end and for a line that is anything else, of which no more is read than a
+/// number can have.
+fn next_number(printed: &mut impl BufRead) -> Option<u64> {
+    let mut line = Vec::new();
+    printed.take(21).read_until(b'\n', &mut line).ok()?;
+    let digits = line.strip_suffix(b"\n")?;
+    let is_number = !digits.is_empty() && digits.iter().all(u8::is_ascii_digit);
+    is_number
+        .then(|| std::str::from_utf8(digits).ok()?.parse().ok())
+        .flatten()
+}
+
 /// How the workload's `container exec` client ended, as far as the host saw it.
 #[derive(Debug, Default)]
 struct Watched {
@@ -1393,6 +1471,10 @@ fn watch(
     let mut timed_out = false;
     let mut stopped = None;
     let mut ending: Option<Instant> = None;
+    // A run shorter than this asks for nothing.
+    let mut say_at = released + USED_EVERY;
+    let mut memory: Option<WorkloadMemory> = None;
+    let mut asked = false;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -1420,6 +1502,16 @@ fn watch(
             }
         }
         told = told || caller.started();
+        if Instant::now() >= say_at {
+            say_at = Instant::now() + USED_EVERY;
+            if !std::mem::replace(&mut asked, true) {
+                memory = WorkloadMemory::ask(name);
+            }
+            if let Ok(host) = disk.vm.footprint() {
+                let memory = memory.as_mut().and_then(WorkloadMemory::now);
+                caller.uses(Used { memory, host });
+            }
+        }
         if ending.is_none() {
             stopped = caller.stop();
         }

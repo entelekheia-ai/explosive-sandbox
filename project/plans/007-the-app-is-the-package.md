@@ -587,12 +587,13 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
   the next run; four runs in a loop for ten minutes never leave more than four stages in the trash; a link to
   another version than the lockfile's leaves a doubt in the record; and a link planted in a stage is not
   followed by the deletion. A security review on the strongest model reads it before it merges.
-- [ ] **Track 4 — Admission and usage.** The rule, the optional `maxConcurrent`, the published sample, the
-      status document. It starts with a working day's numbers of memory. At the end, with room, four container
-      runs work at once and a fifth waits; native runs waiting for each other hold no slot, and a container run
-      enters beside them; with too little memory for it a second waits and says so, and so does it under a
-      warning, whatever is available; an existing policy with `maxConcurrent: 1` still means one; and the usage
-      shown is within 10% of what macOS reports for the virtual machines.
+- [x] **Track 4 — Admission and usage.** ([dossier](../tasks/058-admission-and-usage.md); that a policy with no
+  number means the rule is settled by a working day's numbers of memory, still being taken) The rule, the
+  optional `maxConcurrent`, the published sample, the status document. It starts with a working day's numbers of
+  memory. At the end, with room, four container runs work at once and a fifth waits; native runs waiting for
+  each other hold no slot, and a container run enters beside them; with too little memory for it a second waits
+  and says so, and so does it under a warning, whatever is available; an existing policy with `maxConcurrent: 1`
+  still means one; and the usage shown is within 10% of what macOS reports for the virtual machines.
 - [ ] **Track 5 — The app, setup and Claude Code.** The usage panel, stopping, the two permissions in the
       settings, setup, Connect, the repair of the path, the migration. At the end, an account with 0.2.0 and one
       that already has the notice connect with one click and keep their policy, history and options; options

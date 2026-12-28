@@ -2,7 +2,7 @@
 //! The core as the macOS app calls it, through UniFFI, and the command line, which its executable is when it is started as
 //! `explosive-sandbox`.
 //!
-//! Every function but [`is_run_name`] and [`data_dir`] blocks: on the disk, and [`status`] and [`run`] on the
+//! Every function but [`is_run_name`], [`most_at_once`] and [`data_dir`] blocks: on the disk, and [`status`] and [`run`] on the
 //! locks of the queue and the journal too, [`container_program`] on the check of a signature. The doc comments are copied into the Swift source.
 
 mod command;
@@ -12,10 +12,10 @@ mod run;
 use std::path::Path;
 
 use explosive_sandbox_core::{
-    context, data, document, policy, program, run_data, status as core_status,
+    admission, context, data, document, policy, program, run_data, status as core_status,
 };
 
-pub use entry::{Enforcement, Entry, Omitted};
+pub use entry::{Enforcement, Entry, Omitted, Usage, WaitsFor};
 pub use run::{ChangedFile, Run, RunText};
 
 uniffi::setup_scaffolding!();
@@ -59,6 +59,9 @@ pub struct Status {
     pub taken_at: String,
     /// What the policy lets the queue admit, and how much of it is taken.
     pub budget: Budget,
+    /// The machine's memory; absent when it cannot be read.
+    #[uniffi(default = None)]
+    pub machine: Option<Machine>,
     /// One per held slot, in slot order.
     pub holders: Vec<Entry>,
     /// The runs that wait for a slot, in no meaningful order.
@@ -72,11 +75,33 @@ pub struct Status {
 pub struct Budget {
     /// Total memory, in MiB, that concurrent runs may hold.
     pub memory_budget_mib: u64,
-    /// How many runs may execute at once.
+    /// The most runs that can be at work at once: by the policy, the processors of the machine, and four at the most.
     pub max_concurrent: u32,
+    /// Whether the policy gives no number of its own.
+    #[uniffi(default = false)]
+    pub automatic: bool,
     /// The memory the holders reserve, in MiB. A holder whose ceiling cannot be told counts as the whole
     /// budget, so this can be above `memory_budget_mib`.
     pub held_mib: u64,
+}
+
+/// The memory of the machine.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Machine {
+    pub memory_mib: u64,
+    /// What a new process could take, in MiB.
+    pub available_mib: u64,
+    pub pressure: Pressure,
+    /// How many more runs that ask for no ceiling and no backend of their own would enter now.
+    pub room_for: u32,
+}
+
+/// How short of memory macOS says that the machine is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum Pressure {
+    Normal,
+    Warning,
+    Critical,
 }
 
 /// The text of a policy file, and why it is not a valid policy.
@@ -148,7 +173,7 @@ pub fn container_program() -> Result<String, CoreError> {
 pub fn status(data_dir: String, recent: u32) -> Result<Status, CoreError> {
     // On every target this is built for, a `u32` fits; what does not is over the limit anyway.
     let recent = usize::try_from(recent).unwrap_or(usize::MAX);
-    let status = core_status::read(absolute(&data_dir)?, recent)?;
+    let status = core_status::read_on(absolute(&data_dir)?, recent, explosive_sandbox::machine)?;
     let entries = |of: Vec<_>| of.into_iter().map(Entry::from).collect();
     Ok(Status {
         format_version: status.format_version,
@@ -156,12 +181,29 @@ pub fn status(data_dir: String, recent: u32) -> Result<Status, CoreError> {
         budget: Budget {
             memory_budget_mib: status.budget.memory_budget_mib,
             max_concurrent: status.budget.max_concurrent,
+            automatic: status.budget.automatic,
             held_mib: status.budget.held_mib,
         },
+        machine: status.machine.map(|m| Machine {
+            memory_mib: m.memory_mib,
+            available_mib: m.available_mib,
+            pressure: match m.pressure {
+                admission::Pressure::Normal => Pressure::Normal,
+                admission::Pressure::Warning => Pressure::Warning,
+                admission::Pressure::Critical => Pressure::Critical,
+            },
+            room_for: m.room_for,
+        }),
         holders: entries(status.holders),
         waiters: entries(status.waiters),
         recent: entries(status.recent),
     })
+}
+
+/// The most runs that are at work at once, whatever the policy says and however large the machine is. Does not block.
+#[uniffi::export]
+pub fn most_at_once() -> u32 {
+    admission::MOST_AT_ONCE
 }
 
 /// The run of the data directory `data_dir` named `local_name`, with its command and what it printed: a run that

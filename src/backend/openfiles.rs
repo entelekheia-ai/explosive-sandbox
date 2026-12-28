@@ -173,12 +173,20 @@ impl VmProcess {
         if !is_own_vm(self.pid) {
             return Err(ProcError::Gone);
         }
-        logical_writes(self.pid)
+        usage(self.pid).map(|u| u.ri_logical_writes)
+    }
+
+    /// The memory the VM process takes, in bytes, as macOS charges it (`ri_phys_footprint`). Errors as [`written`](Self::written).
+    pub fn footprint(&self) -> Result<u64, ProcError> {
+        if !is_own_vm(self.pid) {
+            return Err(ProcError::Gone);
+        }
+        usage(self.pid).map(|u| u.ri_phys_footprint)
     }
 }
 
-/// `ri_logical_writes` of `pid`; [`ProcError::Gone`] when there is no such process.
-fn logical_writes(pid: libc::c_int) -> Result<u64, ProcError> {
+/// What the kernel counted for `pid`; [`ProcError::Gone`] when there is no such process.
+fn usage(pid: libc::c_int) -> Result<libc::rusage_info_v4, ProcError> {
     // SAFETY: an all-zero struct is a valid out-parameter.
     let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
     // SAFETY: the buffer is exactly the struct that `RUSAGE_INFO_V4` names.
@@ -190,7 +198,7 @@ fn logical_writes(pid: libc::c_int) -> Result<u64, ProcError> {
         )
     };
     if rc == 0 {
-        return Ok(info.ri_logical_writes);
+        return Ok(info);
     }
     let e = std::io::Error::last_os_error();
     Err(if e.raw_os_error() == Some(libc::ESRCH) {
@@ -552,10 +560,10 @@ mod tests {
     fn the_count_moves_for_a_write() {
         use std::io::Write;
         let pid = std::process::id() as libc::c_int;
-        let start = logical_writes(pid).unwrap();
+        let start = usage(pid).unwrap().ri_logical_writes;
         let mut f = tempfile::tempfile().unwrap();
         f.write_all(&vec![1u8; 4 << 20]).unwrap();
-        let written = logical_writes(pid).unwrap();
+        let written = usage(pid).unwrap().ri_logical_writes;
         assert!(written >= start + (4 << 20), "{start} then {written}");
     }
 
@@ -564,7 +572,7 @@ mod tests {
         let mut dead = std::process::Command::new("/usr/bin/true").spawn().unwrap();
         let pid = dead.id() as libc::c_int;
         dead.wait().unwrap();
-        assert_eq!(logical_writes(pid), Err(ProcError::Gone));
+        assert_eq!(usage(pid).err(), Some(ProcError::Gone));
         // A live process that is not a VM of this user is not the run's any more.
         let own = VmProcess::of_pid(std::process::id() as libc::c_int, Path::new("/c"));
         assert_eq!(own.written(), Err(ProcError::Gone));

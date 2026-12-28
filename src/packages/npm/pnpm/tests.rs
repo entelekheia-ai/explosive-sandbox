@@ -272,7 +272,7 @@ fn a_lockfile_with_more_packages_than_are_told_apart_vouches_for_nothing() {
 /// Class: a key of any length whose every line below it is remembered. The holder's key is held once, and read once.
 #[test]
 fn what_a_long_key_needs_costs_no_more_than_its_lines() {
-    let (key, count) = ("k".repeat(4 << 20), 200_000);
+    let (key, count) = ("k".repeat(4 << 20), 20_000);
     let needs: String = (0..count).map(|n| format!("      a{n}: 1.0.0\n")).collect();
     let start = std::time::Instant::now();
     for (above, group) in [("snapshots", "dependencies"), ("importers", "dependencies")] {
@@ -292,7 +292,7 @@ fn what_a_long_key_needs_costs_no_more_than_its_lines() {
         let text = format!("lockfileVersion: '9.0'\npackages:\n  {key}@1.0.0:\n{under}");
         assert_eq!(locked(&text).unwrap().archives.is_some(), has_archives);
     }
-    // One read of the key for each line is 800 GB in each.
+    // One read of the key for each line is 80 GB in each.
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
 

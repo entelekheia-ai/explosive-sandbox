@@ -8,11 +8,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::admission::{Claim, Machine, Pressure, Rule, Usage, WaitsFor};
 use crate::context::{Timestamp, UNNAMED_PREFIX};
 use crate::data;
 use crate::journal;
 use crate::policy::{Policy, Refusal};
 use crate::queue::{self, QueueError};
+use crate::spec::BackendId;
 use crate::state::{
     MAX_ID_BYTES, MAX_MANAGERS, MAX_WORDS, Omitted, StoredEntry, Verification, VerificationBrief,
     is_short_word,
@@ -60,6 +62,9 @@ pub struct Status {
     pub taken_at: String,
     /// What the policy lets the queue admit, and how much of it is taken.
     pub budget: Budget,
+    /// The machine's memory; absent when it cannot be read, and runs then go one at a time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineStatus>,
     /// One per held slot, in slot order.
     pub holders: Vec<StatusEntry>,
     /// The runs that wait for a slot, in no meaningful order.
@@ -77,13 +82,33 @@ pub struct Budget {
     /// Total memory, in MiB, that concurrent runs may hold.
     #[serde(rename = "memoryBudgetMiB")]
     pub memory_budget_mib: u64,
-    /// How many runs may execute at once.
+    /// The most runs that can be at work at once: the policy's `maxConcurrent`, and no more than the machine's processors allow, or than
+    /// four. Fewer enter while memory is short.
     pub max_concurrent: u32,
+    /// Whether the policy gives no number of its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic: bool,
     /// The memory the holders reserve, in MiB. A holder whose ceiling cannot be told counts as the
     /// whole budget, so with a holder that has no `envelope` this is a maximum, and it can be above
-    /// `memoryBudgetMiB`. It counts every held slot, also those over a `maxConcurrent` lowered since.
+    /// `memoryBudgetMiB`. It counts every held slot, also those over a `maxConcurrent` lowered since, and not the 128 MiB that the budget
+    /// also covers for each virtual machine.
     #[serde(rename = "heldMiB")]
     pub held_mib: u64,
+}
+
+/// The memory of the machine the queue is on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineStatus {
+    #[serde(rename = "memoryMiB")]
+    pub memory_mib: u64,
+    /// What a new process could take, in MiB.
+    #[serde(rename = "availableMiB")]
+    pub available_mib: u64,
+    /// How short of memory the system says that it is.
+    pub pressure: Pressure,
+    /// How many more runs that ask for no ceiling and no backend of their own would enter now.
+    pub room_for: u32,
 }
 
 /// One run of the queue or the journal.
@@ -123,6 +148,12 @@ pub struct StatusEntry {
     /// of how the run ended. [`run_data::read`](crate::run_data::read) gives it whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<VerificationBrief>,
+    /// What a run that holds a slot uses. Absent when it did not say so in the last ten seconds, as before its command starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    /// What a run that waits is waiting for. Absent until it knows, and for a run of an older version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<WaitsFor>,
 }
 
 /// The status of the data directory `data`, with at most `recent` runs that ended. Creates nothing in a
@@ -135,11 +166,26 @@ pub struct StatusEntry {
 /// policy is missing or invalid, when a file cannot be read, or when another process holds the journal
 /// for over [`journal::LOCK_WAIT`].
 pub fn read(data: &Path, recent: usize) -> Result<Status, Refusal> {
+    read_on(data, recent, || None)
+}
+
+/// [`read`] with what `machine` says of the machine, and without it when that is `None`: runs are then said to go one at a time. It is asked
+/// after the queue and what the runs use are read, as an admission does, so that no memory is shown as free twice.
+pub fn read_on(
+    data: &Path,
+    recent: usize,
+    machine: impl FnOnce() -> Option<Machine>,
+) -> Result<Status, Refusal> {
     check_recent(recent, MAX_READ)?;
     data::check_private(&data::canonical(data))?;
-    let policy = Policy::load(&data::policy_path(data))?.queue;
+    let policy = Policy::load(&data::policy_path(data))?;
     // The queue first: a run recorded between the two reads is then shown twice, never missed.
-    let queue = queue::snapshot(&data::queue_dir(data)).map_err(no_queue)?;
+    let queue_dir = data::queue_dir(data);
+    let queue = queue::snapshot(&queue_dir).map_err(no_queue)?;
+    let usage =
+        |held: &Option<StoredEntry>| queue::usage(&queue_dir, held.as_ref()?, &Timestamp::now());
+    let usage: Vec<Option<Usage>> = queue.holders.iter().map(usage).collect();
+    let machine = machine();
     let last = journal::recent(data, recent).map_err(no_journal)?;
     let ids: Vec<&str> = last.iter().map(|e| e.id.as_str()).collect();
     // Beside what is asked: a file of answers that cannot be read hides no run.
@@ -154,24 +200,48 @@ pub fn read(data: &Path, recent: usize) -> Result<Status, Refusal> {
             ..ended(entry, &taken_at)
         }
     };
-    let ceiling = |entry: &Option<StoredEntry>| entry.as_ref()?.data.get("ceilingMiB")?.as_u64();
-    let held_mib = queue
-        .holders
-        .iter()
-        .map(|h| ceiling(h).unwrap_or(policy.memory_budget_mib))
-        .fold(0, u64::saturating_add);
+    let budget_mib = policy.queue.memory_budget_mib;
+    let held = queue.holders.iter().zip(&usage);
+    let held: Vec<Claim> = held
+        .map(|(entry, usage)| queue::claim(entry.as_ref(), usage.as_ref(), budget_mib))
+        .collect();
+    let ceilings = held.iter().map(|h| h.ceiling_mib);
+    let held_mib = ceilings.fold(0, u64::saturating_add);
+    let rule = Rule {
+        budget_mib,
+        max_concurrent: policy.queue.max_concurrent,
+        machine,
+    };
+    let usual = Claim {
+        ceiling_mib: policy.memory_mib.default,
+        is_vm: policy.backends.default != BackendId::MacosNative,
+        goes_alone: policy.backends.default == BackendId::MacosNative,
+        host_mib: None,
+    };
+    let machine = machine.map(|m| MachineStatus {
+        memory_mib: m.memory_mib,
+        available_mib: m.available_mib,
+        pressure: m.pressure,
+        room_for: rule.room_for(&held, &usual),
+    });
     Ok(Status {
         format_version: FORMAT_VERSION,
         taken_at: taken_at.rfc3339(),
         budget: Budget {
-            memory_budget_mib: policy.memory_budget_mib,
-            max_concurrent: policy.max_concurrent,
+            memory_budget_mib: budget_mib,
+            max_concurrent: rule.most_at_once(),
+            automatic: policy.queue.max_concurrent.is_none(),
             held_mib,
         },
+        machine,
         holders: queue
             .holders
             .into_iter()
-            .map(|e| queued(e, &taken_at))
+            .zip(usage)
+            .map(|(entry, usage)| StatusEntry {
+                usage,
+                ..queued(entry, &taken_at)
+            })
             .collect(),
         waiters: queue
             .waiters
@@ -202,13 +272,18 @@ pub(crate) fn no_journal(e: std::io::Error) -> Refusal {
     Refusal::unkeyed(format!("cannot read the journal: {e}"))
 }
 
-/// The view of a run that holds a slot or waits, without its command; `None` is a slot that cannot be read.
+/// The view of a run that holds a slot or waits, without its command, and with what it waits for beside its entry; `None` is a slot that cannot be read.
 pub(crate) fn queued(mut entry: Option<StoredEntry>, taken_at: &Timestamp) -> StatusEntry {
     if let Some(data) = entry.as_mut().and_then(|e| e.data.as_object_mut()) {
         data.remove("argv");
         data.remove("argvCut");
     }
-    view(entry, taken_at)
+    let data = entry.as_mut().and_then(|e| e.data.as_object_mut());
+    let waits_for = data.and_then(|d| d.remove("waitsFor"));
+    StatusEntry {
+        waits_for: waits_for.and_then(|w| serde_json::from_value(w).ok()),
+        ..view(entry, taken_at)
+    }
 }
 
 /// The view of a run that ended, with the sizes of what it printed in place of the text.
@@ -281,12 +356,12 @@ fn bare_packages(packages: &mut Value) -> bool {
 }
 
 /// The output of `status` and `sandbox_status` over this process's data directory, and whether it is a
-/// document: a [`Status`], or [`refused`], which also answers a `recent` over [`MAX_RECENT`].
-pub fn output(recent: Option<usize>) -> (Value, bool) {
+/// document: a [`Status`] on `machine`, or [`refused`], which also answers a `recent` over [`MAX_RECENT`].
+pub fn output(recent: Option<usize>, machine: fn() -> Option<Machine>) -> (Value, bool) {
     let recent = recent.unwrap_or(DEFAULT_RECENT);
     let read_checked = |dir: PathBuf| {
         check_recent(recent, MAX_RECENT)?;
-        read(&dir, recent)
+        read_on(&dir, recent, machine)
     };
     match data::data_dir().and_then(read_checked) {
         Ok(status) => (
@@ -323,6 +398,8 @@ fn view(entry: Option<StoredEntry>, taken_at: &Timestamp) -> StatusEntry {
         omitted: None,
         clipped,
         verification: None,
+        usage: None,
+        waits_for: None,
     }
 }
 
@@ -517,7 +594,7 @@ mod tests {
     fn hold(data: &Path, ceiling_mib: u64) -> (Slot, QueueEntry) {
         let run = RunContext::mint(Entry::Cli, None, false);
         let entry = QueueEntry::waiting(&run, BackendId::AppleContainer, ceiling_mib);
-        let queue = Queue::new(data::queue_dir(data), 4096, 1);
+        let queue = Queue::new(data::queue_dir(data), &Policy::default().queue, || None);
         (queue.acquire(&entry, None).unwrap().0, entry)
     }
 
@@ -598,6 +675,7 @@ mod tests {
             Budget {
                 memory_budget_mib: 4096,
                 max_concurrent: 1,
+                automatic: true,
                 held_mib: 512
             }
         );
@@ -726,9 +804,9 @@ mod tests {
         let stop = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|s| {
             s.spawn(|| {
-                let queue = Queue::new(data::queue_dir(&data), 4096, 1);
+                let queue = Queue::new(data::queue_dir(&data), &Policy::default().queue, || None);
                 let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
-                assert!(queue.acquire_unless(&entry, None, &stopped).is_err());
+                assert!(queue.acquire_unless(&entry, None, None, &stopped).is_err());
             });
             let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let mut status = read(&data, 20);
@@ -1242,5 +1320,112 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink("/nowhere", &path).unwrap();
         assert_eq!(shown().verification, None);
+    }
+
+    /// The machine, the use of a holder and what a waiter waits for are beside their entries, and the reader makes no folder.
+    #[test]
+    fn the_machine_and_what_the_runs_use_are_shown() {
+        let (_t, data) = data();
+        let (slot, _) = hold(&data, 512);
+        let machine = |available_mib| {
+            move || {
+                Some(Machine {
+                    memory_mib: 24576,
+                    available_mib,
+                    pressure: Pressure::Normal,
+                    processors: 12,
+                })
+            }
+        };
+        let read = |available_mib| {
+            let status = read_on(&data, 0, machine(available_mib)).unwrap();
+            let value = serde_json::to_value(&status).unwrap();
+            let errors = schema_errors(&schema_of(Document::Status), &value);
+            assert!(errors.is_empty(), "{errors:?}");
+            value
+        };
+        let shown = read(20000);
+        assert!(!data.join("usage").exists());
+        assert_eq!(
+            shown["budget"],
+            json!({"memoryBudgetMiB": 4096, "maxConcurrent": 4, "automatic": true, "heldMiB": 512})
+        );
+        assert_eq!(
+            shown["machine"],
+            json!({"memoryMiB": 24576, "availableMiB": 20000, "pressure": "normal", "roomFor": 3})
+        );
+        assert!(shown["holders"][0].get("usage").is_none());
+        // A tenth, one more, and the whole of the one at work, which has said nothing yet.
+        assert_eq!(read(2458 + 640 + 639)["machine"]["roomFor"], 0);
+        slot.uses(crate::backend::Used {
+            memory: Some(3 << 20),
+            host: 240 << 20,
+        });
+        // Said after the queue was read, and so not part of what is shown.
+        let later = read_on(&data, 0, || {
+            slot.uses(crate::backend::Used {
+                memory: None,
+                host: 600 << 20,
+            });
+            machine(2458 + 640 + 639)()
+        });
+        let shown = serde_json::to_value(later.unwrap()).unwrap();
+        assert_eq!(shown["machine"]["roomFor"], 1);
+        let usage = &shown["holders"][0]["usage"];
+        assert_eq!(
+            (&usage["memoryMiB"], &usage["hostMiB"]),
+            (&json!(3), &json!(240))
+        );
+
+        // Native runs are the usual ones: one beside the container run, and none beside another of theirs.
+        let mut policy = Policy::default();
+        policy.backends.allowed.push(BackendId::MacosNative);
+        policy.backends.default = BackendId::MacosNative;
+        let text = serde_json::to_string(&policy).unwrap();
+        std::fs::write(data::policy_path(&data), text).unwrap();
+        assert_eq!(read(20000)["machine"]["roomFor"], 1);
+        let mut native = fixture("queue-holder.json");
+        native["data"]["backend"] = json!("macos-native");
+        std::fs::write(data.join("queue/slot-0"), native.to_string()).unwrap();
+        assert_eq!(read(20000)["machine"]["roomFor"], 0);
+
+        let mut waiter = fixture("queue-waiter.json");
+        for (word, want) in [("memory", json!("memory")), ("a later word", Value::Null)] {
+            waiter["data"]["waitsFor"] = json!(word);
+            let entry = serde_json::from_value(waiter.clone()).unwrap();
+            let shown = queued(Some(entry), &Timestamp::now());
+            assert!(
+                shown
+                    .envelope
+                    .as_ref()
+                    .unwrap()
+                    .data
+                    .get("waitsFor")
+                    .is_none()
+            );
+            assert_eq!(serde_json::to_value(&shown).unwrap()["waitsFor"], want);
+        }
+    }
+
+    #[test]
+    fn a_number_in_the_policy_is_a_limit_and_never_more_than_four() {
+        let (_t, data) = data();
+        let mut policy = Policy::default();
+        for (number, want) in [(1, 1), (9, 4)] {
+            policy.queue.max_concurrent = Some(number);
+            std::fs::write(
+                data::policy_path(&data),
+                serde_json::to_string(&policy).unwrap(),
+            )
+            .unwrap();
+            let machine = Machine {
+                memory_mib: 24576,
+                available_mib: 20000,
+                pressure: Pressure::Normal,
+                processors: 12,
+            };
+            let budget = read_on(&data, 0, || Some(machine)).unwrap().budget;
+            assert_eq!((budget.max_concurrent, budget.automatic), (want, false));
+        }
     }
 }

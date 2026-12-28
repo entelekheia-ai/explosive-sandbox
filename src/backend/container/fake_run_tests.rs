@@ -43,6 +43,7 @@ case "$*" in
   case $ES_FAKE_CASE in
   vm-dies) end_vm; exit 137 ;;
   client-killed) kill -9 $$ ;;
+  later-memory-hangs) sleep 3 ;;
   release-fails | timeout-*) until [ -e "$d/killed" ]; do up || exit 137; sleep 0.02; done; exit 137 ;;
   esac ;;
 *"echo go > "*)
@@ -67,6 +68,15 @@ case "$*" in
   printf "== memory.peak\n10485760\n== memory.events\noom_kill $oom\n== pids.peak\n3\n== pids.events\nmax 0\n"
   [ "$ES_FAKE_CASE" != vm-gone-after-counters ] || end_vm ;;
 *cgroup.kill*) : > "$d/killed" ;;
+*"< memory.current"*)
+  echo $$ >> "$d/memory.pid"
+  case $ES_FAKE_CASE in
+  *memory-hangs) exec sleep 60 ;;
+  *memory-ends) echo 7000000000; exit ;;
+  *memory-floods) exec yes 7000000000 ;;
+  *memory-lies) echo 7000000000 of memory; exec sleep 60 ;;
+  esac
+  while [ -d "$d" ]; do echo 7000000000; sleep 1; done ;;
 *) echo "the fake does not know: $*" >&2; exit 64 ;;
 esac
 "#;
@@ -110,6 +120,23 @@ fn pid_in(rig: &Path, name: &str) -> libc::pid_t {
     pid.trim().parse().unwrap()
 }
 
+/// Keeps what the backend tells it.
+struct Told<'a> {
+    starts: &'a std::cell::Cell<u32>,
+    uses: std::cell::RefCell<Vec<Used>>,
+}
+
+impl Caller for Told<'_> {
+    fn started(&self) -> bool {
+        self.starts.set(self.starts.get() + 1);
+        true
+    }
+
+    fn uses(&self, used: Used) {
+        self.uses.borrow_mut().push(used);
+    }
+}
+
 /// Not a test of its own: the process [`run_case`] starts, which runs the backend and leaves the verdict
 /// in the rig. Without the rig it does nothing.
 #[test]
@@ -128,10 +155,31 @@ fn the_run_itself() {
     let enforced = backend.enforced(&run);
     let stage = Stage::create(&rig.join("work"), "fake", None, &run.files, None).unwrap();
     let starts = std::cell::Cell::new(0);
-    let verdict = match backend.run(&run, &stage, &|| starts.set(starts.get() + 1)) {
+    let caller = Told {
+        starts: &starts,
+        uses: std::cell::RefCell::new(Vec::new()),
+    };
+    let verdict = match backend.run(&run, &stage, &caller) {
         Ok(r) => Verdict::finished(&r.observations, backend.id(), enforced, r.outcome),
         Err(r) => Verdict::refused(r, Some(backend.id()), Some(enforced)),
     };
+    let uses = caller.uses.into_inner();
+    std::fs::write(rig.join("uses"), format!("{uses:?}")).unwrap();
+    if let Ok(clients) = std::fs::read_to_string(rig.join("memory.pid")) {
+        assert_eq!(clients.lines().count(), 1, "one client for the whole run");
+        assert!(!is_up(&rig, "memory.pid"), "the client outlived the run");
+        // Of a guest that says a number that the host does not measure.
+        let said = uses.iter().filter_map(|u| u.memory);
+        assert!(said.clone().all(|m| m == 7_000_000_000), "{uses:?}");
+        assert!(
+            uses.iter().all(|u| u.host > 0 && u.host < 1 << 30),
+            "{uses:?}"
+        );
+        let case = std::env::var("ES_FAKE_CASE").unwrap();
+        let has_number = !case.ends_with("hangs") && !case.ends_with("lies");
+        assert_eq!(said.count() > 0, has_number, "{case}: {uses:?}");
+        assert!(!uses.is_empty(), "{case}");
+    }
     // Asked here, where the slot of the queue would be let go.
     let kept = std::env::var("ES_FAKE_CASE").unwrap() == "timeout-two-vms";
     assert_eq!(is_up(&rig, "vm.pid"), kept, "the VM at the end");
@@ -326,6 +374,48 @@ fn a_timeout_stands_when_the_counters_are_lost() {
     assert_eq!(v.verdict, VerdictKind::Timeout, "{v:?}");
     assert_eq!((v.peak_mib, v.interruption.as_deref()), (None, None));
     assert_kept(&v);
+}
+
+/// Class: what the guest does to the one client that prints its memory. The run is as without it, and still says what the host measured;
+/// [`the_run_itself`] looks at that, and that the client is gone.
+#[test]
+fn a_client_of_the_memory_costs_the_number_alone_and_ends_with_the_run() {
+    std::thread::scope(|s| {
+        for case in ["", "-hangs", "-ends", "-floods", "-lies"] {
+            s.spawn(move || {
+                let v = run_case(&format!("timeout-memory{case}"), 5000);
+                assert_eq!(v.verdict, VerdictKind::Timeout, "{case}: {v:?}");
+                assert!((5000..8000).contains(&v.duration_ms), "{case}: {v:?}");
+                assert_kept(&v);
+            });
+        }
+        let v = run_case("later-memory-hangs", 20_000);
+        assert_eq!(v.verdict, VerdictKind::Ok, "{v:?}");
+        assert!(v.duration_ms < 6000, "{v:?}");
+    });
+}
+
+#[test]
+fn only_a_line_that_is_a_number_is_read() {
+    let mut printed = &b"0\n18446744073709551615\n+1\n"[..];
+    assert_eq!(next_number(&mut printed), Some(0));
+    assert_eq!(next_number(&mut printed), Some(u64::MAX));
+    assert_eq!(next_number(&mut printed), None);
+    let long = [b'1'; 100];
+    let mut left = &long[..];
+    assert_eq!(next_number(&mut left), None);
+    assert_eq!(left.len(), 79, "no more than a number is read");
+    for text in [
+        "",
+        "\n",
+        "1",
+        " 1\n",
+        "1 2\n",
+        "99999999999999999999\n",
+        "\u{661}\n",
+    ] {
+        assert_eq!(next_number(&mut text.as_bytes()), None, "{text:?}");
+    }
 }
 
 /// A `container` whose signature is no longer valid is not started, for a stop neither: it is asked for again until

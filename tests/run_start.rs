@@ -79,8 +79,8 @@ fn native(rig: &Rig, seconds: &str) -> Value {
     })
 }
 
-/// The second run, over a data directory of its own, has a slot at once and then waits for the first to let go
-/// of the user's lock: all that time it is prepared and not started.
+/// The second run, over a data directory of its own whose slots are all free, waits for the first to let go of the user's
+/// lock: all that time it has none.
 #[test]
 fn a_native_run_behind_the_users_lock_has_no_start_until_it_starts() {
     let (first, second) = (native_rig(), native_rig());
@@ -88,11 +88,12 @@ fn a_native_run_behind_the_users_lock_has_no_start_until_it_starts() {
     let before = holder(&first, started);
     assert_eq!(before["timeoutMs"], 30000);
     let b = Run::start(&second, &native(&second, "2"));
-    let waiting = holder(&second, |_| true);
-    assert!(!started(&waiting), "{waiting}");
+    common::wait_for("the second to wait for the first", || {
+        common::status(&second)["waiters"][0]["waitsFor"] == "native"
+    });
     std::thread::sleep(Duration::from_secs(1));
-    let waiting = holder(&second, |_| true);
-    assert!(!started(&waiting), "{waiting}");
+    let waiting = common::status(&second);
+    assert_eq!(waiting["holders"], json!([]), "{waiting}");
     let a = a.verdict();
     let after = holder(&second, started);
     // The first had 4 s to run: RFC 3339 in UTC compares as text.
