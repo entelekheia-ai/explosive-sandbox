@@ -30,7 +30,7 @@ vibe-ops-template: plan@3
 `verify` says whether the packages a project had installed are the published ones, and it knows npm's alone. This plan turns that
 into an engine: one part that reads, compares and answers within bounds, the same for all, and a small adapter for each package
 manager that says where its packages are and what vouches for them. npm and pnpm move into it first, with nothing changed for who
-uses them. Rust's crates and Swift's packages come next, then Python's wheels. The next one should cost an adapter and its tests, and no new answer.
+uses them. Rust's crates and Swift's packages come next, and Python's wheels are measured. The next one should cost an adapter and its tests, and no new answer.
 
 ## Goals
 
@@ -49,7 +49,7 @@ uses them. Rust's crates and Swift's packages come next, then Python's wheels. T
 - An adapter for cargo, for crates vendored in the project.
 - An adapter for SwiftPM, whose packages are folders of a git commit and not archives.
 - The whole scale. An adapter comes in with every step its package manager has something for, and none is left for later.
-- An adapter for Python, after a measurement of what an installed environment leaves to compare.
+- A measurement of what an installed environment of Python leaves to compare. The adapter is [Plan-011](./011-the-packages-of-python.md).
 - One battery of hostile cases that every adapter passes.
 
 ### Out of scope
@@ -230,8 +230,7 @@ the code in its new place.
       asked; a tag that now leads to another commit is `differs`; a file changed, added and removed in a package, another commit under the same version, a
       clone whose `.git` has a setting of its own and a `Package.resolved` that is not the commit's are each told; and the battery passes. A
       security review on the strongest model reads it before it merges. Dossier: [048](../tasks/048-the-packages-of-swift.md).
-- [ ] **Track 5 — Python.** The measurement, on five public projects, and a decision recorded here. Then the adapter, if it is worth it,
-      with the same acceptance as cargo's and with `signed` for the files that have a statement.
+- [x] **Track 5 — Python.** The measurement, on five public projects and three more, and a decision recorded here: the adapter is worth it, and has [Plan-011](./011-the-packages-of-python.md) of its own. Dossier: [049](../tasks/049-the-measurement-of-python.md).
 - [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file itself is
       kept. Stays unchecked until the plan is actually closed; a track list that is otherwise complete but has
       this box open is not finished.
@@ -337,6 +336,10 @@ the code in its new place.
   Rationale: the maintainer's ruling. The names can be private, so npm is not asked, and projects behind a mirror keep their answer. A signature in npm's cache that is against a package still makes the
   run `differs`. The other way was `unconfirmed`.
   Date / Author: 2026-12-26 / Danilo Borges
+
+- Decision: Python's adapter leaves this plan for [Plan-011](./011-the-packages-of-python.md), and comes after the release that has Swift.
+  Rationale: the maintainer's ruling, on the measurement. A plain folder made by `--target` can be compared, an environment cannot, and the reader of zip archives and four forms of lockfile are work of their own.
+  Date / Author: 2026-12-27 / Danilo Borges
 
 ## Outcomes & Retrospective
 

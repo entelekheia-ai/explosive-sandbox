@@ -16,7 +16,7 @@ vibe-ops-template: task@3
 
 | Field | Value |
 |---|---|
-| Status | In Progress |
+| Status | Done |
 | Created | 2026-12-27 |
 | Author | Danilo Borges |
 | Issue | none; the plan holds the summary |
@@ -70,6 +70,36 @@ There is no link and no Python in it, it is made on a Mac for Linux, and a conta
   that the repository is the one PyPI says publishes the package, which is PyPI's word. The roots change, some once a year.
 - The library made for it brings 22 direct dependencies. One written here for this alone would be some hundreds of lines of the kind that is easy to get wrong.
 
+### A second measurement, on three other projects
+
+pydantic, poetry and pdm, in Linux containers with Python 3.14 and 3.15, uv 0.14.0, pip 26.3, poetry 2.5.3 and pdm 2.30.0. Each wheel was first held against the lockfile's SHA-256.
+
+| Installed by | Packages | Every file of the wheel, unchanged | Added |
+|---|---|---|---|
+| uv, `--target` | 145 | 145 | `INSTALLER`, `REQUESTED`, `.lock`, 62 commands |
+| pip, `--target` | 145 | 145 | the same without `.lock`, and 5,081 `.pyc` |
+| pip, `--target --no-compile` | 145 | 145 | no `.pyc` |
+| poetry, `.venv` | 69 | 68 | `INSTALLER`; the odd one is pip, which came with the environment |
+| pdm, `.venv` and `__pypackages__` | 88 | 88 | `INSTALLER`, and `REQUESTED` in 33 |
+| uv, ten wheels chosen to break this | 10 | 9 | |
+
+- `RECORD` is written anew by all. pip's names commands where `--target` did not put them.
+- The tenth wheel has a script of its own that starts with `#!python`: uv, pip and poetry write the path of a Python in that line.
+- pip's cache has each wheel whole, 145 of 145 with the lockfile's hash. poetry's has whole wheels too. pdm's is a database, which was not opened.
+- pip's `.pyc`, made again by the same Python, have the same code, and 3% have other bytes.
+- Only a source archive: 27 of 2,704 entries of eleven public `uv.lock` files, and 4 of the 1,000 most used packages.
+
+What runs and is no package's file, planted in a folder on `PYTHONPATH`:
+
+| Planted | Runs |
+|---|---|
+| `sitecustomize.py`, `usercustomize.py` | as Python starts |
+| `functools.py`, as a module of the standard library | in its place |
+| a folder `six/` beside `six.py` | in its place |
+| a `.pyc` in `__pycache__` with other code, and the time and size of the source | in the place of the source |
+| a `.pyc` with no source beside it | yes |
+| a `.pth` with an import | no; in a `.venv`, as Python starts |
+
 ## What an adapter would take
 
 - The engine reads one more kind of archive, a zip.
@@ -85,7 +115,7 @@ all the rest, brings keys that change, and says of a wheel only which repository
 ## Implementation order
 
 - [x] P0 — the measurement
-- [ ] P0 — the maintainer's decision
+- [x] P0 — the maintainer's decision: the plain folder, with no signatures, in [Plan-011](../plans/011-the-packages-of-python.md), after the release that has Swift
 
 ## Surprises & Discoveries
 
