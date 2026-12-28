@@ -53,7 +53,7 @@ By the maintainer:
 - The eleven items, and that they come before the release.
 - **`Always allow` puts the folder in `projectPaths`.** With nobody to ask, the refusal is as before.
 - **A certificate that a model asks for needs a person's yes.** With nobody there, none is saved. In `sandbox_run` the question comes before the run.
-- **The description is required from a model.** It is shown as the model's text and never without the command itself.
+- **The description is required from a model.** It is shown as the model's text, in the lists beside the command itself.
 - **The tone** of the questions, of the app's screens and of the skill: direct, active, affirmative, one idea a line.
 
 Reversible details, by the coordination of the work or by this task:
@@ -79,8 +79,7 @@ Reversible details, by the coordination of the work or by this task:
 
 - Ruling: the status that a model reads says neither the command nor the description of a run that lives; the app and the pane, which a person looks at, show both — a model of one project
   could else read the command of another's run at work — cost if wrong: a model asks the person what is running.
-- Ruling: a certificate or a folder whose text cannot be shown whole is answered no, with a notice, and a command over 1000 characters is one — cost if wrong: a script in the command has to
-  move to a file.
+- Ruling: a certificate or a folder whose text cannot be shown whole is answered no, with a notice — cost if wrong: such a folder is added in the app.
 - Ruling: a certificate that nobody said yes to does not stop its run: the run goes on and leaves none — cost if wrong: a run made for nothing but its certificate.
 - Ruling: the plugin asks the program what a call needs (`needs`), and passes each yes with the folder that was shown — cost if wrong: one more start of the program for each call.
 - Observation: the engine's question has a chip of 12 characters at most; "💥 Sandbox" is 10 as JavaScript counts. It was not seen in the real window yet.
@@ -92,7 +91,8 @@ Reversible details, by the coordination of the work or by this task:
   is verified in the app or a terminal.
 - Ruling: no hidden folder of the home can be admitted for good, in place of a list of the known ones — cost if wrong: a project kept in one is allowed once each time, or by hand in the app.
 - Observation: the first use of the skill by an agent that knew only its text found four gaps, and that a project with no repository was told that nobody had said yes.
-- Open: whether the question about a folder also names the files, the network, the variables and the native backend that the model asked for. Its text is the maintainer's.
+- Decision of the maintainer, 2026-12-28: the question about a folder shows the folder, the description and, when the run has it, that it has network access. The review had pointed out that the question
+  does not tell everything the model asked for: its own files, variables, the native backend. The command, which was in the question, leaves it too, and stays in the app and in the pane.
 - Reviewed: d306961..e305795, in two more passes by the same reviewer. The first found that a fix let a certificate be written with no yes when a link moved at the right moment. `declare` itself
   takes on whose word it writes now, and refuses nobody's; a hundred tries of the same attack wrote none.
 - Deferred minor: after the project is copied, its repository is still read by its path, so a folder swapped at that moment puts another commit in the journal. No certificate comes of it.

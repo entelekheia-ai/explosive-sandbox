@@ -59,7 +59,18 @@ fn is_not_admitted(answer: &Value) -> bool {
 fn a_folder_is_allowed_for_one_run_as_it_is_and_no_other() {
     let (rig, project) = world();
     let asks = needs(&rig, &spec(&project));
-    assert_eq!(asks["folder"], json!({"folder": project, "always": true}));
+    let mut folder = json!({"folder": project, "always": true, "network": false});
+    assert_eq!(asks["folder"], folder);
+    // Whether it has the network is what the program resolved, and not what the request says of itself.
+    let mut open = common::policy(&rig.root.join("admitted"), &[], "none:none");
+    open["networks"] = json!(["offline", "net-client"]);
+    rig.write_policy(&open);
+    let mut online = spec(&project);
+    online["network"] = json!("net-client");
+    folder["network"] = json!(true);
+    assert_eq!(needs(&rig, &online)["folder"], folder);
+    folder["network"] = json!(false);
+    assert_eq!(needs(&rig, &spec(&project))["folder"], folder);
     let whole = project.to_str().unwrap();
     let yes = format!("--folder-approved={whole}");
     assert!(is_not_admitted(&run(&rig, &[], &spec(&project))));

@@ -12,7 +12,7 @@ use crate::data;
 use crate::document::validate_with;
 use crate::mcp;
 use crate::policy::{ContainerService, Policy, Refusal, VerifyNetwork};
-use crate::spec::RunSpec;
+use crate::spec::{NetworkProfile, RunSpec};
 
 /// What a person said yes to, for one call. Each is a canonical path.
 #[derive(Debug, Clone, Default)]
@@ -124,11 +124,13 @@ pub fn needs(name: &str, text: &str, secure: bool) -> serde_json::Value {
                 let Some(folder) = &project else {
                     return nothing();
                 };
-                if policy.admits_project(folder)
-                    || validate_with(&spec, &path, Some(folder)).is_err()
-                {
+                if policy.admits_project(folder) {
                     return nothing();
                 }
+                let Ok((_, run)) = validate_with(&spec, &path, Some(folder)) else {
+                    return nothing();
+                };
+                let network = run.network != NetworkProfile::Offline;
                 let home = native::user_home();
                 let data = data::data_dir().map(|data| data::canonical(&data));
                 let always = home
@@ -136,7 +138,7 @@ pub fn needs(name: &str, text: &str, secure: bool) -> serde_json::Value {
                     .is_some_and(|(home, data)| may_always(folder, &home, &data));
                 out.insert(
                     "folder".into(),
-                    serde_json::json!({"folder": folder, "always": always}),
+                    serde_json::json!({"folder": folder, "always": always, "network": network}),
                 );
             }
             let request = asked

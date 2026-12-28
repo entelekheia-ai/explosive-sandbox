@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, test } from 'claude-code/testing'
 import {
-  ALWAYS, argumentsOf, callArguments, certificateQuestion, CHECK, commandLine, DENY, folderQuestion, HEADER, KERNEL_QUESTION, networkQuestion, NO_CERTIFICATE, OFFLINE, ONCE, OUTPUT,
+  ALWAYS, argumentsOf, callArguments, certificateQuestion, CHECK, DENY, folderQuestion, HEADER, KERNEL_QUESTION, networkQuestion, NO_CERTIFICATE, OFFLINE, ONCE, OUTPUT,
   registerTools, RUN, SAVE, SAVE_IT, START, startFor, START_QUESTION, START_WITH_KERNEL, STATUS,
   understand, VALIDATE, VERIFY,
 } from './tools'
@@ -91,7 +91,7 @@ test('a model cannot approve itself', async ($, on) => {
 test('each thing is asked in its turn before the run, and only a yes to it approves it', async ($, on) => {
   const seen = engine(on, Array(8).fill(ok), { folder, network, certificate }, [ONCE, ONCE, SAVE_IT, ONCE, OFFLINE, NO_CERTIFICATE, DENY, 'yes, allow it'])
   const args = { argv: ['npm', 'test'], description: 'Runs the tests' }
-  const all = [folderQuestion('/work/a', args), networkQuestion('/a'), certificateQuestion(certificate)]
+  const all = [folderQuestion(folder, args.description), networkQuestion('/a'), certificateQuestion(certificate)]
   await call($, RUN, args)
   expect(seen.questions).toEqual(all)
   expect(words(seen)).toEqual(['--folder-approved=/work/a', '--network-approved=/a', '--certificate-approved=/work'])
@@ -138,8 +138,6 @@ test('what cannot be shown whole and as it is, is not asked about, and the answe
     [{ folder: { ...folder, folder: '/w/client ' } }, args],
     [{ folder }, { ...args, description: 'a\nCommand: true' }],
     [{ folder }, { ...args, description: 'a\u202eb' }],
-    [{ folder }, { ...args, argv: ['sh', '-c', 'x'.repeat(1001)] }],
-    [{ folder }, { ...args, argv: ['sh', 1] }],
     [{ network: { folder: '/a\u2028b' } }, args],
     [{ certificate: { ...certificate, about: 'a\u202eb' } }, args],
     [{ certificate: { ...certificate, reading: 'a\r\nFolder: "/b"' } }, args],
@@ -156,17 +154,13 @@ test('what cannot be shown whole and as it is, is not asked about, and the answe
 })
 
 test('the questions are the ones that were approved', async () => {
-  expect(folderQuestion('/work/a', { description: 'Runs  the tests', argv: ['npm', 'test'] })).toBe(
-    'Allow access to this folder?\n"/work/a"\n\nRun: Runs the tests\nCommand: npm test\n\nIt runs on a copy, and Claude reads the result.',
-  )
+  const asked = (network: boolean) => folderQuestion({ ...folder, network }, 'Runs  the tests')
+  expect(asked(false)).toBe('Allow access to this folder?\n"/work/a"\n\nRun: Runs the tests\n\nIt runs on a copy, and Claude reads the result.')
+  expect(asked(true)).toBe('Allow access to this folder?\n"/work/a"\n\nRun: Runs the tests\nWith network access\n\nIt runs on a copy, and Claude reads the result.')
   expect(certificateQuestion(certificate)).toBe(
     'Save this certificate? Anyone who sees the repository can read it.\n\nTested: Hostile input\nConclusion: No input crashed it\n\nFolder: "/work"',
   )
   expect(certificateQuestion({ ...certificate, elsewhere: true })).toContain('Anyone who sees the folder can')
-  expect(commandLine(['sh', '-c', "echo 'a'\nrm -rf /\u202e"])).toBe("sh -c 'echo '\\''a'\\''⟨U+000A⟩rm -rf /⟨U+202E⟩'")
-  // Two commands that are not the same never read the same.
-  const all = [['a', 'b  c'], ['a', 'b c'], ['a', 'b\u00a0c'], ['a', 'b\\nc'], ['a', 'b\nc'], ['a', 'b⟨U+000A⟩c'], ['a b', 'c'], ['a', 'b', 'c'], ['a', ' b c']]
-  expect(new Set(all.map(commandLine)).size).toBe(all.length)
   // The chip has room for twelve, and an emoji counts as two.
   expect(HEADER.length).toBeLessThanOrEqual(12)
 })

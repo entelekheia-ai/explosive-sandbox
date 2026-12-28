@@ -14,9 +14,8 @@ asked for, a certificate.
 
 Call `sandbox_run`. Give it:
 
-- `description`: one plain sentence, 120 characters at most, that says what the run is for. The user reads it beside the command, before saying yes.
-- `argv`: the command. Put a script in `files` and call it, so the command stays short enough for the user to read. A command over 1000 characters is refused
-  when the user has to be asked.
+- `description`: one plain sentence, 120 characters at most, that says what the run is for. The user reads it before saying yes to a new folder.
+- `argv`: the command. Put a script in `files` and call it, so the command stays short in the history.
 - `project`: the folder to test. The run works on a copy.
 - `files`: your own scripts, under `.explosive-sandbox/tests/`. `sandbox_verify` counts the files there apart from the project's.
 
@@ -102,7 +101,7 @@ The answer has the file's path, or `none` with the reason. Tell the user either.
 
 ## Checklist
 
-- [ ] The description says what the run is for, and the command is short enough to read
+- [ ] The description says what the run is for, in words the user can decide by
 - [ ] Hostile code went to `apple-container`
 - [ ] The packages were there before, and the rehearsal showed that a case ran
 - [ ] The script ends with another code than 0 on a finding

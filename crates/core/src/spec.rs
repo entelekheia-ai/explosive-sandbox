@@ -132,8 +132,8 @@ pub struct RunSpec {
     /// Requested limits.
     #[serde(default)]
     pub limits: Limits,
-    /// What this run is for, in one plain sentence. The user sees it as yours, beside the command: in the queue, in the history and when
-    /// they are asked something about the run.
+    /// What this run is for, in one plain sentence. The user sees it as yours: beside the command in the queue and the history, and
+    /// alone when they are asked to let the run use a folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = MAX_DESCRIPTION))]
     pub description: Option<String>,

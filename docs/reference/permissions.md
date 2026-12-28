@@ -5,14 +5,13 @@ harness, the answer is no.
 
 | Before | You are shown | You can answer |
 |---|---|---|
-| a run in a folder that `projectPaths` does not admit | the folder, what the agent says the run is for, and the command | Allow once, Always allow, Don't allow |
+| a run in a folder that `projectPaths` does not admit | the folder, what the agent says the run is for, and whether it has network access | Allow once, Always allow, Don't allow |
 | a check of packages on the network | the folder and what is sent | Allow once, Stay offline |
 | a start of Apple's container system | why | Start, Don't start |
 | a download of the Linux kernel | its size | Download and start, Don't download |
 | a certificate | its two texts and the folder | Save, Don't save |
 
-A text that cannot be shown whole and exactly is not shown: the answer is then no, and a notice says so. In a command, a character that you would not see is written as its number, such as
-`⟨U+000A⟩` for a line break.
+A text that cannot be shown whole and exactly is not shown: the answer is then no, and a notice says so. The run's command is in the app and in the pane.
 
 ## A folder
 

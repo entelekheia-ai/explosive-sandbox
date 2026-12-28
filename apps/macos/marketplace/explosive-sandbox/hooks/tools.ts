@@ -29,7 +29,7 @@ export function argumentsOf(e: object): Record<string, unknown> {
 
 /** What of a call waits for a person, as `needs` prints it: each folder as the program resolved it. */
 type Needs = {
-  folder?: { folder: string; always: boolean }
+  folder?: { folder: string; always: boolean; network?: boolean }
   network?: { folder: string }
   certificate?: { folder: string; elsewhere?: boolean; about: string; reading: string }
   /** Whether a stopped container system may be asked about. */
@@ -50,9 +50,6 @@ export const NOT_NOW = "Don't start"
 export const START_WITH_KERNEL = 'Download and start'
 export const NO_KERNEL = "Don't download"
 
-/** The most characters of a command that a question shows. */
-const MAX_COMMAND = 1000
-
 /**
  * `text` as one line of a question, or nothing when it cannot be shown there whole and exactly, in at most `most` characters: the person would then say yes to another
  * one. A line break could pass for a line of the question, and two spaces look like one.
@@ -61,24 +58,14 @@ export function line(text: unknown, most: number): string | undefined {
   return typeof text === 'string' && text !== '' && plain(text, most) === text ? text : undefined
 }
 
-/** What is not seen, or not as it is, and the sign that says so here: each is written as its number. */
-const UNSEEN = /[^\S ]|[\p{C}\p{Zl}\p{Zp}\p{DI}\u2800⟨]|(?<= ) |^ | $/gu
-
-/** The command in one line, as a shell would take it, with what is not seen in it as `⟨U+000A⟩`. */
-export function commandLine(argv: unknown): string | undefined {
-  if (!Array.isArray(argv) || !argv.every(item => typeof item === 'string')) return undefined
-  const all = argv.map(item => (/^[\w@%+=:,./-]+$/.test(item) ? item : `'${item.replace(/'/g, "'\\''")}'`)).join(' ')
-  return line(all.replace(UNSEEN, c => `⟨U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}⟩`), MAX_COMMAND)
-}
-
 /** The description, whose spaces mean nothing. */
 const sentence = (text: unknown) => (typeof text === 'string' ? line(text.replace(/ +/g, ' ').trim(), 120) : undefined)
 
 /** Each question is nothing when a text in it cannot be shown whole. The answer is then a no. */
-export function folderQuestion(folder: string, args: Record<string, unknown>): string | undefined {
-  const [place, run, command] = [line(folder, 400), sentence(args.description), commandLine(args.argv)]
-  if (!place || !run || !command) return undefined
-  return `Allow access to this folder?\n"${place}"\n\nRun: ${run}\nCommand: ${command}\n\nIt runs on a copy, and Claude reads the result.`
+export function folderQuestion(asked: NonNullable<Needs['folder']>, description: unknown): string | undefined {
+  const [place, run] = [line(asked.folder, 400), sentence(description)]
+  if (!place || !run) return undefined
+  return `Allow access to this folder?\n"${place}"\n\nRun: ${run}\n${asked.network ? 'With network access\n' : ''}\nIt runs on a copy, and Claude reads the result.`
 }
 export function networkQuestion(folder: string): string | undefined {
   const place = line(folder, 400)
@@ -128,7 +115,7 @@ async function words($: EngineInterface, signal: AbortSignal, tool: string, args
   const { folder, network, certificate } = await needs($, tool, args, isSecure)
   const all: string[] = []
   if (folder) {
-    const said = await chooses($, folderQuestion(folder.folder, args), folder.always ? [ONCE, ALWAYS, DENY] : [ONCE, DENY])
+    const said = await chooses($, folderQuestion(folder, args.description), folder.always ? [ONCE, ALWAYS, DENY] : [ONCE, DENY])
     if (signal.aborted) return undefined
     // Without its folder there is no run, and nothing more to ask.
     if (said === DENY) return all
