@@ -101,3 +101,6 @@ Reversible details, by the coordination of the work or by this task:
 - Observation: `/reload-plugins` loads the plugin of the app again in an open session, by Claude Code's documentation and as seen in one that had 0.3.0. When the set of tools would change it warns
   and does nothing without `--force`.
 - Reviewed: e305795..4812598, a short read of the folder's question and of what says that a run has the network: nothing was found that has it unsaid.
+- Observation: the Swift tests run over the framework that `scripts/build-xcframework.sh` last built, so a gate has to run it first. One that did not hid that the binding gives the app the command
+  of a run at work, as decided above, while its test still asked for none.
+- Deferred minor: the app does not say that the command of a run at work is cut, in the lists, when it has more than 32 arguments.

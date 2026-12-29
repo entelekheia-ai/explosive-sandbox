@@ -197,13 +197,13 @@ final class BindingTests: XCTestCase {
     XCTAssertNil(answers.standing?.refusal)
   }
 
-  func testALiveRunHasItsTimeInTheStatusAndItsCommandOnlyAlone() throws {
+  func testALiveRunHasItsTimeAndWhatItIsForInTheStatusBesideItsCommand() throws {
     let name = "r4242-0-20261210T140310123456789Z"
     try write(
       """
       {"id":"\(Self.id(10))","data":{"formatVersion":1,"localName":"\(name)",\
       "pid":4242,"entry":"cli","backend":"macos-native","ceilingMiB":512,"heldSince":"2026-12-10T14:03:12Z",\
-      "timeoutMs":60000,"startedAt":"2026-12-10T14:03:13Z","argv":["sh","-c","the sta"],"argvCut":true}}
+      "timeoutMs":60000,"startedAt":"2026-12-10T14:03:13Z","description":"Runs the tests","argv":["sh","-c","the sta"],"argvCut":true}}
       """, to: "queue/slot-0")
     let slot = open(data.appendingPathComponent("queue/slot-0").path, O_RDWR)
     XCTAssertGreaterThanOrEqual(slot, 0)
@@ -213,7 +213,9 @@ final class BindingTests: XCTestCase {
     let holder = try XCTUnwrap(try status(dataDir: data.path, recent: 0).holders.first)
     XCTAssertEqual(holder.timeoutMs, 60000)
     XCTAssertEqual(holder.startedAt, "2026-12-10T14:03:13Z")
-    XCTAssertNil(holder.argv)
+    // This status is read by a person at the app.
+    XCTAssertEqual(holder.argv, ["sh", "-c", "the sta"])
+    XCTAssertEqual(holder.description, "Runs the tests")
     XCTAssertFalse(holder.clipped)
 
     let live = try XCTUnwrap(try oneRun(dataDir: data.path, localName: name))
