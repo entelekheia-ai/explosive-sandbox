@@ -104,4 +104,5 @@ the release and the push. This track makes all of it ready, tried with ad hoc si
   failed for that under load, and use a named pipe now.
 - Deferred minor: "Open in app" in the pane opens the app in `/Applications` alone.
 - Deferred minor: the tag of a release is checked to be on the default branch only by the workflow that the tag brings; the approval of the `release` environment is the gate.
-
+- Observation: on 2026-12-28 the maintainer used the installed app in real sessions of Claude Code, answered its questions, and had a certificate saved by a model on their yes. After that `codesign
+  --verify --deep --strict` still accepts the app.

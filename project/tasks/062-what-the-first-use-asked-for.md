@@ -100,3 +100,4 @@ Reversible details, by the coordination of the work or by this task:
 - Decision of the maintainer, 2026-12-28: the pane opens with `/explosive-sandbox-status`, in place of `/sandbox-status`, which is not kept as another name.
 - Observation: `/reload-plugins` loads the plugin of the app again in an open session, by Claude Code's documentation and as seen in one that had 0.3.0. When the set of tools would change it warns
   and does nothing without `--force`.
+- Reviewed: e305795..4812598, a short read of the folder's question and of what says that a run has the network: nothing was found that has it unsaid.

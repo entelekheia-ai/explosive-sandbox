@@ -11,14 +11,15 @@ harness, the answer is no.
 | a download of the Linux kernel | its size | Download and start, Don't download |
 | a certificate | its two texts and the folder | Save, Don't save |
 
-A text that cannot be shown whole and exactly is not shown: the answer is then no, and a notice says so. The run's command is in the app and in the pane.
+A text that cannot be shown whole and exactly is not shown: the answer is then no, and a notice says so. Once the run is in
+the queue, the app and the pane show its command, unless it is secure.
 
 ## A folder
 
 "Allow once" is for that folder, for that run, and for what is asked later about that run: its output, `verify` and its certificate. When the folder's path leads elsewhere by the
 time the run starts, after a wait in the queue too, the run is refused.
 
-"Always allow" adds the folder to `projectPaths` in `policy.json`. It is not offered for the root of the disk, your home, what holds it, and
+"Always allow" adds the folder to `projectPaths` in `policy.json`. Later runs in it are not asked about, those with network access too, where the policy allows that. It is not offered for the root of the disk, your home, what holds it, and
 what programs keep keys and settings in: `~/Library`, the hidden folders of your home, such as `~/.ssh`, and what is in them. Take a folder out again in the app, under Permissions.
 
 `macos-native` also needs the folder in `nativePaths`, which no question opens.
