@@ -465,14 +465,26 @@ func history(
   /// The picture at the top of the README, `assets/app-light.png` and `app-dark.png`: copy the drawings `readme-…` there. For
   /// dates in English start it by `xcrun xctest -AppleLocale en_US -AppleLanguages '(en)' -XCTest <this test> <the .xctest>`.
   func testThePictureOfTheReadme() throws {
-    var open = Samples.entry(
-      10, "storefront", ended: 95, argv: ["npm", "test"], verdict: "ok", exitCode: 0, peak: 290, took: 48_000)
+    func said(_ what: String, _ entry: Entry) -> Entry {
+      var entry = entry
+      entry.description = what
+      return entry
+    }
+    var open = said(
+      "Runs the tests on a clean copy",
+      Samples.entry(10, "storefront", ended: 95, argv: ["npm", "test"], verdict: "ok", exitCode: 0, peak: 290, took: 48_000))
     open.answer = "verified"
     let recent = [
       open,
-      Samples.entry(12, "demo", ended: 260, argv: ["sh", "bomb.sh"], verdict: "oom", signal: 9, peak: 256, took: 1256),
-      Samples.entry(14, "handbook", ended: 540, argv: ["cargo", "test", "--workspace"], verdict: "ok", exitCode: 0, peak: 388, took: 74_000),
-      Samples.entry(16, "demo", ended: 830, argv: ["node", "parse.mjs", "loop.json"], verdict: "timeout", signal: 9, peak: 96, took: 60_000),
+      said(
+        "Contains a memory bomb",
+        Samples.entry(12, "demo", ended: 260, argv: ["sh", "bomb.sh"], verdict: "oom", signal: 9, peak: 256, took: 1256)),
+      said(
+        "Tests the whole workspace",
+        Samples.entry(14, "handbook", ended: 540, argv: ["cargo", "test", "--workspace"], verdict: "ok", exitCode: 0, peak: 388, took: 74_000)),
+      said(
+        "Feeds hostile input to the parser",
+        Samples.entry(16, "demo", ended: 830, argv: ["node", "parse.mjs", "loop.json"], verdict: "timeout", signal: 9, peak: 96, took: 60_000)),
       Samples.entry(18, "handbook", ended: 1180, argv: ["cargo", "build"], verdict: "ok", exitCode: 0, peak: 441, took: 112_000),
     ]
     let npm = PackageCounts(manager: "npm", intact: 312, altered: 0, unconfirmed: 0, doubted: 0, loose: 0)
@@ -480,7 +492,7 @@ func history(
       $0.vouched = [Vouched(manager: "npm", steps: [Step(name: "signed", count: 312)], stepsLeftOut: 0)]
     }
     let running = Samples.using(
-      212, 341, Samples.entry(1, "handbook", elapsed: 41_000, ceiling: 512, held: 41, timeout: 300_000, started: 40))
+      212, 341, said("Fuzzes the config reader", Samples.entry(1, "handbook", elapsed: 41_000, ceiling: 512, held: 41, timeout: 300_000, started: 40, argv: ["cargo", "fuzz", "run", "config"])))
     let state = QueueState.current(
       Samples.status(holders: [running], waiters: [], recent: recent, slots: 4, machine: Machine(memoryMib: 24_576, availableMib: 9000, pressure: .normal, roomFor: 3)))
     try shoot("readme", history(
