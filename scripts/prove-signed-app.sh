@@ -32,9 +32,11 @@ for name in offline net-client net-server; do
     fail "the $name launcher has not the identifier of its signer"
 done
 
-T=$(mktemp -d)
+T=$(cd "$(mktemp -d)" && pwd -P)
 trap 'rm -rf "$T"' EXIT
-cat >"$T/policy.json" <<'EOF'
+mkdir "$T/project"
+echo hello >"$T/project/file"
+cat >"$T/policy.json" <<EOF
 {
   "memoryMiB": { "default": 256, "max": 512 },
   "timeoutMs": { "default": 30000, "max": 60000 },
@@ -44,8 +46,8 @@ cat >"$T/policy.json" <<'EOF'
   "backends": { "default": "macos-native", "allowed": ["macos-native"] },
   "networks": ["offline"],
   "images": { "default": "alpine", "allowed": ["alpine"] },
-  "projectPaths": [],
-  "nativePaths": [],
+  "projectPaths": ["$T/project"],
+  "nativePaths": ["$T/project"],
   "masks": [],
   "queue": { "memoryBudgetMiB": 1024, "maxConcurrent": 1 }
 }
@@ -54,7 +56,7 @@ EOF
 # native <what it is for> <shell script>: runs it, checks that it is `ok` and quick, and leaves what it printed in $said.
 native() {
   # The scripts below have neither a quote nor a backslash.
-  printf '{"backend":"macos-native","files":{"empty":""},"argv":["/bin/sh","-c","%s"]}' "$2" >"$T/spec.json"
+  printf '{"backend":"macos-native","project":"%s","argv":["/bin/sh","-c","%s"]}' "$T/project" "$2" >"$T/spec.json"
   since=$(date +%s)
   "$BIN" run --policy "$T/policy.json" --spec "$T/spec.json" --description "$1" >"$T/verdict.json" || fail "$1: the command failed"
   took=$(($(date +%s) - since))
