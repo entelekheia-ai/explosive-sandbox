@@ -16,7 +16,7 @@ vibe-ops-template: task@3
 
 | Field | Value |
 |---|---|
-| Status | In Progress |
+| Status | Done |
 | Created | 2026-12-27 |
 | Author | Danilo Borges |
 | Issue | pending |
@@ -88,7 +88,7 @@ user's own configuration is never touched.
 - [x] P0 — items 1 to 5
 - [x] P0 — items 6 to 8
 - [x] P1 — item 9
-- [ ] P0 — item 10
+- [x] P0 — item 10: the acceptance over the real `claude` passed, the review was done and what it found is fixed, and a real session on 2026-12-28 left the seal whole
 
 ## Surprises & Discoveries
 

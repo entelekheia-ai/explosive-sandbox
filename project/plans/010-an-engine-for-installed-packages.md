@@ -200,6 +200,47 @@ let through by its name.
 PyPI's signed statements are checked by certificates that live for minutes and a public log, not by a fixed key. The measurement also says what
 checking one takes, in code and in dependencies, before the track begins to build.
 
+**What was measured.** First uv 0.13.8, on flask, starlette, pydantic-settings, fastapi and the Python SDK of the Model Context Protocol. Then uv 0.14.0, pip 26.3, poetry 2.5.3 and pdm 2.30.0
+on pydantic, poetry and pdm, in Linux containers with Python 3.14 and 3.15. Each wheel was first held against the SHA-256 in the lockfile.
+
+| Installed by | Packages | Every file of the wheel, unchanged | Added |
+|---|---|---|---|
+| uv, `--target` | 145 | 145 | `INSTALLER`, `REQUESTED`, `.lock`, 62 commands |
+| pip, `--target` | 145 | 145 | the same without `.lock`, and 5,081 `.pyc` |
+| pip, `--target --no-compile` | 145 | 145 | no `.pyc` |
+| poetry, `.venv` | 69 | 68 | `INSTALLER`; the odd one is pip, which came with the environment |
+| pdm, `.venv` and `__pypackages__` | 88 | 88 | `INSTALLER`, and `REQUESTED` in 33 |
+| uv, ten wheels chosen to break this | 10 | 9 | the tenth has a script that starts with `#!python`, and the installer writes the path of a Python there |
+
+- **An environment, `.venv`,** has programs and links to a Python outside the project beside its packages, and one made on a Mac does not run in a Linux container. All five projects of the first
+  measurement keep it out of the commit.
+- **A plain folder,** made on a Mac for Linux with `uv pip install --target`, has no link and no Python in it, and a container with no network ran it with `PYTHONPATH`. It is for Python what `cargo vendor`
+  is for Rust.
+- **`RECORD`** is written anew by every installer, and pip's names commands where `--target` did not put them. pip's `.pyc`, made again by the same Python, have the same code, and 3% have other
+  bytes.
+- **Where a wheel comes from.** uv keeps no wheel: it has the files unpacked, and the hash that the wheel had, which is its own word. pip's cache has each wheel whole, 145 of 145 with the lockfile's hash,
+  and poetry's has whole wheels too. pdm's is a database, which was not opened. With the network, `files.pythonhosted.org` has the wheel, and PyPI says its hash. uv's cache has a folder for each index, with the names that
+  were asked.
+- **Only a source archive** was there for 27 of 2,704 entries of eleven public `uv.lock` files, and for 4 of the 1,000 most used packages. Of 60 packages with both a wheel for every platform and a source archive, 58
+  have every file outside `.dist-info` in both, the same.
+
+What runs though it is no package's file, in a folder on `PYTHONPATH`:
+
+| In the folder | Runs |
+|---|---|
+| `sitecustomize.py`, `usercustomize.py` | as Python starts |
+| a module with the name of one of the standard library's, or a folder `six/` beside `six.py` | in its place |
+| a `.pyc` in `__pycache__` with the time and size of the source | in the place of the source |
+| a `.pyc` with no source beside it | yes |
+| a `.pth` with an import | no; in a `.venv`, as Python starts |
+
+**PyPI's signed statements.** 34 of 51 wheels have one. It says that a wheel with this name and hash came from a workflow of a repository. To check one takes the chain of a certificate that lives for ten minutes, on
+another curve than the one this program has, the signature of a public log, and PyPI's word on which repository publishes the package. The roots change, some once a year. The library made for it brings 22
+direct dependencies.
+
+The recommendation was to build the adapter for the plain folder, with `published` and `locked`, and to leave `signed` for a decision of its own: it costs more than all the rest, and says only which
+repository PyPI says a wheel is from. [Plan-011](./011-the-packages-of-python.md) is that adapter.
+
 ## Tracks
 
 Tracks 1 and 2 come before Plan-009's Track 1, since all write in `src/compose.rs` and `src/verify.rs` and the release fixes the form.
@@ -231,7 +272,7 @@ the code in its new place.
       clone whose `.git` has a setting of its own and a `Package.resolved` that is not the commit's are each told; and the battery passes. A
       security review on the strongest model reads it before it merges. Dossier: [048](../tasks/048-the-packages-of-swift.md).
 - [x] **Track 5 — Python.** The measurement, on five public projects and three more, and a decision recorded here: the adapter is worth it, and has [Plan-011](./011-the-packages-of-python.md) of its own. Dossier: [049](../tasks/049-the-measurement-of-python.md).
-- [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file itself is
+- [x] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file itself is
       kept. Stays unchecked until the plan is actually closed; a track list that is otherwise complete but has
       this box open is not finished.
 
@@ -343,7 +384,33 @@ the code in its new place.
 
 ## Outcomes & Retrospective
 
-Nothing yet.
+An engine compares the installed packages of a project, and npm, pnpm, cargo and SwiftPM are adapters of it. Python's was measured and has a plan of its own. It is all part of 0.3.0, which
+is not released yet.
+
+Against the goals:
+
+1. **A new package manager is one module and one line.** Met by cargo. Not met as written by Swift: its adapter came with changes of `src/verify.rs`, and a mend of `src/compose.rs`. They are in the
+   words of the answer, which spoke of "the registry", where each package of Swift has a host of its own, and in what is said of the folders that a build does not need, which cargo has none of.
+   The journal's entry gained one field, the count of files left out, and the declaration did not change. The goal was tried on the package manager that is most like npm, and the next adapter, Python's, brings a package that is no folder:
+   Plan-011 plans for the engine to change.
+2. **No adapter makes a run `verified` by itself.** Met. One battery of hostile cases runs on every adapter, and each was read by a security review before it was merged.
+3. **Moving npm and pnpm changes no answer.** Met: three real projects gave the same answers and counts before and after.
+4. **Swift's packages against their commits, and crates against their archives, with no network.** Met. ref-id, with 25 crates, is `verified` as `locked` offline and as `published` with the
+   network, and so are two public Swift projects, of 1 and 25 packages, as `git-commit` and `published`. It takes what the package manager keeps on the machine: without the archives in cargo's cache, or
+   SwiftPM's repositories, nothing vouches with the network off.
+5. **One scale.** Met, in [ADR-0007](../adr/0007-one-scale-of-what-vouches-for-a-package.md).
+
+**The success criteria.** The first is met for cargo and not for Swift, as goal 1 says. `docs/reference/verify.md` has a section for npm and pnpm, one for cargo and one for Swift, and one table of what
+vouches. The suites had no failure on the last code of this plan, and `./scripts/check.sh` prints `0`.
+
+**What was cut.** Python's adapter, by the maintainer's decision of 2026-12-27, to Plan-011.
+
+**Known limits.** They leave a run with a lower answer, never a better one, unless it is said here.
+
+- A project with `esbuild` is `unconfirmed` with the network off: its install puts the program of another package in its own folder. A narrow mend is possible, since the lockfile names both.
+- An altered package in a folder that the record holds as one member is told by the counts alone, as `docs/reference/verify.md` says.
+- An outer lockfile that has an inner folder only as a link does not keep the inner lockfile from naming its packages. npm writes both entries, and the hash is still one of the commit's.
+- A Swift project too large for the look at what a build does not need keeps all of it in the copy, and is `unconfirmed`. One with a `Package.resolved` past its bound has no list of packages.
 
 <!-- ===== END LIVING SECTIONS ===== -->
 

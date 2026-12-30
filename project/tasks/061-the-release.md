@@ -16,7 +16,7 @@ vibe-ops-template: task@3
 
 | Field | Value |
 |---|---|
-| Status | Planned |
+| Status | In Progress |
 | Created | 2026-12-27 |
 | Author | Danilo Borges |
 | Issue | pending |
@@ -106,3 +106,6 @@ the release and the push. This track makes all of it ready, tried with ad hoc si
 - Deferred minor: the tag of a release is checked to be on the default branch only by the workflow that the tag brings; the approval of the `release` environment is the gate.
 - Observation: on 2026-12-28 the maintainer used the installed app in real sessions of Claude Code, answered its questions, and had a certificate saved by a model on their yes. After that `codesign
   --verify --deep --strict` still accepts the app.
+- Observation: on 2026-12-28 and 29 these passed on the installed build or on this machine: `tests/container_service.rs`; stopping a run from the app, which came back as `interrupted`, "the user stopped
+  it"; and the questions about a folder, the network and a certificate, in a real session. The key of the updates is made and stored in the repository's settings.
+- Left: quitting with changes that were not saved, "Save as…" through the system's panel, the workflow on GitHub, the Developer ID and the notarisation, and a clean account.

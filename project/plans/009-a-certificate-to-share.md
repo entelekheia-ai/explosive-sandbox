@@ -104,10 +104,11 @@ MCP is the main way agents use the sandbox, so what a run can be asked is asked 
 | Command line | `run --spec <file> --certificate "Hostile input against the four implementations" --reading "No input…"` |
 
 A run already made has the same, by its name: `certificate save --run <run> --repo <dir> --about "<sentence>" --reading "<sentences>"`, and a tool of that name
-over MCP. Everything below holds for both.
+over MCP. Everything below holds for both. The app saves one too, by the same command, and `--to` puts it in another folder than the repository.
 
 It asks for `verify` too, against the run's own commit, or takes the answer that is kept. The declaration is written only when both hold: the command ended with 0,
-and the files are `verified`. Nobody has to be there to confirm, and a failure is never published by mistake, before its fix. In
+and the files are `verified`. On the command line nobody has to be there to confirm. One that a model asks
+for is saved on a person's yes, over its two texts and its folder, and with nobody to answer none is. A failure is never published by mistake, before its fix. In
 any other case nothing is written, and the answer says which of the two failed. `run` exits with 0 whatever the verdict, so with
 `--certificate` it has an exit code of its own when there is no declaration, and a script can stop. Over MCP the answer has
 `certificate`, with the file's path or the reason there is none.
@@ -134,7 +135,7 @@ repository:
   "packages": { "npm": { "signed": 117 }, "cargo": { "locked": 25 } },
   "excepted": 1,
   "enforced": { "memory": "hard", "network": "blocked", "filesystem": "clone", "pids": "hard", "disk": "soft", "tree": "contained" },
-  "by": "explosive-sandbox 0.3.0",
+  "by": "ref:url:entelekheia.ai/p/explosive-sandbox@0.3.0",
   "record": "sha256:…"
 }
 ```
@@ -162,7 +163,7 @@ The first declaration comes with `.explosive-sandbox/README.md`, written by the 
 never replaced nor added to, since it can be the project's. It says in short what the files of `journal/` are, what each tells, how a reader checks one,
 and that a pass is exit code 0 and a statement of who ran the test, and has the address of the reference at the tag of the version. What a declaration does not show, and what each step means, is in the reference. It names no run.
 
-Whoever may ask for a run may ask for this, an agent included. What it can write is one small file of a fixed form, and once a page that is always the same, in a project that
+Whoever may ask for a run may ask for this, and what an agent asks for is saved on a person's yes. What it can write is one small file of a fixed form, and once a page that is always the same, in a project that
 the policy already allows. It shows in `git status`, and publishing it is a commit of the user's.
 
 The next run needs no exception for the folder. Once the declaration is committed, it is a file of the commit as any other.
@@ -222,12 +223,12 @@ that finds something publishes nothing until the fix. What the reading of that r
 - **The policy.** The user adds the image and the folder, and higher ceilings: the defaults allow 2048 MiB, 300 s and only
   `alpine`.
 - **What it does not cover.** The compilers come in the image and are compared with nothing. The 25 crates that its Rust
-  implementation is built with are compared once Plan-010's Track 3 is in, if they are vendored in the project's folder. Its Swift and Python implementations have no dependency at run time.
+  implementation is built with are vendored in the project's folder and compared, by Plan-010's Track 3. Its Swift and Python implementations have no dependency at run time.
 - **The address.** `security-insights.yml` has a self assessment that says every change of input handling is tested before it merges.
   One declaration does not show that, so it is added beside the address there today, and does not replace it.
 
-The first declaration is saved on a branch of ref-id and is not merged. The one that is published is made with the released 0.3.0,
-since `by` names the version and the trial may change the form.
+The round was made once, on 2026-12-28, with a build of 0.3.0 before its release. Its declaration goes into ref-id's repository after
+the tag of 0.3.0, since the page beside it has the address of the reference at that tag.
 
 ## Tracks
 
@@ -248,12 +249,15 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
       that is a link, a file or a pipe is refused; the record outlives the journal and one changed byte of it fails `check`; and a forged
       declaration is never answered as good; the first declaration makes the folder's `README.md`, the second leaves it alone, and one of the project's stays as it is; and no field has to be the same in the declarations of two runs. It writes ADR-0006, on the public form and what it does not prove, and corrects `AGENTS.md`
       and `docs/reference/journal.md`. A security review on the strongest model reads it before it merges.
-- [ ] **Track 3 — The trial on ref-id.** The image, a local build of this version, a planted finding that makes the round fail, the
-      round, and a declaration on a branch. At the end, the form was corrected by what the use showed, and its text was read by the
-      maintainer as a stranger would.
-- [ ] **Track 4 — The published declaration.** After 0.3.0 is released, the round again and the declaration in ref-id's `main`, by
-      its maintainer.
-- [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file itself is
+- [x] **Track 3 — The trial on ref-id.** The image, a local build of this version, a planted finding that makes the round fail, the
+      round, and its declaration. At the end, the form was corrected by what the use showed, and its text was read by the
+      maintainer as a stranger would. Made on 2026-12-28, by ref-id's side: one round, clean and `verified`, whose declaration the
+      maintainer saved from the app. Whether a finding was planted before it is not recorded here: ref-id's own instructions for the round
+      ask for it.
+- [x] ~~**Track 4 — The published declaration.** After 0.3.0 is released, the round again and the declaration in ref-id's `main`, by
+      its maintainer.~~ Cut by the maintainer: there is one round, that of Track 3, and it is not made again with the released version.
+      What is left is ref-id's to do: its declaration goes into that repository after the tag.
+- [x] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file itself is
       kept. Stays unchecked until the plan is actually closed; a track list that is otherwise complete but has
       this box open is not finished.
 
@@ -366,9 +370,45 @@ Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 wait
   code.
   Date / Author: 2026-12-27 / Danilo Borges
 
+- Decision: a certificate that a model asks for is saved on a person's yes, over its two texts and its folder. With nobody to answer none is saved, and the
+  run goes on without one. It takes the place of the decision of 2026-12-25 that nobody has to confirm, which stays for the command line.
+  Rationale: the maintainer's ruling, after the first real use. The two texts are public and a model wrote them.
+  Date / Author: 2026-12-28 / Danilo Borges
+
+- Decision: `by` names the program as `ref:url:entelekheia.ai/p/explosive-sandbox@<version>`. The older form is still read.
+  Rationale: the maintainer's ruling.
+  Date / Author: 2026-12-28 / Danilo Borges
+
+- Decision: there is one round on ref-id, and its declaration is the one that is published, after the tag. It takes the place of the decision of 2026-12-25 that the
+  trial's is not published, and cuts Track 4.
+  Rationale: the maintainer's ruling. The declaration that was saved already has the form and the identifier of 0.3.0.
+  Date / Author: 2026-12-28 / Danilo Borges
+
 ## Outcomes & Retrospective
 
-Nothing yet.
+A run that passed can leave a short public file in the repository it tested, and the full record stays on the user's machine. The command line, the tools of a
+model and the app all write it by the same command. It is part of 0.3.0, which is not released yet.
+
+Against the goals:
+
+1. **One parameter, the same over MCP and on the command line.** Met, with one difference that the goal did not foresee: what a model asks for waits for a person's yes.
+2. **Nothing that helps to repeat the test.** Met. A test gives a run a distinct text in each place that must not be told, and finds none of them in the declaration. `about` and
+   `reading` are free texts, and nobody checks them.
+3. **Test files beside an unchanged project.** Met: the run is `verified` and its first line says that they were there.
+4. **The full record outlives the journal's rotation.** Met. Past 1 GiB of records there is no new declaration.
+5. **ref-id has a declaration before the format is released.** Met on 2026-12-28, by one round. What the use showed went into 0.3.0: the person's yes, the identifier in `by`, and the
+   page beside the declarations in the maintainer's words. The declaration is not public yet: ref-id puts it in its repository after the tag.
+
+**The success criteria.** All met. The integration tests hold the first, over `git status -uall`. For the second, the real declaration of ref-id was read on 2026-12-29 in a
+fresh clone, with a data directory that has no record: the form and the commit are right, the test "could not be checked", and the command exits with 3. The suites had no failure on the last
+code of this plan, and `./scripts/check.sh` prints `0`.
+
+**What was predicted wrong.** The plan wanted two rounds, the second with the released version, since the first use would correct the form. It did, and the declaration that was saved already has the corrected form, so one is
+enough. And it held that nobody had to confirm: the first real use showed that the person wants to read a public text before it is saved.
+
+**Known limits.** Two keys of `files` that the disk takes for one name are one file, the second over the first. A program that is killed as it writes can leave a folder `.new-…` in
+`certificates/`, which nothing removes, or a cut declaration, which `certificate check` calls none. What the data directory passes on by an access list applies to the records too.
+
 
 <!-- ===== END LIVING SECTIONS ===== -->
 

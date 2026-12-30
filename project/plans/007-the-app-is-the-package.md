@@ -380,9 +380,10 @@ run that waits says what for, and one that waited too long is `refused` naming m
 
 The process of a run publishes, by rename, a small file beside the queue every two seconds: the memory of the
 workload as Plan-005 defined it, and the footprint of the virtual machine on the host, which the call that
-counts its writes also returns. The first takes one `container exec` a sample: Plan-005 asks to measure that
-cost before it is adopted, and so does Track 4. If it does not fit in the 5%, one `exec` that stays and streams
-the value takes its place. The status document adds it, with the machine's memory, pressure and how many more
+counts its writes also returns. The file is in `usage/` and not in `queue/`, which the app watches: a file there
+would have it read the whole status every two seconds for each run. The first number comes from one `container
+exec` that stays and prints it. One `exec` for each sample writes in the virtual machine each time, and then the
+whole clone is walked to measure it: on 60,000 files that took a run from some 2.5% of a core to as much as 9. The status document adds it, with the machine's memory, pressure and how many more
 fit. The app no longer asks `container list` at intervals; it asks once, at the click that opens Orchard.
 
 ```text
@@ -605,7 +606,8 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
   screen, the button, and what the 46 MB are. At the end, a run verified from the terminal shows its answer in
   the app without a click; a run of each kind reads as the design says; "verified" is on screen only after
   `verify` answered it; nothing is asked of the network before the notice was seen; and the app's memory with no
-  window open is recorded against the aim.
+  window open is recorded against the aim. The aim of 25 MB is met until a window is opened, by a setting of the system's allocator in the
+  app's `Info.plist`: 15 MB at rest, 23 after the menu, 29 to 34 after the window. Nothing of the app's own was worth 1 MB.
 - [ ] **Track 7 — The release.** ([dossier](../tasks/061-the-release.md)) Launchers signed in advance,
       notarisation, the disk image, Sparkle, the notice in the public marketplace, the removal of the shim,
       `README.md` with the app's picture, and `AGENTS.md`. At the end, a notarised build runs on a clean account
@@ -614,6 +616,17 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
       ends well, and the next native run uses the second build's launcher; the notice loads from the public
       marketplace; and `README.md` shows the released app in light and in dark, with invented projects only. A
       security review on the strongest model reads it before it merges.
+
+      The code is ready, packaged ad hoc and reviewed. On 2026-12-28 and 29 the maintainer had a build of it installed, and these passed: the
+      questions about a folder, the network and a certificate; stopping a run from the app, which came back as `interrupted`, "the
+      user stopped it"; a real session of Claude Code with the app connected, after which the app's seal is whole; and
+      `tests/container_service.rs`, which stops the container system. The key of the updates is made and stored in the repository's settings.
+      What is left: quitting with changes that were not saved, "Save as…" through the system's panel, the release workflow on GitHub, the
+      signature with the Developer ID and the notarisation, and a clean account.
+
+      What the first use asked for came in here too, before the release ([dossier](../tasks/062-what-the-first-use-asked-for.md)): a folder that the
+      policy does not admit is asked about, once or for good; a run has a description, which a model has to give; a tool reads what a run left; what was cut, and
+      a disk ceiling that is `soft`, are said; the plugin has a short skill; and a certificate that a model asks for waits for a person's yes.
 - [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file itself is
       kept. Stays unchecked until the plan is actually closed; a track list that is otherwise complete but has
       this box open is not finished.
@@ -642,6 +655,23 @@ track either settles its items or says why not.
 - **Track 7.** No workflow builds the XCFramework or runs the Swift tests. The app names only UniFFI, which is
   under MPL-2.0, and the other crates in the library ask for notices of their own. The built app holds paths of
   the machine that built it, from Rust and from Swift. Its version is 0.0.0.
+
+## After 0.3.0
+
+Kept for later:
+
+- **The app's experience.** The windows are approved for this release as they are. What a person meets in them is to be looked at as a whole.
+- **`sandbox_run` with neither `project` nor `files`.** A command alone is refused today, and is to be accepted.
+
+Smaller debts that the tracks left:
+
+- A run with a large ceiling can be passed over by small ones, since there is no order of arrival, and is refused when its wait ends.
+- A native run that is suspended while it waits keeps the lock of native runs, and the others are refused for as long.
+- A cancelled run is not asked about while one lockfile is read: 0.8 s for one of 22 MB.
+- `stop` prints `ok` also when the container could not be seen to end. The verdict says it.
+- "Open in app", in the pane, opens the app in `/Applications` alone.
+- The lists of the app do not say that a command of more than 32 arguments is cut.
+- The workflow runs no test that draws a window: they run before the tag.
 
 ## Success criteria
 
@@ -837,6 +867,23 @@ track either settles its items or says why not.
   Rationale: the maintainer's, who wants the app to do what the command does. The app writes no public text by
   itself: it asks for both, and says that they are public.
   Date / Author: 2026-12-27, Danilo Borges.
+- Decision: a folder that `projectPaths` does not admit is asked about: once, always or no. "Always" writes it in the
+  policy, by a hidden command that the plugin starts after the yes, and is not offered for the home, what contains it,
+  or its hidden folders. With nobody to ask the run is refused, as before. The question shows the folder, the
+  description, and that the run has the network when it has it.
+  Rationale: the maintainer's ruling, after the first real use. A yes is no argument of a tool, so a model cannot give it.
+  Date / Author: 2026-12-28, Danilo Borges.
+- Decision: a model has to say what a run is for. The description is shown as the model's text, in the lists beside the
+  command itself, and none is kept with `secure`.
+  Rationale: the maintainer's ruling: a list of commands does not tell what they were for.
+  Date / Author: 2026-12-28, Danilo Borges.
+- Decision: a model reads the output and the files of a run by its name only when the policy admits its project or a
+  person allowed it for that run. A run with no project is read by the session that made it.
+  Rationale: the journal has the runs of every session.
+  Date / Author: 2026-12-28, the session running this plan.
+- Decision: the pane opens with `/explosive-sandbox-status`, and the old name is not kept.
+  Rationale: the maintainer's ruling.
+  Date / Author: 2026-12-28, Danilo Borges.
 
 ## Outcomes & Retrospective
 

@@ -16,7 +16,7 @@ vibe-ops-template: task@3
 
 | Field | Value |
 |---|---|
-| Status | In Progress |
+| Status | Done |
 | Created | 2026-12-27 |
 | Author | Danilo Borges |
 | Issue | pending |
@@ -89,7 +89,7 @@ change that gains less than 1 MB is not made.
 - [x] P0 — item 8
 - [x] P0 — item 5: found and measured, the aim not met by code
 - [x] P0 — item 6
-- [ ] P0 — item 7
+- [x] P0 — item 7: the review of Tracks 5 and 6 was done and what it found is fixed. Cut from here: "Save as…" to its end in the system's panel, which cannot be driven from outside, goes to Track 7
 
 ## Surprises & Discoveries
 

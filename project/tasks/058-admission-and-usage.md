@@ -16,7 +16,7 @@ vibe-ops-template: task@3
 
 | Field | Value |
 |---|---|
-| Status | In Progress |
+| Status | Done |
 | Created | 2026-12-27 |
 | Author | Danilo Borges |
 | Issue | pending |
@@ -87,7 +87,7 @@ that stays and prints the value takes its place, and past that too the workload'
 - [x] P0 — items 3, 4 and 5
 - [x] P0 — item 6
 - [x] P0 — item 7
-- [ ] P1 — item 8
+- [x] P1 — item 8: the range was read with the security lens, one major finding, fixed
 
 ## Surprises & Discoveries
 
