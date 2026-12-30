@@ -20,7 +20,8 @@ the queue, the app and the pane show its command, unless it is secure.
 time the run starts, after a wait in the queue too, the run is refused.
 
 "Always allow" adds the folder to `projectPaths` in `policy.json`. Later runs in it are not asked about, those with network access too, where the policy allows that. It is not offered for the root of the disk, your home, what holds it, and
-what programs keep keys and settings in: `~/Library`, the hidden folders of your home, such as `~/.ssh`, and what is in them. Take a folder out again in the app, under Permissions.
+what programs keep keys and settings in: `~/Library`, the hidden folders of your home, such as `~/.ssh`, and what is in them. Where a hidden file or folder of your home is a link, the place it leads to, and
+the folders that hold that place, are left out too. When such a link cannot be read, or there are too many, "Always allow" is not offered at all; "Allow once" is. Take a folder out again in the app, under Permissions.
 
 `macos-native` also needs the folder in `nativePaths`, which no question opens.
 

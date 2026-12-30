@@ -389,7 +389,7 @@ impl World {
         let stage = Held::create_masked(&work, "r", Some(&p), &inline, None, &masks).unwrap();
         stage.hash(&self.managers, &|| false);
         stage
-            .members(("folder", "x"), Some(&p), &|| false)
+            .members(("folder", "x"), &|| false)
             .expect("it is composed");
         record(&self.rig, stage.provenance().unwrap())
     }

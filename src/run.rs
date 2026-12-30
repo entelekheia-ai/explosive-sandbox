@@ -85,7 +85,7 @@ pub fn run_text(
                 )?;
                 stage.leave_to(data::trash_dir(&data));
                 let waited = started.elapsed().saturating_sub(stage.built());
-                hash_stage(&stage, &run, context, cancelled);
+                hash_stage(&stage, context, cancelled);
                 Ok((stage, millis(waited)))
             };
             drive(
@@ -109,7 +109,7 @@ pub fn run_text(
                 std::thread::scope(|scope| {
                     // It takes 0.05 s, and the files are read meanwhile.
                     scope.spawn(|| backend.note_image());
-                    hash_stage(&stage, &run, context, cancelled);
+                    hash_stage(&stage, context, cancelled);
                 });
                 Ok((Box::new(stage), 0))
             };
@@ -165,14 +165,9 @@ fn container_stage(
 }
 
 /// Hashes what `stage` holds and composes the members that fix it, before the run changes it.
-fn hash_stage(
-    stage: &Stage,
-    run: &ResolvedRun,
-    context: &RunContext,
-    cancelled: &dyn Fn() -> bool,
-) {
+fn hash_stage(stage: &Stage, context: &RunContext, cancelled: &dyn Fn() -> bool) {
     stage.hash(&Managers::of_user(), cancelled);
-    stage.members(context.subject(), run.project.as_deref(), cancelled);
+    stage.members(context.subject(), cancelled);
 }
 
 /// Removes every run directory under `root` whose host is gone ([`owner_alive`] is `Some(false)`):

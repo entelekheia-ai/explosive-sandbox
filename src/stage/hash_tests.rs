@@ -345,7 +345,7 @@ fn whatever_was_not_seen_after_a_run_is_said() {
 #[test]
 fn a_walk_stops_at_its_bounds_and_says_so() {
     let rig = Rig::new(&[("a", "1"), ("b", "2"), ("c", "3")]);
-    let root = open_dir(&rig.project()).unwrap();
+    let root = crate::dirs::open_dir(&rig.project()).unwrap();
     for (left, seen, gap) in [
         ((3, 3), 3, None),
         ((2, 3), 2, Some(Gap::TooMany)),
@@ -370,7 +370,7 @@ fn a_large_repository_takes_nothing_from_the_projects_listing() {
         ("a", "1"),
         ("z", "1"),
     ]);
-    let root = open_dir(&rig.project()).unwrap();
+    let root = crate::dirs::open_dir(&rig.project()).unwrap();
     let mut seen = Vec::new();
     let gaps = tree::walk_within(&root, (2, 100), &mut |_, _, rel, _| {
         seen.push(rel.to_owned())
@@ -730,8 +730,11 @@ fn what_is_left_out_of_a_stage_stays_in_the_project_as_it_is() {
     // The copy that a disk image gets, into a folder in the place of its volume.
     let to = rig.root.join("copy");
     std::fs::create_dir(&to).unwrap();
-    let masks = packages::left_out(Some(&rig.project()));
-    let (from, into) = (open_dir(&rig.project()).unwrap(), open_dir(&to).unwrap());
+    let masks = packages::left_out(Some(&crate::dirs::open_dir(&rig.project()).unwrap()));
+    let (from, into) = (
+        crate::dirs::open_dir(&rig.project()).unwrap(),
+        crate::dirs::open_dir(&to).unwrap(),
+    );
     let mut masked = Vec::new();
     copy_tree(&from, &into, "", &masks, 0, &mut masked).unwrap();
     masked.sort();
@@ -766,7 +769,7 @@ fn a_stage_takes_by_a_mask_what_it_was_seen_to_take() {
     symlink("x", rig.project().join("In/checkouts/a/b")).unwrap();
     std::fs::create_dir(rig.project().join("In/checkouts/c")).unwrap();
     symlink("x", rig.project().join("In/checkouts/c/.git")).unwrap();
-    let (entries, _) = tree::list(&open_dir(&rig.project()).unwrap());
+    let (entries, _) = tree::list(&crate::dirs::open_dir(&rig.project()).unwrap());
     let mut taken = 0;
     for above in ["in", "In", "I[n]", "", "\u{e9}", "\u{c9}", "In/checkouts"] {
         for below in ["checkouts/*/.git", "repositories", "*/.git", ".git", "*"] {

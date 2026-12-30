@@ -92,7 +92,7 @@ impl Rig {
             &managers(Some(&self.at("npm")), Some(&self.at("pnpm"))),
             &|| false,
         );
-        let members = stage.members(("folder", "x"), project, &|| false).unwrap();
+        let members = stage.members(("folder", "x"), &|| false).unwrap();
         assert_eq!(members.root, ref_id::digest(&members.list).unwrap());
         (members.clone(), stage.provenance().unwrap())
     }
@@ -364,7 +364,7 @@ fn the_same_files_have_one_tree_whatever_is_known_of_them() {
             &managers(Some(&rig.at("npm")), Some(&rig.at("pnpm"))),
             &|| false,
         );
-        let members = stage.members(("folder", "x"), Some(&rig.at("p")), &|| false);
+        let members = stage.members(("folder", "x"), &|| false);
         let root = members.unwrap().root.clone();
         (root, stage.provenance().unwrap().files.tree.unwrap())
     };
@@ -651,7 +651,7 @@ fn a_stage_that_was_slow_to_hash_still_has_its_members() {
     let stage = Stage::create(&rig.at("w"), "r", Some(&project), &BTreeMap::new(), None).unwrap();
     stage.hash(&managers(None, None), &|| false);
     std::thread::sleep(crate::repo::BUDGET + Duration::from_millis(200));
-    let members = stage.members(("folder", "x"), Some(&project), &|| false);
+    let members = stage.members(("folder", "x"), &|| false);
     assert_eq!(members.unwrap().list, [rig.head()]);
 }
 
@@ -1005,4 +1005,52 @@ fn test_files_have_their_members_without_a_commit_and_in_a_folder_of_a_repositor
         kinds(&members.list),
         pairs(&[(".explosive-sandbox/tests/a", "test")])
     );
+}
+
+/// Class: what the journal says of a run comes from another folder than the one that was copied, which has its path by then.
+#[test]
+fn a_commit_is_read_of_the_folder_that_was_copied() {
+    // The project is the repository, a folder of it, or a linked worktree of it.
+    for (place, project) in [
+        ("p", "p"),
+        ("p", "p/sub"),
+        ("tree", "tree"),
+        ("tree", "tree/sub"),
+    ] {
+        let rig = Rig::new(&[("f", "1"), ("sub/f", "1")]);
+        git(&rig.at("p"), &["worktree", "add", "-q", "../tree"]);
+        let stage = |name: &str| {
+            let stage = Stage::create(
+                &rig.at(name),
+                "r",
+                Some(&rig.at(project)),
+                &BTreeMap::new(),
+                None,
+            );
+            let stage = stage.unwrap();
+            stage.hash(&managers(None, None), &|| false);
+            stage
+        };
+        let of = |stage: &Stage| {
+            let members = stage.members(("folder", "x"), &|| false);
+            members.unwrap().clone()
+        };
+        let head = rig.head();
+        assert!(of(&stage("w1")).list[0].starts_with(&head), "{project}");
+
+        // Another repository has the path once the copy is made. It has the same files, in a commit of its own.
+        let copied = stage("w2");
+        std::fs::rename(rig.at(place), rig.at("aside")).unwrap();
+        std::fs::create_dir_all(rig.at(project)).unwrap();
+        let other = rig.at(place);
+        git(&other, &["init", "-q", "-b", "main"]);
+        for file in ["f", "sub/f"] {
+            std::fs::create_dir_all(other.join(file).parent().unwrap()).unwrap();
+            std::fs::write(other.join(file), "1").unwrap();
+        }
+        git(&other, &["add", "-A"]);
+        git(&other, &["commit", "-q", "-m", "another"]);
+        let found = of(&copied);
+        assert_eq!(found.no_commit, Some(NoCommit::Unreadable), "{project}");
+    }
 }

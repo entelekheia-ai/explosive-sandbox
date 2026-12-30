@@ -115,11 +115,7 @@ fn a_lockfile_left_unread_above_packages_leaves_a_run_no_answer() {
                 answered.push(format!("{what}: {gap:?}"));
                 continue;
             }
-            assert!(
-                stage
-                    .members(("folder", "x"), Some(&p), &|| false)
-                    .is_none()
-            );
+            assert!(stage.members(("folder", "x"), &|| false).is_none());
             let id = record(&world.rig, stage.provenance().unwrap());
             let data = world.rig.at("data");
             let with = With {

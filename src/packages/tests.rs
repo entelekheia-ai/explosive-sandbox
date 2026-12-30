@@ -522,7 +522,7 @@ fn listed_at(rig: &Rig, at: &'static str, name: Id) -> Id {
     let none = BTreeMap::new();
     let stage = Held::create(&rig.at("w"), "r", Some(&rig.at("p")), &none, None).unwrap();
     stage.hash(&managers, &|| false);
-    let members = stage.members(("folder", "x"), None, &|| false).unwrap();
+    let members = stage.members(("folder", "x"), &|| false).unwrap();
     let own = |one: &&String| one.contains("#top/a;");
     let member = members.list.iter().find(own).unwrap();
     let hash = member.split("swh:1:dir:").nth(1).unwrap();
@@ -1396,10 +1396,7 @@ fn a_package_that_may_not_be_asked_about_never_has_its_hosts_name() {
         let p = rig.at("p");
         let stage = Held::create(&rig.at("w"), "r", Some(&p), &none, None).unwrap();
         stage.hash(&managers, &|| false);
-        let list = &stage
-            .members(("folder", "x"), Some(&p), &|| false)
-            .unwrap()
-            .list;
+        let list = &stage.members(("folder", "x"), &|| false).unwrap().list;
         let found = &stage.provenance().unwrap().packages.unwrap()["made"];
         assert_eq!((found.intact, found.unconfirmed), (1, 0));
         let own = list.iter().find(|m| m.contains("top/a")).unwrap();
@@ -1459,7 +1456,7 @@ fn the_links_beside_the_packages_are_those_of_a_manager() {
     let (none, p) = (BTreeMap::new(), rig.at("p"));
     let stage = Held::create(&rig.at("w"), "r", Some(&p), &none, None).unwrap();
     stage.hash(&managers, &|| false);
-    let members = stage.members(("folder", "x"), Some(&p), &|| false).unwrap();
+    let members = stage.members(("folder", "x"), &|| false).unwrap();
     let links = members.list.iter().filter(|m| m.contains("kind=links"));
     let mut links: Vec<_> = links.map(|m| m.split_once('#').unwrap().1).collect();
     links.sort_unstable();

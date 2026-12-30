@@ -592,7 +592,7 @@ fn an_altered_package_is_told_whatever_is_in_the_folders_above_it() {
 
 /// The globs that are given to a stage of `world`.
 fn globs(world: &World) -> Vec<String> {
-    let all = crate::packages::left_out(Some(&world.at("")));
+    let all = crate::packages::left_out(Some(&crate::dirs::open_dir(&world.at("")).unwrap()));
     all.iter().map(|one| one.as_str().to_owned()).collect()
 }
 

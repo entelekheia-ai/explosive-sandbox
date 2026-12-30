@@ -38,7 +38,11 @@ pub(crate) fn pins(names: &[&str]) -> String {
 
 /// The paths that are left out of the project of `rig`, within `bounds`; `None` when nothing is for a doubt about the whole of it.
 fn within(rig: &Rig, bounds: Bounds) -> Option<Vec<String>> {
-    let masks = found(&rig.at("p"), &[&NPM, &COMMITS], bounds)?;
+    let masks = found(
+        &crate::dirs::open_dir(&rig.at("p")).unwrap(),
+        &[&NPM, &COMMITS],
+        bounds,
+    )?;
     Some(folders_of(masks))
 }
 
@@ -149,8 +153,10 @@ fn nothing_is_left_out_of_a_project_with_nothing_of_the_kind() {
         ("repositories/x", "1"),
         ("resolved", &pins(&["a", "b"])),
     ]);
-    assert_eq!(left_out(Some(&rig.at("p"))), []);
-    assert_eq!(left_out(Some(&rig.at("nowhere"))), []);
+    assert_eq!(
+        left_out(Some(&crate::dirs::open_dir(&rig.at("p")).unwrap())),
+        []
+    );
     assert_eq!(paths(&Rig::bare()), [""; 0]);
 }
 
@@ -158,9 +164,15 @@ fn nothing_is_left_out_of_a_project_with_nothing_of_the_kind() {
 #[test]
 fn an_adapter_names_nothing_unless_it_says_so() {
     let rig = project("");
-    assert_eq!(left_out(Some(&rig.at("p"))), []);
+    assert_eq!(
+        left_out(Some(&crate::dirs::open_dir(&rig.at("p")).unwrap())),
+        []
+    );
     let _asks = AsksCommits::new();
-    assert_eq!(left_out(Some(&rig.at("p"))).len(), 2);
+    assert_eq!(
+        left_out(Some(&crate::dirs::open_dir(&rig.at("p")).unwrap())).len(),
+        2
+    );
 }
 
 /// Class: the word of an adapter taken as it is. What it names is looked at again: a folder that is there, at a place that it has for one.
@@ -173,7 +185,11 @@ fn what_an_adapter_names_is_looked_at_again() {
         ],
         ..Made::new("made", &["top"], &[])
     }));
-    let left = found(&rig.at("p"), &[made], BOUNDS);
+    let left = found(
+        &crate::dirs::open_dir(&rig.at("p")).unwrap(),
+        &[made],
+        BOUNDS,
+    );
     assert_eq!(folders_of(left.unwrap()), ["top/a"]);
 }
 
@@ -203,11 +219,6 @@ fn a_link_in_a_place_is_neither_followed_nor_left_out() {
     std::fs::remove_dir_all(rig.at("p/repositories")).unwrap();
     rig.write(&[("checkouts/a/.git", "gitdir: /x\n"), ("repositories", "x")]);
     assert_eq!(paths(&rig), [""; 0]);
-    // The project itself can be given as a link, as a stage takes it.
-    let rig = project("");
-    symlink(rig.at("p"), rig.at("link")).unwrap();
-    let _asks = AsksCommits::new();
-    assert_eq!(left_out(Some(&rig.at("link"))).len(), 2);
 }
 
 /// Class: a name that is read as a pattern, and takes another folder with it or not its own.
@@ -370,7 +381,11 @@ fn past_a_bound_no_more_folders_are_asked_about() {
             slow,
             ..Made::new("made", &TOPS, &[])
         }));
-        let left = found(&rig.at("p"), &[made], bounds);
+        let left = found(
+            &crate::dirs::open_dir(&rig.at("p")).unwrap(),
+            &[made],
+            bounds,
+        );
         (
             left.map(|all| all.len()),
             made.asked.load(Ordering::Relaxed),
@@ -398,7 +413,11 @@ const LOOK_AT: &str = "EXPLOSIVE_SANDBOX_TEST_LOOK_AT";
 fn the_look_at_one_project() {
     if let Some(at) = std::env::var_os(LOOK_AT) {
         let adapters: [&dyn Adapter; 3] = [&NPM, &super::cargo::CARGO, &COMMITS];
-        found(Path::new(&at), &adapters, BOUNDS);
+        found(
+            &crate::dirs::open_dir(Path::new(&at)).unwrap(),
+            &adapters,
+            BOUNDS,
+        );
     }
 }
 

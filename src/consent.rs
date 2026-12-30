@@ -27,8 +27,13 @@ pub struct Word {
     pub is_own_run: bool,
 }
 
+/// The most hidden links of a home that are followed.
+const MAX_LINKS: usize = 256;
+/// The most links that one of them may lead by.
+const MAX_STEPS: usize = 32;
+
 /// Whether a person may admit `folder`, a canonical path, for every run to come: neither the root, nor the home or what holds it, nor a hidden folder of the home or its
-/// Library, where programs keep keys and settings, with what is in them, nor `data`, the data directory, what is in it and what holds it. A run in such a folder can still be allowed once.
+/// Library, where programs keep keys and settings, with what is in them, nor where a link among those leads, nor `data`, the data directory, what is in it and what holds it. Where any of it cannot be told, no. A run in such a folder can still be allowed once.
 pub fn may_always(folder: &Path, home: &Path, data: &Path) -> bool {
     let touches = |guarded: &Path| {
         let guarded = guarded
@@ -52,18 +57,92 @@ pub fn may_always(folder: &Path, home: &Path, data: &Path) -> bool {
             first.starts_with('.') || first.eq_ignore_ascii_case("library")
         })
     };
-    // Such a folder can be a link to one with a plain name.
-    let hidden = std::fs::read_dir(&home).into_iter().flatten().flatten();
-    let mut links = hidden
-        .map(|entry| entry.path())
-        .filter(|path| is_guarded(path) && path.is_symlink() && path.is_dir());
+    // Such an entry can be a link to a place with a plain name.
+    let mut links = 0;
+    let mut is_apart = |entry: std::io::Result<std::fs::DirEntry>| -> std::io::Result<bool> {
+        let entry = entry?;
+        if !is_guarded(&entry.path()) || !entry.file_type()?.is_symlink() {
+            return Ok(true);
+        }
+        links += 1;
+        Ok(links <= MAX_LINKS && !link_touches(&entry.path(), folder)?)
+    };
+    let are_links_apart = std::fs::read_dir(&home)
+        .is_ok_and(|mut entries| entries.all(|entry| is_apart(entry).unwrap_or(false)));
     !home.starts_with(folder)
         && !is_guarded(folder)
-        && !links.any(|link| touches(&link))
+        && are_links_apart
         && !touches(data)
         && !["/etc", "/System", "/Library", "/var/root"]
             .iter()
             .any(|dir| touches(Path::new(dir)))
+}
+
+/// Whether `folder`, a canonical path, holds a place that the link at `link` leads by or to, is that place, or is in it. Each link on the way counts, one in
+/// the middle of a path too. Places are told by what they are and not by their spelling. An error where that is not known: something that cannot be read,
+/// and more than [`MAX_STEPS`] links.
+fn link_touches(link: &Path, folder: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let id = |path: &Path| {
+        let found = path.symlink_metadata()?;
+        std::io::Result::Ok((found.dev(), found.ino()))
+    };
+    let own = id(folder)?;
+    // Up from a place to the first thing that is there, and on to the root.
+    let holds = |place: &Path| {
+        for up in place.ancestors() {
+            match id(up) {
+                Ok(up) if up == own => return Ok(true),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(false)
+    };
+    // What is still to be walked, the next step last.
+    let steps = |path: &Path| -> Vec<std::ffi::OsString> {
+        path.iter().rev().map(ToOwned::to_owned).collect()
+    };
+    let (mut at, mut left, mut followed) = (PathBuf::new(), steps(link), 0);
+    while let Some(step) = left.pop() {
+        if step == ".." {
+            // Of what is not there, or is no folder, there is none.
+            if !at.symlink_metadata()?.is_dir() {
+                return Err(std::io::ErrorKind::NotADirectory.into());
+            }
+            at.pop();
+            continue;
+        }
+        // The root, which comes first of a whole path, takes the place of all before it.
+        let next = at.join(step);
+        match next.symlink_metadata() {
+            Ok(found) if found.is_symlink() => {
+                followed += 1;
+                if followed > MAX_STEPS {
+                    return Err(std::io::ErrorKind::QuotaExceeded.into());
+                }
+                if holds(&next)? {
+                    return Ok(true);
+                }
+                left.extend(steps(&std::fs::read_link(&next)?));
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => at = next,
+        }
+    }
+    if holds(&at)? {
+        return Ok(true);
+    }
+    let end = match id(&at) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        end => end?,
+    };
+    for up in folder.ancestors() {
+        if id(up)? == end {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Adds `folder` to the policy's `projectPaths`, on a person's word. Refuses one that is no whole path of a folder, or leads elsewhere, and one that
@@ -189,7 +268,9 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let home = t.path().canonicalize().unwrap().join("me");
         std::fs::create_dir_all(home.join(".ssh/deep")).unwrap();
-        std::fs::create_dir_all(home.join("work/a")).unwrap();
+        for dir in ["work/a", "work/.hidden", "Library-of-mine"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
         let data = home.join("other/sandbox");
         let may = |folder: &Path| may_always(folder, &home, &data);
         for folder in [
@@ -212,7 +293,7 @@ mod tests {
         ] {
             assert!(!may(folder), "{folder:?}");
         }
-        std::fs::create_dir_all(home.join("dotfiles/aws")).unwrap();
+        std::fs::create_dir_all(home.join("dotfiles/aws/x")).unwrap();
         std::os::unix::fs::symlink(home.join("dotfiles/aws"), home.join(".aws")).unwrap();
         for folder in ["dotfiles", "dotfiles/aws", "dotfiles/aws/x"] {
             assert!(!may(&home.join(folder)), "{folder}");
@@ -220,5 +301,81 @@ mod tests {
         for folder in ["work", "work/a", "work/.hidden", "Library-of-mine"] {
             assert!(may(&home.join(folder)), "{folder}");
         }
+    }
+
+    /// Class: a hidden entry of the home leads, by one link or by several, to a place that can be admitted for good.
+    #[test]
+    fn where_a_hidden_link_of_the_home_leads_is_guarded_too() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().canonicalize().unwrap().join("me");
+        for dir in ["a/dot/in", "b/hop", "c/end", "d/real", "work"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let may = |folder: &str| may_always(&home.join(folder), &home, &home.join("data"));
+        for folder in [
+            "a", "a/dot", "a/dot/in", "b", "b/hop", "c", "c/end", "d", "d/real", "work",
+        ] {
+            assert!(may(folder), "{folder}");
+        }
+
+        // A file, by a relative path.
+        std::fs::write(home.join("a/dot/netrc"), "x").unwrap();
+        symlink("a/dot/netrc", home.join(".netrc")).unwrap();
+        assert!(!may("a") && !may("a/dot") && may("a/dot/in") && may("work"));
+
+        // A chain: each place on the way, and the last.
+        symlink(home.join("c/end/file"), home.join("b/hop/next")).unwrap();
+        symlink("b/hop/next", home.join(".chain")).unwrap();
+        assert!(!may("b") && !may("b/hop") && may("work"));
+        // The last place need not be there yet.
+        assert!(!may("c") && !may("c/end"));
+
+        // A link that is a folder on the way.
+        symlink(home.join("d"), home.join("e")).unwrap();
+        symlink("e/real", home.join(".by")).unwrap();
+        assert!(!may("d") && !may("d/real") && may("work"));
+
+        // One that goes round leads nowhere that is known.
+        symlink(".round", home.join(".round")).unwrap();
+        assert!(!may("work"));
+        std::fs::remove_file(home.join(".round")).unwrap();
+        assert!(may("work"));
+
+        // Too many to look at.
+        for n in 0..=MAX_LINKS {
+            symlink("work", home.join(format!(".n{n}"))).unwrap();
+        }
+        std::fs::create_dir(home.join("plain")).unwrap();
+        assert!(!may("plain"));
+    }
+
+    /// What cannot be read is not known to be harmless.
+    #[test]
+    fn a_home_or_a_link_that_cannot_be_read_admits_nothing_for_good() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().canonicalize().unwrap().join("me");
+        for dir in ["shut/in", "work"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        symlink("shut/in/x", home.join(".x")).unwrap();
+        let mode = |path: &str, mode| {
+            std::fs::set_permissions(home.join(path), PermissionsExt::from_mode(mode)).unwrap();
+        };
+        let may = || may_always(&home.join("work"), &home, &home.join("data"));
+        assert!(may());
+        mode("shut", 0o0);
+        let shut = may();
+        mode("shut", 0o700);
+        mode("", 0o300);
+        let unlisted = may();
+        mode("", 0o700);
+        assert!(!shut && !unlisted);
+        assert!(!may_always(
+            &home.join("work"),
+            &home.join("none"),
+            &home.join("data")
+        ));
     }
 }

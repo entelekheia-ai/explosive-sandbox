@@ -11,12 +11,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::{ALL, Adapter, Managers, Mask, Owners, Stage, Whole, above, tops, up_from};
-use crate::dirs::{list_names, open_dir, own};
+use crate::dirs::{list_names, own};
 use crate::repo::Repos;
 use crate::stage::tree::{Entries, Entry, Kind, Stat, in_git, split};
 
@@ -68,7 +67,7 @@ fn adapters() -> Vec<&'static dyn Adapter> {
 /// The masks that take out of `project` what a build does not need. They are matched as every mask is, without regard to the case of ASCII letters, and in
 /// the project as it is now each takes folders that are not needed and nothing else. Empty when there are none, and when the project cannot be looked at
 /// whole and within the bounds. A project that is as it was looked at is never refused for them. Nothing is written.
-pub(crate) fn left_out(project: Option<&Path>) -> Vec<glob::Pattern> {
+pub(crate) fn left_out(project: Option<&OwnedFd>) -> Vec<glob::Pattern> {
     let masks = project.and_then(|project| found(project, &adapters(), BOUNDS));
     let masks = masks.unwrap_or_default();
     masks.iter().filter_map(Mask::pattern).collect()
@@ -122,7 +121,7 @@ impl Mask {
 
 /// The masks themselves by what `adapters` say, each with the folders that it takes, in order; `None` when a bound was met or not every folder could be read.
 pub(super) fn found(
-    project: &Path,
+    root: &OwnedFd,
     adapters: &[&'static dyn Adapter],
     bounds: Bounds,
 ) -> Option<Vec<Mask>> {
@@ -131,9 +130,7 @@ pub(super) fn found(
     }
     let deadline = Instant::now() + bounds.time;
     let late = || Instant::now() >= deadline;
-    // As the stage takes it: the project can be given as a link.
-    let root = open_dir(&std::fs::canonicalize(project).ok()?).ok()?;
-    let top = stat(&root, c".")?;
+    let top = stat(root, c".")?;
     let mut walk = Walk {
         dev: top.st_dev,
         entries: Entries::new(),
@@ -144,7 +141,7 @@ pub(super) fn found(
     if is_shut(&top) {
         walk.shut.insert(String::new());
     }
-    walk.folder(&root, "", 0)?;
+    walk.folder(root, "", 0)?;
     let bytes = bounds.paths - walk.left.1;
     let (entries, shut) = (walk.entries, walk.shut);
 
@@ -155,7 +152,7 @@ pub(super) fn found(
         masked: &[],
         tolerated: &HashSet::new(),
         // One folder of packages can have many that ask for a file each.
-        open: &|path| (!late()).then(|| open(&root, path, &left)).flatten(),
+        open: &|path| (!late()).then(|| open(root, path, &left)).flatten(),
         target: &|_| None,
     };
     let managers = Managers::new(adapters.iter().map(|one| (*one, Vec::new())));
