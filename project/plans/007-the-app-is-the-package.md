@@ -619,10 +619,10 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
 
       The code is ready, packaged ad hoc and reviewed. On 2026-12-28 and 29 the maintainer had a build of it installed, and these passed: the
       questions about a folder, the network and a certificate; stopping a run from the app, which came back as `interrupted`, "the
-      user stopped it"; a real session of Claude Code with the app connected, after which the app's seal is whole; and
+      user stopped it"; a real session of Claude Code with the app connected, after which the app's seal is whole;
+      quitting with changes that were not saved; "Save as…" through the system's panel; and
       `tests/container_service.rs`, which stops the container system. The key of the updates is made and stored in the repository's settings.
-      What is left: quitting with changes that were not saved, "Save as…" through the system's panel, the release workflow on GitHub, the
-      signature with the Developer ID and the notarisation, and a clean account.
+      What is left: the release workflow on GitHub, the signature with the Developer ID and the notarisation, and a clean account.
 
       What the first use asked for came in here too, before the release (dossier (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/062-what-the-first-use-asked-for.md`)): a folder that the
       policy does not admit is asked about, once or for good; a run has a description, which a model has to give; a tool reads what a run left; what was cut, and
