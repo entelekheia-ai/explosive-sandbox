@@ -557,13 +557,13 @@ Until Track 7 the plugin at the repository's root, which is its manifest, `hooks
 not touched: the public marketplace serves it from the default branch. Track 2 makes the app's plugin in a
 folder of its own, from a copy of those files, and Track 7 puts the notice in the place of the old one.
 
-- [x] **Track 1 — One executable.** ([dossier](../tasks/055-one-executable.md)) The binary's library, the two
+- [x] **Track 1 — One executable.** (dossier (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/055-one-executable.md`)) The binary's library, the two
   modes, the release profile, the bundle's layout, the core's one search for `container`; the icon's catalogue
   was to shrink, and Xcode has no way to do it that keeps the drawing. At the end, the command inside the bundle
   passes the binary's integration tests; it starts within 5 ms of the plain binary; a run whose reader closed
   its pipe still cleans up; the app opens as before; the bundle is for Apple silicon only; and its size is
   recorded.
-- [x] **Track 2 — A process per run, that ends well.** ([dossier](../tasks/056-a-process-per-run.md)) The
+- [x] **Track 2 — A process per run, that ends well.** (dossier (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/056-a-process-per-run.md`)) The
   signals, the end of the parent, `stop`, the MCP server that starts a process per run, the app's plugin with
   the tools in its hooks module, and both sides of "Asking the person": in the core, `never` for the container
   system, `ask` for an absent `verifyNetwork`, what `validate` says needs a yes and `--network-approved`; in the
@@ -579,7 +579,7 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
   and no run, no process of the product exists. It writes ADR-0003: no process at rest, one for each run, which
   executable the module starts and what vouches for it. A security review on the strongest model reads it before
   it merges.
-- [x] **Track 3 — What a run costs.** ([dossier](../tasks/057-what-a-run-costs.md)) The trash and its limit, the
+- [x] **Track 3 — What a run costs.** (dossier (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/057-what-a-run-costs.md`)) The trash and its limit, the
   single probe, the journal read from its end, and the doubt that is missing on a link to another version. The
   disk watch is fixed before this plan starts, by the rule under "The cost of a run". At the end, on a project
   of some 17,000 files, a run answers in some half of the time of before (it came to 52% for a container, of
@@ -588,13 +588,13 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
   the next run; four runs in a loop for ten minutes never leave more than four stages in the trash; a link to
   another version than the lockfile's leaves a doubt in the record; and a link planted in a stage is not
   followed by the deletion. A security review on the strongest model reads it before it merges.
-- [x] **Track 4 — Admission and usage.** ([dossier](../tasks/058-admission-and-usage.md)) The rule, the optional
+- [x] **Track 4 — Admission and usage.** (dossier (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/058-admission-and-usage.md`)) The rule, the optional
   `maxConcurrent`, the published sample, the status document. At the end, with room, four container runs work at
   once and a fifth waits; native runs waiting for each other hold no slot, and a container run enters beside
   them; with too little memory for it a second waits and says so, and so does it under a warning, whatever is
   available; an existing policy with `maxConcurrent: 1` still means one; and the usage shown is within 10% of
   what macOS reports for the virtual machines.
-- [x] **Track 5 — The app, setup and Claude Code.** ([dossier](../tasks/059-the-app-connects.md)) The usage
+- [x] **Track 5 — The app, setup and Claude Code.** (dossier (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/059-the-app-connects.md`)) The usage
   panel, stopping, the two permissions in the settings, setup, Connect, the repair of the path, the migration.
   At the end, an account with 0.2.0 and one that already has the notice connect with one click and keep their
   policy, history and options; options that cannot be read stop it with nothing removed; a `deny` of the old
@@ -602,7 +602,7 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
   the other plugins of the public marketplace still load; after an interactive session `codesign --verify --deep
   --strict` accepts the bundle; a moved app is repaired from the app; the Start button works under "never"; and
   a permission changed to "always allow" is listed and confirmed.
-- [x] **Track 6 — The certificate, and the app's memory.** ([dossier](../tasks/060-what-ran-in-the-app.md)) The
+- [x] **Track 6 — The certificate, and the app's memory.** (dossier (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/060-what-ran-in-the-app.md`)) The
   screen, the button, and what the 46 MB are. At the end, a run verified from the terminal shows its answer in
   the app without a click; a run of each kind reads as the design says; "verified" is on screen only after
   `verify` answered it; nothing is asked of the network before the notice was seen; and the app's memory with no

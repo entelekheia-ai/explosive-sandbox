@@ -235,13 +235,13 @@ the tag of 0.3.0, since the page beside it has the address of the reference at t
 The order is 1, 2, 3, 4. Plan-010's Tracks 1 and 2 come before Track 1, and its Track 3, on cargo, between Tracks 2 and 3. Track 1 writes in `src/stage.rs`, `src/compose.rs` and `src/verify.rs`, and is in before Plan-007's
 Track 3 and Plan-008's Track 4, which write there too. The release of 0.3.0 waits for Track 3.
 
-- [x] **Track 1 — Tested and tester.** ([050](../tasks/050-tested-and-tester.md)) The place, the refusals, the kind of member, and the count in every form of the answer. At the
+- [x] **Track 1 — Tested and tester.** (050 (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/050-tested-and-tester.md`)) The place, the refusals, the kind of member, and the count in every form of the answer. At the
       end, a run of an unchanged project with one test file is `verified` and says so in its first line, in the kept answer and in the
       status; a file under `Sources/` or at a new `build.rs` leaves it `unconfirmed`; one under `.git` or `.GIT` is refused, as is a
       run with test files on a project that has the folder; and an untracked file of the project is never covered by a test file beside
       it. It writes ADR-0005 and corrects `README.md` and `docs/reference/verify.md`. A security review on the strongest model reads it
       before it merges.
-- [x] **Track 2 — The declaration.** ([051](../tasks/051-the-form-of-the-declaration.md), [052](../tasks/052-the-record-and-the-writing.md), [053](../tasks/053-asking-for-a-declaration.md)) The parameter on both entrances, `certificate save`, the public form, the private record, `certificate check`, the
+- [x] **Track 2 — The declaration.** (051 (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/051-the-form-of-the-declaration.md`), 052 (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/052-the-record-and-the-writing.md`), 053 (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/053-asking-for-a-declaration.md`)) The parameter on both entrances, `certificate save`, the public form, the private record, `certificate check`, the
       reference page, and `verify` as a tool. At the end, one run over MCP leaves the declaration, and the same on the command line; a command that fails, files
       that differ and packages without proof leave none, and say why; a run made before
       gets one by its name, and is refused with a spec that is not its own; a declaration of a run made to have a distinct text in the command,

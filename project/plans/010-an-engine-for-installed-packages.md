@@ -254,24 +254,24 @@ the code in its new place.
       counts before and after, online and offline, in no more time; a test holds a package that npm's signature contradicts to
       `differs`, which none does today; the status shows the counts and no name; a second adapter, made up in the tests and shaped as
       cargo, is added in one module and one line; and the battery of hostile cases passes on both. A security review on the strongest
-      model reads it before it merges. Dossier: [045](../tasks/045-the-engine-with-npm-and-pnpm.md).
+      model reads it before it merges. Dossier: 045 (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/045-the-engine-with-npm-and-pnpm.md`).
 - [x] **Track 2 — The scale.** `locked`, for npm. At the end, a project whose lockfile is the commit's is `verified` with the network off,
       and its first line says that no signature was asked; the package of Track 1 that npm contradicts is still `differs`, and with the
       network off is never called signed; a lockfile that is not the commit's, one inside a package, one in another folder and an entry
       with no hash give no step; and a run with no commit has none locked. It writes ADR-0007, on the scale, which supersedes what
       ADR-0002 says of npm's signature, and corrects `docs/reference/verify.md`. A security review on the strongest model reads it
-      before it merges. Dossier: [046](../tasks/046-the-scale-of-what-vouches.md).
+      before it merges. Dossier: 046 (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/046-the-scale-of-what-vouches.md`).
 - [x] **Track 3 — Cargo.** At the end, a clean clone of a public Rust project with its crates vendored, and cargo told so with
       `--config`, is `verified` with the network off as `locked`, and with it as `published`; a crate that is not in cargo's index of crates.io is never
       asked about; one byte changed in a crate, a file more, a file less, another version under the same
       name, a changed `.cargo-checksum.json` and a `Cargo.lock` that is not the commit's are each told; and the battery passes. A security
-      review on the strongest model reads it before it merges. Dossier: [047](../tasks/047-the-crates-of-cargo.md).
+      review on the strongest model reads it before it merges. Dossier: 047 (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/047-the-crates-of-cargo.md`).
 - [x] **Track 4 — Swift.** First what an offline build needs in `.build`. At the end, a clean clone of a public Swift project with its packages
       resolved is `verified` with the network off as `git-commit`, and with it as `published`; no address that SwiftPM has not used is
       asked; a tag that now leads to another commit is `differs`; a file changed, added and removed in a package, another commit under the same version, a
       clone whose `.git` has a setting of its own and a `Package.resolved` that is not the commit's are each told; and the battery passes. A
-      security review on the strongest model reads it before it merges. Dossier: [048](../tasks/048-the-packages-of-swift.md).
-- [x] **Track 5 — Python.** The measurement, on five public projects and three more, and a decision recorded here: the adapter is worth it, and has [Plan-011](./011-the-packages-of-python.md) of its own. Dossier: [049](../tasks/049-the-measurement-of-python.md).
+      security review on the strongest model reads it before it merges. Dossier: 048 (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/048-the-packages-of-swift.md`).
+- [x] **Track 5 — Python.** The measurement, on five public projects and three more, and a decision recorded here: the adapter is worth it, and has [Plan-011](./011-the-packages-of-python.md) of its own. Dossier: 049 (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/049-the-measurement-of-python.md`).
 - [x] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file itself is
       kept. Stays unchecked until the plan is actually closed; a track list that is otherwise complete but has
       this box open is not finished.
