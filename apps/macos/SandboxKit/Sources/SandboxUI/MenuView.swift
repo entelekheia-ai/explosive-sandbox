@@ -13,19 +13,21 @@ public struct MenuView: View {
     let openInOrchard: (Entry) -> Void
     let openHistory: () -> Void
     let openSettings: () -> Void
+    let openConnect: () -> Void
     let startSystem: (_ installsKernel: Bool) -> Void
     let quit: () -> Void
 
     /// `openRun` is given a name of a run's form.
     public init(
       openRun: @escaping (String) -> Void, openInOrchard: @escaping (Entry) -> Void,
-      openHistory: @escaping () -> Void, openSettings: @escaping () -> Void,
+      openHistory: @escaping () -> Void, openSettings: @escaping () -> Void, openConnect: @escaping () -> Void,
       startSystem: @escaping (_ installsKernel: Bool) -> Void, quit: @escaping () -> Void
     ) {
       self.openRun = openRun
       self.openInOrchard = openInOrchard
       self.openHistory = openHistory
       self.openSettings = openSettings
+      self.openConnect = openConnect
       self.startSystem = startSystem
       self.quit = quit
     }
@@ -37,24 +39,28 @@ public struct MenuView: View {
 
   private let state: QueueState
   private let system: StartOffer?
+  private let connect: ConnectOffer?
   private let now: Date
   private let offered: Set<String>
   private let note: String?
+  private let stop: StopAction
   private let maxHeight: CGFloat
   private let isAnimated: Bool
   private let actions: Actions
 
-  /// `system` offers the start of the container system. `offered` names the runs that can be opened in Orchard, and `note` says why one just was not. The menu is as
+  /// `system` offers the start of the container system, and `connect` to connect to Claude Code. `offered` names the runs that can be opened in Orchard, and `note` says why one just was not. The menu is as
   /// high as what it holds, and at most `maxHeight`, past which it scrolls.
   public init(
-    state: QueueState, system: StartOffer?, now: Date, offered: Set<String>, note: String?, maxHeight: CGFloat, isAnimated: Bool,
+    state: QueueState, system: StartOffer?, connect: ConnectOffer?, now: Date, offered: Set<String>, note: String?, stop: StopAction, maxHeight: CGFloat, isAnimated: Bool,
     actions: Actions
   ) {
     self.state = state
     self.system = system
+    self.connect = connect
     self.now = now
     self.offered = offered
     self.note = note
+    self.stop = stop
     self.maxHeight = maxHeight
     self.isAnimated = isAnimated
     self.actions = actions
@@ -79,6 +85,7 @@ public struct MenuView: View {
         // A new one each time the menu opens, so that no choice is left from the last time.
         StartSystemView(offer: system, start: actions.startSystem).modifier(Card()).id(isAnimated)
       }
+      if let connect { ConnectOfferView(offer: connect, open: actions.openConnect).modifier(Card()) }
       queue
     }
   }
@@ -135,6 +142,7 @@ public struct MenuView: View {
             VStack(alignment: .leading, spacing: 2) {
               Text(verbatim: Shown.name(of: entry)).font(isFirst ? .headline : .body.weight(.medium)).lineLimit(1)
               Small(Self.details(entry))
+              SaidView(entry: entry)
             }
             Spacer(minLength: 0)
           }
@@ -147,13 +155,18 @@ public struct MenuView: View {
           if let left { TimeLeftView(left: left, timeoutMs: entry.timeoutMs ?? 0) }
         }
       }
-      if let name = row.localName, offered.contains(name) {
-        Button {
-          actions.openInOrchard(entry)
-        } label: {
-          Text(verbatim: "Open in Orchard")
+      if let name = row.localName {
+        HStack(alignment: .top) {
+          if offered.contains(name) {
+            Button {
+              actions.openInOrchard(entry)
+            } label: {
+              Text(verbatim: "Open in Orchard")
+            }
+            .controlSize(.small)
+          }
+          StopView(name: name, isStarted: work == .running, action: stop)
         }
-        .controlSize(.small)
       }
     }
     .modifier(Card())
@@ -168,9 +181,7 @@ public struct MenuView: View {
     let budget = status.budget
     let count = UInt32(clamping: status.holders.count)
     let words = "\(count) of \(budget.maxConcurrent) slots"
-    // The memory of a slot that cannot be read counts as the whole budget, so the sum is then a maximum.
-    let atMost = status.holders.contains { $0.id == nil } ? "up to " : ""
-    return VStack(spacing: 6) {
+    return VStack(alignment: .leading, spacing: 8) {
       if (1...Self.maxSegments).contains(budget.maxConcurrent) {
         HStack(spacing: 4) {
           ForEach(0..<budget.maxConcurrent, id: \.self) { at in
@@ -182,11 +193,7 @@ public struct MenuView: View {
       } else {
         Level(share: Double(count) / Double(max(1, budget.maxConcurrent)), label: words)
       }
-      HStack {
-        Small(words)
-        Spacer(minLength: 8)
-        Small("\(atMost)\(budget.heldMib) of \(budget.memoryBudgetMib) MiB")
-      }
+      UseView(status: status)
     }
   }
 
@@ -194,14 +201,22 @@ public struct MenuView: View {
     VStack(alignment: .leading, spacing: 2) {
       title("\(rows.count) waiting").padding(.bottom, 2)
       ForEach(rows) { row in
-        openButton(row) {
-          HStack(spacing: 8) {
-            Text(verbatim: Shown.name(of: row.entry)).lineLimit(1)
-            Spacer(minLength: 8)
-            Small(Shown.counting(row.entry.elapsedMs)).fixedSize()
+        VStack(alignment: .leading, spacing: 4) {
+          openButton(row) {
+            VStack(alignment: .leading, spacing: 1) {
+              HStack(spacing: 8) {
+                Text(verbatim: Shown.name(of: row.entry)).lineLimit(1)
+                Spacer(minLength: 8)
+                Small(Shown.counting(row.entry.elapsedMs)).fixedSize()
+              }
+              let reason = Shown.waitsFor(row.entry)
+              if !reason.isEmpty { Note(reason) }
+              SaidView(entry: row.entry)
+            }
           }
+          .buttonStyle(RowButton())
+          if let name = row.localName { StopView(name: name, isStarted: false, action: stop) }
         }
-        .buttonStyle(RowButton())
       }
     }
   }
@@ -216,7 +231,7 @@ public struct MenuView: View {
             Spacer(minLength: 0)
             Small(Shown.ago(row.entry, now: now)).fixedSize()
           }
-          Small(Self.outcome(row.entry))
+          OutcomeView(entry: row.entry)
         }
       }
     }

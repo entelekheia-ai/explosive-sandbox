@@ -7,7 +7,7 @@
 //! No process in the launchers' containers ever runs unwatched. Every process whose sandbox container
 //! is one of the launchers' belongs to the run, whatever group or parent it has. The containers are per
 //! user, so one lock per user serialises native runs, whatever data directory they use: it is taken
-//! before the stage exists ([`NativeBackend::stage_until`]) and released when the run ends. A run ends only
+//! before the run has a slot in the queue ([`Backend::lock_first`]) and released when the run ends. A run ends only
 //! after a bounded sweep and drain; a process that outlives the sweep makes it `interrupted` naming the
 //! pid (a `timeout` or an `oom` the host had already seen stands instead, and names no pid). Whatever
 //! the verdict, every later native stage sweeps first and is refused while such a survivor runs, so no
@@ -16,6 +16,7 @@
 //! before each stage is built, so nothing one run leaves there reaches the next.
 
 use std::ffi::CStr;
+use std::fs::File;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -25,7 +26,11 @@ use std::time::{Duration, Instant};
 use libproc::pid_rusage::{RUsageInfoV4, pidrusage};
 use libproc::processes::{ProcFilter, pids_by_type};
 
-use super::{Backend, RunReport};
+pub mod launchers;
+
+use launchers::{BUNDLE_PREFIX, PROFILES, has_sandbox_entitlement, profile_name};
+
+use super::{Backend, Caller, RunReport, Stop, USED_EVERY, Used};
 use crate::capture::{capped_reader, collect};
 use crate::data::native_root;
 use crate::policy::{Refusal, ResolvedRun};
@@ -33,12 +38,11 @@ use crate::spec::{BackendId, NetworkProfile};
 use crate::stage::Stage;
 use crate::state::Provenance;
 use crate::verdict::{
-    Enforced, FilesystemEnforcement, NetworkEnforcement, Observations, RunOutcome, Strength,
+    Cut, Enforced, FilesystemEnforcement, NetworkEnforcement, Observations, RunOutcome, Strength,
     TreeEnforcement,
 };
 
 /// The bundle id prefix the launchers' embedded `Info.plist` carries; see `launcher/launcher.c`.
-pub const BUNDLE_PREFIX: &str = "local.explosive-sandbox";
 /// How often the watcher samples the group's footprint.
 const SAMPLE: Duration = Duration::from_millis(50);
 /// How long the sweep before a stage, and at least the sweep after a run, keep killing before the
@@ -59,8 +63,6 @@ const LOCK_PATH: &str = "Library/Caches/local.explosive-sandbox.native.lock";
 const LINKS_RECORD_PATH: &str = "Library/Caches/local.explosive-sandbox.native.links.json";
 /// How long after its `Library` a link may be born and still count as one `containermanagerd` made.
 const ORIGINAL_LINK_WINDOW_SECS: i64 = 120;
-/// How often a wait for the per-user lock tries again.
-const LOCK_POLL: Duration = Duration::from_millis(20);
 /// The entries of a container's `Data` that `containermanagerd` creates and the host leaves alone.
 const CONTAINER_OWN: [&str; 10] = [
     "Desktop",
@@ -91,105 +93,7 @@ const LIBRARY_SKELETON: [&str; 7] = [
 /// The `PATH` a sandboxed command sees, and the one `argv[0]` is resolved against.
 const SANDBOX_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin";
 
-pub fn profile_name(p: NetworkProfile) -> &'static str {
-    match p {
-        NetworkProfile::Offline => "offline",
-        NetworkProfile::NetClient => "net-client",
-        NetworkProfile::NetServer => "net-server",
-    }
-}
-
-const PROFILES: [NetworkProfile; 3] = [
-    NetworkProfile::Offline,
-    NetworkProfile::NetClient,
-    NetworkProfile::NetServer,
-];
-
-/// Copies the unsigned launchers from `unsigned_dir` into `<data_dir>/launchers/` and signs each
-/// ad-hoc with its profile's entitlements. [`native_root`]`(data_dir)` gets the read-write exception;
-/// `runtime_prefixes` (absolute, ending in `/`) get read-only ones. Called by `setup`; a launcher
-/// signed before the native root existed must be signed again.
-///
-/// Errors: `refused` with key `setup` when a launcher cannot be copied, its entitlements cannot be
-/// written, or `codesign` fails.
-pub fn sign_launchers(
-    unsigned_dir: &Path,
-    data_dir: &Path,
-    runtime_prefixes: &[PathBuf],
-) -> Result<(), Refusal> {
-    let work_root = native_root(data_dir);
-    let work_root = work_root.as_path();
-    let dest = data_dir.join("launchers");
-    std::fs::create_dir_all(&dest)
-        .map_err(|e| setup_refusal(format!("create {}: {e}", dest.display())))?;
-    for p in PROFILES {
-        let name = profile_name(p);
-        let bin = dest.join(name);
-        std::fs::copy(unsigned_dir.join(name), &bin)
-            .map_err(|e| setup_refusal(format!("copy the {name} launcher: {e}")))?;
-        let ent = dest.join(format!("{name}.entitlements"));
-        std::fs::write(&ent, entitlements(p, work_root, runtime_prefixes))
-            .map_err(|e| setup_refusal(format!("write {}: {e}", ent.display())))?;
-        let out = Command::new("/usr/bin/codesign")
-            .args(["-s", "-", "-f", "--entitlements"])
-            .arg(&ent)
-            .arg("-i")
-            .arg(format!("{BUNDLE_PREFIX}.{name}"))
-            .arg(&bin)
-            .output()
-            .map_err(|e| setup_refusal(format!("run codesign: {e}")))?;
-        if !out.status.success() {
-            return Err(setup_refusal(format!(
-                "codesign {name}: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-fn dir_string(p: &Path) -> String {
-    let mut s = p.to_string_lossy().into_owned();
-    if !s.ends_with('/') {
-        s.push('/');
-    }
-    xml_escape(&s)
-}
-
-fn entitlements(p: NetworkProfile, work_root: &Path, runtime_prefixes: &[PathBuf]) -> String {
-    let mut keys = String::from("<key>com.apple.security.app-sandbox</key><true/>\n");
-    if matches!(p, NetworkProfile::NetClient | NetworkProfile::NetServer) {
-        keys.push_str("<key>com.apple.security.network.client</key><true/>\n");
-    }
-    if matches!(p, NetworkProfile::NetServer) {
-        keys.push_str("<key>com.apple.security.network.server</key><true/>\n");
-    }
-    keys.push_str(
-        "<key>com.apple.security.temporary-exception.files.absolute-path.read-only</key><array>",
-    );
-    for r in runtime_prefixes {
-        keys.push_str(&format!("<string>{}</string>", dir_string(r)));
-    }
-    keys.push_str("</array>\n");
-    keys.push_str(
-        "<key>com.apple.security.temporary-exception.files.absolute-path.read-write</key><array>",
-    );
-    keys.push_str(&format!(
-        "<string>{}</string></array>\n",
-        dir_string(work_root)
-    ));
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n{keys}</dict></plist>\n"
-    )
-}
-
-fn setup_refusal(reason: String) -> Refusal {
+pub(super) fn setup_refusal(reason: String) -> Refusal {
     Refusal::keyed("setup", reason)
 }
 
@@ -209,8 +113,8 @@ impl NativeBackend {
         native_root(&self.data_dir)
     }
 
-    /// [`NativeBackend::stage_until`] with no deadline and no cancellation: waits for the lock for as
-    /// long as it takes.
+    /// [`NativeBackend::stage_under`] the lock, waited for as long as it takes. Asking for a second stage while holding an unrun one
+    /// blocks forever.
     #[cfg(all(test, feature = "integration"))]
     pub fn stage(
         &self,
@@ -220,40 +124,30 @@ impl NativeBackend {
         cwd: Option<&str>,
         masks: &[String],
     ) -> Result<NativeStage, Refusal> {
-        self.stage_until(run_id, project, files, cwd, masks, None, &|| false)
+        self.stage_under(take_lock(), run_id, project, files, cwd, masks)
     }
 
-    /// Builds the stage of a native run — the only way to get one [`Backend::run`] accepts. It waits
-    /// for the per-user native lock, sweeps the launchers' containers, empties them and the native root,
+    /// Builds the stage of a native run — the only way to get one [`Backend::run`] accepts — under `lock`, the
+    /// file of [`Backend::lock_first`], locked. It sweeps the launchers' containers, empties them and the native root,
     /// and only then builds the stage under [`NativeBackend::work_root`] with
     /// [`Stage::create_masked`] (same arguments). The lock stays held until `run` on this stage ends,
     /// or until the returned [`NativeStage`] is dropped unrun.
     ///
-    /// Waits while another native run of this user, in any process and any data directory, holds the
-    /// lock — including one still sweeping a survivor — and gives up at `deadline` or when
-    /// `cancelled()` is true, checked before every attempt; a lock taken is never given up for either.
-    /// Asking for a second stage with no deadline while holding an unrun one blocks forever.
-    ///
-    /// Errors: `refused` with key `setup` when the SPI is missing, the home or the lock cannot be
-    /// resolved or opened, a process in the containers survived the sweep (named, and said to be gone
-    /// or still running when the bounded drain ended), the native root cannot be made an empty plain
-    /// directory, or a container keeps what a run left in it; `refused` (no key) naming the wait when
-    /// the deadline passed or the caller cancelled; whatever [`Stage::create_masked`] refuses.
-    #[allow(clippy::too_many_arguments)]
-    pub fn stage_until(
+    /// Errors: `refused` with key `setup` when the SPI is missing, the home cannot be resolved, a process in the containers
+    /// survived the sweep (named, and said to be gone or still running when the bounded drain ended), the native root cannot be made an empty plain
+    /// directory, or a container keeps what a run left in it; whatever [`Stage::create_masked`] refuses.
+    pub fn stage_under(
         &self,
+        lock: File,
         run_id: &str,
         project: Option<&Path>,
         files: &std::collections::BTreeMap<String, String>,
         cwd: Option<&str>,
         masks: &[String],
-        deadline: Option<Instant>,
-        cancelled: &dyn Fn() -> bool,
     ) -> Result<NativeStage, Refusal> {
         static TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path_of = container_path_fn().ok_or_else(missing_spi)?;
         let ours = our_containers()?;
-        let lock = RunLock::take_until(deadline, cancelled)?;
         clear_before_stage(|| sweep_pass(path_of, &ours), SWEEP_BUDGET)?;
         clean_containers(&ours, &links_record()?)?;
         let root = self.work_root();
@@ -271,7 +165,7 @@ impl NativeBackend {
     }
 
     fn launcher(&self, p: NetworkProfile) -> PathBuf {
-        self.data_dir.join("launchers").join(profile_name(p))
+        launchers::of(&self.data_dir).join(profile_name(p))
     }
 
     fn check_launcher(&self, p: NetworkProfile) -> Result<PathBuf, Refusal> {
@@ -292,6 +186,7 @@ impl NativeBackend {
             .map(|s| s.success())
             .unwrap_or(false);
         if ok && has_sandbox_entitlement(&bin) {
+            launchers::check_version(&bin)?;
             Ok(bin)
         } else {
             Err(setup_refusal(format!(
@@ -300,18 +195,6 @@ impl NativeBackend {
             )))
         }
     }
-}
-
-/// Whether the signature of `bin` carries `com.apple.security.app-sandbox`: a launcher signed
-/// without it would run its command with no sandbox at all.
-fn has_sandbox_entitlement(bin: &Path) -> bool {
-    Command::new("/usr/bin/codesign")
-        .args(["-d", "--entitlements", "-"])
-        .arg(bin)
-        .stdin(Stdio::null())
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("com.apple.security.app-sandbox"))
-        .unwrap_or(false)
 }
 
 /// Resolves `argv[0]` to an absolute program path: absolute as given, relative to `cwd` when it
@@ -387,7 +270,7 @@ fn container_path_fn() -> Option<ContainerPathFn> {
 
 /// The user's home directory from the password database: `$HOME` is the caller's to change, and a
 /// host started with another `HOME` must still find the user's containers and lock.
-pub(super) fn user_home() -> Option<PathBuf> {
+pub(crate) fn user_home() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     // SAFETY: getpwuid_r writes only into `pw` and `buf`, both sized as passed; `out` is null or
     // points at `pw`, whose `pw_dir` points into `buf`, which outlives the read below.
@@ -737,6 +620,8 @@ struct Watched {
     status: std::io::Result<std::process::ExitStatus>,
     timed_out: bool,
     oom: bool,
+    /// Who made the host end the run, when someone did.
+    stopped: Option<Stop>,
     /// The largest footprint sampled, in bytes; `None` when the watch ended before its first sample.
     peak: Option<u64>,
 }
@@ -751,40 +636,52 @@ impl Watched {
 /// Waits for the leader, sampling the footprint of every process in the launchers' containers; past
 /// the ceiling or the timeout it sweeps them on every sample until the leader is gone. A wait that fails
 /// ends the watch with what was seen until then; the leader may still run, and the caller ends it.
-/// `started` is called once, first.
+/// `caller` is told of the start first, and asked on every turn whether the run is to end, which is done as for the timeout.
 fn wait_watching(
     child: &mut Child,
     path_of: ContainerPathFn,
     ours: &[Vec<u8>],
     ceiling: u64,
     timeout: Duration,
-    started: &dyn Fn(),
+    caller: &dyn Caller,
 ) -> Watched {
     // Read before the call, whose time counts against the timeout and does not extend it.
     let start = Instant::now();
-    started();
+    let mut told = caller.started();
     let mut peak = None;
-    let (mut timed_out, mut oom) = (false, false);
+    let mut say_at = start + USED_EVERY;
+    let (mut timed_out, mut oom, mut stopped) = (false, false, None);
     loop {
         if let Some(status) = child.try_wait().transpose() {
             return Watched {
                 status,
                 timed_out,
                 oom,
+                stopped,
                 peak,
             };
         }
-        if oom || timed_out {
+        told = told || caller.started();
+        if oom || timed_out || stopped.is_some() {
             sweep_pass(path_of, ours);
         } else {
             let used = footprint(&container_pids(path_of, ours));
             peak = peak.max(Some(used));
+            if Instant::now() >= say_at {
+                say_at = Instant::now() + USED_EVERY;
+                caller.uses(Used {
+                    memory: Some(used),
+                    host: used,
+                });
+            }
             if used > ceiling {
                 oom = true;
             } else if start.elapsed() >= timeout {
                 timed_out = true;
+            } else {
+                stopped = caller.stop();
             }
-            if oom || timed_out {
+            if oom || timed_out || stopped.is_some() {
                 sweep_pass(path_of, ours);
             }
         }
@@ -792,80 +689,47 @@ fn wait_watching(
     }
 }
 
-/// Holds the per-user lock that serialises native runs, for as long as it lives.
-struct RunLock {
-    _file: std::fs::File,
+/// The file at [`LOCK_PATH`] under the user's home, open and not locked: the lock on it serialises native runs, and is held for as long
+/// as the file is open. One that another process died holding is free: the kernel dropped it.
+///
+/// Errors: `refused` with key `setup` when the home or the file cannot be resolved or opened.
+fn lock_file() -> Result<File, Refusal> {
+    let home = user_home()
+        .ok_or_else(|| setup_refusal("the user's home directory cannot be resolved".to_owned()))?;
+    let path = home.join(LOCK_PATH);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| setup_refusal(format!("create {}: {e}", dir.display())))?;
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| setup_refusal(format!("open {}: {e}", path.display())))
 }
 
-impl RunLock {
-    /// Waits until no other native run of this user holds the lock at [`LOCK_PATH`] under the user's
-    /// home, then holds it.
-    #[cfg(all(test, feature = "integration"))]
-    fn take() -> Result<RunLock, Refusal> {
-        RunLock::take_until(None, &|| false)
-    }
-
-    /// Waits until no other native run of this user holds the lock at [`LOCK_PATH`] under the user's
-    /// home, then holds it; gives up when `deadline` passes or `cancelled()` is true, checked before
-    /// every attempt, mirroring `Queue::acquire_unless`. A lock another process died holding is free:
-    /// the kernel dropped it.
-    ///
-    /// Errors: `refused` with key `setup` when the home or the lock file cannot be resolved or
-    /// opened; `refused` (no key) when the deadline passed or the caller cancelled.
-    fn take_until(
-        deadline: Option<Instant>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<RunLock, Refusal> {
-        let home = user_home().ok_or_else(|| {
-            setup_refusal("the user's home directory cannot be resolved".to_owned())
-        })?;
-        let path = home.join(LOCK_PATH);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| setup_refusal(format!("create {}: {e}", dir.display())))?;
-        }
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-            .map_err(|e| setup_refusal(format!("open {}: {e}", path.display())))?;
-        loop {
-            if cancelled() {
-                return Err(Refusal::unkeyed(
-                    "cancelled while waiting for the native lock".to_owned(),
-                ));
-            }
-            match f.try_lock() {
-                Ok(()) => return Ok(RunLock { _file: f }),
-                Err(std::fs::TryLockError::WouldBlock) => {}
-                Err(std::fs::TryLockError::Error(e)) => {
-                    return Err(setup_refusal(format!("lock {}: {e}", path.display())));
-                }
-            }
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                return Err(Refusal::unkeyed(
-                    "the native lock was still held by another run when the wait ended".to_owned(),
-                ));
-            }
-            std::thread::sleep(LOCK_POLL);
-        }
-    }
+/// [`lock_file`], locked once no other native run of this user holds it.
+#[cfg(all(test, feature = "integration"))]
+fn take_lock() -> File {
+    let file = lock_file().unwrap();
+    file.lock().unwrap();
+    file
 }
 
-/// The lock a native stage holds between [`NativeBackend::stage_until`] and [`Backend::run`], and the run
+/// The lock a native stage holds between [`NativeBackend::stage_under`] and [`Backend::run`], and the run
 /// directory it was taken for. At most one exists per process: the lock is exclusive per user.
 struct Held {
-    _lock: RunLock,
+    _lock: File,
     root: PathBuf,
     /// Which [`NativeStage`] took it, so a stage dropped later never releases another's lock.
     token: u64,
 }
 
-/// A stage built by [`NativeBackend::stage_until`]. It derefs to its [`Stage`], so `&native_stage` is what
+/// A stage built by [`NativeBackend::stage_under`]. It derefs to its [`Stage`], so `&native_stage` is what
 /// [`Backend::run`] takes; dropped before its run, it releases the native lock it holds.
 #[derive(Debug)]
 pub struct NativeStage {
@@ -911,6 +775,10 @@ impl Backend for NativeBackend {
         self.check_launcher(NetworkProfile::Offline).map(|_| ())
     }
 
+    fn lock_first(&self) -> Result<Option<File>, Refusal> {
+        lock_file().map(Some)
+    }
+
     fn enforced(&self, run: &ResolvedRun) -> Enforced {
         Enforced {
             memory: Strength::Soft,
@@ -929,7 +797,7 @@ impl Backend for NativeBackend {
         }
     }
 
-    /// Runs `run` in `stage`, which must come from [`NativeBackend::stage_until`] on this backend and not have
+    /// Runs `run` in `stage`, which must come from [`NativeBackend::stage_under`] on this backend and not have
     /// run yet; otherwise `refused`. After the leader ends, the sweep goes on for the run's timeout
     /// again (at least [`SWEEP_BUDGET`]); a process still there by then makes the run `interrupted`
     /// naming it, after a drain of at most [`DRAIN_BUDGET`] with the lock held, unless the host had
@@ -940,7 +808,7 @@ impl Backend for NativeBackend {
         &self,
         run: &ResolvedRun,
         stage: &Stage,
-        on_start: &dyn Fn(),
+        caller: &dyn Caller,
     ) -> Result<RunReport, Refusal> {
         // The lock this stage was built under; every return below releases it.
         let _held = {
@@ -949,7 +817,7 @@ impl Backend for NativeBackend {
                 || stage.root().parent() != Some(self.work_root().as_path())
             {
                 return Err(Refusal::unkeyed(
-                    "a native run needs a stage from NativeBackend::stage_until on the same backend, not yet run: only that one was built under the native lock".to_owned(),
+                    "a native run needs a stage from NativeBackend::stage_under on the same backend, not yet run: only that one was built under the native lock".to_owned(),
                 ));
             }
             h.take()
@@ -984,6 +852,10 @@ impl Backend for NativeBackend {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
+        // The last moment at which nothing has run.
+        if let Some(who) = caller.stop() {
+            return Err(who.refusal());
+        }
         let started = Instant::now();
         let mut child = cmd
             .spawn()
@@ -994,7 +866,7 @@ impl Backend for NativeBackend {
         let ceiling = run.limits.memory_mib.saturating_mul(1024 * 1024);
         let timeout = Duration::from_millis(run.limits.timeout_ms);
         // The command runs from here on: nothing below returns an error.
-        let watched = wait_watching(&mut child, path_of, &ours, ceiling, timeout, on_start);
+        let watched = wait_watching(&mut child, path_of, &ours, ceiling, timeout, caller);
         if watched.status.is_err() {
             let _ = child.kill();
         }
@@ -1017,7 +889,7 @@ impl Backend for NativeBackend {
                 queued_ms: 0,
                 stdout: String::from_utf8_lossy(&stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&stderr).into_owned(),
-                truncated: out_cut || err_cut || files_cut,
+                cut: Cut::of(out_cut, err_cut, files_cut),
                 changed_files,
             },
         })
@@ -1048,12 +920,13 @@ fn observations(watched: &Watched, cleared: &Cleared) -> Observations {
         pid_limit_hit: false,
         disk_limit_hit: false,
         interruption: interruption(watched, cleared),
+        outlived: None,
         exit_code: status.and_then(|s| s.code()),
         signal: status.and_then(|s| s.signal()),
     }
 }
 
-/// Why the host did not see the run to its end: a wait for the leader that failed, or processes that
+/// Why the host did not see the run to its end: someone who stopped it, a wait for the leader that failed, or processes that
 /// outlived the sweep after it. `None` when the leader was reaped and the sweep left nobody.
 fn interruption(watched: &Watched, cleared: &Cleared) -> Option<String> {
     let failed = watched
@@ -1061,8 +934,11 @@ fn interruption(watched: &Watched, cleared: &Cleared) -> Option<String> {
         .as_ref()
         .err()
         .map(|e| format!("waiting for the command failed: {e}"));
-    let why: Vec<String> = failed
+    let why: Vec<String> = watched
+        .stopped
+        .map(Stop::interruption)
         .into_iter()
+        .chain(failed)
         .chain(cleared.survivors("after the run"))
         .collect();
     (!why.is_empty()).then(|| why.join("; "))
@@ -1076,13 +952,15 @@ mod tests {
     fn entitlements_follow_the_profile() {
         let w = Path::new("/w");
         let r = [PathBuf::from("/opt/homebrew")];
-        let off = entitlements(NetworkProfile::Offline, w, &r);
+        let off = launchers::entitlements(NetworkProfile::Offline, launchers::Reach::Folder(w), &r);
         assert!(off.contains("app-sandbox") && !off.contains("network.client"));
         assert!(off.contains("<string>/opt/homebrew/</string>"));
         assert!(off.contains("<string>/w/</string>"));
-        let client = entitlements(NetworkProfile::NetClient, w, &r);
+        let client =
+            launchers::entitlements(NetworkProfile::NetClient, launchers::Reach::Folder(w), &r);
         assert!(client.contains("network.client") && !client.contains("network.server"));
-        let server = entitlements(NetworkProfile::NetServer, w, &r);
+        let server =
+            launchers::entitlements(NetworkProfile::NetServer, launchers::Reach::Folder(w), &r);
         assert!(server.contains("network.client") && server.contains("network.server"));
     }
 
@@ -1201,6 +1079,7 @@ mod tests {
             status: ended(0),
             timed_out: false,
             oom: false,
+            stopped: None,
             peak: Some(1),
         };
         assert_eq!(
@@ -1257,6 +1136,7 @@ mod tests {
             status: ended(9),
             timed_out: false,
             oom: false,
+            stopped: None,
             peak: Some((3 << 20) + 1),
         };
         let v = verdict_of(&watched, &Cleared::Empty);
@@ -1654,8 +1534,16 @@ mod acceptance {
         work: PathBuf,
     }
 
+    /// Asks every test here for launchers signed as the app's are, with an exception relative to the home. The rigs are then in this checkout's
+    /// `target`, which has to be in the user's home.
+    const AS_IN_THE_APP: &str = "ES_LAUNCHERS_AS_IN_THE_APP";
+
     fn rig() -> Rig {
-        let tmp = tempfile::tempdir().unwrap();
+        let as_in_the_app = std::env::var_os(AS_IN_THE_APP).is_some();
+        let tmp = match as_in_the_app {
+            true => tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target")).unwrap(),
+            false => tempfile::tempdir().unwrap(),
+        };
         // Canonical: the sandbox matches exceptions against real paths (/private/var, not /var).
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         let built = root.join("built");
@@ -1671,7 +1559,25 @@ mod acceptance {
         assert!(st.success(), "building the launchers failed");
         let data = root.join("data");
         let work = native_root(&data);
-        sign_launchers(&built, &data, &[PathBuf::from("/opt/homebrew/")]).unwrap();
+        let prefixes = [PathBuf::from("/opt/homebrew/")];
+        launchers::sign_launchers(&built, &data, &prefixes).unwrap();
+        if as_in_the_app {
+            let in_home = work.strip_prefix(user_home().unwrap()).unwrap();
+            for p in PROFILES {
+                let ent = root.join("in-home.entitlements");
+                let reach = launchers::Reach::InHome(in_home);
+                std::fs::write(&ent, launchers::entitlements(p, reach, &prefixes)).unwrap();
+                let signed = Command::new("/usr/bin/codesign")
+                    .args(["-s", "-", "-f", "--options", "runtime", "--entitlements"])
+                    .arg(&ent)
+                    .arg("-i")
+                    .arg(format!("{BUNDLE_PREFIX}.{}", profile_name(p)))
+                    .arg(data.join("launchers").join(profile_name(p)))
+                    .stderr(Stdio::null())
+                    .status();
+                assert!(signed.unwrap().success());
+            }
+        }
         Rig {
             _tmp: tmp,
             backend: NativeBackend::new(data),
@@ -1915,7 +1821,7 @@ mod acceptance {
     /// other run is active then, so whatever is found outlived its run; and a survivor that another
     /// test's run swept first made that run `refused` "before the run", failing that test instead.
     fn survivors() -> usize {
-        let _quiet = RunLock::take().unwrap();
+        let _quiet = take_lock();
         survivors_unlocked()
     }
 
@@ -2086,7 +1992,10 @@ mod acceptance {
         let before = rss();
         let (_s, r, took) = run_in(&rig, &run, "hostile");
         assert_eq!(r.observations.exit_code, Some(0), "{}", r.outcome.stderr);
-        assert!(r.outcome.truncated, "5000 files fit a cap of 100");
+        assert!(
+            r.outcome.cut.contains(&Cut::Files),
+            "5000 files fit a cap of 100"
+        );
         let bytes: usize = r.outcome.changed_files.iter().map(|c| c.path.len()).sum();
         assert!(bytes <= 100, "{bytes} bytes of paths");
         assert!(rss().saturating_sub(before) < 256 << 20, "host memory grew");
@@ -2247,7 +2156,7 @@ int main(int argc, char **argv) {
         let program = stage.dir().join("hopper").display().to_string();
         let size = heartbeat(&seen).1;
         // Under the lock no run is active: whatever is in our containers outlived its run.
-        let quiet = RunLock::take().unwrap();
+        let quiet = take_lock();
         for _ in 0..20 {
             assert_eq!(
                 survivors_unlocked(),
@@ -2440,21 +2349,6 @@ int main(int argc, char **argv) {
         );
     }
 
-    #[test]
-    fn the_lock_wait_honours_its_deadline_and_cancellation() {
-        let _held = RunLock::take().unwrap();
-        let at = Instant::now();
-        let err = RunLock::take_until(Some(at + Duration::from_millis(200)), &|| false)
-            .err()
-            .expect("the lock is held");
-        assert!(err.reason.contains("still held"), "{err:?}");
-        assert!(at.elapsed() < Duration::from_secs(5));
-        let err = RunLock::take_until(None, &|| true)
-            .err()
-            .expect("cancelled");
-        assert!(err.reason.contains("cancelled"), "{err:?}");
-    }
-
     /// Class: the workload picks what survives cleanup. Flags and ACLs it sets on its own files, in the
     /// native root and in the launchers' containers (their `Library` included), must not reach the next
     /// run.
@@ -2535,7 +2429,7 @@ int main(int argc, char **argv) {
     #[test]
     fn a_workload_does_not_outlive_a_host_that_dies() {
         let rig = rig();
-        let _quiet = RunLock::take().unwrap();
+        let _quiet = take_lock();
         let dir = rig.work.join("hostdeath");
         std::fs::create_dir_all(dir.join("home")).unwrap();
         std::fs::create_dir_all(dir.join("tmp")).unwrap();
@@ -2637,7 +2531,7 @@ int main(int argc, char **argv) {
     #[test]
     fn the_launcher_refuses_a_parent_that_is_not_the_named_host() {
         let rig = rig();
-        let _quiet = RunLock::take().unwrap();
+        let _quiet = take_lock();
         let launcher = rig.backend.launcher(NetworkProfile::Offline);
         for host in [(std::process::id() + 1).to_string(), "1".to_owned()] {
             let out = Command::new(&launcher)

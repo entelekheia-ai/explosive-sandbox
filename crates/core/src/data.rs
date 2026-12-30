@@ -3,8 +3,8 @@
 //! journal live.
 //!
 //! Layout under the directory, all created mode 0700: `policy.json`, `launchers/`, `work/native/` (the
-//! launchers' read-write exception), `work/container/`, `queue/` and `journal/`. The queue and the
-//! journal are never under `work/`, which a native workload can write.
+//! launchers' read-write exception), `work/container/`, `queue/` and `journal/`; `work/trash/`, `usage/` and `certificates/` are made when there is
+//! the first of what they hold. The queue, what the runs use, the journal and the certificates are never under `work/`, which a native workload can write.
 
 use std::ffi::CString;
 use std::ffi::{OsStr, OsString};
@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 
 use crate::dirs::{own, rename, unlink};
 use crate::policy::{Refusal, bad_policy};
+
+/// The data directory of a user who chose none, in their home.
+pub const USUAL_IN_HOME: &str = "Library/Application Support/explosive-sandbox";
 
 /// Where the data directory is, from the two environment values.
 ///
@@ -38,7 +41,7 @@ pub fn data_dir_from(data: Option<OsString>, home: Option<OsString>) -> Result<P
         return absolute("EXPLOSIVE_SANDBOX_DATA", &dir);
     }
     match home {
-        Some(h) => Ok(absolute("HOME", &h)?.join("Library/Application Support/explosive-sandbox")),
+        Some(h) => Ok(absolute("HOME", &h)?.join(USUAL_IN_HOME)),
         None => Err(Refusal::keyed(
             "setup",
             "neither EXPLOSIVE_SANDBOX_DATA nor HOME is set; pass --policy",
@@ -82,6 +85,12 @@ pub fn journal_dir(data: &Path) -> PathBuf {
     data.join("journal")
 }
 
+/// The directory of the full records of the certificates under `data`, one directory for each, by its digest. It is
+/// made by who writes the first one.
+pub fn certificates_dir(data: &Path) -> PathBuf {
+    data.join("certificates")
+}
+
 /// The root container runs work under, `<data>/work/container/`.
 pub fn container_root(data: &Path) -> PathBuf {
     data.join("work").join("container")
@@ -92,6 +101,12 @@ pub fn container_root(data: &Path) -> PathBuf {
 /// `/var`), because the sandbox matches the exception against real paths.
 pub fn native_root(data_dir: &Path) -> PathBuf {
     data_dir.join("work").join("native")
+}
+
+/// Where the stages of ended runs wait to be deleted, `<data>/work/trash/`: on the volume of the stages, since they are renamed into it, and
+/// outside what a native run may write. Nothing reads from it, and no path in it is ever given to a run.
+pub fn trash_dir(data: &Path) -> PathBuf {
+    data.join("work").join("trash")
 }
 
 /// Creates `data` and the directories of the layout, mode 0700 (an existing directory keeps its

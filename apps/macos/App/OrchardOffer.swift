@@ -15,14 +15,13 @@ import SandboxKit
 
   init(_ orchard: Orchard) { self.orchard = orchard }
 
-  /// Asks again which of the runs of `state` can be opened; none while the window is not seen.
-  func ask(_ state: QueueState, isSeen: Bool) async {
+  /// Finds which of the runs of `state` can be opened; none while the window is not seen.
+  func look(_ state: QueueState, isSeen: Bool) {
     guard isSeen, case .current(let status) = state else {
       names = []
       return
     }
-    let names = await orchard.offered(among: status.holders)
-    if !Task.isCancelled { self.names = names }
+    names = orchard.offered(among: status.holders)
   }
 
   func forgetNote() { note = nil }
@@ -41,7 +40,7 @@ import SandboxKit
   }
 }
 
-/// What the offer depends on: asked again with each state while the window is seen, and never while it is not.
+/// What the offer depends on: looked at again with each state while the window is seen, and never while it is not.
 struct OrchardQuestion: Equatable {
   let isSeen: Bool
   let state: QueueState

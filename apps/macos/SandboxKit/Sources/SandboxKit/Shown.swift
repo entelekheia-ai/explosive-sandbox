@@ -75,6 +75,20 @@ public enum Shown {
     return String(kept)
   }
 
+  /// `text` as `plain` gives it, and when it is too long its beginning and its end: a sentence can have a long name of another's in it, and its
+  /// reason after that.
+  public static func ends(_ text: String, max: Int = 400) -> String {
+    let all = plain(text, max: Swift.max(max, text.unicodeScalars.count)).unicodeScalars
+    guard all.count > max else { return String(all) }
+    let half = (max - 1) / 2
+    return String(all.prefix(half)) + "…" + String(all.suffix(half))
+  }
+
+  /// `text`, which is ready to draw, between quotes that it cannot close.
+  public static func inQuotes(_ text: String) -> String {
+    "“" + text.replacingOccurrences(of: "“", with: "⟨U+201C⟩").replacingOccurrences(of: "”", with: "⟨U+201D⟩") + "”"
+  }
+
   /// `text` with its lines, for what a run printed. Newlines and tabs stay; every other control, bidirectional
   /// or invisible character is written out, as `␛` or `⟨U+202E⟩`, and so is each mark of a letter after the
   /// second. Takes time in proportion to the text, and makes it at most six times as long in bytes.
@@ -197,6 +211,53 @@ public enum Shown {
     return UInt64(Swift.max(0, now.timeIntervalSince(start) * 1000))
   }
 
+  /// `510 MiB`, `1.3 GiB`, rounded down.
+  public static func memory(_ mib: UInt64) -> String {
+    mib < 1024 ? "\(mib) MiB" : mib % 1024 == 0 ? "\(mib / 1024) GiB" : "\(mib / 1024).\(mib % 1024 * 10 / 1024) GiB"
+  }
+
+  /// What the runs at work use of the Mac's memory, as far as they said.
+  public static func inUse(_ holders: [Entry]) -> String {
+    let known = holders.compactMap(\.usage?.hostMib)
+    guard !known.isEmpty else { return "use not measured yet" }
+    let sum = memory(known.reduce(0) { $0 &+ min($1, 1 << 40) })
+    return known.count == holders.count ? "\(sum) in use" : "at least \(sum) in use"
+  }
+
+  /// What the runs at work reserve, as the queue compares it with the budget: with the 128 MiB that a virtual machine is
+  /// given beyond the ceiling of its run. A run counts as in one unless it says otherwise, as in `claim` of the core; one that
+  /// cannot be read has the whole budget already.
+  public static func reserved(_ status: Status) -> UInt64 {
+    let machines = status.holders.count { $0.id != nil && $0.backend != "macos-native" }
+    let (sum, isOver) = status.budget.heldMib.addingReportingOverflow(128 * UInt64(machines))
+    return isOver ? .max : sum
+  }
+
+  /// The memory of the Mac, and what it leaves for runs.
+  public static func mac(_ machine: Machine?) -> String {
+    guard let machine else { return "its memory cannot be read, so runs go one at a time" }
+    let pressure: String
+    switch machine.pressure {
+    case .normal: pressure = "normal"
+    case .warning: pressure = "high"
+    case .critical: pressure = "critical"
+    }
+    return "\(memory(machine.memoryMib)) · memory pressure \(pressure) · "
+      + (machine.roomFor == 0 ? "no room for another run now" : "room for \(machine.roomFor) more")
+  }
+
+  /// What a run that waits is waiting for; empty when it did not say.
+  public static func waitsFor(_ entry: Entry) -> String {
+    switch entry.waitsFor {
+    case .slot: return "for a run to end: no more may work at once"
+    case .budget: return "for a run to end: they reserve all the memory they may"
+    case .memory: return "for this Mac to have more memory available"
+    case .pressure: return "for macOS to be less short of memory"
+    case .native: return "for the macos-native run at work to end"
+    case nil: return ""
+    }
+  }
+
   /// When a run in the queue began to work, or got its slot; nothing for one that waits.
   static func began(_ entry: Entry) -> Date? { moment(entry.startedAt) ?? moment(entry.heldSince) }
 
@@ -220,6 +281,12 @@ public enum Shown {
     if bytes < 1024 { return bytes == 1 ? "1 byte" : "\(bytes) bytes" }
     let (unit, name): (UInt64, String) = bytes < 1 << 20 ? (1 << 10, "KiB") : (1 << 20, "MiB")
     return "\(bytes / unit).\(bytes % unit * 10 / unit) \(name)"
+  }
+
+  /// What the caller says the run is for, in quotes since it is the caller's word. Empty with no command to show beside it.
+  public static func said(of entry: Entry) -> String {
+    let text = plain(entry.description, max: 120)
+    return text.isEmpty || entry.argv?.isEmpty != false ? "" : "“\(text)”"
   }
 
   /// The command as one text, as a shell would take it: an item that is empty or has more than letters, digits and

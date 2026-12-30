@@ -79,8 +79,10 @@ pub struct QueuePolicy {
     /// Total memory, in MiB, that concurrent runs may hold.
     #[serde(rename = "memoryBudgetMiB")]
     pub memory_budget_mib: u64,
-    /// How many runs may execute at once.
-    pub max_concurrent: u32,
+    /// The most runs at work at once, a limit below the one the machine gives: four, and fewer with little memory or few processors.
+    /// That one applies alone when this is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<u32>,
 }
 
 /// The user's policy file. Caller input can only tighten it.
@@ -125,10 +127,12 @@ pub struct Policy {
     /// written before the key existed: `refuse`.
     #[serde(default)]
     pub container_service: ContainerService,
-    /// Whether a comparison of a run with npm's signatures may ask npm's public registry, which tells it the names and versions of the
-    /// packages. Written only when it is not `allow`: a version that does not know the key refuses every run of a policy that has it.
+    /// Whether a comparison may ask npm's registry, crates.io and the git hosts of Swift packages about a run's packages, which tells the first two their names and versions, and each host the address of the repository. Written only when it is not `allow`: a version that does not know the key refuses every run of a policy that has it.
     #[serde(default, skip_serializing_if = "VerifyNetwork::is_default")]
     pub verify_network: VerifyNetwork,
+    /// Folders that a person let one call use, canonical paths: each is admitted as itself, and nothing below it. Never in the file.
+    #[serde(skip)]
+    pub once: Vec<PathBuf>,
     /// The weakest disk enforcement a run may get: a spec may ask for `hard` under a `soft` floor,
     /// never for `soft` under a `hard` one. Absent in a policy file written before the key existed:
     /// `soft`.
@@ -140,21 +144,24 @@ pub struct Policy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ContainerService {
-    /// A stopped system is a refusal naming `containerService`.
+    /// A stopped system is a refusal naming `containerService`, and whoever can ask the user may start it and run again.
     #[default]
     Refuse,
     /// A stopped system is started with `container system start --disable-kernel-install`.
     Start,
+    /// A stopped system is a refusal, and nobody is asked. Versions before the app refuse a policy that says so.
+    Never,
 }
 
-/// Whether a comparison may use the network. One that may not is made all the same, with what npm's cache has.
+/// Whether a comparison may use the network. One that may not is made all the same, with what the caches of this machine and the commit's lockfile say.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum VerifyNetwork {
-    /// One asked for on the command line may, since the command is the user's own. One asked for over MCP may not: nothing asks the user yet.
+    /// One asked for on the command line may, since the command is the user's own. One a tool asked for may once the user said yes to
+    /// it, which only what starts the run for the tool can say.
+    #[default]
     Ask,
     /// It may.
-    #[default]
     Allow,
     /// It may not, whoever asks.
     Never,
@@ -170,8 +177,8 @@ impl VerifyNetwork {
 pub const CONTAINER_SERVICE_ENV: &str = "EXPLOSIVE_SANDBOX_CONTAINER_SERVICE";
 
 impl ContainerService {
-    /// The value a run uses: `Start` only when the policy and `env` both say `start`. `env` of `None`
-    /// or an empty string is absent, so the policy alone decides.
+    /// The value a run uses: `Start` only when the policy and `env` both say `start`, and `Never` when the policy says so. `env` of
+    /// `None` or an empty string is absent, so the policy alone decides.
     ///
     /// Refuses, naming `EXPLOSIVE_SANDBOX_CONTAINER_SERVICE`, a present value other than `refuse` or
     /// `start`, even when the policy already says `refuse`.
@@ -186,10 +193,10 @@ impl ContainerService {
                 )));
             }
         };
-        Ok(if policy == Self::Start && from_env == Self::Start {
-            Self::Start
-        } else {
-            Self::Refuse
+        Ok(match (policy, from_env) {
+            (Self::Never, _) => Self::Never,
+            (Self::Start, Self::Start) => Self::Start,
+            _ => Self::Refuse,
         })
     }
 
@@ -236,6 +243,7 @@ impl Default for Policy {
     /// The safe default that `setup` writes: offline, one container backend, small limits.
     fn default() -> Self {
         Policy {
+            once: Vec::new(),
             memory_mib: Bound {
                 default: 512,
                 max: 2048,
@@ -268,10 +276,10 @@ impl Default for Policy {
             masks: Vec::new(),
             queue: QueuePolicy {
                 memory_budget_mib: 4096,
-                max_concurrent: 1,
+                max_concurrent: None,
             },
             container_service: ContainerService::Refuse,
-            verify_network: VerifyNetwork::Allow,
+            verify_network: VerifyNetwork::Ask,
             disk: DiskMode::Soft,
         }
     }
@@ -338,6 +346,12 @@ fn check_bound<T: PartialOrd + Default + Display>(name: &str, b: &Bound<T>) -> R
 }
 
 impl Policy {
+    /// Whether `real`, a canonical path, is under one of [`project_paths`](Policy::project_paths), compared by path
+    /// component after the links of each entry are resolved. An entry that does not exist holds nothing.
+    pub fn admits_project(&self, real: &Path) -> bool {
+        under_any(real, &self.project_paths) || self.once.iter().any(|once| once == real)
+    }
+
     /// Reads and validates the policy file at `path`.
     ///
     /// Refuses with key `setup` when the file does not exist (`setup` has not run), with key
@@ -405,7 +419,7 @@ impl Policy {
         for m in &self.masks {
             compile_mask(m).map_err(|why| bad_policy(format!("masks entry {m:?} {why}")))?;
         }
-        if self.queue.max_concurrent == 0 {
+        if self.queue.max_concurrent == Some(0) {
             return Err(bad_policy("queue.maxConcurrent must be above zero"));
         }
         if self.networks.is_empty() {
@@ -667,7 +681,7 @@ fn canonical_project(project: &Path) -> Result<PathBuf, Refusal> {
 /// sides and by path component. Returns the canonical path it checked.
 fn check_project_admitted(project: &Path, policy: &Policy) -> Result<PathBuf, Refusal> {
     let real = canonical_project(project)?;
-    if under_any(&real, &policy.project_paths) {
+    if policy.admits_project(&real) {
         return Ok(real);
     }
     Err(Refusal::keyed(
@@ -742,7 +756,7 @@ fn check_native_project(spec: &RunSpec, policy: &Policy) -> Result<PathBuf, Refu
 mod tests {
     #[test]
     fn container_service_resolves_to_the_stricter_source() {
-        use ContainerService::{Refuse, Start};
+        use ContainerService::{Never, Refuse, Start};
         for (policy, env, want) in [
             (Refuse, None, Refuse),
             (Refuse, Some(""), Refuse),
@@ -752,6 +766,9 @@ mod tests {
             (Start, Some(""), Start),
             (Start, Some("refuse"), Refuse),
             (Start, Some("start"), Start),
+            (Never, None, Never),
+            (Never, Some("start"), Never),
+            (Never, Some("refuse"), Never),
         ] {
             assert_eq!(
                 ContainerService::resolve(policy, env),
@@ -759,7 +776,7 @@ mod tests {
                 "{policy:?} {env:?}"
             );
         }
-        for policy in [Refuse, Start] {
+        for policy in [Refuse, Start, Never] {
             let r = ContainerService::resolve(policy, Some("Start")).unwrap_err();
             assert!(r.reason.contains(CONTAINER_SERVICE_ENV), "{r:?}");
         }
@@ -836,6 +853,7 @@ mod tests {
 
     fn spec() -> RunSpec {
         RunSpec {
+            description: None,
             secure: false,
             argv: vec!["true".into()],
             project: None,
@@ -1243,10 +1261,22 @@ mod tests {
         assert_names(p, "nativePaths");
     }
 
+    /// 0.2.0 refuses a policy without the key, so it is left out only where there was no file.
+    #[test]
+    fn the_default_policy_leaves_the_number_of_runs_to_the_machine() {
+        let written = serde_json::to_value(Policy::default()).unwrap();
+        assert_eq!(
+            written["queue"],
+            serde_json::json!({"memoryBudgetMiB": 4096})
+        );
+        let read: Policy = serde_json::from_value(written).unwrap();
+        assert_eq!(read, Policy::default());
+    }
+
     #[test]
     fn zero_max_concurrent_is_a_policy_refusal() {
         let mut p = Policy::default();
-        p.queue.max_concurrent = 0;
+        p.queue.max_concurrent = Some(0);
         assert_names(p, "queue.maxConcurrent");
     }
 

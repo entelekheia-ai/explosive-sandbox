@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 import ExplosiveSandboxCore
-import SandboxKit
 import SwiftUI
 import XCTest
 
+@testable import SandboxKit
 @testable import SandboxUI
 
 /// What the views do, over made-up data and in a window that is not on the screen.
@@ -15,14 +15,16 @@ import XCTest
     var asked: [String] = []
     let all = MenuView.Actions(
       openRun: { asked.append($0) }, openInOrchard: { asked.append("orchard \($0.localName ?? "")") },
-      openHistory: { asked.append("history") }, openSettings: { asked.append("settings") }, startSystem: { _ in },
+      openHistory: { asked.append("history") }, openSettings: { asked.append("settings") }, openConnect: {}, startSystem: { _ in },
       quit: { asked.append("quit") })
-    let drawing = Drawing(menu(.current(Samples.status()), offered: [Samples.name(1)], actions: all))
+    let drawing = Drawing(menu(.current(Samples.status()), offered: [Samples.name(1)], stop: StopAction(ask: { asked.append("ask \($0)") }), actions: all))
     let height = drawing.size.height
     let places: [(CGPoint, String)] = [
       (CGPoint(x: 200, y: 40), Samples.name(1)), (CGPoint(x: 70, y: 121), "orchard \(Samples.name(1))"),
-      (CGPoint(x: 100, y: 170), Samples.name(2)), (CGPoint(x: 60, y: 295), Samples.name(3)),
-      (CGPoint(x: 180, y: 345), Samples.name(14)), (CGPoint(x: 80, y: height - 160), Samples.name(10)),
+      (CGPoint(x: 163, y: 121), "ask \(Samples.name(1))"), (CGPoint(x: 48, y: 232), "ask \(Samples.name(2))"),
+      (CGPoint(x: 38, y: 403), "ask \(Samples.name(3))"),
+      (CGPoint(x: 100, y: 170), Samples.name(2)), (CGPoint(x: 60, y: 367), Samples.name(3)),
+      (CGPoint(x: 180, y: 455), Samples.name(14)), (CGPoint(x: 80, y: height - 160), Samples.name(10)),
       (CGPoint(x: 80, y: height - 60), Samples.name(13)), (CGPoint(x: 50, y: height - 18), "history"),
       (CGPoint(x: 240, y: height - 18), "settings"), (CGPoint(x: 294, y: height - 18), "quit"),
     ]
@@ -31,6 +33,125 @@ import XCTest
       drawing.click(place)
       XCTAssertEqual(asked, [expected], "\(place)")
     }
+  }
+
+  /// Class: Save while something is typed for a list and not in it, which would then be lost.
+  func testNothingIsSavedWhileAWordIsTypedAndNotAdded() throws {
+    let text = #"{"masks": [".env"]}"#
+    let draft = try XCTUnwrap(PolicyDraft(opened: text, applied: text))
+    let cases: [(PolicyPart, [PolicyList: Exact], Int)] = [
+      (.limits, [.masks: ".npmrc"], 0), (.limits, [.masks: "  "], 1), (.limits, [:], 1),
+      // It was typed in the other part, and the save is of both.
+      (.permissions, [.masks: ".npmrc"], 0), (.permissions, [:], 1),
+    ]
+    for (part, pending, count) in cases {
+      var saves = 0
+      let drawing = Drawing(
+        PolicyView(
+          part, state: .open(draft), status: .init(canSave: true), actions: policyActions(save: { saves += 1 }),
+          pending: .constant(pending)), size: CGSize(width: 580, height: 600))
+      drawing.click(CGPoint(x: 540, y: 579))
+      XCTAssertEqual(saves, count, "\(part) \(pending)")
+    }
+  }
+
+  /// The panel is open for as long as the person takes, and the file can be read again meanwhile.
+  func testAFolderJoinsTheListAsItIsWhenItIsChosen() throws {
+    let text = #"{"projectPaths": ["/a"]}"#
+    var draft = try XCTUnwrap(PolicyDraft(opened: text, applied: text))
+    let actions = policyActions(edit: { $0(&draft) }) {
+      draft.set(.projectPaths, to: ["/a", "/b"])
+      return "/c"
+    }
+    let drawing = Drawing(
+      PolicyView(.limits, state: .open(draft), status: .init(), actions: actions, pending: .constant([:])), size: CGSize(width: 580, height: 1900))
+    drawing.click(CGPoint(x: 83, y: 556))
+    XCTAssertEqual(draft.words(of: .projectPaths), ["/a", "/b", "/c"])
+  }
+
+  private func policyActions(
+    edit: @escaping ((inout PolicyDraft) -> Void) -> Void = { _ in }, save: @escaping () -> Void = {},
+    chooseFolder: @escaping () -> String? = { nil }
+  ) -> PolicyView.Actions {
+    .init(
+      edit: edit, save: save, confirm: { _ in }, keepEditing: {}, reopen: {}, showFile: {}, chooseFolder: chooseFolder)
+  }
+
+  /// The two parts of the policy stand in one window. A question shown by each would be taken back by the other.
+  func testAQuestionIsAskedOnceInTheSettings() throws {
+    let text = #"{"masks": []}"#
+    let draft = try XCTUnwrap(PolicyDraft(opened: text, applied: text))
+    var isTakenBack = false
+    let actions = PolicyView.Actions(
+      edit: { _ in }, save: {}, confirm: { _ in }, keepEditing: { isTakenBack = true }, reopen: {}, showFile: {},
+      chooseFolder: { nil })
+    let drawing = Drawing(
+      SettingsTabs(
+        state: .open(draft), status: .init(question: .init(kind: .loosens([.asksRegistry]), about: "")), actions: actions
+      ) { Text(verbatim: "general") })
+    drawing.showUnseen {
+      drawing.settle(1)
+      XCTAssertEqual(drawing.window.sheets.count, 1)
+      XCTAssertFalse(isTakenBack)
+    }
+  }
+
+  /// In the drawings `menu-stop-asked` and `menu-stop-working` of `ShotTests`.
+  func testOnlyAYesStopsARun() {
+    var asked: [String] = []
+    let name = Samples.name(1)
+    func click(_ state: StopModel.State, _ place: CGPoint) -> [String] {
+      asked = []
+      let action = StopAction(
+        states: [name: state], ask: { asked.append("ask \($0)") }, cancel: { asked.append("cancel \($0)") },
+        confirm: { asked.append("confirm \($0)") })
+      Drawing(menu(.current(Samples.status()), offered: [name], stop: action)).click(place)
+      return asked
+    }
+    XCTAssertEqual(click(.asked, CGPoint(x: 158, y: 191)), ["confirm \(name)"])
+    XCTAssertEqual(click(.asked, CGPoint(x: 216, y: 191)), ["cancel \(name)"])
+    XCTAssertEqual(click(.stopping, CGPoint(x: 163, y: 121)), [])
+  }
+
+  /// Class: each host that a check asks, as `docs/reference/verify.md` has them.
+  func testTheNoticeNamesWhoIsAsked() {
+    for who in ["registry.npmjs.org", "index.crates.io", "static.crates.io", "the address of each Swift package's repository to its own host"] {
+      XCTAssertTrue(VerifyView.notice.contains(who), who)
+    }
+  }
+
+  /// In the drawings `ran-asked`, `ran-unchecked`, `ran-form-refused`, `ran-form` and `ran-verified` of `ShotTests`.
+  func testTheButtonsOfWhatRanDoWhatTheySay() {
+    var asked: [String] = []
+    let name = "ref:folder:10"
+    func click(
+      _ place: CGPoint, answers: Answers? = nil, state: VerifyModel.State? = nil, choice: VerifyModel.Choice? = nil,
+      form: CertificateModel.State? = nil, texts: CertificateTexts = CertificateTexts()
+    ) -> [String] {
+      asked = []
+      let verify = VerifyAction(
+        states: state.map { [name: $0] } ?? [:], choice: choice, verify: { _ in asked.append("verify") },
+        answer: { asked.append("answer \($1)") }, cancel: { _ in asked.append("cancel") })
+      let certificate = CertificateAction(
+        states: form.map { [name: $0] } ?? [:], texts: [name: texts], open: { _ in asked.append("open") },
+        save: { asked.append("save \($1)") })
+      let run = Samples.run(Samples.ended[0], whatRan: Samples.ran(), answers: answers)
+      Drawing(history(run: run, selection: 10, verify: verify, certificate: certificate), size: CGSize(width: 860, height: 900))
+        .click(place)
+      return asked
+    }
+    XCTAssertEqual(click(CGPoint(x: 311, y: 385), state: .asked), ["answer registries"])
+    XCTAssertEqual(click(CGPoint(x: 392, y: 385), state: .asked), ["answer offline"])
+    XCTAssertEqual(click(CGPoint(x: 467, y: 385), state: .asked), ["cancel"])
+    XCTAssertEqual(click(CGPoint(x: 296, y: 302)), ["verify"])
+    XCTAssertEqual(click(CGPoint(x: 330, y: 330)), [], "a run that was not checked gets no certificate")
+    let verified = Samples.answer("verified")
+    XCTAssertEqual(click(CGPoint(x: 330, y: 342), answers: verified, choice: .offline), ["open"])
+    let texts = CertificateTexts(about: "The build", reading: "It builds.")
+    let (form, repository, folder) = (CertificateModel.State.editing(refusal: SaveRefusal("why")), CGPoint(x: 344, y: 528), CGPoint(x: 455, y: 528))
+    XCTAssertEqual(click(repository, answers: verified, choice: .offline, form: form, texts: texts), ["save repository"])
+    XCTAssertEqual(click(folder, answers: verified, choice: .offline, form: form, texts: texts), ["save chosenFolder"])
+    XCTAssertEqual(click(repository, answers: verified, choice: .offline, form: form), [], "nothing was typed")
   }
 
   /// In the drawing `window-live` of `ShotTests`.

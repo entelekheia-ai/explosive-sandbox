@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! One data directory: `setup --adopt-policy-from` copies a policy once from a directory the plugin
 //! used to own, and the server the plugin starts shares the CLI's directory. Every run here has a
-//! scratch `HOME` and a `PATH` with nothing in it, so nothing reaches the user's data or `container`.
+//! scratch `HOME`, so nothing reaches the user's data. `setup` asks the `container` that is installed, if one
+//! is, and changes nothing in it.
+
+mod common;
 
 use std::ffi::CString;
 use std::io::{BufRead, BufReader, Write};
@@ -42,7 +45,7 @@ impl World {
     }
 
     fn cmd(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_explosive-sandbox"));
+        let mut c = common::bin();
         c.env_clear()
             .env("HOME", self.root.join("home"))
             .env("PATH", self.root.join("path"))
@@ -51,7 +54,7 @@ impl World {
     }
 
     /// `setup --adopt-policy-from from`: what it printed. The exit code says nothing here, as the
-    /// container steps fail without a `container`.
+    /// container steps depend on the machine.
     fn adopt(&self, from: &Path) -> String {
         let mut child = self
             .cmd()
@@ -252,45 +255,26 @@ fn plugin_file(name: &str) -> String {
     std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(name)).unwrap()
 }
 
-/// `sandbox_run` of `spec` on a server started with the arguments and environment `plugin.json`
-/// gives it, the host's substitutions made: `${CLAUDE_PLUGIN_DATA}` is a directory of the plugin's
-/// own, and a `${user_config.x}` is `settings`' value or else the option's default. `user` is what the
-/// user's own environment holds, under the plugin's.
+/// `sandbox_run` of `spec` on a server started as a harness starts it whose plugin has the two options, `settings` or their defaults, in the
+/// environment. `user` is what the user's own environment holds, under the harness's.
 fn plugin_server_run(
     world: &World,
     user: &[(&str, &str)],
     settings: &[(&str, &str)],
     spec: &Value,
 ) {
-    let plugin: Value = serde_json::from_str(&plugin_file(".claude-plugin/plugin.json")).unwrap();
-    let server = &plugin["mcpServers"]["explosive-sandbox"];
-    let substitute = |v: &str| -> String {
-        if v == "${CLAUDE_PLUGIN_DATA}" {
-            return world.root.join("plugin-data").display().to_string();
-        }
-        if let Some(key) = v
-            .strip_prefix("${user_config.")
-            .and_then(|v| v.strip_suffix('}'))
-        {
-            let chosen = settings.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
-            return chosen
-                .unwrap_or_else(|| {
-                    plugin["userConfig"][key]["default"]
-                        .as_str()
-                        .expect("an option has a default")
-                })
-                .to_owned();
-        }
-        assert!(!v.contains("${"), "a substitution this test ignores: {v}");
-        v.to_owned()
-    };
     let mut cmd = world.cmd();
-    cmd.envs(user.iter().copied());
-    for arg in server["args"].as_array().unwrap() {
-        cmd.arg(substitute(arg.as_str().unwrap()));
-    }
-    for (key, value) in server["env"].as_object().unwrap() {
-        cmd.env(key, substitute(value.as_str().unwrap()));
+    cmd.envs(user.iter().copied()).arg("mcp");
+    for (option, name, default) in [
+        (
+            "container_service",
+            "EXPLOSIVE_SANDBOX_CONTAINER_SERVICE",
+            "refuse",
+        ),
+        ("secure", "EXPLOSIVE_SANDBOX_PLUGIN_SECURE", "false"),
+    ] {
+        let chosen = settings.iter().find(|(k, _)| *k == option);
+        cmd.env(name, chosen.map_or(default, |(_, v)| *v));
     }
     let mut child = cmd
         .stdin(Stdio::piped())
@@ -314,7 +298,7 @@ fn plugin_server_run(
             "clientInfo": {"name": "test", "version": "0"}}}),
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {"name": "sandbox_run", "arguments": spec}}),
+            "params": common::called("sandbox_run", spec)}),
     ] {
         writeln!(stdin, "{message}").unwrap();
     }
@@ -404,9 +388,6 @@ fn the_plugins_secure_setting_is_off_by_default_and_keeps_text_out_when_on() {
 /// The client lays the plugin's variables over the user's, so the setting's default must not undo them.
 #[test]
 fn the_plugins_default_does_not_turn_off_the_users_variable() {
-    let plugin: Value = serde_json::from_str(&plugin_file(".claude-plugin/plugin.json")).unwrap();
-    let env = &plugin["mcpServers"]["explosive-sandbox"]["env"];
-    assert!(env.get("EXPLOSIVE_SANDBOX_SECURE").is_none(), "{env}");
     let world = World::new();
     place_policy(&world);
     let user = [("EXPLOSIVE_SANDBOX_SECURE", "true")];
@@ -416,22 +397,23 @@ fn the_plugins_default_does_not_turn_off_the_users_variable() {
     assert!(!lines[0].to_string().contains("MARK"), "{}", lines[0]);
 }
 
+/// The plugin that the public marketplace serves is a notice: it starts nothing, and keeps the options for the app to read.
 #[test]
-fn the_setup_command_is_allowed_to_run_exactly_what_it_asks_for() {
-    let command = plugin_file("commands/setup.md");
-    let allowed = command
-        .lines()
-        .find_map(|l| l.strip_prefix("allowed-tools: Bash("))
-        .and_then(|l| l.strip_suffix(')'))
-        .unwrap();
-    let run = command
-        .split("```bash\n")
-        .nth(1)
-        .and_then(|rest| rest.split("\n```").next())
-        .unwrap();
-    assert_eq!(allowed, run);
-    assert!(
-        allowed.ends_with(r#"setup --adopt-policy-from "${CLAUDE_PLUGIN_DATA}""#),
-        "{allowed}"
-    );
+fn the_plugin_before_the_app_keeps_its_options_and_has_no_program() {
+    let plugin: Value = serde_json::from_str(&plugin_file(".claude-plugin/plugin.json")).unwrap();
+    // One version for the product: a release is made only when they all agree with its tag.
+    let of_the_app = "apps/macos/marketplace/explosive-sandbox/.claude-plugin/plugin.json";
+    let of_the_app: Value = serde_json::from_str(&plugin_file(of_the_app)).unwrap();
+    for version in [&plugin["version"], &of_the_app["version"]] {
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
+    }
+    let app = format!("\nMARKETING_VERSION = {}\n", env!("CARGO_PKG_VERSION"));
+    assert!(plugin_file("apps/macos/App.xcconfig").contains(&app));
+    assert_eq!(plugin.get("mcpServers"), None);
+    let options: Vec<_> = plugin["userConfig"].as_object().unwrap().keys().collect();
+    assert_eq!(options, ["container_service", "secure"]);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for gone in ["bin", "commands", "install.sh"] {
+        assert!(!root.join(gone).exists(), "{gone}");
+    }
 }

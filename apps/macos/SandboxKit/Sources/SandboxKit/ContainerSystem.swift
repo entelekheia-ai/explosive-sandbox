@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+import ExplosiveSandboxCore
 import Foundation
 
 /// Apple's container system, which stops at every logout: whether it runs, and its start.
 @MainActor public final class ContainerSystem: ObservableObject {
   public enum State: Equatable, Sendable {
-    /// There is no `container` program.
+    /// There is no `container` program, or the one there has no valid signature.
     case notInstalled
     case stopped
     case running
@@ -82,8 +83,6 @@ import Foundation
 }
 
 extension ContainerProgram {
-  private static func installed() -> String? { find(path: ProcessInfo.processInfo.environment["PATH"]) }
-
   static func systemState() -> ContainerSystem.State { systemState(of: installed()) }
 
   /// What `program` says of the system: as the binary has it, only a line `status running` of a call that succeeds
@@ -98,12 +97,20 @@ extension ContainerProgram {
     return status == 0 && runs ? .running : .stopped
   }
 
-  static func startSystem(installsKernel: Bool) -> String? { startSystem(of: installed(), installsKernel: installsKernel) }
+  /// Starts the system with the `container` that is installed, and gives what it said when that failed, or why there is none to start.
+  static func startSystem(installsKernel: Bool) -> String? {
+    do {
+      return startSystem(of: try containerProgram(), installsKernel: installsKernel)
+    } catch CoreError.Refused(_, let reason) {
+      return reason
+    } catch {
+      return "The container program could not be looked for."
+    }
+  }
 
   /// Starts the system, and gives what `program` said when that failed. A download has an hour, and a start without
   /// one two minutes.
-  static func startSystem(of program: String?, installsKernel: Bool, within seconds: TimeInterval? = nil) -> String? {
-    guard let program else { return "The container program is not installed." }
+  static func startSystem(of program: String, installsKernel: Bool, within seconds: TimeInterval? = nil) -> String? {
     // Without one of the two it asks, and there is no one to answer.
     let kernel = installsKernel ? "--enable-kernel-install" : "--disable-kernel-install"
     let answer = ask(
@@ -118,13 +125,12 @@ extension ContainerProgram {
 
   /// Whether the default kernel is where the container system keeps it, under the home of the user's account.
   static func hasKernel() -> Bool {
-    guard let account = getpwuid(geteuid()), let home = account.pointee.pw_dir else { return false }
     #if arch(arm64)
       let kernel = "default.kernel-arm64"
     #else
       let kernel = "default.kernel-amd64"
     #endif
     return FileManager.default.fileExists(
-      atPath: "\(String(cString: home))/Library/Application Support/com.apple.container/kernels/\(kernel)")
+      atPath: "\(Program.accountHome())/Library/Application Support/com.apple.container/kernels/\(kernel)")
   }
 }

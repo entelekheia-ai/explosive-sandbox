@@ -28,12 +28,15 @@ struct RunStateView: View {
   let state: RunState
   let now: Date
   let orchard: OrchardAction
+  let stop: StopAction
+  let verify: VerifyAction
+  let certificate: CertificateAction
   @Binding var part: RunPart
 
   var body: some View {
     switch state {
     case .found(let run):
-      RunView(run: run, now: now, orchard: orchard, part: $part)
+      RunView(run: run, now: now, orchard: orchard, stop: stop, verify: verify, certificate: certificate, part: $part)
     case .none:
       centred { Text(verbatim: "Choose a run to see it.").foregroundStyle(.secondary) }
     case .loading:
@@ -81,6 +84,9 @@ struct RunView: View {
   let run: ShownRun
   let now: Date
   let orchard: OrchardAction
+  let stop: StopAction
+  let verify: VerifyAction
+  let certificate: CertificateAction
   @Binding var part: RunPart
   /// The chosen file, by its place.
   @State private var file: Int?
@@ -104,7 +110,7 @@ struct RunView: View {
       Divider()
       content.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         // The next run's files are others, whose places say nothing of this one's.
-        .onChange(of: entry.id) { _ in file = nil }
+        .onChange(of: entry.id) { file = nil }
     }
   }
 
@@ -158,13 +164,19 @@ struct RunView: View {
     if !isWaiting, Shown.work(of: entry) == .unknown {
       Note("The slot does not say whether a command runs in it. It is reserved, or an earlier version holds it.")
     }
-    if let name = entry.localName, orchard.offered.contains(name) {
-      Button {
-        orchard.open(entry)
-      } label: {
-        Text(verbatim: "Open in Orchard")
+    if isWaiting, !Shown.waitsFor(entry).isEmpty { Note("It waits \(Shown.waitsFor(entry)).") }
+    if let name = entry.localName {
+      HStack(alignment: .top) {
+        if orchard.offered.contains(name) {
+          Button {
+            orchard.open(entry)
+          } label: {
+            Text(verbatim: "Open in Orchard")
+          }
+          .controlSize(.small)
+        }
+        StopView(name: name, isStarted: !isWaiting && Shown.work(of: entry) == .running, action: stop)
       }
-      .controlSize(.small)
     }
     if let note = orchard.note { Message(title: note, isWarning: true).font(.callout) }
   }
@@ -195,6 +207,8 @@ struct RunView: View {
     ScrollView {
       VStack(alignment: .leading, spacing: 16) {
         section("Command") {
+          let said = Shown.said(of: entry)
+          if !said.isEmpty { Text(verbatim: said).textSelection(.enabled) }
           if let command = run.command {
             let isLong = command.utf8.count > 400 || command.utf8.reduce(0) { $1 == 0x0A ? $0 + 1 : $0 } >= 6
             let isWhole = !isLong || unfolded == entry.id
@@ -218,10 +232,15 @@ struct RunView: View {
                 ? "The command was not stored." : "The command was never stored: the run asked for that.")
           }
         }
-        section("Run") {
+        if let ran = run.whatRan {
+          section("What ran") { WhatRanView(run: run, ran: ran, verify: verify, certificate: certificate) }
+        }
+        section("What happened") {
           facts([
             ("Duration", took),
             ("Waited for a slot", Shown.duration(entry.queuedMs)),
+            ("Memory now", entry.usage?.memoryMib.map { "\($0) MiB" } ?? ""),
+            ("Of the Mac's memory", entry.usage.map { "\($0.hostMib) MiB" } ?? ""),
             ("Memory peak", run.isLive ? "" : Shown.peak(entry.peakMib)),
             ("Disk peak", run.isLive ? "" : Shown.peak(entry.diskPeakMib)),
             ("Memory reserved", entry.ceilingMib.map { "\($0) MiB" } ?? ""),
@@ -248,6 +267,9 @@ struct RunView: View {
             let enforced = entry.enforced ?? []
             if enforced.isEmpty { Note("The record does not say what was enforced.") }
             facts(enforced.map { (Shown.plain($0.name), Shown.plain($0.value)) })
+            if enforced.contains(where: { $0.name == "disk" && $0.value == "soft" }) {
+              Note("The disk ceiling was soft: your Mac measured the folder and could be late. With “hard”, the system refuses the write.")
+            }
           }
         }
       }

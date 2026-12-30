@@ -187,6 +187,10 @@ code is safe; it compares what it can with sources already on the machine, and n
     the sweep is kept, with `truncated: true`.
   - It guarantees that no limit the host had seen is hidden: a timeout or a disk limit already observed,
     and an `oom` or a `pid_limit` in counters that were read, are the verdict instead.
+  - A container that could not be stopped is asked again for 20 s, and then the host ends its VM: the one process of
+    this user that serves the run's directory, and none when there is not exactly one. `interruption` says so even beside
+    a limit such as `timeout`, and so does standard error. If the VM may still run after that, the run's directory is
+    kept, and the next container run tries again.
   - It does not guarantee that no other limit was hit. `oom` and `pid_limit` come only from the guest's
     counters, read after the command ends; when they are lost, `peakMiB` is `null` and the reason says
     neither could be ruled out. A caller treats `interrupted` as a run that proved nothing, never as `ok`.
@@ -213,7 +217,8 @@ code is safe; it compares what it can with sources already on the machine, and n
   their content up to the output cap. The clone is destroyed after that is read.
 - **The executable is also a queue**: a global memory budget across concurrent
   runs (default: a fraction of physical RAM) and a maximum number of parallel runs, both in the
-  user's policy file (the author expects to keep parallelism at 1). A run whose ceiling would
+  user's policy file (the author expects to keep parallelism at 1; since the app, the machine's free memory says how many, see
+  [the queue](../reference/queue-and-status.md)). A run whose ceiling would
   exceed the budget, or that finds every slot taken, waits; the verdict records the time queued.
   Because CLI invocations and the MCP server are separate processes, the queue lives on disk, not in
   one process: slot files under the workdir, taken with `flock`, each holding its run's ceiling.

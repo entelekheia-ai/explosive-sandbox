@@ -1,997 +1,1580 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Packages as npm installs them, from archives in a cache as npm keeps it, and what a project does to them.
+//! What the engine does with what an adapter says, a hostile one's too.
 
-use std::cell::RefCell;
+use std::fmt::Write;
+use std::path::Path;
 
-use base64::Engine;
+use sha2::{Digest, Sha256};
 
+use super::compare::Compared;
+use super::npm::NPM;
+use super::npm::tests::archive;
 use super::*;
-use crate::compose::tests::Rig;
-use crate::state::PackagesFound;
+use crate::compose::tests::{Rig, git};
+use crate::repo::{hex, id_of};
+use crate::stage::Stage as Held;
+use crate::stage::tree::object;
+use crate::state::PathDifference;
 
-type Files = [(String, String)];
+mod battery;
+mod cargos;
+mod commits;
+mod crates;
+pub(crate) mod left_out;
+mod npms;
+pub(crate) mod swifts;
 
-/// npm's cache at `npm` of a rig, and the lockfile of its project.
-pub(crate) struct Npm<'a> {
-    rig: &'a Rig,
-    lock: RefCell<serde_json::Map<String, serde_json::Value>>,
+type Says<T> = Box<dyn Fn() -> T + Send + Sync>;
+
+/// An adapter that says what a test has it say.
+pub(crate) struct Made {
+    name: &'static str,
+    tops: Vec<&'static str>,
+    packages: Vec<&'static str>,
+    nested: Option<&'static str>,
+    beside: Says<Beside>,
+    ask: Says<Result<Package, NotAsked>>,
+    /// The path of a file that is in no archive, which it says the tool adds.
+    adds: Option<&'static str>,
+    /// What it says the tool can make besides, of what it makes first.
+    second: Option<&'static (dyn Fn(Layout) -> Layout + Sync)>,
+    reference: Says<Option<Reference>>,
+    from_host: bool,
+    lock: Says<Option<Lock>>,
+    /// Whether it says that its lockfile names commits.
+    locks_commits: bool,
+    /// What it says that a build does not need.
+    unneeded: Vec<&'static str>,
+    /// How long it takes to say so of one folder, and of how many it was asked.
+    slow: Duration,
+    asked: AtomicUsize,
+    pub(crate) host: Option<&'static dyn Host>,
+    pub(crate) swap: Option<&'static Swap>,
 }
 
-/// An archive as npm publishes it.
-pub(crate) fn archive(entries: &[(&str, tar::EntryType, u32, &[u8])]) -> Vec<u8> {
-    let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    let mut tar = tar::Builder::new(gzip);
-    for (path, kind, mode, content) in entries {
-        let mut header = tar::Header::new_ustar();
-        // Past `set_path`, which refuses what a hostile archive has.
-        header.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
-        header.set_entry_type(*kind);
-        header.set_mode(*mode);
-        header.set_size(content.len() as u64);
-        header.set_cksum();
-        tar.append(&header, *content).unwrap();
+impl Made {
+    pub(crate) fn new(
+        name: &'static str,
+        tops: &[&'static str],
+        packages: &[&'static str],
+    ) -> Made {
+        Made {
+            name,
+            tops: tops.to_vec(),
+            packages: packages.to_vec(),
+            nested: None,
+            beside: Box::new(Beside::default),
+            ask: Box::new(|| Err(NotAsked::NoEvidence)),
+            adds: None,
+            second: None,
+            reference: Box::new(|| None),
+            from_host: true,
+            lock: Box::new(|| None),
+            locks_commits: false,
+            unneeded: Vec::new(),
+            slow: Duration::ZERO,
+            asked: AtomicUsize::new(0),
+            host: None,
+            swap: None,
+        }
     }
-    tar.into_inner().unwrap().finish().unwrap()
 }
 
-pub(crate) fn integrity(bytes: &[u8]) -> String {
-    let hash = Sha512::digest(bytes);
-    let hash = base64::engine::general_purpose::STANDARD.encode(hash);
-    format!("sha512-{hash}")
+fn package() -> Package {
+    Package {
+        name: "a".to_owned(),
+        version: "1.0.0".to_owned(),
+    }
 }
 
-fn url(name: &str, version: &str) -> String {
-    let base = name.rsplit('/').next().unwrap();
-    format!("{REGISTRY}/{name}/-/{base}-{version}.tgz")
+impl Adapter for Made {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn manifest(&self) -> &'static str {
+        "Made.toml"
+    }
+    fn caches(&self) -> Vec<Option<PathBuf>> {
+        Vec::new()
+    }
+    fn is_package(&self, package: &Package) -> bool {
+        package.name.starts_with('a')
+    }
+    fn tops(&self, _: &Look) -> Result<Vec<String>, Incomplete> {
+        Ok(self.tops.iter().map(|top| (*top).to_owned()).collect())
+    }
+    fn project<'a>(&'a self, _: &'a Look<'a>) -> Result<Box<dyn Project + 'a>, Incomplete> {
+        Ok(Box::new(self))
+    }
+    fn wants(&self) -> Wants {
+        Wants {
+            sha256: true,
+            ..Wants::default()
+        }
+    }
+    /// Without the files named `left`, wherever they are, and with a list of the hashes.
+    fn layouts<'a>(&'a self, archive: &'a Archive) -> Layouts<'a> {
+        let mut files = archive.files().clone();
+        files.retain(|path, _| split(path).1 != "left");
+        let mut sums = format!("{:?}\n", archive.hash());
+        for (path, file) in &files {
+            writeln!(sums, "{path} {:?}", file.sha256().unwrap()).unwrap();
+        }
+        let sums = archive::File::made(sums.as_bytes()).unwrap();
+        files.insert("sums".to_owned(), sums);
+        if let Some(path) = self.adds {
+            files.insert(path.to_owned(), archive::File::made(b"x").unwrap());
+        }
+        let first = Layout(files);
+        let second = self.second.map(|of| (of, first.clone())).into_iter();
+        Box::new(std::iter::once(first).chain(second.map(|(of, first)| of(first))))
+    }
+    /// Also what is no regular file, so that it is not for its name that it does not count.
+    fn lockfile(&self, name: &str) -> Option<&'static str> {
+        let all = ["lock", "link", "src-"];
+        all.into_iter().find(|one| folded(name) == *one)
+    }
+    fn locks_commits(&self) -> bool {
+        self.locks_commits
+    }
+    fn swap(&self) -> Option<&'static Swap> {
+        self.swap
+    }
+    fn host(&self) -> Option<&dyn Host> {
+        self.host
+    }
+    fn unneeded(&self) -> Option<&dyn Unneeded> {
+        (!self.unneeded.is_empty()).then_some(self)
+    }
 }
 
-impl<'a> Npm<'a> {
-    pub(crate) fn new(rig: &'a Rig) -> Npm<'a> {
-        Npm {
-            rig,
-            lock: RefCell::default(),
-        }
+/// The places are right in one of its folders.
+impl Unneeded for Made {
+    fn top_of(&self, path: &str) -> Option<String> {
+        let folder = split(path).0;
+        self.tops.contains(&folder).then(|| folder.to_owned())
     }
-
-    /// Installs `name` at `folder`, and leaves its archive in the cache when `cached`.
-    pub(crate) fn install(
-        &self,
-        folder: &str,
-        name: &str,
-        version: &str,
-        files: &Files,
-        cached: bool,
-    ) {
-        let manifest = format!(r#"{{"name":"{name}","version":"{version}"}}"#);
-        let mut files = files.to_vec();
-        files.push(("package.json".to_owned(), manifest));
-        let entries: Vec<_> = files
-            .iter()
-            .map(|(p, c)| (format!("package/{p}"), c))
-            .collect();
-        let entries: Vec<_> = entries
-            .iter()
-            .map(|(p, c)| (p.as_str(), tar::EntryType::Regular, 0o644, c.as_bytes()))
-            .collect();
-        let bytes = archive(&entries);
-        for (path, content) in &files {
-            self.rig.write(&[(&format!("{folder}/{path}"), content)]);
-        }
-        if cached {
-            self.cache(&url(name, version), &bytes);
-        }
-        self.locked(
-            folder,
-            serde_json::json!({
-                "version": version, "resolved": url(name, version), "integrity": integrity(&bytes),
-            }),
-        );
-    }
-
-    /// Installs `name` with these files, its manifest one of them and `cmd.js` its command, if any, and leaves its archive in the cache.
-    pub(crate) fn install_files(
-        &self,
-        at: &str,
-        name: &str,
-        version: &str,
-        files: &[(&str, &str)],
-    ) {
-        let entry = |(p, c): &(&str, &str)| (format!("package/{p}"), c.as_bytes().to_vec());
-        let entries: Vec<_> = files.iter().map(entry).collect();
-        let entries: Vec<_> = entries
-            .iter()
-            .map(|(p, c)| (p.as_str(), tar::EntryType::Regular, 0o644, &c[..]))
-            .collect();
-        let bytes = archive(&entries);
-        for (path, content) in files {
-            let path = format!("{at}/{path}");
-            self.rig.write(&[(&path, content)]);
-            if path.ends_with("/cmd.js") {
-                let path = self.rig.at("p").join(path);
-                let exec = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-                std::fs::set_permissions(path, exec).unwrap();
-            }
-        }
-        self.cache(&url(name, version), &bytes);
-        let entry = serde_json::json!({
-            "version": version, "resolved": url(name, version), "integrity": integrity(&bytes),
-        });
-        self.locked(at, entry);
-    }
-
-    /// Puts `bytes` in the cache as the answer to `url`.
-    pub(crate) fn cache(&self, url: &str, bytes: &[u8]) {
-        let cache = self.rig.at("npm/_cacache");
-        let put = |path: PathBuf, content: &[u8]| {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, content).unwrap();
+    /// Each by a glob of its own.
+    fn of(&self, _: &Look, _: &str) -> Vec<Mask> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(self.slow);
+        let mask = |one: &&'static str| Mask {
+            above: String::new(),
+            below: one,
+            folders: vec![(*one).to_owned()],
         };
-        put(
-            sharded(&cache.join("content-v2/sha512"), &Sha512::digest(bytes)),
-            bytes,
-        );
-        let key = format!("make-fetch-happen:request-cache:{url}");
-        let line = serde_json::json!({"key": key, "integrity": integrity(bytes)});
-        let index = sharded(&cache.join("index-v5"), &Sha256::digest(key.as_bytes()));
-        put(index, format!("\nhash\t{line}").as_bytes());
-    }
-
-    /// The lockfile's word that `path` is a link to `folder`, as for a workspace.
-    pub(crate) fn workspace(&self, path: &str, folder: &str) {
-        self.locked(path, serde_json::json!({"resolved": folder, "link": true}));
-    }
-
-    fn locked(&self, folder: &str, entry: serde_json::Value) {
-        self.lock.borrow_mut().insert(folder.to_owned(), entry);
-    }
-
-    pub(crate) fn write_lock(&self) {
-        let lock = serde_json::json!({"lockfileVersion": 3, "packages": *self.lock.borrow()});
-        self.rig.write(&[("package-lock.json", &lock.to_string())]);
-    }
-
-    fn found(&self) -> PackagesFound {
-        self.write_lock();
-        self.rig.composed(&self.rig.at("p"), &[]).1.unwrap()
+        self.unneeded.iter().map(mask).collect()
     }
 }
 
-fn counts(found: &PackagesFound) -> [u64; 4] {
-    assert_eq!(found.loose, 0, "{:?}", found.loose_list);
-    [
-        found.intact,
-        found.altered,
-        found.unconfirmed,
-        found.doubted,
-    ]
-}
-
-fn index() -> Vec<(String, String)> {
-    vec![("index.js".to_owned(), "x".to_owned())]
-}
-
-#[test]
-fn a_path_belongs_to_the_innermost_package() {
-    for (path, want) in [
-        ("node_modules/a", Some("node_modules/a")),
-        ("node_modules/a/lib/x.js", Some("node_modules/a")),
-        ("x/node_modules/@s/a/y", Some("x/node_modules/@s/a")),
-        (
-            "node_modules/a/node_modules/b/y",
-            Some("node_modules/a/node_modules/b"),
-        ),
-        ("node_modules/a/node_modules", Some("node_modules/a")),
-        ("node_modules/a/my_node_modules/b", Some("node_modules/a")),
-        ("node_modules/@s", None),
-        ("node_modules/.bin/x", None),
-        ("my_node_modules/a", None),
-        ("node_modules", None),
-        ("src/a", None),
-    ] {
-        assert_eq!(owner(path), want, "{path}");
+impl Project for &Made {
+    fn packages(&self) -> Vec<String> {
+        self.packages.iter().map(|one| (*one).to_owned()).collect()
     }
-}
-
-/// Class: a difference of any kind from what was published.
-#[test]
-fn whatever_differs_from_the_archive_is_listed_with_both_hashes() {
-    let rig = Rig::bare();
-    let npm = Npm::new(&rig);
-    let files = ["edited", "gone", "mode", "turned", "lib/kept"];
-    let files: Vec<_> = files.map(|f| (f.to_owned(), f.to_owned())).to_vec();
-    npm.install("node_modules/a", "a", "1.0.0", &files, true);
-    assert_eq!(counts(&npm.found()), [1, 0, 0, 0]);
-    let at = |path: &str| rig.at("p/node_modules/a").join(path);
-    rig.write(&[
-        ("node_modules/a/edited", "evil"),
-        ("node_modules/a/more", "d"),
-    ]);
-    std::fs::remove_file(at("gone")).unwrap();
-    std::fs::create_dir(at("empty")).unwrap();
-    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-    std::fs::set_permissions(at("mode"), mode).unwrap();
-    std::fs::remove_file(at("turned")).unwrap();
-    std::os::unix::fs::symlink("mode", at("turned")).unwrap();
-    let found = npm.found();
-    assert_eq!(counts(&found), [0, 1, 0, 0]);
-    let altered = &found.altered_list.unwrap()[0];
-    assert_eq!((altered.count, altered.published.as_str()), (6, "a@1.0.0"));
-    assert!(altered.integrity.starts_with("sha512-"));
-    use PathDifference::{Added, Missing, Modified};
-    let got: Vec<_> = altered
-        .differences
-        .iter()
-        .map(|d| (d.path.as_str(), d.kind))
-        .collect();
-    let want = [
-        ("edited", Modified),
-        ("empty", Added),
-        ("gone", Missing),
-        ("mode", Modified),
-        ("more", Added),
-        ("turned", Modified),
-    ];
-    assert_eq!(got, want);
-    let id = |text: &str| Some(original(&object("blob", text.as_bytes()).unwrap()));
-    let edited = &altered.differences[0];
-    assert_eq!(
-        (&edited.state, &edited.original),
-        (&id("evil"), &id("edited"))
-    );
-    assert_eq!(
-        altered.differences[3].state,
-        altered.differences[3].original
-    );
-    // What a mask took away is told from what the project did.
-    std::fs::remove_file(at("turned")).unwrap();
-    npm.install("node_modules/a", "a", "1.0.0", &files, true);
-    std::fs::remove_file(at("more")).unwrap();
-    std::fs::remove_dir(at("empty")).unwrap();
-    std::fs::set_permissions(
-        at("mode"),
-        std::os::unix::fs::PermissionsExt::from_mode(0o644),
-    )
-    .unwrap();
-    let found = rig.composed(&rig.at("p"), &["**/gone"]).1.unwrap();
-    let altered = &found.altered_list.unwrap()[0];
-    assert_eq!(
-        (altered.count, altered.differences[0].kind),
-        (1, PathDifference::Masked)
-    );
-}
-
-/// Class: a package passed off as a published one. The cache's word is asked for, not the project's.
-#[test]
-fn a_package_is_confirmed_only_by_what_came_from_the_registry_under_that_name() {
-    let rig = Rig::bare();
-    let npm = Npm::new(&rig);
-    npm.install("node_modules/react", "react", "19.0.0", &index(), false);
-    assert_eq!(counts(&npm.found()), [0, 0, 1, 0]);
-    // The project's own archive, which npm did fetch, from another address.
-    let manifest = r#"{"name":"react","version":"19.0.0"}"#.as_bytes();
-    let file = tar::EntryType::Regular;
-    let forged = archive(&[
-        ("package/index.js", file, 0o644, b"x"),
-        ("package/package.json", file, 0o644, manifest),
-    ]);
-    npm.cache("https://example.com/react-19.0.0.tgz", &forged);
-    let entry = |resolved: &str| {
-        serde_json::json!({
-            "version": "19.0.0", "resolved": resolved, "integrity": integrity(&forged),
-        })
-    };
-    for resolved in ["https://example.com/react-19.0.0.tgz", "file:react.tgz"] {
-        npm.locked("node_modules/react", entry(resolved));
-        let found = npm.found();
-        assert_eq!(counts(&found), [0, 0, 1, 1]);
-        assert_eq!(
-            found.doubted_list.unwrap()[0].why,
-            [PackageDoubt::OtherSource]
-        );
+    fn holds(&self, _: &str) -> bool {
+        true
     }
-    npm.locked("node_modules/react", entry(&url("react", "19.0.0")));
-    assert_eq!(
-        counts(&npm.found()),
-        [0, 0, 1, 0],
-        "the registry never gave this archive"
-    );
-    // The registry's own is another, so what is there cannot be it.
-    npm.cache(
-        &url("react", "19.0.0"),
-        &archive(&[("package/index.js", file, 0o644, b"y")]),
-    );
-    assert_eq!(counts(&npm.found()), [0, 0, 1, 0]);
-    npm.cache(&url("react", "19.0.0"), &forged);
-    assert_eq!(counts(&npm.found()), [1, 0, 0, 0]);
-    // Content that is not what its name says.
-    let content = rig.at("npm/_cacache/content-v2/sha512");
-    std::fs::write(sharded(&content, &Sha512::digest(&forged)), b"other").unwrap();
-    assert_eq!(counts(&npm.found()), [0, 0, 1, 0]);
-}
-
-/// Class: two that do not say the same of who a package is.
-#[test]
-fn names_that_do_not_agree_are_told_whatever_the_files_are() {
-    use PackageDoubt::{NoName, NotInLockfile, OtherName, OtherVersion};
-    let doubts = |spoil: &dyn Fn(&Rig, &Npm)| {
-        let rig = Rig::bare();
-        let npm = Npm::new(&rig);
-        npm.install("node_modules/a", "a", "1.0.0", &index(), true);
-        spoil(&rig, &npm);
-        let found = npm.found();
-        let doubted = found.doubted_list.clone().unwrap();
-        (
-            found.intact,
-            doubted.first().map(|d| d.why.clone()).unwrap_or_default(),
-        )
-    };
-    let own = |text: &'static str| {
-        move |rig: &Rig, _: &Npm| rig.write(&[("node_modules/a/package.json", text)])
-    };
-    assert_eq!(doubts(&|_, _| ()), (1, vec![]));
-    assert_eq!(
-        doubts(&own(r#"{"name":"b","version":"1.0.0"}"#)),
-        (0, vec![OtherName])
-    );
-    assert_eq!(
-        doubts(&own(r#"{"name":"a","version":"2.0.0"}"#)),
-        (0, vec![OtherVersion])
-    );
-    assert_eq!(doubts(&own("{}")), (0, vec![NoName]));
-    let stray = |rig: &Rig, _: &Npm| {
-        rig.write(&[(
-            "node_modules/s/package.json",
-            r#"{"name":"s","version":"1.0.0"}"#,
-        )]);
-    };
-    assert_eq!(doubts(&stray), (1, vec![NotInLockfile]));
-    // Another package's published files, in the folder of the one the code asks for.
-    let other = |_: &Rig, npm: &Npm| {
-        npm.install("node_modules/react", "evil", "1.0.0", &index(), true);
-        let mut entry = npm.lock.borrow()["node_modules/react"].clone();
-        entry["name"] = "evil".into();
-        npm.locked("node_modules/react", entry);
-    };
-    assert_eq!(doubts(&other), (2, vec![OtherName]));
-}
-
-/// A checkout inside the project has a lockfile of its own, which speaks for its packages and for no other's.
-#[test]
-fn the_nearest_lockfile_speaks_for_a_package() {
-    let rig = Rig::bare();
-    let npm = Npm::new(&rig);
-    npm.install("node_modules/a", "a", "1.0.0", &index(), true);
-    let entry = npm.lock.borrow()["node_modules/a"].clone();
-    let own = |version: &str| format!(r#"{{"name":"a","version":"{version}"}}"#);
-    let inner = serde_json::json!({"packages": {"node_modules/a": entry}});
-    rig.write(&[
-        ("trees/one/package-lock.json", &inner.to_string()),
-        ("trees/one/node_modules/a/package.json", &own("1.0.0")),
-        ("trees/one/node_modules/a/index.js", "x"),
-        (
-            "trees/one/packages/w/node_modules/a/package.json",
-            &own("1.0.0"),
-        ),
-    ]);
-    let found = npm.found();
-    assert_eq!(counts(&found), [2, 0, 1, 1]);
-    let doubted = found.doubted_list.unwrap();
-    assert_eq!(doubted[0].path, "trees/one/packages/w/node_modules/a");
-}
-
-/// Class: an archive made to write elsewhere, to be read two ways, or to fill the memory.
-#[test]
-fn a_hostile_archive_is_no_reference() {
-    let file = tar::EntryType::Regular;
-    let of =
-        |entries: &[(&str, tar::EntryType, u32, &[u8])]| unpack(&archive(entries)[..], &|| false);
-    let good = of(&[
-        ("package/bin/run", file, 0o644, b"r"),
-        ("package/x", file, 0o755, b"x"),
-        ("package/node_modules/in/y", file, 0o644, b"y"),
-        ("package/link", tar::EntryType::Symlink, 0o644, b""),
-        (
-            "package/package.json",
-            file,
-            0o644,
-            br#"{"bin":{"a":"./bin/run","b":"../../out"}}"#,
-        ),
-    ])
-    .unwrap();
-    let got: Vec<_> = good
-        .files
-        .iter()
-        .map(|(p, (_, exec))| (p.as_str(), *exec))
-        .collect();
-    assert_eq!(
-        got,
-        [("bin/run", true), ("package.json", false), ("x", true)]
-    );
-    for bad in [
-        "package/../../out",
-        "/package/x",
-        "package/a/../b",
-        "./package/x",
-        "package//x",
-    ] {
-        assert!(of(&[(bad, file, 0o644, b"x")]).is_none(), "{bad}");
+    fn nested(&self) -> Option<&'static str> {
+        self.nested
     }
-    let same = [
-        ("package/x", file, 0o644, &b"1"[..]),
-        ("package/./x", file, 0o644, b"1"),
-    ];
-    assert!(of(&same).is_some());
-    for twice in ["package/x", "package/./x", "package/X", "other/x"] {
-        let both = [
-            ("package/x", file, 0o644, &b"1"[..]),
-            (twice, file, 0o644, &b"2"[..]),
-        ];
-        assert!(of(&both).is_none(), "{twice}");
+    fn beside(&self, _: &BTreeSet<String>, _: &dyn Fn() -> bool) -> Result<Beside, Incomplete> {
+        Ok((self.beside)())
     }
-    let whole = archive(&[("package/x", file, 0o644, &[0; 100_000])]);
-    assert!(unpack(&whole[..whole.len() / 2], &|| false).is_none());
-    assert!(unpack(&b"not gzip"[..], &|| false).is_none());
-    assert!(unpack(&whole[..], &|| true).is_none());
-    // A size its header makes up is not one that is set aside.
-    let mut header = tar::Header::new_ustar();
-    header.set_path("package/x").unwrap();
-    header.set_size(MAX_UNPACKED - 1024);
-    header.set_mode(0o644);
-    header.set_cksum();
-    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    std::io::Write::write_all(&mut gzip, header.as_bytes()).unwrap();
-    assert!(unpack(&gzip.finish().unwrap()[..], &|| false).is_none());
-    assert_eq!(sha512_of("sha512-AAAA"), None);
-    assert_eq!(sha512_of("sha1-AAAA"), None);
-}
-
-/// Class: a list as long as the project makes it.
-#[test]
-fn the_lists_have_a_bound_and_the_counts_do_not() {
-    let rig = Rig::bare();
-    let npm = Npm::new(&rig);
-    for n in 0..150 {
-        let name = format!("package-{n}");
-        npm.install(
-            &format!("node_modules/{name}"),
-            &name,
-            "1.0.0",
-            &index(),
-            true,
-        );
-        for extra in 0..60 {
-            rig.write(&[(&format!("node_modules/{name}/extra-{extra:02}"), "x")]);
+    fn claim(&self, _: &str) -> Claim {
+        Claim {
+            declared: Some(package()),
+            lockfile: None,
+            ask: (self.ask)(),
+            ask_as_reference: None,
+            at_host: false,
+            doubts: Vec::new(),
+            reference: (self.reference)(),
+            from_host: self.from_host,
+            lock: (self.lock)(),
         }
     }
-    let found = npm.found();
-    assert_eq!((counts(&found), found.cut), ([0, 150, 0, 0], true));
-    let list = found.altered_list.unwrap();
-    assert_eq!(
-        (list[0].count, list[0].differences.len()),
-        (60, MAX_DIFFERENCES)
-    );
-    let bytes = serde_json::to_string(&list).unwrap().len();
-    assert!(!list.is_empty() && bytes <= 64 * 1024 + 2, "{bytes}");
 }
 
-/// Class: code that Node loads as a package, beside packages that are all as published.
-#[test]
-fn what_stands_beside_the_packages_is_not_passed_over() {
-    let rig = Rig::bare();
-    let npm = Npm::new(&rig);
-    let react = r#"{"name":"react","version":"1.0.0","bin":"cmd.js"}"#;
-    let react = [("package.json", react), ("cmd.js", "x")];
-    npm.install_files("node_modules/react", "react", "1.0.0", &react);
-    npm.install("node_modules/@s/b", "@s/b", "1.0.0", &index(), true);
-    let link = |target: &str, path: &str| {
-        let path = rig.at("p").join(path);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(target, path).unwrap();
-    };
-    rig.write(&[
-        ("node_modules/.package-lock.json", "{}"),
-        ("vendor/evil/index.js", "x"),
-    ]);
-    link("../react/cmd.js", "node_modules/.bin/react");
-    assert_eq!(counts(&npm.found()), [2, 0, 0, 0]);
-    rig.write(&[
-        ("node_modules/react.js", "x"),
-        ("node_modules/@s/b.js", "x"),
-        ("node_modules/.cache/x", "x"),
-        ("node_modules/.bin/script", "x"),
-        ("node_modules/react/node_modules/lodash.js", "x"),
-        (".pnp.cjs", "x"),
-    ]);
-    link("../../vendor/evil/index.js", "node_modules/.bin/out");
-    link("../../../../../../../../bin/sh", "node_modules/.bin/far");
-    link("/bin/sh", "node_modules/.bin/root");
-    link("../vendor/evil", "node_modules/evil");
-    link("../vendor", "other/node_modules");
-    let found = npm.found();
-    assert_eq!((found.intact, found.altered, found.unconfirmed), (2, 0, 0));
-    let mut want = vec![
-        ".pnp.cjs",
-        "node_modules/.bin/far",
-        "node_modules/.bin/out",
-        "node_modules/.bin/root",
-        "node_modules/.bin/script",
-        "node_modules/.cache",
-        "node_modules/@s/b.js",
-        "node_modules/evil",
-        "node_modules/react.js",
-        "node_modules/react/node_modules/lodash.js",
-        "other/node_modules",
-    ];
-    want.sort_unstable();
-    assert_eq!(found.loose_list.unwrap(), want);
-}
-
-/// Class: an archive npm does not install as its plain contents, and one that two readers read differently.
-#[test]
-fn an_archive_is_read_as_npm_installs_it_or_not_at_all() {
-    let (file, folder) = (tar::EntryType::Regular, tar::EntryType::Directory);
-    let of =
-        |entries: &[(&str, tar::EntryType, u32, &[u8])]| unpack(&archive(entries)[..], &|| false);
-    let blob = |text: &[u8]| object("blob", text).unwrap();
-    let bin = |manifest: &[u8]| {
-        of(&[
-            ("package/package.json", file, 0o644, manifest),
-            (
-                "package/cli/run",
-                file,
-                0o644,
-                b"#!/usr/bin/env node\r\nx\r\n",
-            ),
-            ("package/cli/lib", file, 0o644, b"x\r\n"),
-        ])
-        .unwrap()
-        .files
-    };
-    let fixed = (blob(b"#!/usr/bin/env node\nx\r\n"), true);
-    let files = bin(br#"{"bin":"cli/run"}"#);
-    assert_eq!(
-        (files["cli/run"], files["cli/lib"]),
-        (fixed, (blob(b"x\r\n"), false))
-    );
-    let files = bin(br#"{"directories":{"bin":"./cli"}}"#);
-    assert_eq!(
-        (files["cli/run"], files["cli/lib"]),
-        (fixed, (blob(b"x\r\n"), true))
-    );
-    assert!(!bin(b"{}")["cli/run"].1);
-    // Which of the two names comes first does not matter.
-    let both = [
-        ("package/.gitignore", file, 0o644, &b"g"[..]),
-        ("package/.npmignore", file, 0o644, &b"n"[..]),
-    ];
-    for entries in [[both[0], both[1]], [both[1], both[0]]] {
-        let files = of(&entries).unwrap().files;
-        assert_eq!((files.len(), files[".npmignore"].0), (1, blob(b"n")));
-    }
-    assert_eq!(of(&both[..1]).unwrap().files[".npmignore"].0, blob(b"g"));
-    let old = of(&[
-        ("package/lib/", file, 0o755, b""),
-        ("package/f", tar::EntryType::Continuous, 0o644, b"f"),
-    ])
-    .unwrap();
-    assert!(old.folders.contains("lib") && old.files["f"].0 == blob(b"f"));
-    assert!(
-        of(&[
-            ("package/A/x", file, 0o644, b"1"),
-            ("package/a/y", file, 0o644, b"2")
-        ])
-        .is_none()
-    );
-    assert!(
-        of(&[
-            ("package/A", folder, 0o755, b""),
-            ("package/a", folder, 0o755, b"")
-        ])
-        .is_none()
-    );
-
-    // An entry after the end, which npm goes on to.
-    let part = |name: &str, zeros: usize| {
-        let mut header = tar::Header::new_ustar();
-        header.set_path(name).unwrap();
-        header.set_size(0);
-        header.set_mode(0o644);
-        header.set_cksum();
-        [header.as_bytes().to_vec(), vec![0; 512 * zeros]].concat()
-    };
-    let gzip = |bytes: &[u8]| {
-        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        std::io::Write::write_all(&mut gzip, bytes).unwrap();
-        gzip.finish().unwrap()
-    };
-    assert!(unpack(&gzip(&part("package/a", 4))[..], &|| false).is_some());
-    for zeros in [1, 2, 5] {
-        let more = [part("package/a", zeros), part("package/b", 2)].concat();
-        assert!(unpack(&gzip(&more)[..], &|| false).is_none(), "{zeros}");
+/// The files of `caches`, whose repositories have a minute to be read.
+pub(crate) fn files(caches: &[Option<PathBuf>]) -> Files<'_> {
+    Files {
+        caches,
+        repos: repos(),
     }
 }
 
-/// Class: a header that extends another, at any size and saying anything.
-#[test]
-fn extended_headers_give_a_path_and_nothing_else() {
-    let file = tar::EntryType::Regular;
-    let record = |key: &str, value: &str| {
-        let body = format!(" {key}={value}\n");
-        let mut len = body.len() + 1;
-        while len.to_string().len() + body.len() != len {
-            len += 1;
-        }
-        format!("{len}{body}")
-    };
-    let long = format!("package/{}/f", "d".repeat(200));
-    let of = |kind: tar::EntryType, content: &str| {
-        let entries = [
-            ("x", kind, 0o644, content.as_bytes()),
-            ("package/short", file, 0o644, &b"1"[..]),
-        ];
-        let files = unpack(&archive(&entries)[..], &|| false)?.files;
-        Some(files.into_keys().next().unwrap())
-    };
-    let (local, global) = (tar::EntryType::XHeader, tar::EntryType::XGlobalHeader);
-    let want = Some(long["package/".len()..].to_owned());
-    assert_eq!(of(local, &record("path", &long)), want);
-    assert_eq!(of(tar::EntryType::GNULongName, &format!("{long}\0")), want);
-    assert_eq!(
-        of(global, &record("comment", "x")),
-        Some("short".to_owned())
-    );
-    assert_eq!(of(local, &record("path", "package/../../out")), None);
-    assert_eq!(of(local, &record("size", "9")), None);
-    assert_eq!(of(global, &record("path", &long)), None);
-    assert_eq!(of(local, &record("mode", "755")), None);
-    let hidden = record("comment", "x\n30 path=package/index.js");
-    assert_eq!(of(local, &hidden), None);
-    assert_eq!(of(local, "999 path=x\n"), None);
-    assert_eq!(of(local, &record("comment", &"x".repeat(70_000))), None);
-    assert_eq!(
-        of(
-            local,
-            &record("path", &format!("package/{}", "x".repeat(5000)))
-        ),
-        None
-    );
+pub(crate) fn repos() -> &'static Repos {
+    Box::leak(Box::new(Repos::until(
+        Instant::now() + Duration::from_secs(60),
+    )))
 }
 
-/// Class: a name or a version that reads as another in the record.
+/// What is found in the project of `rig` by `all`, each with one cache.
+fn found(rig: &Rig, all: Vec<Made>) -> Vec<Found> {
+    let all = all.into_iter().map(|one| {
+        let one: &'static dyn Adapter = Box::leak(Box::new(one));
+        (one, vec![Some(rig.at("cache"))])
+    });
+    found_by(rig, &Managers::new(all))
+}
+
+fn found_by(rig: &Rig, managers: &Managers) -> Vec<Found> {
+    let none = BTreeMap::new();
+    let stage = Held::create(&rig.at("w"), "r", Some(&rig.at("p")), &none, None).unwrap();
+    let contents = stage.hash(managers, &|| false);
+    assert_eq!(contents.gap, None);
+    contents.packages.clone()
+}
+
+fn names(found: &Found) -> Vec<&str> {
+    found.packages.keys().map(String::as_str).collect()
+}
+
+/// Class: an address that leads elsewhere, or says more to who asks than where.
 #[test]
-fn only_names_and_versions_as_npm_writes_them_are_the_registrys() {
-    for name in ["react", "@s/a-b", "JSONStream", "a.b_c~d"] {
-        assert!(is_name(name), "{name}");
-    }
-    for name in [
+fn an_address_is_a_plain_host_and_a_plain_path_or_none() {
+    let url = |host: &str, path: &str| {
+        let (host, path) = (host.to_owned(), path.to_owned());
+        let query = None;
+        Address { host, path, query }.url()
+    };
+    let good = url("a-b.example.org", "/@s%2fa/1.0.0%2bb~_").unwrap();
+    assert_eq!(good.as_str(), "https://a-b.example.org/@s%2fa/1.0.0%2bb~_");
+    for host in [
         "",
-        "../react",
-        "@s",
-        "@s/a/b",
-        ".a",
-        "_a",
-        "a b",
-        "a\u{202e}b",
-        "a/b",
-        "evil?x",
-        "@/a",
-        "a%2fb",
+        "localhost",
+        "a.org:80",
+        "u@a.org",
+        "a.org/x",
+        "A.org",
+        "a..org",
+        ".a.org",
+        "a.org.",
+        "-a.org",
+        "127.0.0.1",
+        "[::1]",
+        "a.org\"",
+        "a.org\n",
+        "a.org\\",
+        "é.org",
+        "a.org#",
+        "a.org?",
     ] {
-        assert!(!is_name(name), "{name}");
+        assert_eq!(url(host, "/x"), None, "{host:?}");
     }
-    for version in ["19.0.0", "1.0.0-rc.1+build-2"] {
-        assert!(is_version(version), "{version}");
-    }
-    for version in [
+    for path in [
         "",
         "x",
-        "1.0.0/2",
-        "1.0.0\u{202e}x",
-        "1.0.0?/react@19",
-        "1 0",
+        "//x",
+        "/x/",
+        "/../x",
+        "/x/..",
+        "/./x",
+        "/%2e%2E/x",
+        "/x?y",
+        "/x#y",
+        "/x y",
+        "/x\"y",
+        "/x\ny",
+        "/x\\y",
+        "/x%2",
+        "/x%zz",
+        "/é",
+        "/{a,b}",
+        "/[1-9]",
     ] {
-        assert!(!is_version(version), "{version}");
+        assert_eq!(url("a.org", path), None, "{path:?}");
     }
-}
-
-/// A workspace as npm links it, and what only looks like one.
-#[test]
-fn a_link_to_a_folder_of_the_project_with_its_name_is_told_apart() {
-    let rig = Rig::bare();
-    let npm = Npm::new(&rig);
-    rig.write(&[
-        ("packages/w/package.json", r#"{"name":"@s/w"}"#),
-        ("packages/evil/package.json", r#"{"name":"evil"}"#),
-        ("packages/bare/index.js", "x"),
-        ("node_modules/real/package.json", r#"{"name":"alias"}"#),
-        (".git/w/package.json", r#"{"name":"git"}"#),
-    ]);
-    std::fs::create_dir_all(rig.at("p/node_modules/@s")).unwrap();
-    std::fs::create_dir_all(rig.at("out")).unwrap();
-    std::fs::write(rig.at("out/package.json"), r#"{"name":"out"}"#).unwrap();
-    std::os::unix::fs::symlink("evil", rig.at("p/packages/through")).unwrap();
-    for (target, path) in [
-        ("../../packages/w", "@s/w"),
-        ("../packages/evil", "react"),
-        ("../packages/bare", "bare"),
-        ("../../out", "out"),
-        ("./real", "alias"),
-        ("../.git/w", "git"),
-        ("../packages/none", "none"),
-        ("../packages/through", "evil"),
-    ] {
-        std::os::unix::fs::symlink(target, rig.at("p/node_modules").join(path)).unwrap();
-        let to = target.trim_start_matches("./").trim_start_matches("../");
-        npm.workspace(&format!("node_modules/{path}"), to);
-    }
-    // The same as the good one, and the lockfile has it as the registry's, elsewhere, or not at all.
-    rig.write(&[
-        ("packages/x/package.json", r#"{"name":"x"}"#),
-        ("packages/y/package.json", r#"{"name":"y"}"#),
-        ("packages/z/package.json", r#"{"name":"z"}"#),
-    ]);
-    for name in ["x", "y", "z"] {
-        let path = rig.at("p/node_modules").join(name);
-        std::os::unix::fs::symlink(format!("../packages/{name}"), path).unwrap();
-    }
-    npm.locked(
-        "node_modules/x",
-        serde_json::json!({
-            "version": "1.0.0", "resolved": url("x", "1.0.0"), "integrity": "sha512-x",
-        }),
-    );
-    npm.workspace("node_modules/y", "packages/w");
-    let found = npm.found();
-    let linked = found.linked_list.unwrap();
-    assert_eq!((found.linked, linked.len()), (1, 1));
-    let one = (linked[0].path.as_str(), linked[0].target.as_str());
-    assert_eq!(one, ("node_modules/@s/w", "../../packages/w"));
-    // One is a link to a package that has the link's name, and so judged as that package.
-    assert_eq!(found.loose, 9);
-}
-
-/// Class: a project that had npm given another archive than the registry's, as far as it still shows.
-#[test]
-fn the_settings_that_lead_npm_elsewhere_are_named_without_their_values() {
-    use NpmSetting::{Ca, OtherFile, Proxy, Registry, StrictSsl, Unread};
-    let of = |text: &str| {
-        let rig = Rig::bare();
-        let npm = Npm::new(&rig);
-        npm.install("node_modules/a", "a", "1.0.0", &index(), true);
-        rig.write(&[("sub/.npmrc", text)]);
-        let found = npm.found();
-        let json = serde_json::to_string(&found).unwrap();
-        assert!(!json.contains("SECRET"), "{json}");
-        found.npmrc
+    assert_eq!(url("a.org", &format!("/{}", "x".repeat(5000))), None);
+    // The one query is a value of its own, and no text of an adapter's is one.
+    let with = |host: &str, path: &str| {
+        let (host, path) = (host.to_owned(), path.to_owned());
+        let query = Some(address::Query::UploadPack);
+        Address { host, path, query }.url()
     };
-    let harmless = "; registry=x\n//registry.npmjs.org/:_authToken=SECRET\nsave-exact=true\n\
-        registry=https://registry.npmjs.org/\nstrict-ssl=true\n@s:registry=https://SECRET\n";
-    assert_eq!(of(harmless), []);
-    assert_eq!(of("https-proxy = http://u:SECRET@h\r\n"), [Proxy]);
-    let all = "\"strict-ssl\" = false\nPROXY=SECRET\nregistry=https://SECRET\ncafile=/SECRET\nca[]=SECRET";
-    assert_eq!(of(all), [Registry, Proxy, StrictSsl, Ca]);
-    assert_eq!(of(&"x".repeat(MAX_MANIFEST as usize + 1)), [Unread]);
-    assert_eq!(of("https-prox${NOPE?}y=SECRET"), [Unread]);
-    assert_eq!(of("\"https-pro\\u0078y\"=SECRET"), [Unread]);
-    assert_eq!(of("userconfig=/SECRET"), [OtherFile]);
+    let own = "/x/info/refs?service=git-upload-pack";
+    let good = with("a.org", "/x/info/refs").unwrap();
+    assert_eq!(good.as_str(), format!("https://a.org{own}"));
+    assert_eq!(url("a.org", own), None);
+    for bad in ["", "/", "/x?y", "/x#", "/x/..", own] {
+        assert_eq!(with("a.org", bad), None, "{bad:?}");
+    }
+    assert_eq!(with("a.org:80", "/x"), None);
 }
 
-/// Class: a small archive, lockfile or link that costs the host much more than its size.
+/// Class: a place that is not in the cache it is said to be in.
 #[test]
-fn what_a_name_costs_is_bounded() {
-    let file = tar::EntryType::Regular;
-    for (steps, taken) in [(MAX_DEPTH - 2, true), (MAX_DEPTH, false)] {
-        let body = format!(" path=package/{}f\n", "d/".repeat(steps));
-        let record = format!("{}{body}", body.len() + 3);
-        let entries = [
-            ("x", tar::EntryType::XHeader, 0o644, record.as_bytes()),
-            ("y", file, 0o644, &b"1"[..]),
-        ];
-        assert_eq!(
-            unpack(&archive(&entries)[..], &|| false).is_some(),
-            taken,
-            "{steps}"
-        );
-    }
-    // A folder with a body, which npm reads as entries.
-    let body = archive(&[("package/index.js", file, 0o644, b"evil")]);
-    let folder = [("package/lib", tar::EntryType::Directory, 0o755, &body[..])];
-    assert!(unpack(&archive(&folder)[..], &|| false).is_none());
-
-    let is_there = |folder: &str| folder == "node_modules/a";
-    let text = r#"{"lockfileVersion":3,"packages":{"":{"name":"x"},"node_modules/a":{"version":"1"},"b":7}}"#;
-    let lock = Lock::read(text, &is_there).unwrap();
-    assert_eq!(lock.packages.len(), 1);
+fn a_place_is_below_its_cache_or_not_opened() {
+    let rig = Rig::bare();
+    let write = |path: &str| {
+        std::fs::create_dir_all(rig.at(path).parent().unwrap()).unwrap();
+        std::fs::write(rig.at(path), "x").unwrap();
+    };
+    write("cache/a/b");
+    write("out");
+    std::os::unix::fs::symlink(rig.at("out"), rig.at("cache/link")).unwrap();
+    let caches = [None, Some(rig.at("cache"))];
+    let files = files(&caches);
+    assert_eq!(files.read(1, "a/b", 1).as_deref(), Some(&b"x"[..]));
+    assert_eq!(files.read(1, "a/b", 0), None);
+    let out = rig.at("out");
     for bad in [
         "",
-        "[]",
-        "{} {}",
-        r#"{"packages":[]}"#,
-        r#"{"packages":{"node_modules/a":7}}"#,
+        ".",
+        "..",
+        "../out",
+        "a/../../out",
+        "a//b",
+        "/a/b",
+        "./a/b",
+        "a/b/",
+        "a\0b",
+        "a",
+        "link",
+        out.to_str().unwrap(),
     ] {
-        assert!(Lock::read(bad, &is_there).is_none(), "{bad}");
+        assert_eq!(files.read(1, bad, 9), None, "{bad:?}");
+        assert!(files.reader(1, bad, 9).is_none(), "{bad:?}");
     }
-}
-
-/// Class: a link that leads elsewhere than its text says, when a step of it is a link too.
-#[test]
-fn a_link_that_goes_up_again_after_a_name_is_not_followed() {
-    let at = "node_modules/.bin/tsc";
     assert_eq!(
-        led_to(at, "../a/x.js").as_deref(),
-        Some("node_modules/a/x.js")
+        (files.read(0, "a/b", 9), files.read(2, "a/b", 9)),
+        (None, None)
     );
-    assert_eq!(led_to(at, "./../../w").as_deref(), Some("w"));
-    for bad in [
-        "../../alias/../node_modules/a/x.js",
-        "../../../out",
-        "/a",
-        "x/..",
-    ] {
-        assert_eq!(led_to(at, bad), None, "{bad}");
-    }
 }
 
-/// The first bytes of a `.DS_Store` as Finder writes it.
-pub(crate) const FINDER: &str = "\0\0\0\u{1}Bud1\0";
-
-/// Class: a file let through by its name, and what else bears the name.
+/// Class: a folder taken for a package where none can be.
 #[test]
-fn a_ds_store_file_alters_no_package_and_is_recorded_apart() {
+fn a_folder_that_is_not_the_adapters_is_no_package() {
     let rig = Rig::bare();
-    let npm = Npm::new(&rig);
-    let files = ["index.js", "lib/x"].map(|f| (f.to_owned(), "x".to_owned()));
-    npm.install("node_modules/a", "a", "1.0.0", &files, true);
-    let of = || {
-        npm.write_lock();
-        let (members, found) = rig.composed(&rig.at("p"), &[]);
-        let end = "corpus=node_modules/a/package.json";
-        let package = members.list.iter().find(|m| m.ends_with(end)).cloned();
-        (package, members, counts(&found.unwrap()))
+    rig.write(&[
+        ("top/a/x", "1"),
+        ("top/a/in/b/x", "1"),
+        ("top/a/own/c/x", "1"),
+        ("top/file", "1"),
+        ("src/d/x", "1"),
+        ("other/e/x", "1"),
+        ("other/top/f/x", "1"),
+        (".git/top/g/x", "1"),
+    ]);
+    let all = [
+        "",
+        ".",
+        "..",
+        "/",
+        "top",
+        "top/",
+        "top//a",
+        "top/../src/d",
+        "../p/top/a",
+        "/top/a",
+        "top/a",
+        "top/a",
+        "top/a/in",
+        "top/a/in/b",
+        "top/a/own/c",
+        "top/file",
+        "top/none",
+        "src/d",
+        "other/e",
+        "other/top/f",
+        ".git/top/g",
+    ];
+    let tops = [
+        "",
+        "..",
+        "/",
+        "top/",
+        "none",
+        "top/file",
+        "top/a",
+        ".git/top",
+        "other/top",
+        "top",
+    ];
+    let nested = Made {
+        nested: Some("in"),
+        ..Made::new("one", &tops, &all)
     };
-    let (package, before, _) = of();
-    for path in [
-        "node_modules/a/.DS_Store",
-        "node_modules/.DS_Store",
-        "node_modules/a/lib/.DS_Store",
-    ] {
-        rig.write(&[(path, FINDER)]);
-    }
-    let (same, after, found) = of();
-    // The package has the hash of what was published, and the file one of its own.
+    let both = found(&rig, vec![nested, Made::new("two", &["other"], &all)]);
+    // A folder of one can be in a folder of the other, and what both take for a package there is the first's.
+    assert_eq!(names(&both[0]), ["other/top/f", "top/a", "top/a/in/b"]);
+    assert_eq!(names(&both[1]), ["other/e"]);
+    let held: BTreeSet<_> = both[0].holds.iter().map(String::as_str).collect();
     assert_eq!(
-        (package.is_some(), &same, found),
-        (true, &package, [1, 0, 0, 0])
+        held,
+        BTreeSet::from(["other/top", "top", "top/a/in", "top/a/own", "top/a/own/c"])
     );
-    assert_ne!(after.root, before.root);
-    assert!(
-        after
-            .list
-            .iter()
-            .any(|m| m.ends_with("#node_modules/a/lib/.DS_Store;kind=tolerated"))
+}
+
+/// Class: a file of the project that goes without a member, as a tool's own work.
+#[test]
+fn what_is_beside_the_packages_is_so_only_where_they_are() {
+    let rig = Rig::bare();
+    rig.write(&[
+        ("top/a/x", "1"),
+        ("top/list", "1"),
+        ("src/x", "1"),
+        ("other/list", "1"),
+    ]);
+    for path in ["top/link", "top/a/link", "src/link"] {
+        std::os::unix::fs::symlink("x", rig.at("p").join(path)).unwrap();
+    }
+    let say = || {
+        let all = [
+            "top/list",
+            "top/link",
+            "top/a/x",
+            "top/a",
+            "top",
+            "src/x",
+            "other/list",
+            "none",
+            "../p/top/list",
+        ];
+        let link = |path: &&str| PackageLinked {
+            path: (*path).to_owned(),
+            target: "x".to_owned(),
+        };
+        Beside {
+            loose: ["src/x", "other/list", "none"].map(str::to_owned).to_vec(),
+            linked: ["top/link", "top/list", "top/a/link", "src/link"]
+                .iter()
+                .map(link)
+                .collect(),
+            placed: all.map(str::to_owned).into(),
+        }
+    };
+    let one = Made {
+        beside: Box::new(say),
+        ..Made::new("one", &["top"], &["top/a"])
+    };
+    let all = found(&rig, vec![one, Made::new("two", &["other"], &[])]);
+    assert_eq!(
+        all[0].placed,
+        HashSet::from(["top/list", "top/link"].map(str::to_owned))
     );
-    rig.write(&[("node_modules/a/more/.DS_Store", FINDER)]);
-    assert_eq!(of().2, [0, 1, 0, 0], "a folder that was not published");
-    std::fs::remove_dir_all(rig.at("p/node_modules/a/more")).unwrap();
-    let at = rig.at("p/node_modules/a/.DS_Store");
-    for spoil in ["link", "folder", "command", "case", "code"] {
-        std::fs::remove_file(&at).unwrap();
-        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-        let mut made = at.clone();
-        match spoil {
-            "link" => std::os::unix::fs::symlink("index.js", &at).unwrap(),
-            "folder" => rig.write(&[("node_modules/a/.DS_Store/index.js", "x")]),
-            "command" => {
-                rig.write(&[("node_modules/a/.DS_Store", FINDER)]);
-                std::fs::set_permissions(&at, mode).unwrap();
-            }
-            // What a loader that requires all there is in a folder runs.
-            "code" => rig.write(&[("node_modules/a/.DS_Store", "console.log(1)")]),
-            _ => {
-                rig.write(&[("node_modules/a/.ds_store", FINDER)]);
-                made = rig.at("p/node_modules/a/.ds_store");
-            }
-        }
-        assert_eq!(of().2, [0, 1, 0, 0], "{spoil}");
-        if spoil == "folder" {
-            std::fs::remove_dir_all(&made).unwrap();
-        } else {
-            std::fs::remove_file(&made).unwrap();
-        }
-        rig.write(&[("node_modules/a/.DS_Store", FINDER)]);
+    // Only the packages of the other manager are hidden, and it has none here.
+    assert_eq!(all[0].loose, ["src/x", "other/list"]);
+    let linked: Vec<_> = all[0].linked.iter().map(|link| &link.path[..]).collect();
+    assert_eq!(linked, ["top/link"]);
+}
+
+/// Class: a package that another's adapter speaks for.
+#[test]
+fn a_package_is_of_the_outermost_folder_that_holds_it() {
+    let rig = Rig::bare();
+    rig.write(&[
+        ("vendor/c/node_modules/n/package.json", "{}"),
+        ("node_modules/n/vendor/c/x", "1"),
+    ]);
+    let tops = ["vendor", "node_modules/n/vendor", "node_modules"];
+    let packages = ["vendor/c", "node_modules/n/vendor/c", "node_modules/n"];
+    let made = |tops: &[&'static str]| -> (&'static dyn Adapter, _) {
+        (
+            Box::leak(Box::new(Made::new("made", tops, &packages))),
+            vec![],
+        )
+    };
+    let npm = || -> (&'static dyn Adapter, _) { (&NPM, vec![]) };
+    let all = found_by(&rig, &Managers::new([npm(), made(&tops)]));
+    assert_eq!(names(&all[0]), ["node_modules/n"]);
+    assert_eq!(names(&all[1]), ["vendor/c"]);
+    // One that both name is the first's.
+    let all = found_by(&rig, &Managers::new([made(&tops), npm()]));
+    assert_eq!(names(&all[0]), ["node_modules/n", "vendor/c"]);
+    assert!(names(&all[1]).is_empty() && all[1].loose.is_empty());
+}
+
+/// Leaves a bare clone of the project's repository in the cache, and gives the name of its commit. The project is no repository any more.
+fn keep_bare(rig: &Rig) -> Id {
+    let head = git(&rig.at("p"), &["rev-parse", "HEAD"]);
+    std::fs::create_dir_all(rig.at("cache")).unwrap();
+    git(&rig.at("cache"), &["clone", "-q", "--bare", "../p", "r"]);
+    std::fs::remove_dir_all(rig.at("p")).unwrap();
+    std::fs::create_dir(rig.at("p")).unwrap();
+    id_of(&head).unwrap()
+}
+
+/// An adapter that says that `top/a` is the folder of the commit `name` of the repository at `at` in the cache.
+fn by_commit(at: &'static str, name: Id) -> Made {
+    Made {
+        reference: Box::new(move || {
+            Some(Reference::Commit {
+                package: package(),
+                repository: Place::Cache(0, at.to_owned()),
+                name,
+            })
+        }),
+        ..Made::new("made", &["top"], &["top/a"])
     }
 }
 
-/// Class: a file of the archive that is let through too.
-#[test]
-fn a_package_published_with_a_ds_store_is_intact_as_it_is_installed() {
-    let rig = Rig::bare();
-    let npm = Npm::new(&rig);
-    let files = [("lib/.DS_Store", FINDER), ("lib/x", "x")];
-    let files = files.map(|(p, c)| (p.to_owned(), c.to_owned()));
-    npm.install("node_modules/a", "a", "1.0.0", &files, true);
-    assert_eq!(counts(&npm.found()), [1, 0, 0, 0]);
-    // Finder writes it anew.
-    let other = format!("{FINDER}x");
-    rig.write(&[("node_modules/a/lib/.DS_Store", &other)]);
-    assert_eq!(counts(&npm.found()), [1, 0, 0, 0]);
+/// What is found of that package.
+fn judge_at(rig: &Rig, at: &'static str, name: Id) -> Installed {
+    let mut one = found(rig, vec![by_commit(at, name)]).remove(0).packages;
+    one.remove("top/a").unwrap()
 }
 
-/// Class: a `.npmrc` that npm reads and a simpler reader does not.
+/// The hash that the list of a run has for that package.
+fn listed_at(rig: &Rig, at: &'static str, name: Id) -> Id {
+    let made: &'static dyn Adapter = Box::leak(Box::new(by_commit(at, name)));
+    let managers = Managers::new([(made, vec![Some(rig.at("cache"))])]);
+    let none = BTreeMap::new();
+    let stage = Held::create(&rig.at("w"), "r", Some(&rig.at("p")), &none, None).unwrap();
+    stage.hash(&managers, &|| false);
+    let members = stage.members(("folder", "x"), &|| false).unwrap();
+    let own = |one: &&String| one.contains("#top/a;");
+    let member = members.list.iter().find(own).unwrap();
+    let hash = member.split("swh:1:dir:").nth(1).unwrap();
+    id_of(&hash[..40]).unwrap()
+}
+
+/// How the package differs, by the path and the kind.
+fn differing(one: &Installed) -> Vec<(&str, PathDifference)> {
+    let altered = one.altered.as_ref().unwrap();
+    assert_eq!(altered.count, altered.differences.len() as u64);
+    let each = altered.differences.iter();
+    each.map(|one| (&one.path[..], one.kind)).collect()
+}
+
+/// A package that is the folder of a commit, from a repository as a clone leaves it and from one that is packed, and each way to be another.
 #[test]
-fn a_setting_is_found_however_npm_would_read_it() {
-    for (path, text) in [
-        (".npmrc", "fund=false\rproxy=http://x\rloglevel=warn"),
-        (".npmrc", "\u{feff}proxy=http://x"),
-        (".NPMRC", "proxy=http://x"),
-    ] {
+fn a_folder_of_a_commit_is_compared_file_by_file() {
+    use PathDifference::{Added, Missing, Modified};
+    for is_packed in [false, true] {
         let rig = Rig::bare();
-        let npm = Npm::new(&rig);
-        npm.install("node_modules/a", "a", "1.0.0", &index(), true);
-        rig.write(&[(path, text)]);
-        assert_eq!(npm.found().npmrc, [NpmSetting::Proxy], "{text:?}");
+        let p = rig.at("p");
+        git(&p, &["init", "-q", "-b", "main"]);
+        let own = [("lib/y", "2"), ("x", "1"), ("lib/z/w", "x")];
+        rig.write(&own);
+        std::os::unix::fs::symlink("x", rig.at("p/link")).unwrap();
+        rig.commit();
+        // So that a pack has deltas.
+        rig.write(&[("lib/y", "3")]);
+        rig.commit();
+        rig.write(&own);
+        rig.commit();
+        let name = keep_bare(&rig);
+        let bare = rig.at("cache/r");
+        if is_packed {
+            git(&bare, &["repack", "-adq"]);
+            assert!(!bare.join("objects").join(&hex(&name)[..2]).exists());
+        }
+        let a = rig.at("p/top/a");
+        let fill = || {
+            let _ = std::fs::remove_dir_all(&a);
+            rig.write(
+                &own.map(|(path, text)| (["top/a/", path].concat(), text))
+                    .each_ref()
+                    .map(|(path, text)| (&path[..], *text)),
+            );
+            std::os::unix::fs::symlink("x", a.join("link")).unwrap();
+        };
+        let judge = || judge_at(&rig, "r", name);
+        fill();
+        assert_eq!(judge().standing.is(), Compared::Intact);
+        type Spoil = fn(&Path);
+        let cases: &[(Spoil, &[(&str, PathDifference)])] = &[
+            (
+                |a| std::fs::create_dir(a.join("empty")).unwrap(),
+                &[("empty", Added)],
+            ),
+            (
+                |a| std::fs::write(a.join("lib/more"), "1").unwrap(),
+                &[("lib/more", Added)],
+            ),
+            (
+                |a| std::fs::write(a.join("x"), "evil").unwrap(),
+                &[("x", Modified)],
+            ),
+            (
+                |a| std::fs::remove_file(a.join("x")).unwrap(),
+                &[("x", Missing)],
+            ),
+            (
+                |a| std::fs::remove_dir_all(a.join("lib/z")).unwrap(),
+                &[("lib/z/w", Missing)],
+            ),
+            (
+                |a| {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(a.join("x"), PermissionsExt::from_mode(0o755))
+                        .unwrap();
+                },
+                &[("x", Modified)],
+            ),
+            (
+                |a| {
+                    std::fs::remove_file(a.join("link")).unwrap();
+                    std::fs::write(a.join("link"), "x").unwrap();
+                },
+                &[("link", Modified)],
+            ),
+            (
+                |a| {
+                    std::fs::remove_file(a.join("lib/z/w")).unwrap();
+                    std::os::unix::fs::symlink("x", a.join("lib/z/w")).unwrap();
+                    std::fs::write(a.join("b"), "1").unwrap();
+                },
+                &[("b", Added), ("lib/z/w", Modified)],
+            ),
+        ];
+        for (n, (spoil, want)) in cases.iter().enumerate() {
+            fill();
+            spoil(&a);
+            let one = judge();
+            assert_eq!(one.standing.is(), Compared::Altered, "{n}");
+            assert_eq!(differing(&one), *want, "{n}");
+            let altered = one.altered.unwrap();
+            assert_eq!(altered.integrity, format!("git:{}", hex(&name)));
+        }
     }
-    let rig = Rig::bare();
-    let npm = Npm::new(&rig);
-    npm.install("node_modules/a", "a", "1.0.0", &index(), true);
-    npm.write_lock();
-    rig.write(&[(".npmrc", "proxy=http://x")]);
-    let found = rig.composed(&rig.at("p"), &[".npmrc"]).1.unwrap();
-    assert_eq!(found.npmrc, [NpmSetting::Unread]);
 }
 
+/// Class: a package that nobody can tell anything of, called altered or as published, for a repository that is another than it says or that cannot be read.
 #[test]
-fn a_file_esbuild_takes_from_its_own_packages_is_left_to_the_signatures() {
-    let rig = Rig::bare();
-    let npm = Npm::new(&rig);
-    let own = [
-        ("package.json", r#"{"name":"esbuild","version":"1.0.0"}"#),
-        ("bin/esbuild", "script"),
-    ];
-    npm.install_files("node_modules/esbuild", "esbuild", "1.0.0", &own);
-    let native = [
-        ("package.json", r#"{"name":"@esbuild/x","version":"1.0.0"}"#),
-        ("bin/esbuild", "native"),
-    ];
-    npm.install_files("node_modules/@esbuild/x", "@esbuild/x", "1.0.0", &native);
-    assert_eq!(counts(&npm.found()), [2, 0, 0, 0]);
-    let at = "node_modules/esbuild/bin/esbuild";
-    rig.write(&[(at, "native")]);
-    let found = npm.found();
-    assert_eq!(counts(&found), [1, 0, 1, 0]);
-    // What differs is told, for the case that no signature can be had.
-    let told = &found.altered_list.unwrap()[0];
-    assert_eq!(
-        (told.count, &told.differences[0].path[..]),
-        (1, "bin/esbuild")
-    );
-    rig.write(&[(at, "evil")]);
-    assert_eq!(counts(&npm.found()), [1, 1, 0, 0]);
-    rig.write(&[(at, "native"), ("node_modules/esbuild/more", "x")]);
-    assert_eq!(counts(&npm.found()), [1, 1, 0, 0]);
-    // No other package takes a file.
-    let other = [
-        ("package.json", r#"{"name":"other","version":"1.0.0"}"#),
-        ("bin/esbuild", "script"),
-    ];
-    std::fs::remove_dir_all(rig.at("p/node_modules/esbuild")).unwrap();
-    npm.install_files("node_modules/other", "other", "1.0.0", &other);
-    rig.write(&[("node_modules/other/bin/esbuild", "native")]);
-    assert_eq!(counts(&npm.found()), [1, 1, 0, 0]);
-}
-
-/// Class: the name of a private package told to the public registry.
-#[test]
-fn a_project_that_sends_npm_elsewhere_has_no_package_taken_for_the_public_registrys() {
-    let rig = Rig::bare();
-    let npm = Npm::new(&rig);
-    npm.install("node_modules/a", "a", "1.0.0", &index(), false);
-    npm.write_lock();
-    let claimed = || {
-        let (members, _) = rig.composed(&rig.at("p"), &[]);
-        members.list.iter().any(|m| m.contains(";kind=claimed;"))
+fn a_repository_that_cannot_be_read_says_nothing() {
+    let new = |args: &[&str]| {
+        let rig = Rig::bare();
+        git(
+            &rig.at("p"),
+            &[&["init", "-q", "-b", "main"], args].concat(),
+        );
+        rig.write(&[("x", "1"), ("lib/y", "2")]);
+        rig.commit();
+        rig
     };
-    assert!(claimed());
-    rig.write(&[(".npmrc", "registry=https://x\n")]);
-    assert!(!claimed());
+    let fill = |rig: &Rig, x: &str| rig.write(&[("top/a/x", x), ("top/a/lib/y", "2")]);
+    let nothing = |rig: &Rig, at, name, what: &str| {
+        for x in ["1", "evil"] {
+            fill(rig, x);
+            let one = judge_at(rig, at, name);
+            assert_eq!(one.standing.is(), Compared::Unconfirmed, "{what}, {x}");
+            assert!(one.altered.is_none(), "{what}, {x}");
+        }
+    };
+    let packed = || {
+        let rig = new(&[]);
+        let name = keep_bare(&rig);
+        git(&rig.at("cache/r"), &["repack", "-adq"]);
+        let of = |end: &str| -> PathBuf {
+            let packs = std::fs::read_dir(rig.at("cache/r/objects/pack")).unwrap();
+            let mut all = packs.map(|file| file.unwrap().path());
+            all.find(|path| path.extension().unwrap() == end).unwrap()
+        };
+        let (pack, index) = (of("pack"), of("idx"));
+        fill(&rig, "1");
+        assert_eq!(judge_at(&rig, "r", name).standing.is(), Compared::Intact);
+        (rig, name, pack, index)
+    };
+    let replace = |path: &Path, bytes: &[u8]| {
+        // git leaves them read-only.
+        std::fs::remove_file(path).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    };
+
+    // A link in the place of a pack, of its index, of the repository, and on the way to it.
+    for is_index in [false, true] {
+        let (rig, name, pack, index) = packed();
+        let one = if is_index { index } else { pack };
+        std::fs::rename(&one, rig.at("away")).unwrap();
+        std::os::unix::fs::symlink(rig.at("away"), &one).unwrap();
+        nothing(&rig, "r", name, "a link in the place of a pack");
+    }
+    let (rig, name, ..) = packed();
+    std::os::unix::fs::symlink("r", rig.at("cache/link")).unwrap();
+    std::os::unix::fs::symlink(".", rig.at("cache/way")).unwrap();
+    for at in ["link", "way/r", "../cache/r", "r/", "/r", "r/.", "none", ""] {
+        nothing(&rig, at, name, at);
+    }
+    std::fs::rename(rig.at("cache/r/objects"), rig.at("objects")).unwrap();
+    nothing(&rig, "r", name, "no objects");
+    std::os::unix::fs::symlink(rig.at("objects"), rig.at("cache/r/objects")).unwrap();
+    nothing(&rig, "r", name, "its objects are a link");
+    std::fs::remove_file(rig.at("cache/r/objects")).unwrap();
+    // Another store that has them, by a file that git follows.
+    std::fs::create_dir_all(rig.at("cache/r/objects/info")).unwrap();
+    let store = rig.at("objects");
+    std::fs::write(
+        rig.at("cache/r/objects/info/alternates"),
+        store.to_str().unwrap(),
+    )
+    .unwrap();
+    git(&rig.at("cache/r"), &["cat-file", "-e", &hex(&name)]);
+    nothing(&rig, "r", name, "alternates");
+
+    // Broken in every way that a cut or another byte gives.
+    for is_index in [false, true] {
+        let (rig, name, pack, index) = packed();
+        let one = if is_index { index } else { pack };
+        let whole = std::fs::read(&one).unwrap();
+        for cut in [0, 1, 7, 8, 12, 40, 1031, 1032, 1040, whole.len() / 2] {
+            // What is before the cut in a pack can be all that is asked for, and has its hash.
+            if cut < if is_index { whole.len() } else { 41 } {
+                replace(&one, &whole[..cut]);
+                nothing(&rig, "r", name, &format!("cut at {cut}, {is_index}"));
+            }
+        }
+        replace(&one, &vec![0xff; whole.len()]);
+        nothing(&rig, "r", name, "all ones");
+        if is_index {
+            // Counts and offsets that lead out of the files.
+            for from in [8, 1032] {
+                let mut bytes = whole.clone();
+                bytes[from..].fill(0xff);
+                replace(&one, &bytes);
+                nothing(&rig, "r", name, "offsets");
+            }
+        }
+    }
+
+    // The commit is there and a tree is not: the folder can be right but for a submodule, and nobody can tell.
+    let rig = new(&[]);
+    let below = git(&rig.at("p"), &["rev-parse", "HEAD:lib"]);
+    let top = git(&rig.at("p"), &["rev-parse", "HEAD^{tree}"]);
+    let name = keep_bare(&rig);
+    let object = |id: &str| rig.at("cache/r/objects").join(&id[..2]).join(&id[2..]);
+    let commit = std::fs::read(object(&hex(&name))).unwrap();
+    for id in [below, top] {
+        std::fs::remove_file(object(&id)).unwrap();
+        // The hash of the folder is enough for one that is the commit's.
+        fill(&rig, "1");
+        assert_eq!(judge_at(&rig, "r", name).standing.is(), Compared::Intact);
+        fill(&rig, "evil");
+        assert_eq!(
+            judge_at(&rig, "r", name).standing.is(),
+            Compared::Unconfirmed
+        );
+    }
+    // Another commit under the name of the one it was to be.
+    let other = hex(&name).replace(|c| c != '0', "1");
+    std::fs::create_dir_all(object(&other).parent().unwrap()).unwrap();
+    std::fs::write(object(&other), commit).unwrap();
+    nothing(&rig, "r", id_of(&other).unwrap(), "another commit");
+
+    // Forms that are not read. In the second all its objects could be.
+    let rig = new(&["--object-format=sha256"]);
+    let head = git(&rig.at("p"), &["rev-parse", "HEAD"]);
+    std::fs::create_dir(rig.at("cache")).unwrap();
+    git(&rig.at("cache"), &["clone", "-q", "--bare", "../p", "r"]);
+    let short = id_of(&head[..40]).unwrap();
+    nothing(&rig, "r", short, "SHA-256");
+    git(&rig.at("cache/r"), &["repack", "-adq"]);
+    nothing(&rig, "r", short, "SHA-256, packed");
+    let rig = new(&["--ref-format=reftable"]);
+    let head = git(&rig.at("p"), &["rev-parse", "HEAD"]);
+    std::fs::create_dir(rig.at("cache")).unwrap();
+    std::fs::rename(rig.at("p/.git"), rig.at("cache/r")).unwrap();
+    let name = id_of(&head).unwrap();
+    nothing(&rig, "r", name, "reftables");
+    std::fs::remove_dir_all(rig.at("cache/r/reftable")).unwrap();
+    fill(&rig, "1");
+    assert_eq!(judge_at(&rig, "r", name).standing.is(), Compared::Intact);
+}
+
+/// Class: a setting of a repository that is obeyed. git would run the first of these as it reads.
+#[test]
+fn nothing_that_a_repository_of_a_cache_configures_is_run_or_obeyed() {
+    let rig = Rig::new(&[("x", "1")]);
+    let name = keep_bare(&rig);
+    let ran = rig.at("ran");
+    let config = format!(
+        "[core]\n\tbare = false\n\trepositoryformatversion = 99\n\tfsmonitor = touch {0}\n\tworktree = /\n[include]\n\tpath = {0}\n",
+        ran.display()
+    );
+    std::fs::write(rig.at("cache/r/config"), config).unwrap();
+    rig.write(&[("top/a/x", "1")]);
+    assert_eq!(judge_at(&rig, "r", name).standing.is(), Compared::Intact);
+    assert!(!ran.exists());
+}
+
+/// Class: more read or held than there may be of the trees of one commit.
+#[test]
+fn a_commit_over_the_bounds_says_nothing() {
+    let rig = Rig::new(&[("x", "1")]);
+    rig.write(&[("top/a/x", "1")]);
+    let at = rig.at("cache/r/objects");
+    let keep = |kind: &str, content: &[u8]| -> Id {
+        let id = object(kind, content).unwrap();
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        let head = format!("{kind} {}\0", content.len());
+        std::io::Write::write_all(&mut zlib, &[head.as_bytes(), content].concat()).unwrap();
+        let to = at.join(&hex(&id)[..2]);
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(to.join(&hex(&id)[2..]), zlib.finish().unwrap()).unwrap();
+        id
+    };
+    let commit = |tree: Id| keep("commit", format!("tree {}\n\nx\n", hex(&tree)).as_bytes());
+    let entry =
+        |mode: &str, name: &str, id: Id| [format!("{mode} {name}\0").as_bytes(), &id].concat();
+    let nested = |depth: usize, name: &str| {
+        let blob = object("blob", b"1").unwrap();
+        let mut tree = keep("tree", &entry("100644", "x", blob));
+        for _ in 1..depth {
+            tree = keep("tree", &entry("40000", name, tree));
+        }
+        commit(tree)
+    };
+    let is = |name: Id| judge_at(&rig, "r", name).standing.is();
+    let blob = object("blob", b"1").unwrap();
+    // In two folders: a tree has a bound in bytes too.
+    let files = |count: usize| -> Id {
+        let half = |all: std::ops::Range<usize>| {
+            let each = all.map(|n| entry("100644", &format!("{n:06}"), blob));
+            keep("tree", &each.collect::<Vec<_>>().concat())
+        };
+        let (a, b) = (half(0..count / 2), half(count / 2..count));
+        commit(keep(
+            "tree",
+            &[entry("40000", "a", a), entry("40000", "b", b)].concat(),
+        ))
+    };
+    assert_eq!(is(nested(64, "d")), Compared::Altered);
+    assert_eq!(is(nested(65, "d")), Compared::Unconfirmed, "depth");
+    assert_eq!(is(nested(2, &"d".repeat(4094))), Compared::Altered);
+    assert_eq!(
+        is(nested(2, &"d".repeat(4095))),
+        Compared::Unconfirmed,
+        "path"
+    );
+    let one = judge_at(&rig, "r", files(99_998));
+    let altered = one.altered.unwrap();
+    // One more and all of them missing, of which the first are told.
+    assert_eq!((altered.count, altered.differences.len()), (99_999, 50));
+    assert_eq!(altered.differences[49].path, "a/000049");
+    assert_eq!(is(files(99_999)), Compared::Unconfirmed, "entries");
+    // A name that is no text can be in no stage, and is none that can be told.
+    let bad = [&b"100644 \xff\0"[..], &blob].concat();
+    assert_eq!(is(commit(keep("tree", &bad))), Compared::Unconfirmed);
+    // A commit over the bound of an object.
+    let long = format!(
+        "tree {}\n\n{}",
+        hex(&keep("tree", b"")),
+        "x".repeat(2 << 20)
+    );
+    assert_eq!(is(keep("commit", long.as_bytes())), Compared::Unconfirmed);
+    let long = &long[..2 << 20];
+    assert_eq!(is(keep("commit", long.as_bytes())), Compared::Altered);
+}
+
+/// Class: files that nothing vouches for, called the commit's, or the package called altered for them: a commit has of a submodule only the name.
+#[test]
+fn a_package_with_a_submodule_is_neither_as_its_commit_nor_altered() {
+    let rig = Rig::new(&[("x", "1")]);
+    git(&rig.at("p"), &["clone", "-q", ".", "../other"]);
+    git(
+        &rig.at("p"),
+        &["submodule", "add", "-q", "../other", "deps/sub"],
+    );
+    rig.commit();
+    let of = git(&rig.at("p"), &["rev-parse", "HEAD:deps/sub"]);
+    let modules = std::fs::read_to_string(rig.at("p/.gitmodules")).unwrap();
+    let name = keep_bare(&rig);
+    let fill = || {
+        let _ = std::fs::remove_dir_all(rig.at("p/top"));
+        rig.write(&[("top/a/x", "1"), ("top/a/.gitmodules", &modules)]);
+        std::fs::create_dir_all(rig.at("p/top/a/deps/sub")).unwrap();
+    };
+    let judge = || judge_at(&rig, "r", name);
+    let is_open = |what: &str, kind| {
+        let one = judge();
+        assert_eq!(one.standing.is(), Compared::Unconfirmed, "{what}");
+        assert_eq!(differing(&one), [("deps/sub", kind)], "{what}");
+        assert_eq!(one.lock, None);
+        let altered = one.altered.unwrap();
+        assert!(compare::is_by_submodules(&altered));
+        let original = altered.differences[0].original.as_deref();
+        assert_eq!(original, Some(&format!("swh:1:rev:{of}")[..]));
+    };
+    fill();
+    is_open("as git leaves it", PathDifference::Modified);
+    rig.write(&[("top/a/deps/sub/x", "any"), ("top/a/deps/sub/in/y", "any")]);
+    is_open("filled", PathDifference::Modified);
+    std::fs::remove_dir_all(rig.at("p/top/a/deps")).unwrap();
+    is_open("none", PathDifference::Missing);
+
+    let is_altered = |want: &[(&str, PathDifference)]| {
+        let one = judge();
+        assert_eq!(one.standing.is(), Compared::Altered);
+        assert_eq!(differing(&one), want);
+    };
+    fill();
+    rig.write(&[("top/a/deps/more", "1")]);
+    is_altered(&[("deps/more", PathDifference::Added)]);
+    // A name that only starts as the submodule's is not in it.
+    fill();
+    rig.write(&[("top/a/deps/sub-/x", "1")]);
+    is_altered(&[("deps/sub-/x", PathDifference::Added)]);
+    // What is at its path has to be a folder: a link leads elsewhere.
+    fill();
+    std::fs::remove_dir(rig.at("p/top/a/deps/sub")).unwrap();
+    std::os::unix::fs::symlink("../x", rig.at("p/top/a/deps/sub")).unwrap();
+    is_altered(&[("deps/sub", PathDifference::Modified)]);
+}
+
+/// A commit can have a file that is let through wherever it is, by any content. Finder writes over it, and leaves others beside.
+#[test]
+fn a_file_that_is_let_through_leaves_a_folder_the_commits() {
+    let finder = super::npm::tests::FINDER;
+    let later = format!("{finder}later");
+    for tracked in [None, Some(finder), Some("text")] {
+        let rig = Rig::new(&[("x", "1")]);
+        if let Some(text) = tracked {
+            rig.write(&[("only/.DS_Store", text), ("lib/.DS_Store", finder)]);
+            rig.commit();
+        }
+        let name = keep_bare(&rig);
+        rig.write(&[("top/a/x", "1")]);
+        if let Some(text) = tracked {
+            rig.write(&[
+                ("top/a/only/.DS_Store", text),
+                ("top/a/lib/.DS_Store", finder),
+            ]);
+        }
+        let judge = || judge_at(&rig, "r", name).standing.is();
+        // The hash that the composition has for the package is one of those that a comparison later goes by.
+        let known = || {
+            let caches = [Some(rig.at("cache"))];
+            let place = Place::Cache(0, "r".to_owned());
+            let of = compare::OfCommit::read(&files(&caches), &place, name, &|| false);
+            let ids = of.ok().unwrap().contents().unwrap();
+            ids.contains(&listed_at(&rig, "r", name))
+        };
+        assert_eq!((judge(), known()), (Compared::Intact, true), "{tracked:?}");
+        rig.write(&[("top/a/.DS_Store", finder)]);
+        assert_eq!(
+            (judge(), known()),
+            (Compared::Intact, true),
+            "{tracked:?}, one more"
+        );
+        if tracked.is_some() {
+            rig.write(&[("top/a/only/.DS_Store", &later)]);
+            assert_eq!(
+                (judge(), known()),
+                (Compared::Intact, true),
+                "{tracked:?}, written over"
+            );
+            rig.write(&[("top/a/only/.DS_Store", "code")]);
+            assert_eq!(
+                (judge(), known()),
+                (Compared::Altered, false),
+                "{tracked:?}, not Finder's"
+            );
+        }
+    }
+}
+
+/// One repository is opened once for all that ask, and past the deadline there is no list, which another time would be another one.
+#[test]
+fn the_repositories_of_a_run_are_opened_once_and_have_one_deadline() {
+    let rig = Rig::new(&[("x", "1")]);
+    let name = keep_bare(&rig);
+    let caches = [Some(rig.at("cache"))];
+    let place = Place::Cache(0, "r".to_owned());
+    let of = |repos: &Repos| {
+        let files = Files {
+            caches: &caches,
+            repos,
+        };
+        compare::OfCommit::read(&files, &place, name, &|| false)
+    };
+    let repos = repos();
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| assert!(of(repos).is_ok()));
+        }
+    });
+    assert_eq!(repos.count(), 1);
+    let late = of(&Repos::until(Instant::now()));
+    assert!(matches!(late, Err(crate::repo::NoCommit::OutOfTime)));
+    // A panic of who reads it is none of who asks.
+    let panics = repos.read::<()>(&rig.at("cache/r"), |_| panic!("as others' code can"));
+    assert_eq!(panics, Err(crate::repo::NoCommit::Unreadable));
+
+    rig.write(&[("top/a/x", "1")]);
+    let manager = Manager {
+        adapter: Box::leak(Box::new(by_commit("r", name))),
+        caches: caches.to_vec(),
+    };
+    let none = BTreeMap::new();
+    let held = Held::create(&rig.at("w"), "r", Some(&rig.at("p")), &none, None).unwrap();
+    let contents = held.hash(&Managers::new([]), &|| false);
+    let entry = |(path, kind): (&str, Kind)| {
+        let stat = crate::stage::tree::Stat::NONE;
+        (path.to_owned(), crate::stage::tree::Entry { kind, stat })
+    };
+    let file = Kind::File { exec: false };
+    let all = [("top", Kind::Dir), ("top/a", Kind::Dir), ("top/a/x", file)];
+    let entries: Entries = all.map(entry).into();
+    let stage = Stage {
+        entries: &entries,
+        ids: &contents.ids,
+        masked: &[],
+        tolerated: &HashSet::new(),
+        open: &|_| None,
+        target: &|_| None,
+    };
+    let nobody = Owners::new();
+    let one = |repos: &Repos| {
+        let folders = Folders::Tops(BTreeSet::from(["top".to_owned()]));
+        let hidden = Hidden {
+            by: &nobody,
+            from: 0,
+        };
+        inspect_one(&stage, &manager, folders, hidden, repos, &|| false, &|| {
+            false
+        })
+    };
+    assert_eq!(one(repos).unwrap().packages.len(), 1);
+    let late = one(&Repos::until(Instant::now()));
+    assert_eq!(late.err(), Some(Incomplete::OutOfTime));
+}
+
+/// Class: a time that is the product of two counts, of the files that are missing and of the paths a mask took out; and a path told as masked for how it starts.
+#[test]
+fn a_missing_file_is_masked_by_its_path_or_a_folder_above_it_and_many_take_little_time() {
+    let rig = Rig::new(&[("masked", "1"), ("in/a/x", "1"), ("inner", "1")]);
+    for n in 0..200 {
+        let each = (0..200).map(|m| (format!("more/{n}/{m}"), "1"));
+        let each: Vec<_> = each.collect();
+        rig.write(&each.iter().map(|(at, x)| (&at[..], *x)).collect::<Vec<_>>());
+    }
+    git(&rig.at("p"), &["add", "-A"]);
+    git(&rig.at("p"), &["commit", "-qm", "x"]);
+    let name = keep_bare(&rig);
+    let made = by_commit("r", name);
+    let manager = Manager {
+        adapter: Box::leak(Box::new(made)),
+        caches: vec![Some(rig.at("cache"))],
+    };
+    let entry = |(path, kind): (&str, Kind)| {
+        let stat = crate::stage::tree::Stat::NONE;
+        (path.to_owned(), crate::stage::tree::Entry { kind, stat })
+    };
+    let file = Kind::File { exec: false };
+    let all = [("top", Kind::Dir), ("top/a", Kind::Dir), ("top/a/x", file)];
+    let entries: Entries = all.map(entry).into();
+    let own = [
+        "top/a/masked",
+        "top/a/in",
+        "top/a/mor",
+        "top/a/more/0/1",
+        "x",
+    ];
+    let own = own.map(str::to_owned).into_iter();
+    let masked: Vec<_> = { (0..20_000).map(|n| format!("s/{n}/.env")) }
+        .chain(own)
+        .collect();
+    let stage = Stage {
+        entries: &entries,
+        ids: &HashMap::from([("top/a/x".to_owned(), [1; 20])]),
+        masked: &masked,
+        tolerated: &HashSet::new(),
+        open: &|_| None,
+        target: &|_| None,
+    };
+    let nobody = Owners::new();
+    let repos = Repos::until(Instant::now() + READING);
+    let folders = Folders::Tops(BTreeSet::from(["top".to_owned()]));
+    let hidden = Hidden {
+        by: &nobody,
+        from: 0,
+    };
+    let start = Instant::now();
+    let found = inspect_one(
+        &stage,
+        &manager,
+        folders,
+        hidden,
+        &repos,
+        &|| false,
+        &|| false,
+    );
+    let took = start.elapsed();
+    let one = found.unwrap().packages.remove("top/a").unwrap();
+    let altered = one.altered.unwrap();
+    assert!(altered.count > 40_000, "{}", altered.count);
+    let kinds: Vec<_> = { altered.differences.iter() }
+        .filter(|one| !one.path.starts_with("more/"))
+        .map(|one| (&one.path[..], one.kind))
+        .collect();
+    use PathDifference::{Masked, Missing};
+    let want = [("in/a/x", Masked), ("inner", Missing), ("masked", Masked)];
+    assert_eq!(kinds, want);
+    let more = altered.differences.iter();
+    let more = more.filter(|one| one.path.starts_with("more/"));
+    for one in more {
+        assert_eq!(one.kind == Masked, one.path == "more/0/1", "{}", one.path);
+    }
+    println!("{took:?}");
+    assert!(took < Duration::from_secs(4), "{took:?}");
+}
+
+/// Class: a word of the scale that a lockfile does not give: a hash of one kind taken for one of another, or a commit for another.
+#[test]
+fn a_lockfile_vouches_for_the_commit_that_it_names_and_for_no_archive() {
+    let rig = Rig::new(&[("x", "1")]);
+    let name = keep_bare(&rig);
+    rig.write(&[("lock", "1"), ("top/a/x", "1")]);
+    let mut long = [0; 32];
+    long[..20].copy_from_slice(&name);
+    let judge = |hash: Hash, locks_commits: bool| {
+        let lock = move || {
+            Some(Lock {
+                path: "lock".to_owned(),
+                package: package(),
+                hash,
+            })
+        };
+        let made = Made {
+            lock: Box::new(lock),
+            locks_commits,
+            ..by_commit("r", name)
+        };
+        let one = found(&rig, vec![made]).remove(0).packages.remove("top/a");
+        let one = one.unwrap();
+        assert_eq!(one.standing.is(), Compared::Intact);
+        one.lock.is_some()
+    };
+    assert!(judge(Hash::Commit(name), true));
+    assert!(
+        !judge(Hash::Commit(name), false),
+        "it is said to name archives"
+    );
+    assert!(!judge(Hash::Commit([0; 20]), true), "another commit");
+    for is_commits in [true, false] {
+        assert!(!judge(Hash::Sha256(long), is_commits), "{is_commits}");
+    }
+    let (rig, reference) = kept();
+    let Reference::Archive { hash, .. } = reference(package()) else {
+        unreachable!()
+    };
+    rig.write(&[("lock", "1")]);
+    for locks_commits in [false, true] {
+        let made = Made {
+            lock: Box::new(move || {
+                Some(Lock {
+                    path: "lock".to_owned(),
+                    package: package(),
+                    hash,
+                })
+            }),
+            locks_commits,
+            reference: Box::new(move || Some(reference(package()))),
+            ..Made::new("made", &["top"], &["top/a"])
+        };
+        let one = found(&rig, vec![made]).remove(0).packages.remove("top/a");
+        assert_eq!(one.unwrap().lock.is_some(), !locks_commits);
+    }
+}
+
+/// The commit of a tag, as a cache has it: loose or packed, annotated or not.
+#[test]
+fn a_reference_of_a_repository_leads_to_its_commit() {
+    let rig = Rig::new(&[("x", "1")]);
+    git(&rig.at("p"), &["tag", "1.0.0"]);
+    git(&rig.at("p"), &["tag", "-a", "-m", "x", "1.1.0"]);
+    let name = keep_bare(&rig);
+    let caches = [Some(rig.at("cache"))];
+    let of = |name: &str| files(&caches).reference(0, "r", &[name.to_owned()]);
+    for _ in 0..2 {
+        assert_eq!(of("refs/tags/1.0.0"), Some(name));
+        assert_eq!(of("refs/tags/1.1.0"), Some(name));
+        for bad in [
+            "refs/tags/1",
+            "1.0.0",
+            "HEAD",
+            &hex(&name),
+            "refs/../HEAD",
+            "",
+        ] {
+            assert_eq!(of(bad), None, "{bad}");
+        }
+        git(&rig.at("cache/r"), &["pack-refs", "--all"]);
+    }
+}
+
+/// An archive by its SHA-256, of which the tool leaves files out and to which it adds one, in the stage itself.
+#[test]
+fn an_archive_is_compared_as_the_adapter_says_the_tool_leaves_it() {
+    let file = tar::EntryType::Regular;
+    let bytes = archive(&[
+        ("a-1.0.0/x", file, 0o644, b"1"),
+        ("a-1.0.0/lib/left", file, 0o644, b"l"),
+        ("a-1.0.0/node_modules/y", file, 0o644, b"2"),
+    ]);
+    let hash = Hash::Sha256(Sha256::digest(&bytes).into());
+    let rig = Rig::bare();
+    let sum = |text: &str| -> [u8; 32] { Sha256::digest(text).into() };
+    let sums = format!(
+        "{hash:?}\nnode_modules/y {:?}\nx {:?}\n",
+        sum("2"),
+        sum("1")
+    );
+    rig.write(&[
+        ("top/a/x", "1"),
+        ("top/a/node_modules/y", "2"),
+        ("top/a/sums", &sums),
+    ]);
+    std::fs::create_dir_all(rig.at("p/kept")).unwrap();
+    std::fs::write(rig.at("p/kept/a"), &bytes).unwrap();
+    let judge = |at: &'static str, hash: Hash| {
+        let made = Made {
+            reference: Box::new(move || {
+                Some(Reference::Archive {
+                    package: package(),
+                    at: Place::Stage(at.to_owned()),
+                    hash,
+                    integrity: "x".to_owned(),
+                })
+            }),
+            ..Made::new("made", &["top"], &["top/a"])
+        };
+        let one = found(&rig, vec![made])
+            .remove(0)
+            .packages
+            .remove("top/a")
+            .unwrap();
+        let altered = one.altered.map(|altered| altered.differences);
+        let paths = altered.into_iter().flatten().map(|d| d.path);
+        (one.standing.is(), paths.collect::<Vec<_>>())
+    };
+    assert_eq!(judge("kept/a", hash), (Compared::Intact, vec![]));
+    let none = (Compared::Unconfirmed, vec![]);
+    assert_eq!(judge("kept/a", Hash::Sha256([0; 32])), none);
+    assert_eq!(judge("kept/a", Hash::Sha512([0; 64])), none);
+    for bad in ["kept/../kept/a", "/kept/a", "kept", "kept/none"] {
+        assert_eq!(judge(bad, hash), none, "{bad}");
+    }
+    rig.write(&[("top/a/lib/left", "l"), ("top/a/sums", "evil")]);
+    let differ = vec!["lib/left".to_owned(), "sums".to_owned()];
+    assert_eq!(judge("kept/a", hash), (Compared::Altered, differ));
+}
+
+/// Class: every layout of an archive held at once, each as large as the archive. One is made when it is looked at, and none after the one that fits.
+#[test]
+fn a_layout_is_made_when_it_is_looked_at() {
+    static MADE: AtomicUsize = AtomicUsize::new(0);
+    let second: &(dyn Fn(Layout) -> Layout + Sync) = &|mut first| {
+        MADE.fetch_add(1, Ordering::Relaxed);
+        let more = archive::File::made(b"x").unwrap();
+        first.0.insert("more".to_owned(), more);
+        first
+    };
+    let (rig, reference) = kept();
+    let judge = || {
+        let made = Made {
+            second: Some(second),
+            reference: Box::new(move || Some(reference(package()))),
+            ..Made::new("made", &["top"], &["top/a"])
+        };
+        let one = found(&rig, vec![made]).remove(0).packages.remove("top/a");
+        let one = one.unwrap();
+        let count = one.altered.map_or(0, |altered| altered.count);
+        (one.standing.is(), count, MADE.swap(0, Ordering::Relaxed))
+    };
+    assert_eq!(judge(), (Compared::Intact, 0, 0), "as the first");
+    rig.write(&[("top/a/more", "x")]);
+    assert_eq!(judge(), (Compared::Intact, 0, 1), "as the second");
+    rig.write(&[("top/a/more", "y")]);
+    assert_eq!(judge(), (Compared::Altered, 1, 1), "the first is as near");
+}
+
+/// A project with the package `top/a` as `Made` leaves it, and the reference of its archive, which is in the stage.
+fn kept() -> (Rig, impl Fn(Package) -> Reference + Copy + Send + Sync) {
+    let bytes = archive(&[("a/x", tar::EntryType::Regular, 0o644, b"1")]);
+    let hash = Hash::Sha256(Sha256::digest(&bytes).into());
+    let sum: [u8; 32] = Sha256::digest("1").into();
+    let rig = Rig::new(&[("src", "1")]);
+    rig.write(&[
+        ("top/a/x", "1"),
+        ("top/a/sums", &format!("{hash:?}\nx {sum:?}\n")),
+    ]);
+    std::fs::write(rig.at("p/kept"), &bytes).unwrap();
+    let of = move |package| Reference::Archive {
+        package,
+        at: Place::Stage("kept".to_owned()),
+        hash,
+        integrity: "i".to_owned(),
+    };
+    (rig, of)
+}
+
+/// Class: a name as long as the project makes it, or that is none, in what an adapter says a package is. One that forgets a bound puts all of
+/// it into the list of the run, which has a bound for all its members, or into an address.
+#[test]
+fn the_engine_bounds_the_name_of_a_package() {
+    let rig = Rig::new(&[("x", "1")]);
+    let name = keep_bare(&rig);
+    rig.write(&[("top/a/x", "1")]);
+    let of_commit = move |package| Reference::Commit {
+        package,
+        repository: Place::Cache(0, "r".to_owned()),
+        name,
+    };
+    let (by_archive, reference) = kept();
+    let judge = |rig: &Rig, ask, reference: Option<Reference>| {
+        let reference = std::sync::Mutex::new(reference);
+        let made = Made {
+            ask: Box::new(move || Result::clone(&ask)),
+            reference: Box::new(move || reference.lock().unwrap().take()),
+            ..Made::new("made", &["top"], &["top/a"])
+        };
+        let one = found(rig, vec![made]).remove(0).packages.remove("top/a");
+        one.unwrap()
+    };
+    let with = |version: &str| Package {
+        version: version.to_owned(),
+        ..package()
+    };
+    let longest = with(&"1".repeat(compare::MAX_CLAIM));
+    for good in [package(), longest] {
+        let none = Err(NotAsked::NoEvidence);
+        for (rig, reference) in [
+            (&rig, of_commit(good.clone())),
+            (&by_archive, reference(good.clone())),
+        ] {
+            let one = judge(rig, none.clone(), Some(reference));
+            assert_eq!(one.standing.is(), Compared::Intact);
+        }
+        let one = judge(&rig, Ok(good.clone()), None);
+        assert_eq!(one.standing.is(), Compared::Claimed);
+        assert_eq!(one.package, Some(good));
+    }
+    let other = |name: String| Package { name, ..package() };
+    for bad in [
+        with(&"1".repeat(compare::MAX_CLAIM + 1)),
+        with(&"1".repeat(10_000)),
+        other("b".to_owned()),
+    ] {
+        let none = Err(NotAsked::NoEvidence);
+        let all = [
+            judge(&rig, none.clone(), Some(of_commit(bad.clone()))),
+            judge(&by_archive, none, Some(reference(bad.clone()))),
+            judge(&rig, Ok(bad), None),
+        ];
+        for (n, one) in all.into_iter().enumerate() {
+            assert_eq!(one.standing.is(), Compared::Unconfirmed, "{n}");
+            assert_eq!(one.package, Some(package()), "{n}");
+        }
+    }
+}
+
+/// Class: a file that a tool is said to make outside the folder of its package.
+#[test]
+fn a_layout_with_a_path_that_is_not_plain_confirms_nothing() {
+    let (rig, reference) = kept();
+    let judge = |adds| {
+        let made = Made {
+            adds,
+            reference: Box::new(move || Some(reference(package()))),
+            ..Made::new("made", &["top"], &["top/a"])
+        };
+        let one = found(&rig, vec![made]).remove(0).packages.remove("top/a");
+        one.unwrap().standing.is()
+    };
+    assert_eq!(judge(None), Compared::Intact);
+    assert_eq!(judge(Some("more")), Compared::Altered);
+    for bad in ["../x", "/x", "a//b", "./x", "a/../x", "", "a\0b"] {
+        assert_eq!(judge(Some(bad)), Compared::Unconfirmed, "{bad:?}");
+    }
+}
+
+/// Class: the name of a package told to a host that may not be asked about it. That it is as its archive is no leave to ask.
+#[test]
+fn a_package_that_may_not_be_asked_about_never_has_its_hosts_name() {
+    let (rig, reference) = kept();
+    let members = |ask: Result<Package, NotAsked>| {
+        let made = Made {
+            ask: Box::new(move || ask.clone()),
+            reference: Box::new(move || Some(reference(package()))),
+            ..Made::new("made", &["top"], &["top/a"])
+        };
+        let made: &'static dyn Adapter = Box::leak(Box::new(made));
+        let managers = Managers::new([(made, vec![])]);
+        let none = BTreeMap::new();
+        let p = rig.at("p");
+        let stage = Held::create(&rig.at("w"), "r", Some(&p), &none, None).unwrap();
+        stage.hash(&managers, &|| false);
+        let list = &stage.members(("folder", "x"), &|| false).unwrap().list;
+        let found = &stage.provenance().unwrap().packages.unwrap()["made"];
+        assert_eq!((found.intact, found.unconfirmed), (1, 0));
+        let own = list.iter().find(|m| m.contains("top/a")).unwrap();
+        own.replace(
+            own.split("swh:1:dir:").nth(1).unwrap().get(..40).unwrap(),
+            "HASH",
+        )
+    };
+    assert_eq!(
+        members(Ok(package())),
+        "ref:pkg:made/a@1.0.0;state=swh:1:dir:HASH;corpus=top/a/Made.toml"
+    );
+    let unasked =
+        "ref:folder:x;state=swh:1:dir:HASH#top/a;kind=unasked;manager=made;claims=a@1.0.0";
+    for why in [NotAsked::NoEvidence, NotAsked::Elsewhere, NotAsked::NoName] {
+        assert_eq!(members(Err(why)), unasked, "{why:?}");
+    }
+    // Nor is it when the host may be asked about another.
+    let other = Package {
+        version: "2.0.0".to_owned(),
+        ..package()
+    };
+    assert_eq!(members(Ok(other)), unasked);
+}
+
+/// Class: what one manager calls its own work, told as another's.
+#[test]
+fn the_links_beside_the_packages_are_those_of_a_manager() {
+    let rig = Rig::new(&[("src", "1"), ("deep/y", "1")]);
+    for path in ["one/a/x", "two/a/x", "deep/one/a/x"] {
+        rig.write(&[(path, "1")]);
+        let folder = rig.at("p").join(path);
+        let folder = folder.parent().unwrap().parent().unwrap();
+        std::os::unix::fs::symlink("a", folder.join("link")).unwrap();
+    }
+    let made = |name, tops: &[&'static str], packages: &[&'static str], links: &'static [&str]| {
+        let beside = move || Beside {
+            placed: links.iter().map(|path| (*path).to_owned()).collect(),
+            ..Beside::default()
+        };
+        let made = Made {
+            beside: Box::new(beside),
+            ..Made::new(name, tops, packages)
+        };
+        let made: &'static dyn Adapter = Box::leak(Box::new(made));
+        (made, vec![])
+    };
+    let managers = Managers::new([
+        made(
+            "first",
+            &["one", "deep/one"],
+            &["one/a", "deep/one/a"],
+            &["one/link", "deep/one/link"],
+        ),
+        made("second", &["two"], &["two/a"], &["two/link"]),
+    ]);
+    let (none, p) = (BTreeMap::new(), rig.at("p"));
+    let stage = Held::create(&rig.at("w"), "r", Some(&p), &none, None).unwrap();
+    stage.hash(&managers, &|| false);
+    let members = stage.members(("folder", "x"), &|| false).unwrap();
+    let links = members.list.iter().filter(|m| m.contains("kind=links"));
+    let mut links: Vec<_> = links.map(|m| m.split_once('#').unwrap().1).collect();
+    links.sort_unstable();
+    assert_eq!(
+        links,
+        [
+            "deep/one;kind=links;manager=first",
+            "one;kind=links;manager=first",
+            "two;kind=links;manager=second",
+        ]
+    );
+}
+
+/// Class: a lockfile that an adapter says names a package, and that does not govern its folder, is no file, or has the hash of another
+/// archive. The proof is the engine's.
+#[test]
+fn a_lockfile_counts_only_where_it_governs_and_with_the_archives_hash() {
+    let (rig, reference) = kept();
+    rig.write(&[
+        ("lock", "1"),
+        ("src-/lock", "1"),
+        ("top/lock", "1"),
+        ("top/a/lock", "1"),
+        ("in/vendor/a/x", "1"),
+        ("in/lock", "1"),
+        ("both/lock", "1"),
+        ("both/in/lock", "1"),
+        ("both/in/vendor/a/x", "1"),
+    ]);
+    std::os::unix::fs::symlink("lock", rig.at("p/link")).unwrap();
+    std::fs::remove_file(rig.at("p/top/a/lock")).unwrap();
+    let Reference::Archive { hash, .. } = reference(package()) else {
+        unreachable!()
+    };
+    let judge = |path: &str, of: Package, hash, is_kept: bool, at: &'static str| {
+        let lock = Lock {
+            path: path.to_owned(),
+            package: of,
+            hash,
+        };
+        let top = split(at).0;
+        let made = Made {
+            reference: Box::new(move || is_kept.then(|| reference(package()))),
+            lock: Box::new(move || Some(lock.clone())),
+            ..Made::new("made", &[Box::leak(top.to_owned().into_boxed_str())], &[at])
+        };
+        let one = found(&rig, vec![made]).remove(0).packages.remove(at);
+        let one = one.unwrap();
+        (one.standing.is(), one.lock)
+    };
+    let named = |path: &str| Some(path.to_owned());
+    let (intact, unconfirmed) = (Compared::Intact, Compared::Unconfirmed);
+    let at = "top/a";
+    assert_eq!(
+        judge("lock", package(), hash, true, at),
+        (intact, named("lock"))
+    );
+    for bad in [
+        "",
+        "none",
+        "src-",
+        "link",
+        "/lock",
+        "./lock",
+        "top/../lock",
+        "top",
+        "top/lock",
+        "top/a/x",
+        "src-/lock",
+    ] {
+        assert_eq!(
+            judge(bad, package(), hash, true, at),
+            (intact, None),
+            "{bad:?}"
+        );
+        assert_eq!(
+            judge(bad, package(), hash, false, at),
+            (unconfirmed, None),
+            "{bad:?}"
+        );
+    }
+    let other = Package {
+        version: "2.0.0".to_owned(),
+        ..package()
+    };
+    for is_kept in [true, false] {
+        let of = |package, hash| judge("lock", package, hash, is_kept, at).1;
+        assert_eq!(of(other.clone(), hash), None);
+        // With nothing to compare with, it says only that the lockfile names it.
+        let another = (!is_kept).then(|| "lock".to_owned());
+        assert_eq!(of(package(), Hash::Sha256([0; 32])), another);
+    }
+    // The nearest one.
+    let deep = "both/in/vendor/a";
+    let of = |path: &str| judge(path, package(), hash, false, deep).1;
+    assert_eq!(of("both/in/lock"), named("both/in/lock"));
+    assert_eq!(
+        (of("both/lock"), of("lock"), of("in/lock")),
+        (None, None, None)
+    );
+    assert_eq!(
+        judge("in/lock", package(), hash, false, "in/vendor/a").1,
+        named("in/lock")
+    );
+    // Another of its kind, in other letters, nearer or beside it.
+    rig.write(&[("both/in/vendor/LOCK", "1"), ("near/LOCK/x", "1")]);
+    rig.write(&[("near/vendor/a/x", "1")]);
+    assert_eq!(of("both/in/lock"), named("both/in/lock"));
+    let near = "near/vendor/a";
+    assert_eq!(judge("lock", package(), hash, false, near).1, None);
+    std::fs::remove_dir_all(rig.at("p/near/LOCK")).unwrap();
+    assert_eq!(judge("lock", package(), hash, false, near).1, named("lock"));
+    rig.write(&[("near/loc\u{212a}", "1")]);
+    assert_eq!(judge("lock", package(), hash, false, near).1, None);
+    // An altered one is not what any lockfile asked for.
+    rig.write(&[("top/a/more", "1")]);
+    assert_eq!(
+        judge("lock", package(), hash, true, at),
+        (Compared::Altered, None)
+    );
 }

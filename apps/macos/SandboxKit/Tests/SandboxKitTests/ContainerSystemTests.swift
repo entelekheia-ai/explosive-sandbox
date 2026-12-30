@@ -65,7 +65,11 @@ final class ContainerSystemProgramTests: XCTestCase {
     XCTAssertEqual(start("echo out; echo why >&2; exit 3", false), "out\nwhy")
     XCTAssertNotNil(start("exit 3", false))
     XCTAssertNotNil(start("exec sleep 5", false))
-    XCTAssertNotNil(ContainerProgram.startSystem(of: nil, installsKernel: false))
+    // Its own settings and the loader's are not passed on, and the rest is.
+    setenv("CONTAINER_ES_TEST", "a", 1)
+    setenv("ES_TEST", "b", 1)
+    defer { for name in ["CONTAINER_ES_TEST", "ES_TEST"] { unsetenv(name) } }
+    XCTAssertEqual(start(#"echo "[$CONTAINER_ES_TEST$ES_TEST]"; exit 1"#, false), "[b]")
     // The progress of a download can be long, and what failed comes last.
     let long = start("head -c 3000000 /dev/zero | tr '\\0' .; echo why >&2; exit 1", true)
     XCTAssertTrue(long?.hasSuffix("why") == true)

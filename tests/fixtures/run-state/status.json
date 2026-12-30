@@ -1,10 +1,22 @@
 {
   "formatVersion": 1,
   "takenAt": "2026-12-10T14:03:41.123456789Z",
+  "program": {
+    "version": "0.3.0",
+    "built": "2026-09-01",
+    "oldDays": 100
+  },
   "budget": {
     "memoryBudgetMiB": 4096,
-    "maxConcurrent": 2,
+    "maxConcurrent": 4,
+    "automatic": true,
     "heldMiB": 4608
+  },
+  "machine": {
+    "memoryMiB": 24576,
+    "availableMiB": 11796,
+    "pressure": "normal",
+    "roomFor": 0
   },
   "holders": [
     {
@@ -21,6 +33,11 @@
           "ceilingMiB": 512,
           "heldSince": "2026-12-10T14:03:12.123456789Z"
         }
+      },
+      "usage": {
+        "memoryMiB": 187,
+        "hostMiB": 402,
+        "at": "2026-12-10T14:03:40.123456789Z"
       }
     },
     {}
@@ -40,7 +57,8 @@
           "backend": "apple-container",
           "ceilingMiB": 512
         }
-      }
+      },
+      "waitsFor": "budget"
     }
   ],
   "recent": [

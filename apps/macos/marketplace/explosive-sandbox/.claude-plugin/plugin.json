@@ -1,0 +1,18 @@
+{
+  "name": "explosive-sandbox",
+  "version": "0.3.0",
+  "description": "Run untrusted code in a disposable, memory-capped sandbox and get back a typed verdict of how it ended.",
+  "author": { "name": "Danilo Borges" },
+  "license": "Apache-2.0",
+  "keywords": ["sandbox", "security", "memory-limit", "macos"],
+  "engines": { "claude-code": ">=2.1.354" },
+  "userConfig": {
+    "secure": {
+      "type": "string",
+      "title": "Keep run text out of the journal",
+      "description": "Every run adds a line to `journal/runs.jsonl` in the data directory. With `false` (the default) that line is written to your disk with the command, its stdout and stderr, the paths and contents of the files it changed and the reason of a refusal, unredacted: a password on a command line or a token a program prints is stored as it is. `true` keeps none of that text, only its sizes, beside the run's identifier, project path, limits and how it ended.",
+      "options": ["false", "true"],
+      "default": "false"
+    }
+  }
+}

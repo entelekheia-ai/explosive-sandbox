@@ -32,7 +32,33 @@ import XCTest
     }
   }
 
-  func image() -> NSBitmapImageRep {
+  func image() -> NSBitmapImageRep { image(of: host) }
+
+  /// With the window's own frame around it.
+  func image(titled title: String) -> NSBitmapImageRep {
+    window.title = title
+    window.styleMask.formUnion([.closable, .miniaturizable])
+    settle()
+    let square = image(of: host.superview ?? host)
+    // The corners that the window server would have cut.
+    let rounded = square.copy() as! NSBitmapImageRep
+    NSGraphicsContext.saveGraphicsState()
+    defer { NSGraphicsContext.restoreGraphicsState() }
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rounded)
+    let all = NSRect(origin: .zero, size: square.size)
+    NSColor.clear.set()
+    all.fill(using: .copy)
+    let edge = NSBezierPath(roundedRect: all.insetBy(dx: 0.5, dy: 0.5), xRadius: 14, yRadius: 14)
+    NSGraphicsContext.saveGraphicsState()
+    edge.addClip()
+    square.draw(in: all)
+    NSGraphicsContext.restoreGraphicsState()
+    NSColor.gray.withAlphaComponent(0.5).setStroke()
+    edge.stroke()
+    return rounded
+  }
+
+  private func image(of host: NSView) -> NSBitmapImageRep {
     let image = NSBitmapImageRep(
       bitmapDataPlanes: nil, pixelsWide: Int(host.bounds.width * 2), pixelsHigh: Int(host.bounds.height * 2),
       bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
@@ -51,11 +77,20 @@ import XCTest
   /// Clicks at `point`, counted from the top left. A window that is ordered out takes no click, so it is ordered in
   /// for as long as that takes, clear and far from any screen.
   func click(_ point: CGPoint) {
+    showUnseen { send(point) }
+  }
+
+  /// Does `work` while the window is ordered in.
+  func showUnseen(_ work: () -> Void) {
     window.alphaValue = 0
     window.setFrameOrigin(CGPoint(x: -9000, y: -9000))
     window.orderFrontRegardless()
     settle()
     defer { window.orderOut(nil) }
+    work()
+  }
+
+  private func send(_ point: CGPoint) {
     let place = host.convert(host.isFlipped ? point : CGPoint(x: point.x, y: host.bounds.height - point.y), to: nil)
     for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
       window.sendEvent(

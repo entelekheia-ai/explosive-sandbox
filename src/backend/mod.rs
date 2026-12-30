@@ -5,4 +5,4 @@ pub mod container;
 pub mod native;
 pub mod openfiles;
 
-pub use explosive_sandbox_core::backend::{Backend, RunReport};
+pub use explosive_sandbox_core::backend::{Backend, Caller, RunReport, Stop, USED_EVERY, Used};

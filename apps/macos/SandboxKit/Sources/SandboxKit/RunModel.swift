@@ -21,7 +21,9 @@ public struct ShownRun: Equatable, Sendable {
     public let content: Text?
   }
 
-  public let run: Run
+  public private(set) var run: Run
+  /// What ran, in words; absent while the run has not ended.
+  public private(set) var whatRan: ShownWhatRan?
   /// The command as `Shown.command` writes it, through `Shown.visible`; absent when it was not stored.
   public let command: String?
   /// Absent while the run has not ended, and when it was never stored.
@@ -35,6 +37,7 @@ public struct ShownRun: Equatable, Sendable {
   /// Takes time in proportion to the run's texts, which can be some megabytes.
   public init(_ run: Run) {
     self.run = run
+    whatRan = ShownWhatRan(run)
     command = run.argv.map { Shown.visible(Shown.command($0)) }
     stdout = run.stdout.map { Text(text: Shown.visible($0.text), isWhole: $0.whole) }
     stderr = run.stderr.map { Text(text: Shown.visible($0.text), isWhole: $0.whole) }
@@ -43,6 +46,14 @@ public struct ShownRun: Equatable, Sendable {
         id: at, path: Shown.plain(file.path, max: 1000),
         content: file.content.map { Text(text: Shown.visible($0), isWhole: file.whole) })
     }
+  }
+
+  /// The same run with `answers` in the place of those it was read with.
+  func with(_ answers: Answers) -> ShownRun {
+    var next = self
+    next.run.answers = answers
+    next.whatRan = ShownWhatRan(next.run)
+    return next
   }
 }
 
@@ -75,23 +86,31 @@ public enum RunState: Equatable, Sendable {
   }
 
   typealias Read = @Sendable (_ localName: String) throws -> Run?
+  /// The answers kept about the run with this identifier.
+  typealias Ask = @Sendable (_ id: String) throws -> Answers
 
   /// The `localName` of the run that was chosen.
   @Published public private(set) var selection: String?
   @Published public private(set) var state: RunState = .none
 
   private let read: Read
+  private let ask: Ask
   private let times: Times
   private let queue = DispatchQueue(label: "explosive-sandbox.run", qos: .userInitiated)
   private var isReading = false
   private var isReadDue = false
+  private var isAsking = false
+  private var isAskDue = false
   private var isLive = false
   private var missingSince: Date?
   private var retry: Task<Void, Never>?
   private var patience: Task<Void, Never>?
 
-  init(read: @escaping Read, times: Times = Times()) {
+  init(
+    read: @escaping Read, ask: @escaping Ask = { _ in throw CancellationError() }, times: Times = Times()
+  ) {
     self.read = read
+    self.ask = ask
     self.times = times
   }
 
@@ -99,7 +118,9 @@ public enum RunState: Equatable, Sendable {
   /// every read is refused for that reason.
   public convenience init() {
     let path = Result { try dataDir() }
-    self.init(read: { try ExplosiveSandboxCore.run(dataDir: path.get(), localName: $0) })
+    self.init(
+      read: { try ExplosiveSandboxCore.run(dataDir: path.get(), localName: $0) },
+      ask: { try answers(dataDir: path.get(), id: $0) })
   }
 
   deinit {
@@ -134,8 +155,37 @@ public enum RunState: Equatable, Sendable {
     patience?.cancel()
   }
 
+  /// Reads the run that is shown again, as after something was written of it.
+  public func readAgain() { refresh() }
+
+  /// Asks again what is answered about the run that is shown, when it has ended. Its texts are not read again, and an
+  /// answer that cannot be read now changes nothing.
+  public func askAgain() {
+    guard case .found(let run) = state, !run.isLive, let id = run.run.entry.id else { return }
+    guard !isAsking else {
+      isAskDue = true
+      return
+    }
+    isAsking = true
+    queue.async { [weak self, ask] in
+      let answers = try? ask(id)
+      Task { @MainActor in self?.asked(answers, about: id) }
+    }
+  }
+
+  private func asked(_ answers: Answers?, about id: String) {
+    isAsking = false
+    // Not over another run that was chosen meanwhile.
+    if let answers, case .found(let run) = state, run.run.entry.id == id, run.run.answers != answers {
+      state = .found(run.with(answers))
+    }
+    guard isAskDue else { return }
+    isAskDue = false
+    askAgain()
+  }
+
   /// Says that the queue or the journal was read, which gave `queue`. The run is read again when that can change
-  /// what is shown of it, and a live one is not shown as live while the queue does not answer.
+  /// what is shown of it, one that ended is asked about again, and a live one is not shown as live while the queue does not answer.
   public func stateChanged(_ queue: QueueState) {
     let isAnswered: Bool
     if case .unanswered = queue { isAnswered = false } else { isAnswered = true }
@@ -143,6 +193,7 @@ public enum RunState: Equatable, Sendable {
     case .found(let run) where run.isLive:
       if !isAnswered { state = .unanswered }
       refresh()
+    case .found: if isAnswered { askAgain() }
     case .refused, .unanswered: refresh()
     case .notFound:
       // It was looked for before it was recorded, or before it waited.

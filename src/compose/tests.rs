@@ -8,9 +8,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::packages::tests::Npm;
+use crate::packages::npm::tests::{Npm, managers};
 use crate::stage::Stage;
-use crate::state::PackagesFound;
+use crate::state::Packages;
 
 pub(crate) struct Rig {
     _temp: tempfile::TempDir,
@@ -68,27 +68,33 @@ impl Rig {
     }
 
     /// The members of a stage of `project`, and what is said of its packages.
-    pub(crate) fn composed(
+    pub(crate) fn composed(&self, project: &Path, masks: &[&str]) -> (Members, Option<Packages>) {
+        let (members, provenance) = self.staged(Some(project), &[], masks, None);
+        (members, provenance.packages)
+    }
+
+    /// The members of a stage of `project` with the files of a spec `inline`, and what is said of it.
+    pub(crate) fn staged(
         &self,
-        project: &Path,
+        project: Option<&Path>,
+        inline: &[(&str, &str)],
         masks: &[&str],
-    ) -> (Members, Option<PackagesFound>) {
+        cwd: Option<&str>,
+    ) -> (Members, crate::state::Provenance) {
         let masks: Vec<_> = masks.iter().map(|m| (*m).to_owned()).collect();
-        let none = BTreeMap::new();
+        let inline = inline
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect::<BTreeMap<_, _>>();
         let work = self.at("w");
-        let stage = Stage::create_masked(&work, "r", Some(project), &none, None, &masks).unwrap();
+        let stage = Stage::create_masked(&work, "r", project, &inline, cwd, &masks).unwrap();
         stage.hash(
-            crate::packages::Caches {
-                npm: Some(&self.at("npm")),
-                pnpm: Some(&self.at("pnpm")),
-            },
+            &managers(Some(&self.at("npm")), Some(&self.at("pnpm"))),
             &|| false,
         );
-        let members = stage
-            .members(("folder", "x"), Some(project), &|| false)
-            .unwrap();
+        let members = stage.members(("folder", "x"), &|| false).unwrap();
         assert_eq!(members.root, ref_id::digest(&members.list).unwrap());
-        (members.clone(), stage.provenance().unwrap().packages)
+        (members.clone(), stage.provenance().unwrap())
     }
 
     /// The hash the member of the package at `path` has.
@@ -269,9 +275,11 @@ fn only_a_package_as_published_has_the_registrys_name() {
     npm.write_lock();
     let clean = ends(&rig.members().list);
     let pkg = |name: &str, at: &str| {
-        format!("pkg:npm/{name}@1.0.0 swh:1:dir ;corpus=node_modules/{at}/package.json")
+        format!(
+            "pkg:npm/{name}@1.0.0 swh:1:dir ;corpus=node_modules/{at}/package.json;lock=package-lock.json"
+        )
     };
-    let far = "folder:x swh:1:dir #node_modules/far;kind=claimed;claims=far@1.0.0";
+    let far = "folder:x swh:1:dir #node_modules/far;kind=claimed;manager=npm;claims=far@1.0.0;lock=package-lock.json";
     let good = [
         pkg("%40s/good", "@s/good"),
         pkg("inner", "bad/node_modules/inner"),
@@ -293,7 +301,7 @@ fn only_a_package_as_published_has_the_registrys_name() {
     let before = rig.members();
     rig.write(&[("node_modules/bad/index.js", "edited")]);
     let after = rig.members();
-    let bad = "folder:x swh:1:dir #node_modules/bad;kind=altered;claims=bad@1.0.0";
+    let bad = "folder:x swh:1:dir #node_modules/bad;kind=altered;manager=npm;claims=bad@1.0.0";
     assert_eq!(
         ends(&after.list),
         [
@@ -304,18 +312,16 @@ fn only_a_package_as_published_has_the_registrys_name() {
         ]
     );
     // What is installed in a package is no part of its hash, and has a member of its own.
-    let inner = "corpus=node_modules/bad/node_modules/inner/package.json";
+    let inner = "corpus=node_modules/bad/node_modules/inner/package.json;lock=package-lock.json";
     assert_eq!(hash(&before, inner), hash(&after, inner));
-    let bad_before = hash(&before, "corpus=node_modules/bad/package.json");
+    let of_bad = "corpus=node_modules/bad/package.json;lock=package-lock.json";
+    let bad_before = hash(&before, of_bad);
     rig.write(&[
         ("node_modules/bad/index.js", "// bad"),
         ("node_modules/bad/node_modules/loose.js", "x"),
     ]);
     let again = rig.members();
-    assert_eq!(
-        hash(&again, "corpus=node_modules/bad/package.json"),
-        bad_before
-    );
+    assert_eq!(hash(&again, of_bad), bad_before);
     assert!(
         again
             .list
@@ -355,13 +361,10 @@ fn the_same_files_have_one_tree_whatever_is_known_of_them() {
         )
         .unwrap();
         stage.hash(
-            crate::packages::Caches {
-                npm: Some(&rig.at("npm")),
-                pnpm: Some(&rig.at("pnpm")),
-            },
+            &managers(Some(&rig.at("npm")), Some(&rig.at("pnpm"))),
             &|| false,
         );
-        let members = stage.members(("folder", "x"), Some(&rig.at("p")), &|| false);
+        let members = stage.members(("folder", "x"), &|| false);
         let root = members.unwrap().root.clone();
         (root, stage.provenance().unwrap().files.tree.unwrap())
     };
@@ -396,7 +399,12 @@ fn a_declared_name_stays_a_claim_whatever_it_says() {
         .map(|p| (p.key.as_str(), p.value.as_str()))
         .collect();
     let claims = "x%3Bkind=intact%0A#%25@1%3Bclaims=react@19";
-    assert_eq!(got, [("kind", "unconfirmed"), ("claims", claims)]);
+    let want = [
+        ("kind", "unconfirmed"),
+        ("manager", "npm"),
+        ("claims", claims),
+    ];
+    assert_eq!(got, want);
 }
 
 /// Class: a repository that makes the host run, read or believe something by its configuration.
@@ -613,7 +621,7 @@ fn a_list_that_is_late_is_none() {
     rig.write(&[("a", "1")]);
     let project = rig.at("p");
     let stage = Stage::create(&rig.at("w"), "r", Some(&project), &BTreeMap::new(), None).unwrap();
-    let contents = stage.hash(crate::packages::Caches::default(), &|| false);
+    let contents = stage.hash(&managers(None, None), &|| false);
     let compose = |late: &dyn Fn() -> bool| {
         let none = Err(NoCommit::NoRepository);
         super::compose(("folder", "x"), stage.entries(), contents, none, late)
@@ -628,7 +636,7 @@ fn a_repository_that_is_too_slow_gives_no_list() {
     let rig = Rig::new(&[("a", "1")]);
     let project = rig.at("p");
     let stage = Stage::create(&rig.at("w"), "r", Some(&project), &BTreeMap::new(), None).unwrap();
-    let contents = stage.hash(crate::packages::Caches::default(), &|| false);
+    let contents = stage.hash(&managers(None, None), &|| false);
     let slow = Repo::of(&project, Duration::ZERO);
     let entries = stage.entries();
     let got = super::compose(("folder", "x"), entries, contents, slow, &|| false);
@@ -641,9 +649,9 @@ fn a_stage_that_was_slow_to_hash_still_has_its_members() {
     let rig = Rig::new(&[("a", "1")]);
     let project = rig.at("p");
     let stage = Stage::create(&rig.at("w"), "r", Some(&project), &BTreeMap::new(), None).unwrap();
-    stage.hash(crate::packages::Caches::default(), &|| false);
+    stage.hash(&managers(None, None), &|| false);
     std::thread::sleep(crate::repo::BUDGET + Duration::from_millis(200));
-    let members = stage.members(("folder", "x"), Some(&project), &|| false);
+    let members = stage.members(("folder", "x"), &|| false);
     assert_eq!(members.unwrap().list, [rig.head()]);
 }
 
@@ -783,4 +791,300 @@ fn every_path_gives_a_member_of_its_own_that_reads_back() {
             }
         }
     }
+}
+
+/// Class: the path of a lockfile that ends the word it is in, or reads as another. What the scheme does not take in the name of a package is
+/// written as a folder's.
+#[test]
+fn the_path_of_a_lockfile_comes_back_as_it_is() {
+    for (folder, is_named) in [
+        ("plain", true),
+        ("with a space", true),
+        ("\u{e9}t\u{e9} \u{2028}", true),
+        ("%", false),
+        ("100%3B", false),
+        ("a;lock=b", false),
+        ("a#b", false),
+        ("a\nb", false),
+        ("a;b/%3B/\u{85}", false),
+    ] {
+        let rig = Rig::new(&[("x", "1")]);
+        let npm = Npm::new(&rig);
+        npm.install("node_modules/a", "a", "1.0.0", &[], true);
+        npm.write_lock();
+        let to = rig.at("p").join(folder);
+        std::fs::create_dir_all(&to).unwrap();
+        for name in ["node_modules", "package-lock.json"] {
+            std::fs::rename(rig.at("p").join(name), to.join(name)).unwrap();
+        }
+        // Or all of the folder is one member.
+        git(&to, &["add", "package-lock.json"]);
+        git(&to, &["commit", "-qm", "lock"]);
+        let members = rig.differences();
+        let own: Vec<_> = members.iter().filter(|m| m.contains("lock=")).collect();
+        let [own] = own[..] else {
+            panic!("{members:?}")
+        };
+        assert_eq!(own.starts_with("ref:pkg:npm/a@1.0.0;"), is_named, "{own}");
+        let parsed = ref_id::parse(own).unwrap();
+        let found = match &parsed.fragment {
+            Some(fragment) => {
+                assert!(own.contains(";kind=intact;manager=npm;"), "{own}");
+                fragment.refinements.last().unwrap()
+            }
+            None => parsed.qualifiers.last().unwrap(),
+        };
+        let path = format!("{folder}/package-lock.json");
+        assert_eq!(found.key, "lock");
+        assert_eq!(decode(&found.value).as_deref(), Some(path.as_bytes()));
+    }
+}
+
+/// Each member says the lockfile that names the package, whatever else is known of it, and an altered one says none. One that nobody may be asked about says
+/// besides when that lockfile has it at its host's address.
+#[test]
+fn a_member_has_the_lockfile_that_names_the_package() {
+    let rig = Rig::new(&[("x", "1")]);
+    let npm = Npm::new(&rig);
+    let evil = [("index.js".to_owned(), "x".to_owned())];
+    npm.install("node_modules/a", "a", "1.0.0", &evil, true);
+    npm.write_lock();
+    let member = || {
+        let members = rig.differences();
+        let own = members.iter().find(|m| m.contains("node_modules/a"));
+        let own = own.unwrap().split_once("swh:1:dir:").unwrap();
+        format!("{}{}", own.0, &own.1[40..])
+    };
+    let folder = |kind: &str, end: &str| {
+        format!("ref:folder:x;state=#node_modules/a;kind={kind};manager=npm;claims=a@1.0.0{end}")
+    };
+    let lock = ";lock=package-lock.json";
+    let pkg = format!("ref:pkg:npm/a@1.0.0;state=;corpus=node_modules/a/package.json{lock}");
+    assert_eq!(member(), pkg);
+    // npm's index says that the registry gave it another.
+    let url = "https://registry.npmjs.org/a/-/a-1.0.0.tgz";
+    npm.cache(url, b"another");
+    assert_eq!(member(), folder("intact", lock));
+    // The project sends npm elsewhere, so nothing says that the public registry was asked for it.
+    rig.write(&[(".npmrc", "registry=https://x\n")]);
+    let at_host = &format!("{lock};address=host");
+    assert_eq!(member(), folder("unasked", at_host));
+    rig.write(&[("node_modules/a/index.js", "y")]);
+    assert_eq!(member(), folder("altered", ""));
+    std::fs::remove_dir_all(rig.at("npm")).unwrap();
+    assert_eq!(member(), folder("unconfirmed", at_host));
+    std::fs::remove_file(rig.at("p/.npmrc")).unwrap();
+    assert_eq!(member(), folder("claimed", lock));
+    // The lockfile names another version.
+    let own = r#"{"name":"a","version":"2.0.0"}"#;
+    rig.write(&[
+        ("node_modules/a/package.json", own),
+        (".npmrc", "registry=https://x\n"),
+    ]);
+    let other = folder("unconfirmed", "").replace("a@1.0.0", "a@2.0.0");
+    assert_eq!(member(), other);
+}
+
+/// The `kind` of each member by its path, for those that have a path.
+fn kinds(members: &[String]) -> Vec<(String, String)> {
+    let each = members.iter().filter_map(|member| {
+        let (_, fragment) = member.split_once('#')?;
+        let (path, rest) = fragment.split_once(';').unwrap_or((fragment, ""));
+        let kind = rest.split(';').find_map(|r| r.strip_prefix("kind="));
+        Some((path.to_owned(), kind.unwrap_or("").to_owned()))
+    });
+    let mut each: Vec<_> = each.collect();
+    each.sort();
+    each
+}
+
+fn pairs(all: &[(&str, &str)]) -> Vec<(String, String)> {
+    all.iter()
+        .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+        .collect()
+}
+
+const TEST_FILE: (&str, &str) = (".explosive-sandbox/tests/a", "t");
+
+#[test]
+fn each_test_file_has_a_member_of_its_own_kind() {
+    let rig = Rig::new(&[("src/a", "1")]);
+    let manifest = r#"{"name":"x","version":"1.0.0"}"#;
+    let inline = [
+        TEST_FILE,
+        (".explosive-sandbox/tests/.DS_Store", "\0\0\0\x01Bud1"),
+        (
+            ".explosive-sandbox/tests/node_modules/x/package.json",
+            manifest,
+        ),
+        (".explosive-sandbox/notes", "n"),
+        ("Sources/x.swift", "s"),
+    ];
+    let project = rig.at("p");
+    let (members, provenance) = rig.staged(Some(&project), &inline, &[], None);
+    assert_eq!(
+        kinds(&members.list),
+        pairs(&[
+            (".explosive-sandbox/notes", ""),
+            (".explosive-sandbox/tests/.DS_Store", "test"),
+            (".explosive-sandbox/tests/a", "test"),
+            (
+                ".explosive-sandbox/tests/node_modules/x/package.json",
+                "test"
+            ),
+            ("Sources", "dir"),
+        ])
+    );
+    assert!(provenance.packages.is_none());
+    assert_eq!(provenance.files.test_files, 3);
+}
+
+/// What the project has beside the place, uncommitted, keeps the member it has with no test file.
+#[test]
+fn what_is_beside_the_place_keeps_its_member() {
+    let rig = Rig::new(&[("a", "1")]);
+    rig.write(&[(".explosive-sandbox/journal/x", "1")]);
+    let project = rig.at("p");
+    let (alone, _) = rig.staged(Some(&project), &[], &[], None);
+    assert_eq!(kinds(&alone.list), pairs(&[(".explosive-sandbox", "dir")]));
+    let (members, _) = rig.staged(Some(&project), &[TEST_FILE], &[], None);
+    assert_eq!(
+        kinds(&members.list),
+        pairs(&[
+            (".explosive-sandbox/journal", "dir"),
+            (".explosive-sandbox/tests/a", "test"),
+        ])
+    );
+}
+
+/// An empty folder that `cwd` makes at the place is a folder like any other.
+#[test]
+fn an_empty_folder_beside_the_test_files_has_its_member() {
+    let rig = Rig::new(&[("a", "1")]);
+    let project = rig.at("p");
+    let cwd = Some(".explosive-sandbox/tests/empty");
+    let (members, _) = rig.staged(Some(&project), &[TEST_FILE], &[], cwd);
+    assert_eq!(
+        kinds(&members.list),
+        pairs(&[
+            (".explosive-sandbox/tests/a", "test"),
+            (".explosive-sandbox/tests/empty", "dir"),
+        ])
+    );
+}
+
+/// A test file is never the commit's, though the commit tracks its path with that content and the project has it deleted:
+/// the hashes of the folders above are then the commit's.
+#[test]
+fn a_test_file_is_never_taken_for_a_tracked_one() {
+    let rig = Rig::new(&[("a", "1"), TEST_FILE]);
+    std::fs::remove_dir_all(rig.at("p/.explosive-sandbox")).unwrap();
+    let project = rig.at("p");
+    let (members, _) = rig.staged(Some(&project), &[TEST_FILE], &[], None);
+    assert_eq!(
+        kinds(&members.list),
+        pairs(&[(".explosive-sandbox/tests/a", "test")])
+    );
+}
+
+#[test]
+fn test_files_have_their_members_without_a_commit_and_in_a_folder_of_a_repository() {
+    let rig = Rig::new(&[("sub/a", "1")]);
+    let (members, _) = rig.staged(Some(&rig.at("p/sub")), &[TEST_FILE], &[], None);
+    assert_eq!(
+        kinds(&members.list)
+            .iter()
+            .filter(|(_, kind)| kind == "test")
+            .count(),
+        1,
+        "{:?}",
+        members.list
+    );
+    let (members, _) = rig.staged(None, &[TEST_FILE], &[], None);
+    assert_eq!(
+        kinds(&members.list),
+        pairs(&[(".explosive-sandbox/tests/a", "test")])
+    );
+}
+
+/// Class: what the journal says of a run comes from another folder than the one that was copied, which has its path by then.
+#[test]
+fn a_commit_is_read_of_the_folder_that_was_copied() {
+    // The project is the repository, a folder of it, or a linked worktree of it.
+    for (place, project) in [
+        ("p", "p"),
+        ("p", "p/sub"),
+        ("tree", "tree"),
+        ("tree", "tree/sub"),
+    ] {
+        let rig = Rig::new(&[("f", "1"), ("sub/f", "1")]);
+        git(&rig.at("p"), &["worktree", "add", "-q", "../tree"]);
+        let stage = |name: &str| {
+            let stage = Stage::create(
+                &rig.at(name),
+                "r",
+                Some(&rig.at(project)),
+                &BTreeMap::new(),
+                None,
+            );
+            let stage = stage.unwrap();
+            stage.hash(&managers(None, None), &|| false);
+            stage
+        };
+        let of = |stage: &Stage| {
+            let members = stage.members(("folder", "x"), &|| false);
+            members.unwrap().clone()
+        };
+        let head = rig.head();
+        assert!(of(&stage("w1")).list[0].starts_with(&head), "{project}");
+
+        // Another repository has the path once the copy is made. It has the same files, in a commit of its own.
+        let copied = stage("w2");
+        std::fs::rename(rig.at(place), rig.at("aside")).unwrap();
+        std::fs::create_dir_all(rig.at(project)).unwrap();
+        let other = rig.at(place);
+        git(&other, &["init", "-q", "-b", "main"]);
+        for file in ["f", "sub/f"] {
+            std::fs::create_dir_all(other.join(file).parent().unwrap()).unwrap();
+            std::fs::write(other.join(file), "1").unwrap();
+        }
+        git(&other, &["add", "-A"]);
+        git(&other, &["commit", "-q", "-m", "another"]);
+        let found = of(&copied);
+        assert_eq!(found.no_commit, Some(NoCommit::Unreadable), "{project}");
+    }
+}
+
+/// The repository of a linked worktree is elsewhere, and is held to be the same one too.
+#[test]
+fn a_commit_is_read_of_the_repository_that_a_worktree_had() {
+    let rig = Rig::new(&[("f", "1")]);
+    git(&rig.at("p"), &["worktree", "add", "-q", "../tree"]);
+    let project = rig.at("tree");
+    let stage = |name: &str| {
+        let none = BTreeMap::new();
+        let stage = Stage::create(&rig.at(name), "r", Some(&project), &none, None).unwrap();
+        stage.hash(&managers(None, None), &|| false);
+        stage
+    };
+    let of = |stage: &Stage| stage.members(("folder", "x"), &|| false).unwrap().clone();
+    assert_eq!(of(&stage("w1")).no_commit, None);
+
+    let copied = stage("w2");
+    std::fs::rename(rig.at("p"), rig.at("aside")).unwrap();
+    git(&rig.root, &["init", "-q", "-b", "main", "p"]);
+    rig.write(&[("f", "1")]);
+    git(&rig.at("p"), &["add", "-A"]);
+    git(&rig.at("p"), &["commit", "-q", "-m", "another"]);
+    // It knows the worktree, as the one before did.
+    std::fs::create_dir_all(rig.at("p/.git/worktrees")).unwrap();
+    let ours = "p/.git/worktrees/tree";
+    let theirs = rig.at("aside/.git/worktrees/tree");
+    std::fs::create_dir(rig.at(ours)).unwrap();
+    for file in ["gitdir", "commondir"] {
+        std::fs::copy(theirs.join(file), rig.at(ours).join(file)).unwrap();
+    }
+    std::fs::write(rig.at(ours).join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    assert_eq!(of(&stage("w3")).no_commit, None);
+    assert_eq!(of(&copied).no_commit, Some(NoCommit::Unreadable));
 }

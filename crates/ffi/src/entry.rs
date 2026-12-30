@@ -4,12 +4,15 @@
 //! Another version of the binary than the app's may have written the data, so each field is read on its own:
 //! one that is missing or of another type than expected is absent, and the rest of the entry stands.
 
+use explosive_sandbox_core::admission;
 use explosive_sandbox_core::context::container_name;
 use explosive_sandbox_core::spec::BackendId;
 use explosive_sandbox_core::state;
 use explosive_sandbox_core::status::StatusEntry;
 use serde::Deserialize;
 use serde_json::Value;
+
+use crate::what_ran::word;
 
 /// One run of the queue or the journal. Its text was written by the caller or the workload: show it as
 /// plain text. A name (a verdict, a backend, an enforcement) can be one this version does not know.
@@ -55,7 +58,10 @@ pub struct Entry {
     pub started_at: Option<String>,
     /// When the run ended, RFC 3339 in UTC.
     pub ended_at: Option<String>,
-    /// The command of a run that ended. A run in the queue has none here: `run` gives it.
+    /// What the caller says the run is for: its word, to be shown only beside `argv`.
+    #[uniffi(default = None)]
+    pub description: Option<String>,
+    /// The command of a run that ended. Of a run in the queue it has the start, and only beside a `description`: `run` gives it whole.
     pub argv: Option<Vec<String>>,
     /// How the run ended.
     pub verdict: Option<String>,
@@ -79,6 +85,42 @@ pub struct Entry {
     pub queued_ms: Option<u64>,
     /// What the backend enforced, ordered by name.
     pub enforced: Option<Vec<Enforcement>>,
+    /// What a run that holds a slot uses; absent when it did not say so in the last ten seconds.
+    #[uniffi(default = None)]
+    pub usage: Option<Usage>,
+    /// What a run that waits is waiting for; absent until it knows, and for a run of an older version.
+    #[uniffi(default = None)]
+    pub waits_for: Option<WaitsFor>,
+    /// The result of the answer of `verify` that stands for a run that ended: `verified`, `differs`, `unconfirmed`, or `none` when it has no
+    /// answer. Absent when none stands.
+    #[uniffi(default = None)]
+    pub answer: Option<String>,
+}
+
+/// The memory a run at work uses.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Usage {
+    /// What the workload uses, in MiB; absent when it is not known.
+    pub memory_mib: Option<u64>,
+    /// What the run takes of the Mac's memory, in MiB.
+    pub host_mib: u64,
+    /// When it was measured, RFC 3339 in UTC.
+    pub at: String,
+}
+
+/// What a run that waits is waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum WaitsFor {
+    /// As many runs are at work as may be.
+    Slot,
+    /// The policy's memory budget.
+    Budget,
+    /// Memory that is available.
+    Memory,
+    /// macOS to be less short of memory.
+    Pressure,
+    /// The native run at work.
+    Native,
 }
 
 /// One thing the backend enforces, and how strongly.
@@ -144,6 +186,7 @@ impl From<StatusEntry> for Entry {
             timeout_ms: count("/timeoutMs"),
             started_at: text("/startedAt"),
             ended_at: text("/endedAt"),
+            description: text("/description"),
             argv: at("/argv").and_then(argv),
             verdict: text("/verdict/verdict"),
             interruption: text("/verdict/interruption"),
@@ -156,6 +199,19 @@ impl From<StatusEntry> for Entry {
             duration_ms: count("/verdict/durationMs"),
             queued_ms: count("/verdict/queuedMs"),
             enforced: at("/verdict/enforced").and_then(enforced),
+            usage: from.usage.map(|u| Usage {
+                memory_mib: u.memory_mib,
+                host_mib: u.host_mib,
+                at: u.at,
+            }),
+            waits_for: from.waits_for.map(|w| match w {
+                admission::WaitsFor::Slot => WaitsFor::Slot,
+                admission::WaitsFor::Budget => WaitsFor::Budget,
+                admission::WaitsFor::Memory => WaitsFor::Memory,
+                admission::WaitsFor::Pressure => WaitsFor::Pressure,
+                admission::WaitsFor::Native => WaitsFor::Native,
+            }),
+            answer: from.verification.map(|v| word(v.result).to_owned()),
             data_json: data.as_ref().map(Value::to_string),
             id,
         }
@@ -207,7 +263,21 @@ mod tests {
                 changed_files_bytes: 4,
             }),
             clipped: true,
-            verification: None,
+            verification: Some(state::VerificationBrief {
+                result: state::VerifyResult::Differs,
+                at: "2026-12-10T14:04:00Z".into(),
+                offline: false,
+                commit: None,
+                vouched: Default::default(),
+                outside_lockfile: Default::default(),
+                test_files: 0,
+            }),
+            usage: Some(admission::Usage {
+                memory_mib: Some(48),
+                host_mib: 300,
+                at: "2026-12-10T14:03:20Z".into(),
+            }),
+            waits_for: Some(admission::WaitsFor::Memory),
         })
     }
 
@@ -223,6 +293,7 @@ mod tests {
             "timeoutMs": 60000,
             "startedAt": "2026-12-10T14:03:13Z",
             "endedAt": "2026-12-10T14:03:31Z",
+            "description": "Runs the tests",
             "argv": ["cargo", "test"],
             "omitted": {
                 "stdoutBytes": 5,
@@ -289,6 +360,7 @@ mod tests {
                 timeout_ms: Some(60000),
                 started_at: Some("2026-12-10T14:03:13Z".into()),
                 ended_at: Some("2026-12-10T14:03:31Z".into()),
+                description: Some("Runs the tests".into()),
                 argv: Some(vec!["cargo".into(), "test".into()]),
                 verdict: Some("ok".into()),
                 interruption: Some("why".into()),
@@ -304,6 +376,13 @@ mod tests {
                     enforcement("memory", "hard"),
                     enforcement("tree", "contained"),
                 ]),
+                usage: Some(Usage {
+                    memory_mib: Some(48),
+                    host_mib: 300,
+                    at: "2026-12-10T14:03:20Z".into(),
+                }),
+                waits_for: Some(WaitsFor::Memory),
+                answer: Some("differs".into()),
             }
         );
     }
@@ -339,6 +418,7 @@ mod tests {
             ("/timeoutMs", count(), |e| e.timeout_ms = None),
             ("/startedAt", text(), |e| e.started_at = None),
             ("/endedAt", text(), |e| e.ended_at = None),
+            ("/description", text(), |e| e.description = None),
             (
                 "/argv",
                 // One wrong item makes it another command, so none of it is shown.
@@ -454,6 +534,8 @@ mod tests {
             omitted: None,
             clipped: false,
             verification: None,
+            usage: None,
+            waits_for: None,
         });
         assert_eq!((&entry.id, &entry.data_json), (&None, &None));
         assert_eq!(entry.local_name, None);

@@ -177,7 +177,7 @@ struct SuggestionList: View {
             }
           }
         }
-        .onChange(of: pick.at) { at in if let at { scroll.scrollTo(at) } }
+        .onChange(of: pick.at) { _, at in if let at { scroll.scrollTo(at) } }
       }
     }
     .padding(.bottom, 6)

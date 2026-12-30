@@ -2,17 +2,21 @@
 //! The one function that takes a spec to a verdict. The CLI's `run` and the MCP server's `sandbox_run`
 //! both call it, so a spec yields the same verdict whichever way it arrives.
 
-use std::path::Path;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::backend::Stop;
 use crate::backend::container::{self, ContainerBackend};
 use crate::backend::native::NativeBackend;
+use crate::certificate;
 use crate::context::{RunContext, owner_alive};
 use crate::data;
 use crate::drive::{Ended, drive};
-use crate::packages::{Caches, npm_cache};
+use crate::machine;
+use crate::packages::Managers;
 use crate::policy::{ContainerService, Policy, Refusal, ResolvedRun};
-use crate::spec::{BackendId, DiskMode};
+use crate::spec::{BackendId, DiskMode, RunSpec};
 use crate::stage::image;
 use crate::stage::{Stage, millis};
 use crate::verdict::Verdict;
@@ -32,30 +36,28 @@ fn queue_wait(timeout_ms: u64) -> Duration {
 /// Never fails: every way a request can end without running is a `refused` verdict whose refusal
 /// says why, with `backend` and `enforced` set once the backend was chosen. A policy or data directory
 /// that does not exist is refused naming `setup`. `queuedMs` is the queue wait plus, for `macos-native`,
-/// the wait for the per-user native lock. Blocks for as long as the run and its queue wait take; the
+/// the wait for the per-user native lock, which comes first, and for what the native run before left. Blocks for as long as the run and its queue wait take; the
 /// queue wait is bounded by the run's timeout (at least 60 s) and past it the run is refused naming the
 /// queue. A data directory, `policy.json` or `launchers/` that another user owns or that group or
 /// others can write to is refused naming the path. `context` names the run in the queue and names its stage.
-pub fn run_text(text: &str, policy_path: &Path, context: &RunContext) -> Ended {
-    run_text_unless(text, policy_path, context, &|| false)
-}
-
-/// [`run_text`] that gives up when `cancelled()` is true: while waiting in the queue, before the
-/// stage and before the run. A cancelled run is a `refused` verdict that no one reads, and it never
-/// takes a slot it was still waiting for.
-pub fn run_text_unless(
+///
+/// It ends when `stop()` says that someone wants it to: as a `refused` verdict while its command has not run, and it then never takes a
+/// slot it was still waiting for; as an `interrupted` one after.
+pub fn run_text(
     text: &str,
     policy_path: &Path,
     context: &RunContext,
-    cancelled: &dyn Fn() -> bool,
+    stop: &dyn Fn() -> Option<Stop>,
 ) -> Ended {
+    let cancelled: &dyn Fn() -> bool = &|| stop().is_some();
     // Before the policy is parsed: a file another user can write is not read at all.
     if let Ok(d) = data::data_dir()
         && let Err(refusal) = data::check_private(&data::canonical(&d))
     {
         return Verdict::refused(refusal, None, None).into();
     }
-    let (policy, run) = match crate::document::validate_text(text, policy_path) {
+    let once = context.allowed_once.as_deref();
+    let (policy, run) = match crate::document::validate_with(text, policy_path, once) {
         Ok(ok) => ok,
         Err(refusal) => return Verdict::refused(refusal, None, None).into(),
     };
@@ -64,33 +66,31 @@ pub fn run_text_unless(
         Ok(d) => data::canonical(&d),
         Err(refusal) => return Verdict::refused(refusal, None, None).into(),
     };
-    match run.backend {
+    // The same text that was just read into a spec.
+    let spec_hash = serde_json::from_str::<RunSpec>(text)
+        .ok()
+        .map(|spec| certificate::spec_hash(&spec));
+    let mut ended = match run.backend {
         BackendId::MacosNative => {
             let backend = NativeBackend::new(data.clone());
+            let make_stage = |id: &str, lock: Option<File>| {
+                let started = Instant::now();
+                let stage = backend.stage_under(
+                    lock.expect("the lock the backend asked for"),
+                    id,
+                    run.project.as_deref(),
+                    &run.files,
+                    run.cwd.as_deref(),
+                    &policy.masks,
+                )?;
+                named_still(context, &run)?;
+                stage.leave_to(data::trash_dir(&data));
+                let waited = started.elapsed().saturating_sub(stage.built());
+                hash_stage(&stage, context, cancelled);
+                Ok((stage, millis(waited)))
+            };
             drive(
-                &backend,
-                &policy,
-                &run,
-                context,
-                &data,
-                wait,
-                cancelled,
-                |id| {
-                    let started = Instant::now();
-                    // The per-user native lock gets the same wait as the queue, and the same cancellation.
-                    let stage = backend.stage_until(
-                        id,
-                        run.project.as_deref(),
-                        &run.files,
-                        run.cwd.as_deref(),
-                        &policy.masks,
-                        Some(started + wait),
-                        cancelled,
-                    )?;
-                    let waited = started.elapsed().saturating_sub(stage.built());
-                    hash_stage(&stage, &run, context, cancelled);
-                    Ok((stage, millis(waited)))
-                },
+                &backend, &policy, &run, context, &data, machine, wait, stop, make_stage,
             )
         }
         BackendId::AppleContainer => {
@@ -103,23 +103,35 @@ pub fn run_text_unless(
             let backend = ContainerBackend::new(image)
                 .with_service(service)
                 .with_project_of(context);
+            let make_stage = |id: &str, _: Option<File>| {
+                let orphans = stopping_orphans(data::container_root(&data));
+                let stage = container_stage(&data, id, &run, &policy, &orphans)?;
+                named_still(context, &run)?;
+                stage.leave_to(data::trash_dir(&data));
+                std::thread::scope(|scope| {
+                    // It takes 0.05 s, and the files are read meanwhile.
+                    scope.spawn(|| backend.note_image());
+                    hash_stage(&stage, context, cancelled);
+                });
+                Ok((Box::new(stage), 0))
+            };
             drive(
-                &backend,
-                &policy,
-                &run,
-                context,
-                &data,
-                wait,
-                cancelled,
-                |id| {
-                    let stage =
-                        container_stage(&data, id, &run, &policy, &container::stop_run_container)?;
-                    hash_stage(&stage, &run, context, cancelled);
-                    Ok((Box::new(stage), 0))
-                },
+                &backend, &policy, &run, context, &data, machine, wait, stop, make_stage,
             )
         }
+    };
+    if let Some(provenance) = &mut ended.provenance {
+        provenance.spec_hash = spec_hash;
+        provenance.folder = run.project.clone();
     }
+    ended
+}
+
+/// Ends the container of the run it is called with, whose directory is in `root`, and says whether it is gone. All the
+/// calls share one deadline for asking `container`, which begins now.
+pub(crate) fn stopping_orphans(root: PathBuf) -> impl Fn(&str) -> bool {
+    let by = Instant::now() + container::ORPHANS_DEADLINE;
+    move |id| container::stop_run_container(id, &root.join(id), by)
 }
 
 /// Builds the stage of a container run under `<data>/work/container/`, after removing the stages that
@@ -129,7 +141,7 @@ fn container_stage(
     id: &str,
     run: &ResolvedRun,
     policy: &Policy,
-    stop: &dyn Fn(&str),
+    stop: &dyn Fn(&str) -> bool,
 ) -> Result<Stage, Refusal> {
     let root = data::container_root(data);
     remove_orphan_stages(&root, stop);
@@ -154,44 +166,45 @@ fn container_stage(
     )
 }
 
+/// Refuses a run whose project was given its name before the wait, and has another by now that it is copied: the record would join the two.
+fn named_still(context: &RunContext, run: &ResolvedRun) -> Result<(), Refusal> {
+    match &run.project {
+        Some(project) if !context.is_named_by(project) => Err(Refusal::unkeyed(format!(
+            "project {} has another name or repository than when the run was asked for: ask again",
+            project.display()
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Hashes what `stage` holds and composes the members that fix it, before the run changes it.
-fn hash_stage(
-    stage: &Stage,
-    run: &ResolvedRun,
-    context: &RunContext,
-    cancelled: &dyn Fn() -> bool,
-) {
-    let (npm, pnpm) = (npm_cache(), crate::pnpm::cache());
-    let caches = Caches {
-        npm: npm.as_deref(),
-        pnpm: pnpm.as_deref(),
-    };
-    stage.hash(caches, cancelled);
-    stage.members(context.subject(), run.project.as_deref(), cancelled);
+fn hash_stage(stage: &Stage, context: &RunContext, cancelled: &dyn Fn() -> bool) {
+    stage.hash(&Managers::of_user(), cancelled);
+    stage.members(context.subject(), cancelled);
 }
 
 /// Removes every run directory under `root` whose host is gone ([`owner_alive`] is `Some(false)`):
-/// a CLI or MCP process killed in the middle of a run leaves its stage behind. For each, `stop` is
-/// called with the run id first, so a container the dead host started does not run on unwatched; then
-/// the images a dead run left attached are detached ([`detach_orphan_images`]), so the
+/// a CLI or MCP process killed in the middle of a run leaves its stage behind. So does a run whose container could not
+/// be ended ([`crate::stage::was_kept`]), and its host may go on. For each, `stop` is
+/// called with the run id first, so a container left there does not run on unwatched, and says whether it is
+/// gone: the directory and the image of one that is still up are left for the next run, which stops it again. Then
+/// the images the others left attached are detached ([`detach_orphan_images`]), so the
 /// removal does not descend into a mounted volume. A directory whose host still runs, or whose name is
 /// not a run id, is left alone. Best effort: a directory that cannot be removed now is tried again by
 /// the next run, and a failed listing of the attached images skips the detaching.
-fn remove_orphan_stages(root: &Path, stop: &dyn Fn(&str)) {
+pub(crate) fn remove_orphan_stages(root: &Path, stop: &dyn Fn(&str) -> bool) {
     let Ok(names) = crate::stage::names_in(root) else {
         return;
     };
-    let dead: Vec<_> = names
+    let dead: Vec<String> = names
         .into_iter()
-        .filter(|n| owner_alive(n) == Some(false))
+        .filter(|n| owner_alive(n).is_some_and(|alive| !alive || crate::stage::was_kept(root, n)))
+        .filter(|name| stop(name))
         .collect();
-    for name in &dead {
-        stop(name);
-    }
     if !dead.is_empty()
         && let Ok(attached) = image::attached()
     {
-        detach_orphan_images(root, &attached, &|target| {
+        detach_orphan_images(root, &dead, &attached, &|target| {
             let _ = image::detach(target);
         });
     }
@@ -201,27 +214,25 @@ fn remove_orphan_stages(root: &Path, stop: &dyn Fn(&str)) {
 }
 
 /// Detaches, by calling `detach` once with a target, every image in `attached` (what `hdiutil info`
-/// lists) that a dead run left under `root`: its backing file is exactly
+/// lists) that one of the runs `dead` left under `root`: its backing file is exactly
 /// `<root>/<id>/`[`IMAGE_FILE`](crate::stage::image::IMAGE_FILE) or one of its mount points is exactly
-/// `<root>/<id>/`[`MOUNT_DIR`](crate::stage::image::MOUNT_DIR), and [`owner_alive`] of `<id>` is
-/// `Some(false)`. Paths are compared, never resolved.
+/// `<root>/<id>/`[`MOUNT_DIR`](crate::stage::image::MOUNT_DIR), with `<id>` in `dead`. Paths are
+/// compared, never resolved.
 ///
 /// The target is the dead run's mount point when the image is mounted there; else the image's first
 /// mount point when it is mounted elsewhere; else, for an image attached but not mounted, its device.
 /// A mount point is preferred because device numbers are reused at once: a device read from an
 /// earlier listing may by now belong to a live run's image (possibly of another host), whereas
 /// `hdiutil detach <path>` refuses a path that is not a mount point, even with `-force`.
-fn detach_orphan_images(root: &Path, attached: &[image::Attached], detach: &dyn Fn(&str)) {
+fn detach_orphan_images(
+    root: &Path,
+    dead: &[String],
+    attached: &[image::Attached],
+    detach: &dyn Fn(&str),
+) {
     let dead_run = |path: &Path, leaf: &str| {
-        let Some(run) = path.parent() else {
-            return false;
-        };
-        run.parent() == Some(root)
-            && path.file_name().is_some_and(|f| f == leaf)
-            && run
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|id| owner_alive(id) == Some(false))
+        dead.iter()
+            .any(|id| path == root.join(id).join(leaf).as_path())
     };
     for a in attached {
         let dead_mount = a
@@ -293,7 +304,12 @@ mod tests {
         }
 
         let stopped = std::cell::RefCell::new(Vec::new());
-        remove_orphan_stages(root, &|id| stopped.borrow_mut().push(id.to_owned()));
+        remove_orphan_stages(root, &|id| {
+            stopped.borrow_mut().push(id.to_owned());
+            false
+        });
+        assert!(root.join(&orphan).exists(), "its container is still up");
+        remove_orphan_stages(root, &|_| true);
 
         let mut left = crate::stage::names_in(root).unwrap();
         left.sort();
@@ -301,6 +317,25 @@ mod tests {
         want.sort();
         assert_eq!(left, want);
         assert_eq!(stopped.into_inner(), vec![orphan]);
+    }
+
+    /// Class: the host of a run whose container could not be ended lives on, as the MCP server does. The run's directory
+    /// is there for the next sweep, and with it what the container may still write.
+    #[test]
+    fn a_stage_that_was_kept_is_swept_while_its_host_lives() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let id = run_id();
+        let files = BTreeMap::from([("a".into(), "b".into())]);
+        let stage = Stage::create_masked(root, &id, None, &files, None, &[]).unwrap();
+        stage.keep();
+        remove_orphan_stages(root, &|_| panic!("the run is not over"));
+        drop(stage);
+        assert!(root.join(&id).join("project/a").exists());
+        remove_orphan_stages(root, &|_| false);
+        assert!(root.join(&id).join("project/a").exists());
+        remove_orphan_stages(root, &|_| true);
+        assert!(!root.join(&id).exists());
     }
 
     /// The orphan sweep is part of building every container stage: the stage a dead host left is gone
@@ -319,7 +354,8 @@ mod tests {
         let stopped = std::cell::RefCell::new(Vec::new());
         let id = run_id();
         let stage = container_stage(data, &id, &resolved(), &Policy::default(), &|id| {
-            stopped.borrow_mut().push(id.to_owned())
+            stopped.borrow_mut().push(id.to_owned());
+            true
         })
         .unwrap();
 
@@ -335,6 +371,7 @@ mod tests {
             r#"{"argv":["true"],"files":{"a":"b"}}"#,
             &t.path().join("policy.json"),
             &context(),
+            &|| None,
         )
         .verdict;
         assert_eq!(v.verdict, VerdictKind::Refused);

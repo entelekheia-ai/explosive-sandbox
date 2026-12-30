@@ -106,7 +106,10 @@ fn a_held_slot_a_waiter_and_the_last_runs_are_printed() {
     assert_eq!(first["budget"], budget);
     assert_eq!(first["holders"].as_array().unwrap().len(), 1);
     let id = first["holders"][0]["envelope"]["id"].as_str().unwrap();
-    assert!(id.contains("by=ref:pkg:cargo/explosive-sandbox@"), "{id}");
+    assert!(
+        id.contains("by=ref:url:entelekheia.ai/p/explosive-sandbox@"),
+        "{id}"
+    );
     assert_eq!(first["waiters"].as_array().unwrap().len(), 1);
     assert_eq!(first["waiters"][0]["envelope"]["data"]["ceilingMiB"], 256);
     let commands = |d: &Value| -> Vec<Value> {

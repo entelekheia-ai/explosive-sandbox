@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Where a run's command is on disk while the run waits, while it holds its slot and after it ended, for
-//! every way of asking `--secure`. The runs go through the built binary with a fake `container` first in its
-//! `PATH`: starting the container takes as long as the test wants, and then fails.
+//! every way of asking `--secure`. The runs go through the built binary with a fake `container`: starting the container takes as long as the test wants, and then fails.
 
 mod common;
 
@@ -22,10 +21,10 @@ const SECRET: &str = "S3CRET-IN-THE-COMMAND";
 const FAKE: &str = r#"#!/bin/sh
 case "$1 $2" in
 "system status") echo "status running" ;;
-"image ls") printf 'NAME TAG DIGEST\nalpine latest abc\n' ;;
+"image ls") echo alpine:latest ;;
 "run -d")
   : > "$ES_FAKE_RIG/up"
-  until [ -e "$ES_FAKE_RIG/gate" ]; do sleep 0.02; done
+  until [ -e "$ES_FAKE_RIG/gate" ] || [ ! -d "$ES_FAKE_RIG" ]; do sleep 0.02; done
   echo 'the fake never starts' >&2
   exit 1 ;;
 esac
@@ -121,6 +120,11 @@ fn hold_slot(rig: &Rig) -> Running {
 
 /// Starts a run whose command holds [`SECRET`], asked for as `way` says.
 fn start(rig: &Rig, way: &Way) -> Running {
+    start_into(rig, way, Stdio::piped())
+}
+
+/// [`start`], with what it prints going to `out`.
+fn start_into(rig: &Rig, way: &Way, out: Stdio) -> Running {
     let mut spec = json!({
         "argv": ["work", format!("--token={SECRET}")],
         "files": {"a": "b"},
@@ -129,15 +133,14 @@ fn start(rig: &Rig, way: &Way) -> Running {
     if let Some(secure) = way.spec {
         spec["secure"] = json!(secure);
     }
-    let path = format!("{}:/usr/bin:/bin", rig.root.join("bin").display());
     let mut child = rig
         .cmd()
         .args(way.args)
-        .env("PATH", path)
+        .env(common::FAKE_CONTAINER, rig.root.join("bin/container"))
         .env("ES_FAKE_RIG", &rig.root)
         .envs(way.env.iter().copied())
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(out)
         .spawn()
         .unwrap();
     let input = if way.args[0] == "mcp" {
@@ -149,7 +152,7 @@ fn start(rig: &Rig, way: &Way) -> Running {
             }}),
             json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                "params": {"name": "sandbox_run", "arguments": spec}}),
+            "params": common::called("sandbox_run", &spec)}),
         ]
         .map(|m| format!("{m}\n"))
         .concat()
@@ -198,11 +201,18 @@ fn files_with_the_secret(dir: &Path) -> Vec<String> {
     fn walk(dir: &Path, base: &Path, found: &mut Vec<String>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            let kind = path.symlink_metadata().unwrap().file_type();
+            // What a run uses is written anew each second, by a file that then takes the name of the old one.
+            let kind = match path.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                there => there.unwrap().file_type(),
+            };
             if kind.is_dir() {
                 walk(&path, base, found);
             } else if kind.is_file() {
-                let bytes = std::fs::read(&path).unwrap();
+                let bytes = match std::fs::read(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    read => read.unwrap(),
+                };
                 if bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()) {
                     let name = path.strip_prefix(base).unwrap();
                     found.push(name.display().to_string());
@@ -225,6 +235,9 @@ fn status(rig: &Rig) -> Value {
 /// in none at all when the run asked for `--secure`, and the status shows it only once the run ended.
 #[test]
 fn a_command_is_only_in_the_file_of_its_run_and_nowhere_when_secure() {
+    if !common::takes_a_fake() {
+        return;
+    }
     std::thread::scope(|s| {
         for (i, way) in WAYS.iter().enumerate() {
             s.spawn(move || {
@@ -271,6 +284,11 @@ fn a_command_is_only_in_the_file_of_its_run_and_nowhere_when_secure() {
                     only("journal/runs.jsonl"),
                     "{what}"
                 );
+                // The fake is not Apple's, and the line says so, `--secure` or not.
+                let line = std::fs::read_to_string(rig.data.join("journal/runs.jsonl")).unwrap();
+                let line: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(line["data"]["containerSignedByApple"], false, "{what}");
+                assert_eq!(line["data"]["formatVersion"], 1, "{what}");
                 let ended = status(&rig);
                 assert_eq!(ended["recent"].as_array().unwrap().len(), 1, "{what}");
                 let shown = ended.to_string().contains(SECRET);
@@ -284,6 +302,9 @@ fn a_command_is_only_in_the_file_of_its_run_and_nowhere_when_secure() {
 /// same and at most a second late, and the slot is free.
 #[test]
 fn a_queue_lock_held_by_another_process_delays_the_end_by_a_second_at_most() {
+    if !common::takes_a_fake() {
+        return;
+    }
     let rig = rig();
     let mut run = start(&rig, &WAYS[0]);
     wait_for("the container starts", || rig.root.join("up").exists());
@@ -305,4 +326,25 @@ fn a_queue_lock_held_by_another_process_delays_the_end_by_a_second_at_most() {
     drop(lock);
     drop(hold_slot(&rig));
     assert!(!files_with_the_secret(&rig.data).contains(&slot));
+}
+
+#[test]
+fn a_run_whose_reader_has_gone_cleans_up_and_exits_by_itself() {
+    if !common::takes_a_fake() {
+        return;
+    }
+    let rig = rig();
+    let (reader, writer) = common::pipe(&rig.root.join("pipe"));
+    let mut run = start_into(&rig, &WAYS[0], writer.into());
+    wait_for("the container to be started", || {
+        rig.root.join("up").exists()
+    });
+    drop(reader);
+    std::fs::write(rig.root.join("gate"), "").unwrap();
+    let status = run.0.wait().unwrap();
+    assert_eq!(status.code(), Some(1), "not ended by a signal: {status:?}");
+    let left = std::fs::read_dir(rig.data.join("work/container")).unwrap();
+    assert_eq!(left.count(), 0, "the stage is removed");
+    let journal = std::fs::read_to_string(rig.data.join("journal/runs.jsonl")).unwrap();
+    assert_eq!(journal.lines().count(), 1);
 }

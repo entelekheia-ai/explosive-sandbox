@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 //! One run from its queue slot to its verdict, over any backend.
 
+use std::cell::Cell;
+use std::fs::File;
 use std::ops::Deref;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::backend::{Backend, RunReport};
-use crate::context::RunContext;
+use crate::admission::{Machine, WaitsFor};
+use crate::backend::{Backend, Caller, RunReport, Stop, Used};
+use crate::context::{RunContext, Timestamp};
 use crate::data;
 use crate::policy::{Policy, Refusal, ResolvedRun};
-use crate::queue::{Queue, QueueError};
-use crate::state::{Provenance, QueueEntry};
+use crate::queue::{Queue, QueueError, Slot};
+use crate::state::{Filled, Provenance, QueueEntry};
 use crate::verdict::Verdict;
 
 /// How a run ended.
@@ -30,8 +33,10 @@ impl From<Verdict> for Ended {
     }
 }
 
-/// Probes, queues, stages and runs; a failure before the run starts is a refused verdict. `make_stage` returns the stage
-/// and the milliseconds it spent waiting for a lock, which count as queue time.
+/// Probes, queues, stages and runs; a failure before the run starts is a refused verdict. The queue asks `machine` whether there is room.
+/// `make_stage` gets the file of [`Backend::lock_first`], locked, and returns the stage and the milliseconds it spent waiting for what an
+/// earlier run left, which count as queue time. `stop` says who wants the run to end; one that
+/// ends before its command is refused, whatever else went wrong by then.
 #[allow(clippy::too_many_arguments)]
 pub fn drive<B, S>(
     backend: &B,
@@ -39,9 +44,10 @@ pub fn drive<B, S>(
     run: &ResolvedRun,
     context: &RunContext,
     data: &Path,
+    machine: fn() -> Option<Machine>,
     wait: Duration,
-    cancelled: &dyn Fn() -> bool,
-    make_stage: impl FnOnce(&str) -> Result<(S, u64), Refusal>,
+    stop: &dyn Fn() -> Option<Stop>,
+    make_stage: impl FnOnce(&str, Option<File>) -> Result<(S, u64), Refusal>,
 ) -> Ended
 where
     B: Backend,
@@ -49,39 +55,49 @@ where
 {
     let enforced = backend.enforced(run);
     let refused = |r: Refusal| Ended::from(Verdict::refused(r, Some(backend.id()), Some(enforced)));
+    // What failed because the run was being stopped says that first.
+    let said = |r: Refusal| match stop() {
+        Some(who) => who.refusal_of(r),
+        None => r,
+    };
     // Before the queue and the stage: a backend that cannot run must not wait, take the native lock,
     // or clone a project.
-    if let Err(r) = backend.probe() {
-        return refused(r);
-    }
-    let queue = Queue::new(
-        data::queue_dir(data),
-        policy.queue.memory_budget_mib,
-        policy.queue.max_concurrent,
-    );
-    let entry = QueueEntry::of_run(context, run);
-    let deadline = Instant::now() + wait;
-    let (slot, queue_ms) = match queue.acquire_unless(&entry, Some(deadline), cancelled) {
-        Ok(got) => got,
-        Err(QueueError::TimedOut) => {
-            return refused(Refusal::unkeyed(format!(
-                "queue wait ended after {:.1} s without a free slot",
-                wait.as_secs_f64()
-            )));
-        }
-        Err(e) => return refused(Refusal::unkeyed(e.to_string())),
-    };
-    if cancelled() {
-        return refused(Refusal::unkeyed("cancelled before the stage"));
-    }
-    let (stage, lock_ms) = match make_stage(&context.local_name) {
-        Ok(got) => got,
+    let first = match backend.probe().and_then(|()| backend.lock_first()) {
+        Ok(first) => first,
         Err(r) => return refused(r),
     };
-    let ended = if cancelled() {
-        refused(Refusal::unkeyed("cancelled before the run"))
+    let queue = Queue::new(data::queue_dir(data), &policy.queue, machine);
+    let entry = QueueEntry::of_run(context, run);
+    let deadline = Instant::now() + wait;
+    let cancelled = || stop().is_some();
+    let entered = queue.acquire_unless(&entry, first.as_ref(), Some(deadline), &cancelled);
+    let (slot, queue_ms) = match entered {
+        Ok(got) => got,
+        Err(QueueError::TimedOut(what)) => {
+            return refused(Refusal::unkeyed(format!(
+                "queue wait ended after {:.1} s {}",
+                wait.as_secs_f64(),
+                missed(what)
+            )));
+        }
+        Err(e) => return refused(stop().map_or(Refusal::unkeyed(e.to_string()), Stop::refusal)),
+    };
+    if let Some(who) = stop() {
+        return refused(who.refusal());
+    }
+    let (stage, lock_ms) = match make_stage(&context.local_name, first) {
+        Ok(got) => got,
+        Err(r) => return refused(said(r)),
+    };
+    let ended = if let Some(who) = stop() {
+        refused(who.refusal())
     } else {
-        match backend.run(run, &stage, &|| slot.started()) {
+        let holder = Holder {
+            slot: &slot,
+            at: Cell::new(None),
+            stop,
+        };
+        match backend.run(run, &stage, &holder) {
             Ok(mut report) => {
                 report.outcome.queued_ms = queue_ms.saturating_add(lock_ms);
                 let RunReport {
@@ -90,12 +106,65 @@ where
                 } = report;
                 Verdict::finished(&observations, backend.id(), enforced, outcome).into()
             }
-            Err(r) => refused(r),
+            Err(r) => refused(said(r)),
         }
     };
+    let filled = Filled {
+        network: run.network,
+        limits: run.limits.clone(),
+        masks: policy.masks.clone(),
+    };
+    let provenance = backend.provenance(&stage).map(|p| Provenance {
+        filled: Some(filled),
+        ..p
+    });
     Ended {
-        provenance: backend.provenance(&stage),
+        provenance,
         ..ended
+    }
+}
+
+/// What a run that waited for `what` did not get, as the end of a sentence.
+fn missed(what: Option<WaitsFor>) -> &'static str {
+    match what {
+        None | Some(WaitsFor::Slot) => "without a free slot",
+        Some(WaitsFor::Budget) => {
+            "without room in the policy's `queue.memoryBudgetMiB` beside the runs at work"
+        }
+        Some(WaitsFor::Memory) => {
+            "without enough memory: what the machine had available did not cover this run and what the ones at work may still take"
+        }
+        Some(WaitsFor::Pressure) => {
+            "without enough memory: the system said that the machine was short of it"
+        }
+        Some(WaitsFor::Native) => {
+            "without its turn: native runs go one at a time, and another was at work or before it"
+        }
+    }
+}
+
+/// The run in its slot, as its backend sees its caller.
+struct Holder<'a> {
+    slot: &'a Slot,
+    /// When the command started, from the first time that is said.
+    at: Cell<Option<Timestamp>>,
+    stop: &'a dyn Fn() -> Option<Stop>,
+}
+
+impl Caller for Holder<'_> {
+    fn started(&self) -> bool {
+        let first = self.at.get().is_none();
+        let at = self.at.get().unwrap_or_else(Timestamp::now);
+        self.at.set(Some(at));
+        self.slot.started(at, first)
+    }
+
+    fn stop(&self) -> Option<Stop> {
+        (self.stop)()
+    }
+
+    fn uses(&self, used: Used) {
+        self.slot.uses(used);
     }
 }
 
@@ -111,6 +180,16 @@ mod tests {
     use crate::verdict::{
         Enforced, FilesystemEnforcement, NetworkEnforcement, Strength, TreeEnforcement, VerdictKind,
     };
+
+    /// A machine with room for all that a test starts.
+    fn roomy() -> Option<Machine> {
+        Some(Machine {
+            memory_mib: 65536,
+            available_mib: 60000,
+            pressure: crate::admission::Pressure::Normal,
+            processors: 16,
+        })
+    }
 
     fn context() -> RunContext {
         RunContext::mint(crate::state::Entry::Cli, None, false)
@@ -138,7 +217,7 @@ mod tests {
                 tree: TreeEnforcement::Contained,
             }
         }
-        fn run(&self, _: &ResolvedRun, _: &(), _: &dyn Fn()) -> Result<RunReport, Refusal> {
+        fn run(&self, _: &ResolvedRun, _: &(), _: &dyn Caller) -> Result<RunReport, Refusal> {
             panic!("a backend whose probe failed was run");
         }
     }
@@ -165,6 +244,65 @@ mod tests {
         }
     }
 
+    /// A backend that runs and says that it has something to record.
+    struct Recorded;
+
+    impl Backend for Recorded {
+        type Stage = ();
+
+        fn id(&self) -> BackendId {
+            BackendId::AppleContainer
+        }
+        fn probe(&self) -> Result<(), Refusal> {
+            Ok(())
+        }
+        fn enforced(&self, r: &ResolvedRun) -> Enforced {
+            Unprobed.enforced(r)
+        }
+        fn run(&self, _: &ResolvedRun, _: &(), _: &dyn Caller) -> Result<RunReport, Refusal> {
+            Err(Refusal::unkeyed("no"))
+        }
+        fn provenance(&self, _: &()) -> Option<Provenance> {
+            Some(Provenance {
+                stage_ms: 1,
+                members: None,
+                files: Default::default(),
+                packages: None,
+                changed: None,
+                container_signed_by_apple: None,
+                image: None,
+                filled: None,
+                spec_hash: None,
+                folder: None,
+            })
+        }
+    }
+
+    /// The journal says what the policy chose for the run, whatever the backend.
+    #[test]
+    fn what_the_policy_filled_in_is_in_the_provenance() {
+        let t = tempfile::tempdir().unwrap();
+        let policy = Policy {
+            masks: vec!["*.pem".into()],
+            ..Policy::default()
+        };
+        let ended = drive(
+            &Recorded,
+            &policy,
+            &resolved(),
+            &context(),
+            t.path(),
+            roomy,
+            Duration::from_secs(5),
+            &|| None,
+            |_, _| Ok((Box::new(()), 0)),
+        );
+        let filled = ended.provenance.unwrap().filled.expect("filled");
+        assert_eq!(filled.network, NetworkProfile::Offline);
+        assert_eq!(filled.limits, resolved().limits);
+        assert_eq!(filled.masks, ["*.pem"]);
+    }
+
     #[test]
     fn a_failed_probe_refuses_before_the_queue_and_the_stage() {
         let t = tempfile::tempdir().unwrap();
@@ -174,9 +312,10 @@ mod tests {
             &resolved(),
             &context(),
             t.path(),
+            roomy,
             Duration::from_secs(1),
-            &|| false,
-            |_| -> Result<(Box<()>, u64), Refusal> { panic!("a stage was built") },
+            &|| None,
+            |_, _| -> Result<(Box<()>, u64), Refusal> { panic!("a stage was built") },
         )
         .verdict;
         assert_eq!(v.verdict, VerdictKind::Refused);
@@ -201,19 +340,18 @@ mod tests {
         fn enforced(&self, r: &ResolvedRun) -> Enforced {
             Unprobed.enforced(r)
         }
-        fn run(&self, _: &ResolvedRun, _: &(), _: &dyn Fn()) -> Result<RunReport, Refusal> {
+        fn run(&self, _: &ResolvedRun, _: &(), _: &dyn Caller) -> Result<RunReport, Refusal> {
             panic!("a run that never got a slot was run");
         }
     }
 
-    fn no_stage(_: &str) -> Result<(Box<()>, u64), Refusal> {
+    fn no_stage(_: &str, _: Option<File>) -> Result<(Box<()>, u64), Refusal> {
         panic!("a stage was built for a run that never got a slot");
     }
 
     /// Holds the only slot of `dir`'s queue, as another process would.
     fn hold_only_slot(dir: &Path) -> crate::queue::Slot {
-        let policy = Policy::default();
-        let (slot, _) = Queue::new(data::queue_dir(dir), policy.queue.memory_budget_mib, 1)
+        let (slot, _) = Queue::new(data::queue_dir(dir), &Policy::default().queue, || None)
             .acquire(
                 &QueueEntry::waiting(&context(), BackendId::AppleContainer, 1),
                 None,
@@ -234,9 +372,10 @@ mod tests {
             &resolved(),
             &context,
             t.path(),
+            roomy,
             Duration::from_secs(1),
-            &|| false,
-            |id| -> Result<(Box<()>, u64), Refusal> {
+            &|| None,
+            |id, _| -> Result<(Box<()>, u64), Refusal> {
                 got.replace(id.to_owned());
                 Err(Refusal::unkeyed("enough"))
             },
@@ -272,9 +411,9 @@ mod tests {
         fn enforced(&self, r: &ResolvedRun) -> Enforced {
             Unprobed.enforced(r)
         }
-        fn run(&self, _: &ResolvedRun, _: &(), started: &dyn Fn()) -> Result<RunReport, Refusal> {
+        fn run(&self, _: &ResolvedRun, _: &(), caller: &dyn Caller) -> Result<RunReport, Refusal> {
             self.look();
-            started();
+            assert!(caller.started());
             self.look();
             Ok(RunReport {
                 observations: crate::verdict::Observations {
@@ -286,7 +425,7 @@ mod tests {
         }
     }
 
-    /// The stage of a native run waits for the per-user lock, with the slot held: the command has not started.
+    /// The stage is made with the slot held, and can take a while: the command has not started.
     #[test]
     fn a_run_has_its_start_in_the_queue_only_once_its_command_started() {
         let t = tempfile::tempdir().unwrap();
@@ -300,9 +439,10 @@ mod tests {
             &resolved(),
             &context(),
             t.path(),
+            roomy,
             Duration::from_secs(1),
-            &|| false,
-            |_| {
+            &|| None,
+            |_, _| {
                 backend.look();
                 Ok((Box::new(()), 0))
             },
@@ -350,13 +490,16 @@ mod tests {
                 &self,
                 _: &ResolvedRun,
                 _: &(),
-                started: &dyn Fn(),
+                caller: &dyn Caller,
             ) -> Result<RunReport, Refusal> {
                 self.0.lock().unwrap();
                 let at = Instant::now();
-                started();
+                assert!(!caller.started());
                 let took = at.elapsed();
                 assert!(took >= Duration::from_millis(250), "{took:?}");
+                let at = Instant::now();
+                assert!(!caller.started(), "asked again, and still not free");
+                assert!(at.elapsed() < Duration::from_millis(100), "it waits once");
                 assert!(took < Duration::from_millis(900), "{took:?}");
                 Ok(RunReport {
                     observations: crate::verdict::Observations {
@@ -379,9 +522,10 @@ mod tests {
             &resolved(),
             &context(),
             t.path(),
+            roomy,
             Duration::from_secs(1),
-            &|| false,
-            |_| Ok((Box::new(()), 0)),
+            &|| None,
+            |_, _| Ok((Box::new(()), 0)),
         )
         .verdict;
         let took = at.elapsed();
@@ -405,7 +549,7 @@ mod tests {
 
     fn one_slot_policy() -> Policy {
         let mut policy = Policy::default();
-        policy.queue.max_concurrent = 1;
+        policy.queue.max_concurrent = Some(1);
         policy
     }
 
@@ -420,8 +564,9 @@ mod tests {
             &resolved(),
             &context(),
             t.path(),
+            roomy,
             Duration::from_millis(300),
-            &|| false,
+            &|| None,
             no_stage,
         )
         .verdict;
@@ -443,8 +588,9 @@ mod tests {
                     &resolved(),
                     &context(),
                     t.path(),
+                    roomy,
                     Duration::from_secs(60),
-                    &|| flag.load(Ordering::Relaxed),
+                    &|| flag.load(Ordering::Relaxed).then_some(Stop::User),
                     no_stage,
                 )
                 .verdict
@@ -458,7 +604,7 @@ mod tests {
             (v, slot)
         });
         assert_eq!(v.verdict, VerdictKind::Refused);
-        assert!(v.refusal.unwrap().reason.contains("cancelled"));
+        assert!(v.refusal.unwrap().reason.contains("the user stopped it"));
         let queue = data::queue_dir(t.path());
         let slot: crate::state::StoredEntry = serde_json::from_str(&slot).unwrap();
         assert_eq!(
@@ -469,6 +615,57 @@ mod tests {
         assert!(
             waiting.is_empty(),
             "the cancelled run left {waiting:?} behind"
+        );
+    }
+
+    /// The start is written once the mutex is free, with the moment it was at.
+    #[test]
+    fn a_start_that_could_not_be_written_is_written_on_a_later_turn() {
+        let t = tempfile::tempdir().unwrap();
+        let queue = data::queue_dir(t.path());
+        let slot = hold_only_slot(t.path());
+        let holder = Holder {
+            slot: &slot,
+            at: Cell::new(None),
+            stop: &|| None,
+        };
+        let mutex = std::fs::File::open(queue.join("queue.lock")).unwrap();
+        mutex.lock().unwrap();
+        assert!(!holder.started());
+        let at = holder.at.get().unwrap().rfc3339();
+        mutex.unlock().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(holder.started());
+        let slot = std::fs::read_to_string(queue.join("slot-0")).unwrap();
+        assert!(slot.contains(&format!("\"startedAt\":\"{at}\"")), "{slot}");
+    }
+
+    /// Whatever failed because the run was being stopped, the refusal says who stopped it.
+    #[test]
+    fn a_run_stopped_while_it_is_prepared_says_who_stopped_it() {
+        let t = tempfile::tempdir().unwrap();
+        let flag = Cell::new(None);
+        let v = drive(
+            &Probed,
+            &Policy::default(),
+            &resolved(),
+            &context(),
+            t.path(),
+            roomy,
+            Duration::from_secs(1),
+            &|| flag.get(),
+            |_, _| -> Result<(Box<()>, u64), Refusal> {
+                flag.set(Some(Stop::CallerGone));
+                Err(Refusal::unkeyed("the clone failed"))
+            },
+        )
+        .verdict;
+        assert_eq!(v.verdict, VerdictKind::Refused);
+        assert_eq!(v.enforced.unwrap().memory, Strength::Hard);
+        let reason = v.refusal.unwrap().reason;
+        assert!(
+            reason.contains("the process that started it ended"),
+            "{reason}"
         );
     }
 }

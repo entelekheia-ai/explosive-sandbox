@@ -82,6 +82,43 @@ fn a_cli_run_refused_for_its_spec_adds_one_line() {
     assert!(data.get("omitted").is_none());
 }
 
+/// Class: a journal whose size sets the memory of whoever reads it, by one line that has no end.
+#[test]
+fn a_line_longer_than_any_run_leaves_is_passed_over_and_never_held() {
+    let rig = Rig::new();
+    rig.write_policy(&common::policy(&rig.root, &[], "alpine"));
+    let spec = refused_spec("MARK").to_string();
+    printed(&run_text(&rig.data, &[], &spec));
+    let path = rig.data.join("journal/runs.jsonl");
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    // A hole, which takes no room on the disk.
+    let hole = 300 << 20;
+    file.set_len(file.metadata().unwrap().len() + hole).unwrap();
+    file.write_all(b"\n").unwrap();
+    printed(&run_text(&rig.data, &[], &spec));
+
+    let out = std::process::Command::new("/usr/bin/time")
+        .arg("-l")
+        .arg(bin().get_program())
+        .args(["status", "--recent", "5"])
+        .env("EXPLOSIVE_SANDBOX_DATA", &rig.data)
+        .output()
+        .unwrap();
+    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let recent = status["recent"].as_array();
+    assert_eq!(recent.map(Vec::len), Some(2), "{status}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    let peak = said
+        .lines()
+        .find(|l| l.contains("maximum resident set size"));
+    let peak = peak.and_then(|l| l.split_whitespace().next()?.parse::<u64>().ok());
+    let peak = peak.unwrap_or_else(|| panic!("{said}"));
+    assert!(peak < 64 << 20, "{} MiB were held", peak >> 20);
+}
+
 #[test]
 fn a_spec_that_cannot_be_read_adds_one_line_without_a_command() {
     let rig = Rig::new();
@@ -98,9 +135,13 @@ fn a_spec_that_cannot_be_read_adds_one_line_without_a_command() {
 #[test]
 fn an_mcp_run_adds_one_line() {
     let rig = Rig::new();
-    let verdict = rig.run_mcp(&refused_spec("MARK"));
+    let mut verdict = rig.run_mcp(&refused_spec("MARK"));
     let lines = lines(&rig.data);
     assert_eq!(lines.len(), 1);
+    // The answer also says the run's name, by which its output is read.
+    let name = verdict.as_object_mut().unwrap().remove("run").unwrap();
+    assert_eq!(lines[0]["data"]["localName"], name);
+    assert_eq!(lines[0]["data"]["description"], "A test");
     assert_eq!(lines[0]["data"]["entry"], "mcp");
     assert_eq!(lines[0]["data"]["verdict"], verdict);
     assert_eq!(lines[0]["data"]["verdict"]["enforced"], Value::Null);
@@ -218,7 +259,7 @@ fn secure_mcp(data: &Path, spec: &Value) -> Value {
         }}),
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {"name": "sandbox_run", "arguments": spec}}),
+            "params": common::called("sandbox_run", spec)}),
     ] {
         writeln!(stdin, "{message}").unwrap();
     }
@@ -402,9 +443,9 @@ fn a_write_that_fails_leaves_the_journal_as_it_was() {
     assert_eq!(journal_text(&rig.data), before);
 }
 
-/// A client that never reads standard error must keep getting answers.
+/// A client that never reads standard error must keep getting answers. Each run is a process, which says it once.
 #[test]
-fn a_server_reports_a_journal_it_cannot_write_once() {
+fn a_journal_that_cannot_be_written_is_reported_once_by_each_run_of_a_server() {
     let rig = Rig::new();
     std::fs::create_dir_all(&rig.data).unwrap();
     std::fs::write(rig.data.join("journal"), "a file, not a directory").unwrap();
@@ -417,7 +458,7 @@ fn a_server_reports_a_journal_it_cannot_write_once() {
     }
     client.finish();
     let text = std::fs::read_to_string(&log).unwrap();
-    assert_eq!(text.matches("not recorded").count(), 1, "{text}");
+    assert_eq!(text.matches("not recorded").count(), 5, "{text}");
 }
 
 /// The runs that reach a backend, so their verdict has an `enforced`.
@@ -453,8 +494,15 @@ mod with_a_backend {
                 "{verdict}"
             );
             assert_eq!(line["data"]["verdict"]["enforced"], verdict["enforced"]);
-            assert_eq!(line["data"]["verdict"], verdict);
             assert_eq!(line["data"]["backend"], "macos-native");
+            // A tool's answer has the name of the run and leaves out what is in the files.
+            let (mut kept, mut said) = (line["data"]["verdict"].clone(), verdict);
+            if let Some(name) = said.as_object_mut().unwrap().remove("run") {
+                assert_eq!(line["data"]["localName"], name);
+                let file = kept["changedFiles"][0].as_object_mut().unwrap();
+                assert_eq!(file.remove("content").unwrap(), "MARK-content\n");
+            }
+            assert_eq!(kept, said);
         }
     }
 

@@ -9,7 +9,7 @@ exclude = [".claude/worktrees", "spikes"]
 # One version for every crate: the core names the product and its version in each run's identifier. The
 # release workflow reads the first `version = "…"` line of this file, which must stay this one.
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -21,8 +21,8 @@ jsonschema = { version = "0.64", default-features = false }
 libc = "0.2.191"
 ref-id = "0.9"
 schemars = "1"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["raw_value"] }
 tempfile = "3.27.0"
 uniffi = { version = "=0.33.0", default-features = false, features = ["macro-scaffolding"] }
 
@@ -62,6 +62,26 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "io-std",
 jsonschema.workspace = true
 p256 = { version = "0.14", default-features = false, features = ["alloc"] }
 tempfile.workspace = true
+
+[lib]
+# The binary has the same name, and rustdoc writes one page for each.
+doc = false
+
+# What a release ships is one executable, the app's, so its size is every user's download. The crates that hash and inflate
+# read every file of a run, and stay fast.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.package]
+sha1-checked = { opt-level = 3 }
+sha1 = { opt-level = 3 }
+sha2 = { opt-level = 3 }
+zlib-rs = { opt-level = 3 }
+flate2 = { opt-level = 3 }
+miniz_oxide = { opt-level = 3 }
 
 [features]
 # Tests that build and sign launchers, or start containers: cargo test --features integration

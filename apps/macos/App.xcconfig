@@ -8,4 +8,15 @@ PRODUCT_BUNDLE_IDENTIFIER = ai.entelekheia.explosive-sandbox
 CODE_SIGN_STYLE = Manual
 CODE_SIGN_IDENTITY = -
 
+// The one version of the product, as in Cargo.toml; a test compares them. Sparkle tells versions apart by the second.
+MARKETING_VERSION = 0.3.0
+CURRENT_PROJECT_VERSION = $(MARKETING_VERSION)
+
+// The public key that updates are signed with. The release sets it. With none, the app looks for no update: a build of one's own has no release to
+// become.
+SPARKLE_PUBLIC_KEY =
+
+// Sparkle is put in the app by its package, and nothing refers to it: then it is not loaded with the command. See App/Updates.swift.
+OTHER_LDFLAGS = $(inherited) -Wl,-dead_strip_dylibs
+
 #include? "Local.xcconfig"

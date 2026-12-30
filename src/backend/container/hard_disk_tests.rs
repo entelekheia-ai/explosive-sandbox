@@ -106,7 +106,8 @@ mod on_container {
     }
 
     fn container_listed(name: &str) -> bool {
-        let out = Command::new("container")
+        let out = container_command()
+            .unwrap()
             .args(["ls", "-a"])
             .output()
             .unwrap();

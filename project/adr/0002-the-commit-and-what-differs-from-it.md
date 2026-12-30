@@ -19,6 +19,7 @@ vibe-ops-template: adr@2
 | Status | Accepted |
 | Date | 2026-12-23 |
 | Deciders | Danilo Borges |
+| Superseded by | [ADR-0007](./0007-one-scale-of-what-vouches-for-a-package.md), in part: what makes a package vouched for; [ADR-0005](./0005-what-is-tested-and-what-tests-it.md), in part: test files leave a run `verified` |
 
 ---
 

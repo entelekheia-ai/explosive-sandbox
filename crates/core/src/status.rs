@@ -8,13 +8,16 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::admission::{Claim, Machine, Pressure, Rule, Usage, WaitsFor};
 use crate::context::{Timestamp, UNNAMED_PREFIX};
 use crate::data;
 use crate::journal;
 use crate::policy::{Policy, Refusal};
 use crate::queue::{self, QueueError};
+use crate::spec::BackendId;
 use crate::state::{
-    MAX_ID_BYTES, NpmSetting, Omitted, StoredEntry, Verification, VerificationBrief,
+    MAX_ID_BYTES, MAX_MANAGERS, MAX_WORDS, Omitted, StoredEntry, Verification, VerificationBrief,
+    is_short_word,
 };
 
 /// The version of the document. It rises when a field is removed or changes meaning; a new field keeps
@@ -57,15 +60,64 @@ pub struct Status {
     pub format_version: u32,
     /// When the state was read, RFC 3339 in UTC.
     pub taken_at: String,
+    /// The program that read it. Absent in a document of a version before 0.3.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<Program>,
     /// What the policy lets the queue admit, and how much of it is taken.
     pub budget: Budget,
+    /// The machine's memory; absent when it cannot be read, and runs then go one at a time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineStatus>,
     /// One per held slot, in slot order.
     pub holders: Vec<StatusEntry>,
     /// The runs that wait for a slot, in no meaningful order.
     pub waiters: Vec<StatusEntry>,
     /// The last runs that ended, newest first, without the text they produced, see [`StatusEntry::omitted`], and
     /// without the names of files: `sets` and the `files` of `data.changed` are left out, which `clipped` does not say.
+    /// Nor does it say that `data.image`, `data.filled` and `data.specHash` are left out.
     pub recent: Vec<StatusEntry>,
+}
+
+/// How old a version is before it is said. The app looks for a new one only while it is open, and runs work without it.
+pub const OLD_DAYS: u64 = 90;
+
+/// A version of this program.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Program {
+    pub version: String,
+    /// The day it was built, `2026-12-10`; absent for a build that is no release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub built: Option<String>,
+    /// Whole days since then, when that is [`OLD_DAYS`] or more: it is then time to look for a new version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_days: Option<u64>,
+}
+
+impl Program {
+    /// This one, now.
+    pub fn this() -> Program {
+        Program::built_on(option_env!("EXPLOSIVE_SANDBOX_BUILT"), &Timestamp::now())
+    }
+
+    fn built_on(day: Option<&str>, now: &Timestamp) -> Program {
+        let built = day.and_then(|day| Timestamp::parse(&format!("{day}T00:00:00Z")));
+        let days = built.map(|built| now.millis_since(&built) / 86_400_000);
+        Program {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            built: day.filter(|_| built.is_some()).map(str::to_owned),
+            old_days: days.filter(|days| *days >= OLD_DAYS),
+        }
+    }
+
+    /// What to tell a person of its age, if anything.
+    pub fn old(&self) -> Option<String> {
+        let days = self.old_days?;
+        Some(format!(
+            "this version, {}, is {days} days old: open the app to look for a new one",
+            self.version
+        ))
+    }
 }
 
 /// The queue's admission budget and its use.
@@ -75,13 +127,33 @@ pub struct Budget {
     /// Total memory, in MiB, that concurrent runs may hold.
     #[serde(rename = "memoryBudgetMiB")]
     pub memory_budget_mib: u64,
-    /// How many runs may execute at once.
+    /// The most runs that can be at work at once: the policy's `maxConcurrent`, and no more than the machine's processors allow, or than
+    /// four. Fewer enter while memory is short.
     pub max_concurrent: u32,
+    /// Whether the policy gives no number of its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic: bool,
     /// The memory the holders reserve, in MiB. A holder whose ceiling cannot be told counts as the
     /// whole budget, so with a holder that has no `envelope` this is a maximum, and it can be above
-    /// `memoryBudgetMiB`. It counts every held slot, also those over a `maxConcurrent` lowered since.
+    /// `memoryBudgetMiB`. It counts every held slot, also those over a `maxConcurrent` lowered since, and not the 128 MiB that the budget
+    /// also covers for each virtual machine.
     #[serde(rename = "heldMiB")]
     pub held_mib: u64,
+}
+
+/// The memory of the machine the queue is on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineStatus {
+    #[serde(rename = "memoryMiB")]
+    pub memory_mib: u64,
+    /// What a new process could take, in MiB.
+    #[serde(rename = "availableMiB")]
+    pub available_mib: u64,
+    /// How short of memory the system says that it is.
+    pub pressure: Pressure,
+    /// How many more runs that ask for no ceiling and no backend of their own would enter now.
+    pub room_for: u32,
 }
 
 /// One run of the queue or the journal.
@@ -116,28 +188,68 @@ pub struct StatusEntry {
     /// too long an `id`, are left out. The stored entry has it all.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clipped: bool,
-    /// The answer kept that stands for the run ([`Verification::standing`]), to whether what ran is its commit's and npm's; absent when
+    /// The answer kept that stands for the run ([`Verification::standing`]), to whether what ran is its commit's and its packages the published ones; absent when
     /// nobody asked that, it was rotated out, or the file of answers cannot be read. It says nothing
     /// of how the run ended. [`run_data::read`](crate::run_data::read) gives it whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<VerificationBrief>,
+    /// What a run that holds a slot uses. Absent when it did not say so in the last ten seconds, as before its command starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    /// What a run that waits is waiting for. Absent until it knows, and for a run of an older version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<WaitsFor>,
 }
 
 /// The status of the data directory `data`, with at most `recent` runs that ended. Creates nothing in a
 /// directory that has no queue and no journal.
 ///
-/// The command of a run that holds a slot or waits is left out, and `clipped` does not say so:
+/// The command of a run that holds a slot or waits is left out, or is its first 512 bytes for a [`Reader::Person`], and `clipped` does not say so:
 /// [`run_data::read`](crate::run_data::read) gives it for one run.
 ///
 /// Refuses when `recent` is over [`MAX_READ`], when the data directory, the queue or the journal is one another user can change, when the
 /// policy is missing or invalid, when a file cannot be read, or when another process holds the journal
 /// for over [`journal::LOCK_WAIT`].
 pub fn read(data: &Path, recent: usize) -> Result<Status, Refusal> {
+    read_on(data, recent, || None)
+}
+
+/// [`read`] with what `machine` says of the machine, and without it when that is `None`: runs are then said to go one at a time. It is asked
+/// after the queue and what the runs use are read, as an admission does, so that no memory is shown as free twice.
+pub fn read_on(
+    data: &Path,
+    recent: usize,
+    machine: impl FnOnce() -> Option<Machine>,
+) -> Result<Status, Refusal> {
+    read_for(Reader::Any, data, recent, machine)
+}
+
+/// Who reads a status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reader {
+    /// A model, a script, or what is not known: it is told neither the command nor the description of a run that lives.
+    Any,
+    /// The person at a screen of ours: it has the start of that command, with the description beside it.
+    Person,
+}
+
+/// [`read_on`] for `reader`.
+pub fn read_for(
+    reader: Reader,
+    data: &Path,
+    recent: usize,
+    machine: impl FnOnce() -> Option<Machine>,
+) -> Result<Status, Refusal> {
     check_recent(recent, MAX_READ)?;
     data::check_private(&data::canonical(data))?;
-    let policy = Policy::load(&data::policy_path(data))?.queue;
+    let policy = Policy::load(&data::policy_path(data))?;
     // The queue first: a run recorded between the two reads is then shown twice, never missed.
-    let queue = queue::snapshot(&data::queue_dir(data)).map_err(no_queue)?;
+    let queue_dir = data::queue_dir(data);
+    let queue = queue::snapshot(&queue_dir).map_err(no_queue)?;
+    let usage =
+        |held: &Option<StoredEntry>| queue::usage(&queue_dir, held.as_ref()?, &Timestamp::now());
+    let usage: Vec<Option<Usage>> = queue.holders.iter().map(usage).collect();
+    let machine = machine();
     let last = journal::recent(data, recent).map_err(no_journal)?;
     let ids: Vec<&str> = last.iter().map(|e| e.id.as_str()).collect();
     // Beside what is asked: a file of answers that cannot be read hides no run.
@@ -152,29 +264,54 @@ pub fn read(data: &Path, recent: usize) -> Result<Status, Refusal> {
             ..ended(entry, &taken_at)
         }
     };
-    let ceiling = |entry: &Option<StoredEntry>| entry.as_ref()?.data.get("ceilingMiB")?.as_u64();
-    let held_mib = queue
-        .holders
-        .iter()
-        .map(|h| ceiling(h).unwrap_or(policy.memory_budget_mib))
-        .fold(0, u64::saturating_add);
+    let budget_mib = policy.queue.memory_budget_mib;
+    let held = queue.holders.iter().zip(&usage);
+    let held: Vec<Claim> = held
+        .map(|(entry, usage)| queue::claim(entry.as_ref(), usage.as_ref(), budget_mib))
+        .collect();
+    let ceilings = held.iter().map(|h| h.ceiling_mib);
+    let held_mib = ceilings.fold(0, u64::saturating_add);
+    let rule = Rule {
+        budget_mib,
+        max_concurrent: policy.queue.max_concurrent,
+        machine,
+    };
+    let usual = Claim {
+        ceiling_mib: policy.memory_mib.default,
+        is_vm: policy.backends.default != BackendId::MacosNative,
+        goes_alone: policy.backends.default == BackendId::MacosNative,
+        host_mib: None,
+    };
+    let machine = machine.map(|m| MachineStatus {
+        memory_mib: m.memory_mib,
+        available_mib: m.available_mib,
+        pressure: m.pressure,
+        room_for: rule.room_for(&held, &usual),
+    });
     Ok(Status {
         format_version: FORMAT_VERSION,
         taken_at: taken_at.rfc3339(),
+        program: Some(Program::this()),
         budget: Budget {
-            memory_budget_mib: policy.memory_budget_mib,
-            max_concurrent: policy.max_concurrent,
+            memory_budget_mib: budget_mib,
+            max_concurrent: rule.most_at_once(),
+            automatic: policy.queue.max_concurrent.is_none(),
             held_mib,
         },
+        machine,
         holders: queue
             .holders
             .into_iter()
-            .map(|e| queued(e, &taken_at))
+            .zip(usage)
+            .map(|(entry, usage)| StatusEntry {
+                usage,
+                ..queued(entry, &taken_at, reader)
+            })
             .collect(),
         waiters: queue
             .waiters
             .into_iter()
-            .map(|e| queued(Some(e), &taken_at))
+            .map(|e| queued(Some(e), &taken_at, reader))
             .collect(),
         recent: last.into_iter().map(with_answer).collect(),
     })
@@ -200,13 +337,51 @@ pub(crate) fn no_journal(e: std::io::Error) -> Refusal {
     Refusal::unkeyed(format!("cannot read the journal: {e}"))
 }
 
-/// The view of a run that holds a slot or waits, without its command; `None` is a slot that cannot be read.
-pub(crate) fn queued(mut entry: Option<StoredEntry>, taken_at: &Timestamp) -> StatusEntry {
+/// The most bytes of the command of a live run that is shown beside its description.
+const MAX_LIVE_COMMAND: usize = 512;
+const MAX_LIVE_ITEMS: usize = 32;
+
+/// The view of a run that holds a slot or waits, for a person with the start of its command, for another without it and its description, which is never shown alone, and with what it waits for beside its entry; `None` is a slot that cannot be read.
+pub(crate) fn queued(
+    mut entry: Option<StoredEntry>,
+    taken_at: &Timestamp,
+    reader: Reader,
+) -> StatusEntry {
     if let Some(data) = entry.as_mut().and_then(|e| e.data.as_object_mut()) {
-        data.remove("argv");
-        data.remove("argvCut");
+        let argv = data.remove("argv");
+        let was_cut = data.remove("argvCut").is_some_and(|cut| cut != false);
+        if reader == Reader::Any {
+            data.remove("description");
+        } else if let Some(argv) = argv.as_ref().and_then(Value::as_array) {
+            let mut left = MAX_LIVE_COMMAND;
+            let mut shown = Vec::new();
+            for item in argv.iter().filter_map(Value::as_str) {
+                let kept = truncate(item, left);
+                left -= kept.len();
+                shown.push(kept);
+                // More items would be cut as a list, and the entry said not to be whole.
+                if kept.len() < item.len() || left == 0 || shown.len() == MAX_LIVE_ITEMS {
+                    break;
+                }
+            }
+            let whole = shown.iter().map(|item| item.len()).sum::<usize>()
+                == argv
+                    .iter()
+                    .map(|item| item.as_str().map_or(1, str::len))
+                    .sum::<usize>();
+            let is_cut = was_cut || !whole || shown.len() < argv.len();
+            data.insert("argv".into(), shown.into());
+            if is_cut {
+                data.insert("argvCut".into(), true.into());
+            }
+        }
     }
-    view(entry, taken_at)
+    let data = entry.as_mut().and_then(|e| e.data.as_object_mut());
+    let waits_for = data.and_then(|d| d.remove("waitsFor"));
+    StatusEntry {
+        waits_for: waits_for.and_then(|w| serde_json::from_value(w).ok()),
+        ..view(entry, taken_at)
+    }
 }
 
 /// The view of a run that ended, with the sizes of what it printed in place of the text.
@@ -214,18 +389,14 @@ pub(crate) fn ended(mut entry: StoredEntry, taken_at: &Timestamp) -> StatusEntry
     let (omitted, removed) = take_text(&mut entry.data);
     // The names of files are text of the project and of the workload, and the view is read by a model too.
     entry.sets = None;
+    // These are for the journal alone, and their absence is not a cut.
+    if let Some(data) = entry.data.as_object_mut() {
+        for member in ["image", "filled", "specHash", "folder", "allowedOnce"] {
+            data.remove(member);
+        }
+    }
     if let Some(changed) = entry.data.get_mut("changed").and_then(Value::as_object_mut) {
         changed.remove("files");
-    }
-    if let Some(packages) = entry
-        .data
-        .get_mut("packages")
-        .and_then(Value::as_object_mut)
-    {
-        packages.remove("alteredList");
-        packages.remove("doubtedList");
-        packages.remove("looseList");
-        packages.remove("linkedList");
     }
     // What a later version adds to these may be a name too.
     let mut unknown = false;
@@ -234,31 +405,7 @@ pub(crate) fn ended(mut entry: StoredEntry, taken_at: &Timestamp) -> StatusEntry
             unknown |= drop_unknown_text(map, shown);
         }
     }
-    if let Some(packages) = entry
-        .data
-        .get_mut("packages")
-        .and_then(Value::as_object_mut)
-    {
-        // The names of settings are ours; any other text is not known to be.
-        let ours = |name: &str, value: &mut Value| match (name, value) {
-            ("npmrc", settings) => {
-                let known = serde_json::from_value::<Vec<NpmSetting>>(settings.clone()).is_ok();
-                known.then_some(false)
-            }
-            _ => None,
-        };
-        packages.retain(|name, value| match ours(name, value) {
-            Some(cut) => {
-                unknown |= cut;
-                true
-            }
-            None => {
-                let keep = !holds_text(value);
-                unknown |= !keep;
-                keep
-            }
-        });
-    }
+    unknown |= entry.data.get_mut("packages").is_some_and(bare_packages);
     let shown = view(Some(entry), taken_at);
     StatusEntry {
         omitted,
@@ -267,13 +414,56 @@ pub(crate) fn ended(mut entry: StoredEntry, taken_at: &Timestamp) -> StatusEntry
     }
 }
 
+/// Leaves in `packages`, by the name of a manager, numbers, booleans and the first [`MAX_WORDS`] words of its `settings`, each under a
+/// [short](is_short_word) name, for the first [`MAX_MANAGERS`], and says whether anything else than the lists was there. A name of any other form can be the project's.
+fn bare_packages(packages: &mut Value) -> bool {
+    let Some(managers) = packages.as_object_mut() else {
+        return !std::mem::take(packages).is_null();
+    };
+    let mut unknown = false;
+    let mut left = MAX_MANAGERS;
+    managers.retain(|name, one| {
+        let one = one
+            .as_object_mut()
+            .filter(|_| is_short_word(name) && left > 0);
+        let Some(one) = one else {
+            unknown = true;
+            return false;
+        };
+        left -= 1;
+        for list in ["alteredList", "doubtedList", "looseList", "linkedList"] {
+            one.remove(list);
+        }
+        one.retain(|name, value| {
+            let is_shown = match value {
+                Value::Array(words) if name == "settings" => {
+                    let all = words.len();
+                    words.retain(|word| word.as_str().is_some_and(is_short_word));
+                    words.truncate(MAX_WORDS);
+                    unknown |= words.len() < all;
+                    true
+                }
+                value => is_short_word(name) && (value.is_number() || value.is_boolean()),
+            };
+            unknown |= !is_shown;
+            is_shown
+        });
+        true
+    });
+    unknown
+}
+
 /// The output of `status` and `sandbox_status` over this process's data directory, and whether it is a
-/// document: a [`Status`], or [`refused`], which also answers a `recent` over [`MAX_RECENT`].
-pub fn output(recent: Option<usize>) -> (Value, bool) {
+/// document: a [`Status`] on `machine`, or [`refused`], which also answers a `recent` over [`MAX_RECENT`].
+pub fn output(
+    reader: Reader,
+    recent: Option<usize>,
+    machine: fn() -> Option<Machine>,
+) -> (Value, bool) {
     let recent = recent.unwrap_or(DEFAULT_RECENT);
     let read_checked = |dir: PathBuf| {
         check_recent(recent, MAX_RECENT)?;
-        read(&dir, recent)
+        read_for(reader, &dir, recent, machine)
     };
     match data::data_dir().and_then(read_checked) {
         Ok(status) => (
@@ -310,6 +500,8 @@ fn view(entry: Option<StoredEntry>, taken_at: &Timestamp) -> StatusEntry {
         omitted: None,
         clipped,
         verification: None,
+        usage: None,
+        waits_for: None,
     }
 }
 
@@ -455,7 +647,7 @@ fn cut(value: &mut Value, bytes: usize, items: usize) -> bool {
 }
 
 /// The start of `text` that is at most `bytes` long and ends at a character.
-pub(crate) fn truncate(text: &str, bytes: usize) -> &str {
+pub fn truncate(text: &str, bytes: usize) -> &str {
     let mut end = bytes.min(text.len());
     while !text.is_char_boundary(end) {
         end -= 1;
@@ -504,7 +696,7 @@ mod tests {
     fn hold(data: &Path, ceiling_mib: u64) -> (Slot, QueueEntry) {
         let run = RunContext::mint(Entry::Cli, None, false);
         let entry = QueueEntry::waiting(&run, BackendId::AppleContainer, ceiling_mib);
-        let queue = Queue::new(data::queue_dir(data), 4096, 1);
+        let queue = Queue::new(data::queue_dir(data), &Policy::default().queue, || None);
         (queue.acquire(&entry, None).unwrap().0, entry)
     }
 
@@ -585,6 +777,7 @@ mod tests {
             Budget {
                 memory_budget_mib: 4096,
                 max_concurrent: 1,
+                automatic: true,
                 held_mib: 512
             }
         );
@@ -713,9 +906,9 @@ mod tests {
         let stop = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|s| {
             s.spawn(|| {
-                let queue = Queue::new(data::queue_dir(&data), 4096, 1);
+                let queue = Queue::new(data::queue_dir(&data), &Policy::default().queue, || None);
                 let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
-                assert!(queue.acquire_unless(&entry, None, &stopped).is_err());
+                assert!(queue.acquire_unless(&entry, None, None, &stopped).is_err());
             });
             let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let mut status = read(&data, 20);
@@ -767,6 +960,35 @@ mod tests {
             assert_eq!(data["startedAt"], "2026-12-10T14:03:13.123456789Z");
         }
         assert!(!serde_json::to_string(&status).unwrap().contains("SECRET"));
+    }
+
+    /// Class: what a caller says of its run, shown with nothing of what it runs.
+    #[test]
+    fn a_description_of_a_live_run_never_stands_without_its_command() {
+        let of = |argv: Value| {
+            let data = json!({"description": "Runs the tests", "argv": argv});
+            let entry = StoredEntry {
+                id: "ref:unknown:x".into(),
+                sets: None,
+                data,
+            };
+            queued(Some(entry), &Timestamp::now(), Reader::Person)
+                .envelope
+                .unwrap()
+                .data
+        };
+        let short = of(json!(["rm", "-rf", "x"]));
+        assert_eq!(short["argv"], json!(["rm", "-rf", "x"]));
+        assert_eq!(short.get("argvCut"), None);
+        for long in [json!(["sh", "é".repeat(4000)]), json!(vec!["ab"; 3000])] {
+            let long = of(long);
+            assert_eq!(long["argvCut"], true);
+            assert!(
+                (40..2000).contains(&long["argv"].to_string().len()),
+                "{long}"
+            );
+        }
+        assert_eq!(of(json!(null)).get("argv"), None);
     }
 
     #[test]
@@ -887,14 +1109,14 @@ mod tests {
         line["data"]["changed"] = json!({"created": 1, "modified": 0, "deleted": 0, "files": [
             {"path": "MARK", "kind": "created", "size": 1},
         ]});
-        line["data"]["packages"] = json!({"intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1, "loose": 1, "npmrc": ["proxy"],
+        line["data"]["packages"] = json!({"npm": {"intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1, "loose": 1, "settings": ["proxy"],
             "looseList": ["MARK"],
             "alteredList": [{"path": "MARK", "published": "MARK", "integrity": "", "count": 0, "differences": []}],
             "doubtedList": [{"path": "MARK", "why": ["no-name"]}],
-        });
+        }});
         let mut later = line.clone();
         later["data"]["files"]["largest"] = json!("MARK");
-        later["data"]["packages"]["npmrc"] = json!(["MARK"]);
+        later["data"]["packages"]["npm"]["settings"] = json!(["MARK"]);
         later["data"]["changed"]["renamed"] = json!([{"from": "MARK"}]);
         let mut unnamed = fixture("journal-refused-unnamed-project.json");
         let id = unnamed["id"].as_str().unwrap();
@@ -907,7 +1129,7 @@ mod tests {
         let data = &shown.envelope.as_ref().unwrap().data;
         assert_eq!(
             data["packages"],
-            json!({"intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1, "loose": 1, "npmrc": ["proxy"]})
+            json!({"npm": {"intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1, "loose": 1, "settings": ["proxy"]}})
         );
         assert_eq!(
             (&data["files"]["count"], &data["changed"]["created"]),
@@ -915,6 +1137,144 @@ mod tests {
         );
         assert!(status.recent[1].clipped);
         assert_eq!(status.recent[2].project.as_deref(), Some("unnamed-project"));
+    }
+
+    /// What a declaration needs is for the journal: the view has none of it, and does not say that it was cut.
+    #[test]
+    fn the_image_the_filled_and_the_spec_hash_are_not_shown() {
+        let (_t, data) = data();
+        let mut line = fixture("journal-ok.json");
+        line["data"]["image"] = json!({"name": "MARK", "digest": "MARK"});
+        line["data"]["filled"] =
+            json!({"network": "offline", "limits": {}, "masks": ["MARK".repeat(1000)]});
+        line["data"]["specHash"] = json!("MARK");
+        write_journal(&data, &[line]);
+        let status = read_valid(&data);
+        assert!(!status.recent[0].clipped);
+        let shown = &status.recent[0].envelope.as_ref().unwrap().data;
+        for member in ["image", "filled", "specHash", "folder", "allowedOnce"] {
+            assert_eq!(shown.get(member), None, "{member}");
+        }
+        assert!(!serde_json::to_string(&status).unwrap().contains("MARK"));
+    }
+
+    /// Class: text of the project below, or in the place of, the name of a package manager.
+    #[test]
+    fn what_is_shown_of_packages_is_counts_by_manager_and_plain_words() {
+        let (_t, data) = data();
+        let full = json!({
+            "intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1, "loose": 1, "linked": 1, "cut": true,
+            "settings": ["proxy", "strict-ssl"],
+            "alteredList": [{"path": "MARK"}], "doubtedList": [{"path": "MARK"}], "looseList": ["MARK"],
+            "linkedList": [{"path": "MARK", "target": "MARK"}],
+        });
+        let counts = json!({
+            "intact": 3, "altered": 1, "unconfirmed": 2, "doubted": 1, "loose": 1, "linked": 1, "cut": true,
+            "settings": ["proxy", "strict-ssl"],
+        });
+        let one = json!({"intact": 1});
+        let many: serde_json::Map<_, _> =
+            (0..100).map(|n| (format!("m{n}"), one.clone())).collect();
+        let longest = "n".repeat(32);
+        let words = |count| (0..count).map(|n| format!("w{n}")).collect::<Vec<_>>();
+        let managers = |count| -> Value {
+            let all = words(count).into_iter().map(|name| (name, one.clone()));
+            all.collect::<serde_json::Map<_, _>>().into()
+        };
+        // What the entry has, what is shown of it, and whether that is told.
+        let mut cases = vec![
+            (
+                json!({"npm": full, "later": full}),
+                json!({"npm": counts, "later": counts}),
+                false,
+            ),
+            (json!({longest.clone(): one}), json!({longest: one}), false),
+            (
+                json!({"npm": {"intact": 1, "x": "MARK"}}),
+                json!({"npm": one}),
+                true,
+            ),
+            (
+                json!({"npm": {"intact": 1, "x": {"y": 1}}}),
+                json!({"npm": one}),
+                true,
+            ),
+            (
+                json!({"npm": {"intact": 1, "x": [1]}}),
+                json!({"npm": one}),
+                true,
+            ),
+            (
+                json!({"npm": {"intact": 1, "src/MARK": 1}}),
+                json!({"npm": one}),
+                true,
+            ),
+            (
+                json!({"npm": {"intact": 1, "settings": "MARK"}}),
+                json!({"npm": one}),
+                true,
+            ),
+            (
+                json!({"npm": {"settings": ["ca", "MARK", 1, "a b"]}}),
+                json!({"npm": {"settings": ["ca"]}}),
+                true,
+            ),
+            // Eight at most, by those that are words.
+            (
+                json!({"npm": {"settings": words(8)}}),
+                json!({"npm": {"settings": words(8)}}),
+                false,
+            ),
+            (
+                json!({"npm": {"settings": words(9)}, "later": {"settings": words(20)}}),
+                json!({"npm": {"settings": words(8)}, "later": {"settings": words(8)}}),
+                true,
+            ),
+            (
+                json!({"npm": {"settings": ([vec!["MARK".to_owned()], words(8)].concat())}}),
+                json!({"npm": {"settings": words(8)}}),
+                true,
+            ),
+            (managers(8), managers(8), false),
+            (managers(9), managers(8), true),
+            // The form without managers.
+            (
+                json!({"intact": 3, "altered": 1, "npmrc": ["proxy"]}),
+                json!({}),
+                true,
+            ),
+        ];
+        for name in [
+            "MARK",
+            "",
+            &"m".repeat(33),
+            "npm;kind=intact",
+            "a/MARK",
+            "../x",
+            "1a",
+            "a b",
+            "é",
+        ] {
+            cases.push((json!({name: one, "npm": one}), json!({"npm": one}), true));
+        }
+        for (has, shows, told) in cases {
+            let mut line = fixture("journal-ok.json");
+            line["data"]["packages"] = has.clone();
+            write_journal(&data, &[line]);
+            let shown = read_valid(&data).recent.remove(0);
+            assert_eq!(shown.envelope.unwrap().data["packages"], shows, "{has}");
+            assert_eq!(shown.clipped, told, "{has}");
+        }
+        for has in [json!("MARK"), json!(["MARK"]), json!(many)] {
+            let mut line = fixture("journal-ok.json");
+            line["data"]["packages"] = has.clone();
+            write_journal(&data, &[line]);
+            let shown = read_valid(&data).recent.remove(0);
+            assert!(shown.clipped, "{has}");
+            let shown = shown.envelope.unwrap().data["packages"].clone();
+            assert!(!shown.to_string().contains("MARK"));
+            assert!(shown.as_object().is_none_or(|all| all.len() <= 8));
+        }
     }
 
     /// Class: an entry of any size, in any member, known or not.
@@ -1036,8 +1396,15 @@ mod tests {
             refusal: None,
             summary: "MARK".into(),
             reasons: Vec::new(),
-            signed: 1,
+            vouched: serde_json::from_value(json!({
+                "npm": {"signed": 1, "MARK": 2}, "MARK": {"signed": 1}, "a;MARK": {"none": 1}, "later": {"locked": 3},
+            }))
+            .unwrap(),
+            outside_lockfile: [("npm", 1), ("MARK", 2), ("a;MARK", 3)]
+                .map(|(name, count)| (name.to_owned(), count))
+                .into(),
             excepted: 0,
+            test_files: 3,
         };
         journal::record_verification(&data, &one).unwrap();
         one.result = VerifyResult::Differs;
@@ -1050,6 +1417,13 @@ mod tests {
             VerifyResult::Differs
         );
         assert!(!serde_json::to_string(&entry).unwrap().contains("MARK"));
+        assert_eq!(
+            serde_json::to_value(&entry.verification.as_ref().unwrap().vouched).unwrap(),
+            json!({"npm": {"signed": 1}, "later": {"locked": 3}})
+        );
+        let brief = serde_json::to_value(entry.verification.as_ref().unwrap()).unwrap();
+        assert_eq!(brief["outsideLockfile"], json!({"npm": 1}));
+        assert_eq!(brief["testFiles"], json!(3));
         let whole = crate::run_data::read(&data, &run.local_name)
             .unwrap()
             .unwrap();
@@ -1069,10 +1443,142 @@ mod tests {
         let later = text.replace(r#""formatVersion":1"#, r#""formatVersion":2"#);
         assert_ne!(later, text);
         std::fs::write(&path, later).unwrap();
-        assert_eq!(shown().verification.unwrap().result, VerifyResult::None);
+        let none = shown().verification.unwrap();
+        assert_eq!((none.result, none.vouched.len()), (VerifyResult::None, 0));
+        assert_eq!(none.outside_lockfile.len(), 0);
+        assert_eq!(none.test_files, 0);
         // Answers that cannot be read hide no run.
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink("/nowhere", &path).unwrap();
         assert_eq!(shown().verification, None);
+    }
+
+    /// The machine, the use of a holder and what a waiter waits for are beside their entries, and the reader makes no folder.
+    #[test]
+    fn the_machine_and_what_the_runs_use_are_shown() {
+        let (_t, data) = data();
+        let (slot, _) = hold(&data, 512);
+        let machine = |available_mib| {
+            move || {
+                Some(Machine {
+                    memory_mib: 24576,
+                    available_mib,
+                    pressure: Pressure::Normal,
+                    processors: 12,
+                })
+            }
+        };
+        let read = |available_mib| {
+            let status = read_on(&data, 0, machine(available_mib)).unwrap();
+            let value = serde_json::to_value(&status).unwrap();
+            let errors = schema_errors(&schema_of(Document::Status), &value);
+            assert!(errors.is_empty(), "{errors:?}");
+            value
+        };
+        let shown = read(20000);
+        assert!(!data.join("usage").exists());
+        assert_eq!(
+            shown["budget"],
+            json!({"memoryBudgetMiB": 4096, "maxConcurrent": 4, "automatic": true, "heldMiB": 512})
+        );
+        assert_eq!(
+            shown["machine"],
+            json!({"memoryMiB": 24576, "availableMiB": 20000, "pressure": "normal", "roomFor": 3})
+        );
+        assert!(shown["holders"][0].get("usage").is_none());
+        // A tenth, one more, and the whole of the one at work, which has said nothing yet.
+        assert_eq!(read(2458 + 640 + 639)["machine"]["roomFor"], 0);
+        slot.uses(crate::backend::Used {
+            memory: Some(3 << 20),
+            host: 240 << 20,
+        });
+        // Said after the queue was read, and so not part of what is shown.
+        let later = read_on(&data, 0, || {
+            slot.uses(crate::backend::Used {
+                memory: None,
+                host: 600 << 20,
+            });
+            machine(2458 + 640 + 639)()
+        });
+        let shown = serde_json::to_value(later.unwrap()).unwrap();
+        assert_eq!(shown["machine"]["roomFor"], 1);
+        let usage = &shown["holders"][0]["usage"];
+        assert_eq!(
+            (&usage["memoryMiB"], &usage["hostMiB"]),
+            (&json!(3), &json!(240))
+        );
+
+        // Native runs are the usual ones: one beside the container run, and none beside another of theirs.
+        let mut policy = Policy::default();
+        policy.backends.allowed.push(BackendId::MacosNative);
+        policy.backends.default = BackendId::MacosNative;
+        let text = serde_json::to_string(&policy).unwrap();
+        std::fs::write(data::policy_path(&data), text).unwrap();
+        assert_eq!(read(20000)["machine"]["roomFor"], 1);
+        let mut native = fixture("queue-holder.json");
+        native["data"]["backend"] = json!("macos-native");
+        std::fs::write(data.join("queue/slot-0"), native.to_string()).unwrap();
+        assert_eq!(read(20000)["machine"]["roomFor"], 0);
+
+        let mut waiter = fixture("queue-waiter.json");
+        for (word, want) in [("memory", json!("memory")), ("a later word", Value::Null)] {
+            waiter["data"]["waitsFor"] = json!(word);
+            let entry = serde_json::from_value(waiter.clone()).unwrap();
+            let shown = queued(Some(entry), &Timestamp::now(), Reader::Any);
+            assert!(
+                shown
+                    .envelope
+                    .as_ref()
+                    .unwrap()
+                    .data
+                    .get("waitsFor")
+                    .is_none()
+            );
+            assert_eq!(serde_json::to_value(&shown).unwrap()["waitsFor"], want);
+        }
+    }
+
+    #[test]
+    fn a_number_in_the_policy_is_a_limit_and_never_more_than_four() {
+        let (_t, data) = data();
+        let mut policy = Policy::default();
+        for (number, want) in [(1, 1), (9, 4)] {
+            policy.queue.max_concurrent = Some(number);
+            std::fs::write(
+                data::policy_path(&data),
+                serde_json::to_string(&policy).unwrap(),
+            )
+            .unwrap();
+            let machine = Machine {
+                memory_mib: 24576,
+                available_mib: 20000,
+                pressure: Pressure::Normal,
+                processors: 12,
+            };
+            let budget = read_on(&data, 0, || Some(machine)).unwrap().budget;
+            assert_eq!((budget.max_concurrent, budget.automatic), (want, false));
+        }
+    }
+
+    #[test]
+    fn a_version_says_its_age_from_ninety_days_on() {
+        let now = Timestamp::parse("2026-12-10T12:00:00Z").unwrap();
+        for (day, old_days) in [
+            (Some("2026-12-10"), None),
+            (Some("2026-09-12"), None),
+            (Some("2026-09-11"), Some(90)),
+            // A clock that was set back, and what is no day.
+            (Some("2027-01-01"), None),
+            (Some("yesterday"), None),
+            (None, None),
+        ] {
+            let program = Program::built_on(day, &now);
+            assert_eq!(program.old_days, old_days, "{day:?}");
+            assert_eq!(
+                program.built.is_some(),
+                day.is_some_and(|d| d != "yesterday")
+            );
+            assert_eq!(program.old().is_some(), old_days.is_some());
+        }
     }
 }

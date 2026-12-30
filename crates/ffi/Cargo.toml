@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "The core of explosive-sandbox as a library Swift calls, through UniFFI."
+description = "What the macOS app links: the core through UniFFI, and the command line."
 publish.workspace = true
 
 [lib]
@@ -20,6 +20,8 @@ required-features = ["bindgen"]
 bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
 
 [dependencies]
+# The command line, which the app's executable is too.
+explosive-sandbox = { path = "../.." }
 explosive-sandbox-core = { path = "../core" }
 serde.workspace = true
 serde_json.workspace = true

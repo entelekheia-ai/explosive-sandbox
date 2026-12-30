@@ -1,18 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The core as the macOS app calls it, through UniFFI.
+//! The core as the macOS app calls it, through UniFFI, and the command line, which its executable is when it is started as
+//! `explosive-sandbox`.
 //!
-//! Every function but [`is_run_name`] and [`data_dir`] blocks: on the disk, and [`status`] and [`run`] on the
-//! locks of the queue and the journal too. The doc comments are copied into the Swift source.
+//! Every function but [`is_run_name`], [`most_at_once`], [`check_certificate_texts`] and [`data_dir`] blocks: on the disk, and [`status`], [`run`] and [`answers`] on the
+//! locks of the queue and the journal too, [`container_program`] on the check of a signature. The doc comments are copied into the Swift source.
 
+mod command;
 mod entry;
 mod run;
+mod what_ran;
 
 use std::path::Path;
 
-use explosive_sandbox_core::{context, data, document, policy, run_data, status as core_status};
+use explosive_sandbox_core::{
+    admission, certificate, context, data, document, policy, program, run_data,
+    status as core_status,
+};
 
-pub use entry::{Enforcement, Entry, Omitted};
+pub use entry::{Enforcement, Entry, Omitted, Usage, WaitsFor};
 pub use run::{ChangedFile, Run, RunText};
+pub use what_ran::{
+    Answer, Answers, Changes, Declared, PackageCounts, Place, Reason, Step, Vouched, WhatRan,
+};
 
 uniffi::setup_scaffolding!();
 
@@ -55,6 +64,9 @@ pub struct Status {
     pub taken_at: String,
     /// What the policy lets the queue admit, and how much of it is taken.
     pub budget: Budget,
+    /// The machine's memory; absent when it cannot be read.
+    #[uniffi(default = None)]
+    pub machine: Option<Machine>,
     /// One per held slot, in slot order.
     pub holders: Vec<Entry>,
     /// The runs that wait for a slot, in no meaningful order.
@@ -68,11 +80,33 @@ pub struct Status {
 pub struct Budget {
     /// Total memory, in MiB, that concurrent runs may hold.
     pub memory_budget_mib: u64,
-    /// How many runs may execute at once.
+    /// The most runs that can be at work at once: by the policy, the processors of the machine, and four at the most.
     pub max_concurrent: u32,
+    /// Whether the policy gives no number of its own.
+    #[uniffi(default = false)]
+    pub automatic: bool,
     /// The memory the holders reserve, in MiB. A holder whose ceiling cannot be told counts as the whole
     /// budget, so this can be above `memory_budget_mib`.
     pub held_mib: u64,
+}
+
+/// The memory of the machine.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Machine {
+    pub memory_mib: u64,
+    /// What a new process could take, in MiB.
+    pub available_mib: u64,
+    pub pressure: Pressure,
+    /// How many more runs that ask for no ceiling and no backend of their own would enter now.
+    pub room_for: u32,
+}
+
+/// How short of memory macOS says that the machine is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum Pressure {
+    Normal,
+    Warning,
+    Critical,
 }
 
 /// The text of a policy file, and why it is not a valid policy.
@@ -121,6 +155,21 @@ pub fn data_dir() -> Result<String, CoreError> {
         })
 }
 
+/// The absolute path of `container`, looked for only where Apple's installer and Homebrew put it. Its signature is checked
+/// before the first answer, and again when the file has changed.
+///
+/// Refuses with key `setup` when there is none, when the signature of the one found is not valid, and when that could not
+/// be told. Blocks for ten seconds at most.
+#[uniffi::export]
+pub fn container_program() -> Result<String, CoreError> {
+    let program = program::container()?;
+    Ok(program
+        .path
+        .to_str()
+        .expect("the places are UTF-8")
+        .to_owned())
+}
+
 /// The status of the data directory `data_dir`, with at most `recent` runs that ended.
 ///
 /// Refuses when `data_dir` is not absolute, when `recent` is over 250, when another user can change the data directory, the queue or the
@@ -129,7 +178,9 @@ pub fn data_dir() -> Result<String, CoreError> {
 pub fn status(data_dir: String, recent: u32) -> Result<Status, CoreError> {
     // On every target this is built for, a `u32` fits; what does not is over the limit anyway.
     let recent = usize::try_from(recent).unwrap_or(usize::MAX);
-    let status = core_status::read(absolute(&data_dir)?, recent)?;
+    let data = absolute(&data_dir)?;
+    let person = core_status::Reader::Person;
+    let status = core_status::read_for(person, data, recent, explosive_sandbox::machine)?;
     let entries = |of: Vec<_>| of.into_iter().map(Entry::from).collect();
     Ok(Status {
         format_version: status.format_version,
@@ -137,12 +188,29 @@ pub fn status(data_dir: String, recent: u32) -> Result<Status, CoreError> {
         budget: Budget {
             memory_budget_mib: status.budget.memory_budget_mib,
             max_concurrent: status.budget.max_concurrent,
+            automatic: status.budget.automatic,
             held_mib: status.budget.held_mib,
         },
+        machine: status.machine.map(|m| Machine {
+            memory_mib: m.memory_mib,
+            available_mib: m.available_mib,
+            pressure: match m.pressure {
+                admission::Pressure::Normal => Pressure::Normal,
+                admission::Pressure::Warning => Pressure::Warning,
+                admission::Pressure::Critical => Pressure::Critical,
+            },
+            room_for: m.room_for,
+        }),
         holders: entries(status.holders),
         waiters: entries(status.waiters),
         recent: entries(status.recent),
     })
+}
+
+/// The most runs that are at work at once, whatever the policy says and however large the machine is. Does not block.
+#[uniffi::export]
+pub fn most_at_once() -> u32 {
+    admission::MOST_AT_ONCE
 }
 
 /// The run of the data directory `data_dir` named `local_name`, with its command and what it printed: a run that
@@ -156,6 +224,22 @@ pub fn status(data_dir: String, recent: u32) -> Result<Status, CoreError> {
 #[uniffi::export]
 pub fn run(data_dir: String, local_name: String) -> Result<Option<Run>, CoreError> {
     Ok(run_data::read(absolute(&data_dir)?, &local_name)?.map(Run::from))
+}
+
+/// The answers of `verify` kept in the data directory `data_dir` about the run with the identifier `id`, its whole one. It reads no run: `run` gives
+/// the same with one.
+///
+/// Refuses when `data_dir` is not absolute, when another user can change it or the journal, or when the journal cannot be read.
+#[uniffi::export]
+pub fn answers(data_dir: String, id: String) -> Result<Answers, CoreError> {
+    Ok(run_data::answers(absolute(&data_dir)?, &id)?.into())
+}
+
+/// Refuses, saying why, what `certificate save` does not take as the two texts of a declaration: an empty one, one that is too long, and one with a
+/// line break or another character that is not seen as it is. Does not block.
+#[uniffi::export]
+pub fn check_certificate_texts(about: String, reading: String) -> Result<(), CoreError> {
+    Ok(certificate::Request { about, reading }.check()?)
 }
 
 /// Whether `name` has the form of a run's `local_name`, of this version or an older one. It does not say that
@@ -229,6 +313,7 @@ mod tests {
                     "run",
                     run(p(), "r1-0-20261210T140311123456789Z".into()).err(),
                 ),
+                ("answers", answers(p(), "ref:folder:a".into()).err()),
                 ("validate", validate(spec.into(), p()).err()),
                 ("read_policy", read_policy(p()).err()),
                 ("write_policy", write_policy(p(), valid_policy()).err()),

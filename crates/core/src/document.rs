@@ -6,6 +6,7 @@ use std::path::Path;
 use schemars::{JsonSchema, schema_for};
 use serde::de::DeserializeOwned;
 
+use crate::certificate::Declaration;
 use crate::data;
 use crate::policy::{self, MAX_POLICY_BYTES, Policy, Refusal, bad_policy, no_policy, resolve};
 use crate::spec::RunSpec;
@@ -22,6 +23,7 @@ pub enum Document {
     QueueEntry,
     JournalEntry,
     Status,
+    Declaration,
 }
 
 /// The JSON Schema of a document, as a JSON value.
@@ -40,6 +42,7 @@ pub fn schema_of(document: Document) -> serde_json::Value {
             schema
         }
         Document::Status => render::<Status>(),
+        Document::Declaration => render::<Declaration>(),
     }
 }
 
@@ -48,7 +51,14 @@ pub fn schema_errors(schema: &serde_json::Value, instance: &serde_json::Value) -
     let validator = jsonschema::validator_for(schema).expect("a generated schema compiles");
     validator
         .iter_errors(instance)
-        .map(|e| format!("{}: {e}", e.instance_path()))
+        .map(|e| {
+            let path = e.instance_path().to_string();
+            // A value there can be a secret, and what is said goes to a model and into the journal.
+            match path.is_empty() || path.starts_with("/env") {
+                true => format!("{path}: {}", e.masked()),
+                false => format!("{path}: {e}"),
+            }
+        })
         .collect()
 }
 
@@ -78,7 +88,6 @@ fn read_text<T: DeserializeOwned>(document: Document, name: &str, text: &str) ->
     let instance = match serde_json::from_str::<serde_json::Value>(text) {
         Ok(instance) => instance,
         Err(e) => {
-            let e = read.err().unwrap_or(e);
             return Err(format!("{name} is not valid JSON: {e}"));
         }
     };
@@ -92,6 +101,11 @@ fn read_text<T: DeserializeOwned>(document: Document, name: &str, text: &str) ->
     read.map_err(|e| format!("{name} cannot be read: {e}"))
 }
 
+/// The run spec that `text` holds, or why it is none, without the value of any variable.
+pub fn read_spec(text: &str) -> Result<RunSpec, String> {
+    read_text(Document::RunSpec, "spec", text)
+}
+
 /// Reads spec text, then `check()`s and `resolve()`s it against the policy; returns the policy too,
 /// because a run needs its masks and queue budget. A repeated key in the text is refused, and what does not
 /// match the schema is named by its path.
@@ -99,9 +113,19 @@ pub fn validate_text(
     text: &str,
     policy_path: &Path,
 ) -> Result<(Policy, policy::ResolvedRun), Refusal> {
-    let spec: RunSpec = read_text(Document::RunSpec, "spec", text).map_err(Refusal::unkeyed)?;
+    validate_with(text, policy_path, None)
+}
+
+/// [`validate_text`], where a person let this one call use the project at `once`, a canonical path.
+pub fn validate_with(
+    text: &str,
+    policy_path: &Path,
+    once: Option<&Path>,
+) -> Result<(Policy, policy::ResolvedRun), Refusal> {
+    let spec = read_spec(text).map_err(Refusal::unkeyed)?;
     spec.check()?;
-    let policy = Policy::load(policy_path)?;
+    let mut policy = Policy::load(policy_path)?;
+    policy.once.extend(once.map(Path::to_owned));
     // Refused here, with the malformed policy, so `run`, `validate` and every MCP call refuse an
     // unknown variable alike.
     policy::ContainerService::effective(&policy)?;
@@ -168,6 +192,60 @@ pub fn write_policy(path: &Path, text: &str) -> Result<(), Refusal> {
     data::replace_private(path, text.as_bytes())
 }
 
+/// Adds `folder`, a canonical path, to `projectPaths` of the policy file at `path`, and changes nothing else of its text. Nothing is
+/// written when the policy admits it already.
+///
+/// # Errors
+///
+/// As [`read_policy`] and [`write_policy`]; key `policy` too when the file is no valid policy, and when `folder` is no text.
+pub fn allow_folder(path: &Path, folder: &Path) -> Result<(), Refusal> {
+    #[derive(serde::Deserialize)]
+    struct Paths<'a> {
+        #[serde(borrow, rename = "projectPaths")]
+        paths: Option<&'a serde_json::value::RawValue>,
+    }
+    let PolicyText { text, refusal } = read_policy(path)?;
+    if let Some(refusal) = refusal {
+        return Err(refusal);
+    }
+    if check_policy(&text)?.admits_project(folder) {
+        return Ok(());
+    }
+    let folder = folder
+        .to_str()
+        .ok_or_else(|| bad_policy("the folder's path is no text"))?;
+    let new = serde_json::Value::from(folder).to_string();
+    let Paths { paths } =
+        serde_json::from_str(&text).map_err(|_| bad_policy("it cannot be read again"))?;
+    let (at, new) = match paths {
+        Some(paths) => {
+            let list = paths.get();
+            // Where the list is in the text it was read from.
+            let start = list.as_ptr() as usize - text.as_ptr() as usize;
+            let body = list[..list.len() - 1].trim_end();
+            // As the item before it stands: on a line of its own or not.
+            let lead = match body.rfind('\n') {
+                Some(line) => {
+                    let line = &body[line..];
+                    line[..line.len() - line[1..].trim_start().len()].to_owned()
+                }
+                None => String::new(),
+            };
+            let new = match body {
+                "[" => new,
+                _ if lead.is_empty() => format!(", {new}"),
+                _ => format!(",{lead}{new}"),
+            };
+            (start + body.len(), new)
+        }
+        None => {
+            let start = text.find('{').map_or(0, |at| at + 1);
+            (start, format!("\n  \"projectPaths\": [{new}],"))
+        }
+    };
+    write_policy(path, &format!("{}{new}{}", &text[..at], &text[at..]))
+}
+
 /// The output of `validate` and `sandbox_validate`: `{ok: true, resolved}` or `{ok: false, refusal}`,
 /// and whether it is the first.
 pub fn validate_output(result: Result<policy::ResolvedRun, Refusal>) -> (serde_json::Value, bool) {
@@ -226,6 +304,7 @@ mod tests {
     #[test]
     fn run_spec_round_trips() {
         let spec = RunSpec {
+            description: None,
             secure: false,
             argv: vec!["python".into(), "-c".into(), "1".into()],
             project: Some("/abs/project".into()),
@@ -286,8 +365,9 @@ mod tests {
                 queued_ms: 1,
                 stdout: "o".into(),
                 stderr: "e".into(),
-                truncated: true,
+                cut: vec![crate::verdict::Cut::Stdout],
                 changed_files: vec![ChangedFile {
+                    bytes: None,
                     path: "a".into(),
                     content: None,
                     truncated: false,

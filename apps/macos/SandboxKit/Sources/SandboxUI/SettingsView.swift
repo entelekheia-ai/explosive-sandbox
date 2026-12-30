@@ -2,47 +2,91 @@
 import SandboxKit
 import SwiftUI
 
-/// The settings in two parts: the app's own, and the policy.
-public struct SettingsTabs<General: View, Policy: View>: View {
+/// The settings in three parts: the app's own, the two permissions, and the rest of the policy.
+///
+/// The last two edit one draft, so what a save asks and what is typed and not added belong to both.
+public struct SettingsTabs<General: View>: View {
   private let general: General
-  private let policy: Policy
+  private let state: PolicyState
+  private let status: PolicyView.Status
+  private let actions: PolicyView.Actions
+  @State private var pending: [PolicyList: Exact] = [:]
 
-  public init(@ViewBuilder general: () -> General, @ViewBuilder policy: () -> Policy) {
+  public init(
+    state: PolicyState, status: PolicyView.Status, actions: PolicyView.Actions, @ViewBuilder general: () -> General
+  ) {
     self.general = general()
-    self.policy = policy()
+    self.state = state
+    self.status = status
+    self.actions = actions
   }
 
   public var body: some View {
     TabView {
       general.frame(maxHeight: .infinity, alignment: .top).tabItem { Text(verbatim: "General") }
-      policy.tabItem { Text(verbatim: "Policy") }
+      policy(.permissions).tabItem { Text(verbatim: "Permissions") }
+      policy(.limits).tabItem { Text(verbatim: "Policy") }
     }
     .padding(.top, 10).frame(width: 580, height: 640)
+    .sheet(isPresented: Binding(get: { status.question != nil }, set: { if !$0 { actions.keepEditing() } })) {
+      if let question = status.question {
+        PolicyQuestionView(question: question, isSaving: status.isSaving, actions: actions)
+      }
+    }
+  }
+
+  private func policy(_ part: PolicyPart) -> some View {
+    PolicyView(part, state: state, status: status, actions: actions, pending: $pending)
   }
 }
 
-/// The app's settings: the icon in the Dock, the notice of a long run, and the acknowledgements.
+/// The app's settings: Claude Code, the icon in the Dock, the notice of a long run, and the acknowledgements.
 public struct SettingsView: View {
   @Binding private var dockIcon: DockIcon
   @Binding private var isOn: Bool
   @Binding private var thresholdMs: UInt64
   private let isRefused: Bool
   private let openSystemSettings: () -> Void
+  private let openConnect: () -> Void
+  private let updates: Updates?
+  private let openLicences: () -> Void
+
+  /// Looking for new versions, in an app that can.
+  public struct Updates {
+    let isAutomatic: Binding<Bool>
+    let check: () -> Void
+
+    public init(isAutomatic: Binding<Bool>, check: @escaping () -> Void) {
+      self.isAutomatic = isAutomatic
+      self.check = check
+    }
+  }
 
   /// `isRefused` says that macOS does not let the app show notices.
   public init(
     dockIcon: Binding<DockIcon>, isOn: Binding<Bool>, thresholdMs: Binding<UInt64>, isRefused: Bool,
-    openSystemSettings: @escaping () -> Void
+    openSystemSettings: @escaping () -> Void, openConnect: @escaping () -> Void,
+    updates: Updates?, openLicences: @escaping () -> Void
   ) {
+    self.updates = updates
+    self.openLicences = openLicences
     _dockIcon = dockIcon
     _isOn = isOn
     _thresholdMs = thresholdMs
     self.isRefused = isRefused
     self.openSystemSettings = openSystemSettings
+    self.openConnect = openConnect
   }
 
   public var body: some View {
     Form {
+      Section {
+        HStack {
+          Text(verbatim: "Claude Code and other harnesses")
+          Spacer(minLength: 8)
+          Button(action: openConnect) { Text(verbatim: "Connect…") }
+        }
+      }
       Section {
         Picker(selection: $dockIcon) {
           ForEach(DockIcon.allCases, id: \.self) { Text(verbatim: words($0)).tag($0) }
@@ -73,16 +117,23 @@ public struct SettingsView: View {
         Note("A notice has the project's name, the verdict and the duration. It never has the command or the output.")
           .frame(maxWidth: .infinity, alignment: .leading)
       }
-      Section {
-        VStack(alignment: .leading, spacing: 2) {
-          Text(verbatim: "UniFFI")
-          Text(verbatim: "Mozilla Public License 2.0").font(.callout).foregroundStyle(.secondary)
-          Link(destination: URL(string: "https://github.com/mozilla/uniffi-rs")!) {
-            Text(verbatim: "github.com/mozilla/uniffi-rs").font(.callout)
-          }
+      if let updates {
+        Section {
+          Toggle(isOn: updates.isAutomatic) { Text(verbatim: "Look for new versions") }
+          Button(action: updates.check) { Text(verbatim: "Look now…") }
+        } header: {
+          Text(verbatim: "Updates")
+        } footer: {
+          Note("Looking asks GitHub, which sees your address and the app's version, and nothing of your runs. The app looks only while it is open.")
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+      }
+      Section {
+        Button(action: openLicences) { Text(verbatim: "Open the licences…") }
       } header: {
         Text(verbatim: "Acknowledgements")
+      } footer: {
+        Note("Of the libraries that are in this app.").frame(maxWidth: .infinity, alignment: .leading)
       }
     }
     .formStyle(.grouped)

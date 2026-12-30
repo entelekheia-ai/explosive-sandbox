@@ -25,7 +25,7 @@ fn image(path: PathBuf, device: &str, mounts: Vec<PathBuf>) -> Attached {
 /// The sweep detaches (by the target `detach` is given: a mounted image's mount point, an unmounted
 /// one's device) an image only when it is a dead run's own: its backing file is exactly
 /// `<root>/<id>/disk.sparseimage` or one of its mount points is exactly `<root>/<id>/disk`, and the
-/// run id's host is gone. A live run's image, a path that only shares a prefix, a nested path, a path
+/// run id is one of those given. A live run's image, a path that only shares a prefix, a nested path, a path
 /// outside the container root and a directory that is not a run id are never touched — the paths are
 /// compared, never resolved, so nothing inside a run directory is followed.
 #[test]
@@ -80,7 +80,8 @@ fn only_the_images_of_dead_runs_under_the_root_are_detached() {
     ];
 
     let detached = RefCell::new(Vec::new());
-    detach_orphan_images(root, &attached, &|dev| {
+    let runs = [dead.clone(), dead_too];
+    detach_orphan_images(root, &runs, &attached, &|dev| {
         detached.borrow_mut().push(dev.to_owned())
     });
 
@@ -106,7 +107,7 @@ fn a_dead_runs_mount_point_is_enough() {
         vec![root.join(&dead).join(MOUNT_DIR)],
     )];
     let detached = RefCell::new(Vec::new());
-    detach_orphan_images(root, &attached, &|dev| {
+    detach_orphan_images(root, std::slice::from_ref(&dead), &attached, &|dev| {
         detached.borrow_mut().push(dev.to_owned())
     });
     assert_eq!(
@@ -164,9 +165,10 @@ mod attached {
         let run = root.join(id);
         std::fs::create_dir_all(run.join(MOUNT_DIR)).unwrap();
         let image = run.join(IMAGE_FILE);
-        assert!(hdiutil(&[
+        let create = [
             "create",
             "-quiet",
+            "-ov",
             "-size",
             "8m",
             "-type",
@@ -176,7 +178,9 @@ mod attached {
             "-volname",
             "es-test",
             image.to_str().unwrap(),
-        ]));
+        ];
+        // It fails now and then when another image was attached a moment before.
+        assert!((0..3).any(|_| hdiutil(&create)));
         assert!(hdiutil(&[
             "attach",
             "-quiet",
@@ -233,7 +237,10 @@ mod attached {
                 &id,
                 &run_with(DiskMode::Soft),
                 &Policy::default(),
-                &|id| stopped.borrow_mut().push(id.to_owned()),
+                &|id| {
+                    stopped.borrow_mut().push(id.to_owned());
+                    true
+                },
             )
             .unwrap();
             drop(stage);
@@ -275,6 +282,46 @@ mod attached {
         );
     }
 
+    /// The container of one dead run is still up: its image and its directory stay, and those of another go
+    /// all the same.
+    #[test]
+    fn an_orphan_that_is_still_up_keeps_its_own_image_only() {
+        let _serial = crate::stage::hard_disk_tests::serial();
+        let t = tempfile::tempdir().unwrap();
+        let root = data::canonical(t.path());
+        let [dead, up] = [1, 2].map(|n| format!("r{}-{n}-0", dead_pid()));
+        let got = std::panic::catch_unwind(|| {
+            for id in [&dead, &up] {
+                leave_attached(&root, id);
+            }
+            remove_orphan_stages(&root, &|id| id != up);
+        });
+        let names = crate::stage::names_in(&root).unwrap();
+        let held = root.join(&up).join(MOUNT_DIR).join("project/f").exists();
+        let left = detach_all_under(&root);
+        assert!(got.is_ok());
+        assert_eq!((names, held, left), (vec![up], true, 1));
+    }
+
+    /// The image of a stage that was kept stays attached after its drop, and the next sweep detaches it.
+    #[test]
+    fn the_image_of_a_stage_that_was_kept_stays_until_the_next_sweep() {
+        let _serial = crate::stage::hard_disk_tests::serial();
+        let t = tempfile::tempdir().unwrap();
+        let data = data::canonical(t.path());
+        let root = data::container_root(&data);
+        let id = RunContext::mint(crate::state::Entry::Cli, None, false).local_name;
+        let hard = run_with(DiskMode::Hard);
+        let stage = container_stage(&data, &id, &hard, &Policy::default(), &|_| true).unwrap();
+        stage.keep();
+        drop(stage);
+        let held = root.join(&id).join(MOUNT_DIR).join("project/a").exists();
+        remove_orphan_stages(&root, &|_| true);
+        let left = detach_all_under(&data);
+        assert_eq!((held, left), (true, 0));
+        assert!(crate::stage::names_in(&root).unwrap().is_empty());
+    }
+
     /// A hard run's container stage is built on a disk image of `diskMiB`: its project is on another
     /// volume than its run directory, and the stage's drop leaves nothing attached.
     #[test]
@@ -290,7 +337,7 @@ mod attached {
                 &id,
                 &run_with(DiskMode::Hard),
                 &Policy::default(),
-                &|_| {},
+                &|_| true,
             )
             .unwrap();
             let dev = |q: &Path| std::fs::metadata(q).unwrap().dev();

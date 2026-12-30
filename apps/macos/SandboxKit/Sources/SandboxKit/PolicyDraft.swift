@@ -82,6 +82,27 @@ public enum PolicyChoice: Sendable {
   }
 }
 
+/// What needs a person's word before an agent's run does it.
+public enum PolicyPermission: CaseIterable, Sendable {
+  /// A comparison of a run may ask the public registries about its packages.
+  case verifyNetwork
+  /// Apple's container system may be started for a run.
+  case containerService
+
+  public enum Choice: CaseIterable, Sendable { case ask, allow, never }
+
+  var path: [String] { self == .verifyNetwork ? ["verifyNetwork"] : ["containerService"] }
+
+  /// The word of the file for `choice`.
+  func word(_ choice: Choice) -> Exact {
+    switch choice {
+    case .ask: return self == .verifyNetwork ? "ask" : "refuse"
+    case .allow: return self == .verifyNetwork ? "allow" : "start"
+    case .never: return "never"
+    }
+  }
+}
+
 /// A policy file as it was opened, and the edits made to it since.
 ///
 /// Only what is edited changes: a key the file leaves out stays out, and one not known here stays as it is. A value
@@ -89,6 +110,11 @@ public enum PolicyChoice: Sendable {
 public struct PolicyDraft: Equatable, Sendable {
   /// Whether a run could work in a container before the edits.
   public var usesContainers: Bool { applied[PolicyList.backends.path]?.words?.contains("apple-container") == true }
+
+  /// Whether every check of packages stayed offline before the edits.
+  var asksNoRegistry: Bool {
+    applied[PolicyPermission.verifyNetwork.path]?.word == PolicyPermission.verifyNetwork.word(.never)
+  }
 
   /// The text that was opened.
   let opened: Exact
@@ -137,12 +163,50 @@ public struct PolicyDraft: Equatable, Sendable {
 
   public mutating func set(_ choice: PolicyChoice, to word: Exact) { set(.string(word), at: choice.path) }
 
-  private subscript(path: [String]) -> JSON? { now[path] ?? applied[path] }
+  public func choice(of permission: PolicyPermission) -> PolicyPermission.Choice? {
+    // The core leaves a key out where it says "ask".
+    guard let word = self[permission.path]?.word else { return .ask }
+    return PolicyPermission.Choice.allCases.first { permission.word($0) == word }
+  }
+
+  /// Sets `permission`. "Ask" is what applies with no key, so none is written for it where the file had none, and the
+  /// one that version 0.2.0 does not know is taken out.
+  public mutating func set(_ permission: PolicyPermission, to choice: PolicyPermission.Choice) {
+    guard choice != self.choice(of: permission) else { return }
+    let isLeftOut = choice == .ask && (permission == .verifyNetwork || before[permission.path] == nil)
+    now[permission.path] = isLeftOut ? nil : .string(permission.word(choice))
+  }
+
+  private static let atOnce = ["queue", "maxConcurrent"]
+
+  /// The most runs at once; nothing for as many as the machine has room for.
+  public var mostAtOnce: UInt64? { self[Self.atOnce]?.whole }
+
+  public mutating func setMostAtOnce(_ number: UInt64?) {
+    guard number != mostAtOnce else { return }
+    if let number { set(.unsigned(number), at: Self.atOnce) } else { now[Self.atOnce] = nil }
+  }
+
+  private subscript(path: [String]) -> JSON? {
+    // What applies was read from the file, so it has the value of a key that was taken out since.
+    now[path] ?? (before[path] == nil ? applied[path] : nil)
+  }
 
   private mutating func set(_ value: JSON, at path: [String]) {
     // The core wants an object whole: one the file leaves out comes in with what applies for its other keys.
     if path.count > 1, now[[path[0]]] == nil, let whole = applied[[path[0]]] { now[[path[0]]] = whole }
     now[path] = value
+  }
+}
+
+/// The versions before the app, as an open session of them reads the policy.
+enum OldPolicy {
+  /// Whether version 0.2.0 refuses every run under the policy `text`, for a key or a value that came after it, or for the
+  /// number of runs at once, which it needs.
+  static func refuses(_ text: String) -> Bool {
+    guard let policy = JSON(text: text) else { return true }
+    return policy[["verifyNetwork"]] != nil || policy[["containerService"]]?.word == "never"
+      || policy[["queue", "maxConcurrent"]]?.whole == nil
   }
 }
 

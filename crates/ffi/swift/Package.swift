@@ -5,7 +5,7 @@ import PackageDescription
 // `generated/` is written by scripts/build-xcframework.sh; without it the package does not resolve.
 let package = Package(
   name: "ExplosiveSandboxCore",
-  platforms: [.macOS(.v13)],
+  platforms: [.macOS("26.0")],
   products: [
     .library(name: "ExplosiveSandboxCore", targets: ["ExplosiveSandboxCore"])
   ],

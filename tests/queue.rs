@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Two-process acceptance tests of the queue, through the hidden `queue-hold` subcommand.
 
+mod common;
+
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 /// Starts `queue-hold` without waiting for it to acquire.
 fn spawn(dir: &Path, budget: u64, max: u32, ceiling: u64, hold_ms: u64) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_explosive-sandbox"))
+    common::bin()
         .args(["queue-hold", "--dir"])
         .arg(dir)
         .args(["--budget-mib", &budget.to_string()])
@@ -142,13 +144,14 @@ fn a_killed_holder_releases_its_slot() {
 #[test]
 fn a_ceiling_over_the_remaining_budget_waits() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut a, _) = hold(&dir.path().join("q"), 1000, 2, 700, 1500);
-    // Fits beside A (700 + 200 <= 1000): acquires at once.
-    let (mut c, c_queued) = hold(&dir.path().join("q"), 1000, 2, 200, 0);
+    // Each virtual machine takes 128 MiB of the budget beside its ceiling.
+    let (mut a, _) = hold(&dir.path().join("q"), 1256, 2, 700, 1500);
+    // Fits beside A (828 + 328 <= 1256): acquires at once.
+    let (mut c, c_queued) = hold(&dir.path().join("q"), 1256, 2, 200, 0);
     assert!(c_queued < 1000, "C fits beside A, queued {c_queued}");
     c.wait().unwrap();
-    // 700 + 600 > 1000: waits for A.
-    let (mut b, b_queued) = hold(&dir.path().join("q"), 1000, 2, 600, 0);
+    // 828 + 429 > 1256: waits for A.
+    let (mut b, b_queued) = hold(&dir.path().join("q"), 1256, 2, 301, 0);
     assert!(b_queued >= 1000, "B should have waited, queued {b_queued}");
     a.wait().unwrap();
     b.wait().unwrap();

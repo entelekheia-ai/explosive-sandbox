@@ -15,25 +15,30 @@ public struct HistoryView: View {
   private let selection: String?
   private let now: Date
   private let orchard: OrchardAction
+  private let stop: StopAction
+  private let verify: VerifyAction
+  private let certificate: CertificateAction
   private let choose: (String) -> Void
   @State private var range: TimelineRange
   @State private var part: RunPart
   /// The last run chosen in the list itself, which then needs no scrolling.
   @State private var chosenInList: String?
 
-  /// `orchard` is for the run that is shown. `choose` is given the name of the run a person chose in the list or the timeline, which `selection` then is.
+  /// `orchard`, `stop`, `verify` and `certificate` are for the run that is shown. `choose` is given the name of the run a person chose in the list or the timeline, which `selection` then is.
   public init(
-    state: QueueState, system: StartOffer?, run: RunState, selection: String?, now: Date, orchard: OrchardAction,
+    state: QueueState, system: StartOffer?, run: RunState, selection: String?, now: Date, orchard: OrchardAction, stop: StopAction,
+    verify: VerifyAction, certificate: CertificateAction,
     startSystem: @escaping (_ installsKernel: Bool) -> Void, choose: @escaping (String) -> Void
   ) {
     self.init(
       state: state, system: system, run: run, selection: selection, now: now, range: .halfHour, part: .details,
-      orchard: orchard, startSystem: startSystem, choose: choose)
+      orchard: orchard, stop: stop, verify: verify, certificate: certificate, startSystem: startSystem, choose: choose)
   }
 
   init(
     state: QueueState, system: StartOffer? = nil, run: RunState, selection: String?, now: Date, range: TimelineRange,
-    part: RunPart, orchard: OrchardAction = OrchardAction(),
+    part: RunPart, orchard: OrchardAction = OrchardAction(), stop: StopAction = StopAction(),
+    verify: VerifyAction = VerifyAction(), certificate: CertificateAction = CertificateAction(),
     startSystem: @escaping (_ installsKernel: Bool) -> Void = { _ in }, choose: @escaping (String) -> Void = { _ in }
   ) {
     self.state = state
@@ -43,6 +48,9 @@ public struct HistoryView: View {
     self.selection = selection
     self.now = now
     self.orchard = orchard
+    self.stop = stop
+    self.verify = verify
+    self.certificate = certificate
     self.choose = choose
     _range = State(initialValue: range)
     _part = State(initialValue: part)
@@ -59,7 +67,9 @@ public struct HistoryView: View {
       } else {
         HSplitView {
           list.frame(minWidth: 260, maxWidth: 420, maxHeight: .infinity)
-          RunStateView(state: run, now: now, orchard: orchard, part: $part)
+          RunStateView(
+            state: run, now: now, orchard: orchard, stop: stop, verify: verify, certificate: certificate, part: $part
+          )
             .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
             // The list begins at its least width, and the run has the rest.
             .layoutPriority(1)
@@ -67,6 +77,8 @@ public struct HistoryView: View {
       }
       Divider()
       if case .current(let status) = state, !isEmpty {
+        UseView(status: status).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.vertical, 8)
+        Divider()
         timeline(status).padding(.horizontal, 16).padding(.vertical, 10)
         Divider()
       }
@@ -115,7 +127,7 @@ public struct HistoryView: View {
           }
           .listStyle(.inset)
           .accessibilityLabel(Text(verbatim: "Runs"))
-          .onChange(of: selection) { name in
+          .onChange(of: selection) { _, name in
             reach(name, scroll)
             if name != chosenInList { chosenInList = nil }
           }
@@ -172,6 +184,22 @@ public struct HistoryView: View {
   }
 }
 
+/// What the caller says a run is for and, under it, the command itself: never the one without the other.
+struct SaidView: View {
+  let entry: Entry
+
+  var body: some View {
+    let said = Shown.said(of: entry)
+    if !said.isEmpty, let argv = entry.argv {
+      VStack(alignment: .leading, spacing: 1) {
+        Small(said).lineLimit(1)
+        Text(verbatim: Shown.plain(Shown.command(argv), max: 200))
+          .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
+      }
+    }
+  }
+}
+
 /// A run in the list: its name, how it stands, and its command when the status has it.
 private struct HistoryRow: View {
   let entry: Entry
@@ -200,9 +228,10 @@ private struct HistoryRow: View {
         if isLive {
           let time = Shown.counting(isWaiting ? entry.elapsedMs : Shown.worked(entry, now: now))
           Small(joined(isWaiting ? "waiting" : Shown.work(of: entry).word, time, Shown.plain(entry.backend)))
+          SaidView(entry: entry)
         } else {
-          Small(MenuView.outcome(entry))
-          command
+          OutcomeView(entry: entry)
+          if Shown.said(of: entry).isEmpty { command } else { SaidView(entry: entry) }
         }
       }
     }

@@ -1,14 +1,14 @@
-# Release: build the binary and the unsigned launchers, sign and notarize the binary with Developer ID,
-# assemble the Claude Code plugin tree and attach it to a GitHub release.
+# Release: build and test the app, sign and notarize it with Developer ID, and leave a draft of a GitHub release with its disk image and the feed of
+# updates. The draft is published by hand: only then does the feed's address answer with the new version.
 #
-# The job runs in the `release` environment: its required reviewers approve each run, and the signing
-# secrets are environment secrets, out of reach of any other workflow or branch. Secrets:
+# Two jobs, so that no code of a dependency runs where the keys are: `build` compiles and tests and has no secret, and `sign` runs nothing of what was
+# built. `sign` is in the `release` environment: its required reviewers approve each run, and its secrets are out of reach of any other workflow. Secrets:
 #   MAC_CERTS                    the Developer ID Application certificate and key, base64 of the .p12
 #   MAC_CERT_PASSWORD            password of that .p12
 #   APPLE_ID                     the Apple ID notarization submits as
 #   APPLE_APP_SPECIFIC_PASSWORD  an app-specific password of that Apple ID
-# and one repository variable, TEAM_ID: the Developer ID team id (public: every signed binary shows it).
-# The launchers stay unsigned: `explosive-sandbox setup` signs them on the user's machine.
+#   SPARKLE_PRIVATE_KEY          the private EdDSA key of the updates, as Sparkle's generate_keys exports it
+# and two repository variables, both public: TEAM_ID, the Developer ID team, and SPARKLE_PUBLIC_KEY, which goes into the app.
 name: release
 
 on:
@@ -16,38 +16,93 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
 
 jobs:
-  plugin:
-    runs-on: macos-15
-    environment: release
+  build:
+    runs-on: xcode-27
+    env:
+      SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
     steps:
-      # v4.4.0, pinned by commit. No credentials are left in .git/config while the build runs dependency
-      # build scripts; the pin step below authenticates for its one push.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      # v7.0.1. Actions are pinned by commit, and no credentials are left in .git/config while the build scripts of dependencies run.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check the tag is on the default branch
+      - name: Check the tag and the key
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: git merge-base --is-ancestor "$GITHUB_SHA" "origin/$DEFAULT_BRANCH"
-
-      - name: Check the tag matches the plugin version
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          manifest=$(sed -n 's/.*"version": "\(.*\)",/\1/p' .claude-plugin/plugin.json)
-          cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          shim_version=$(sed -n 's/^VERSION=//p' bin/explosive-sandbox)
-          test "$version" = "$manifest" && test "$version" = "$cargo_version" && test "$version" = "$shim_version"
+          git merge-base --is-ancestor "$GITHUB_SHA" "origin/$DEFAULT_BRANCH" || { echo "the tag is not on $DEFAULT_BRANCH" >&2; exit 1; }
+          # That the other manifests have this version too is a test of the suite below.
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "the tag is not of version $version" >&2; exit 1; }
+          test -f "docs/releases/$version.md" || { echo "no notes for $version" >&2; exit 1; }
+          test -n "$SPARKLE_PUBLIC_KEY" || { echo "no SPARKLE_PUBLIC_KEY: the app would never look for an update" >&2; exit 1; }
 
-      - name: Test
+      - name: Test the command
         run: cargo test --workspace --locked
 
-      - name: Assemble the plugin tree
-        run: scripts/package-plugin.sh dist/plugin
+      - name: Build
+        run: scripts/package-app.sh build dist
+
+      # The tests that draw windows are run before the tag: they need a screen.
+      - name: Test the app
+        run: |
+          cargo build --locked
+          swift test --package-path crates/ffi/swift
+          swift test --package-path apps/macos/SandboxKit --filter SandboxKitTests
+
+      # Zipped by ditto, which keeps links and permissions; the action keeps neither.
+      - name: Pack
+        run: ditto -c -k --sequesterRsrc dist built.zip
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: built
+          path: built.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: build
+    runs-on: xcode-27
+    environment: release
+    permissions:
+      contents: write
+    env:
+      TEAM_ID: ${{ vars.TEAM_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Never over the checkout: what `build` made could then replace the scripts that run beside the keys.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: built
+          path: ${{ runner.temp }}/built
+
+      # Sparkle's own archive, by the checksum its package has for the version in Package.resolved: its tools get the private key.
+      - name: Fetch Sparkle's tools
+        env:
+          SPARKLE_SHA256: a2117a9371eae8058cee212525e16c0613b553ab068e66e70642e3b0a3ef9628
+        run: |
+          version=$(jq -r '.pins[] | select(.identity == "sparkle") | .state.version' \
+            apps/macos/ExplosiveSandbox.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved)
+          curl -fsSL -o "$RUNNER_TEMP/sparkle.zip" \
+            "https://github.com/sparkle-project/Sparkle/releases/download/$version/Sparkle-for-Swift-Package-Manager.zip"
+          echo "$SPARKLE_SHA256  $RUNNER_TEMP/sparkle.zip" | shasum -a 256 --check
+          ditto -x -k "$RUNNER_TEMP/sparkle.zip" "$RUNNER_TEMP/sparkle"
+          # Only the app and its entitlements go on, whatever else is in there.
+          ditto -x -k "$RUNNER_TEMP/built/built.zip" "$RUNNER_TEMP/unpacked"
+          mkdir dist
+          mv "$RUNNER_TEMP/unpacked/Explosive Sandbox.app" "$RUNNER_TEMP/unpacked/entitlements" dist/
+          echo "IMAGE=dist/Explosive-Sandbox-${GITHUB_REF_NAME#v}.dmg" >> "$GITHUB_ENV"
 
       - name: Import the Developer ID certificate
         env:
@@ -60,93 +115,55 @@ jobs:
           security unlock-keychain -p "" "$keychain"
           echo "$MAC_CERTS" | base64 --decode > "$RUNNER_TEMP/cert.p12"
           security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$MAC_CERT_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple: -s -k "" "$keychain"
-          security list-keychains -d user -s "$keychain" login.keychain-db
           rm "$RUNNER_TEMP/cert.p12"
-
-      # TEAM_ID is a repository variable: the Developer ID team this repository signs with. It is written
-      # into the pin, and the shim accepts only a binary signed by that team.
-      - name: Sign the binary
-        env:
-          TEAM_ID: ${{ vars.TEAM_ID }}
-        run: |
-          keychain="$RUNNER_TEMP/release.keychain-db"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
           identity=$(security find-identity -v -p codesigning "$keychain" |
             awk -v team="($TEAM_ID)" '/Developer ID Application/ && index($0, team) { print $2; exit }')
           test -n "$identity" || { echo "no Developer ID Application identity of team $TEAM_ID" >&2; exit 1; }
-          codesign --force --timestamp --options runtime --keychain "$keychain" \
-            --sign "$identity" dist/plugin/bin/explosive-sandbox
-          codesign --verify --strict --verbose=2 \
-            -R="anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\"" \
-            dist/plugin/bin/explosive-sandbox
+          echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
 
-      - name: Notarize the binary
+      # The app is notarized and stapled before the image is made, so that a copy taken out of the image opens with no network too.
+      - name: Sign and notarize the app and its image
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          TEAM_ID: ${{ vars.TEAM_ID }}
         run: |
-          ditto -c -k --keepParent dist/plugin/bin/explosive-sandbox "$RUNNER_TEMP/explosive-sandbox.zip"
-          xcrun notarytool submit "$RUNNER_TEMP/explosive-sandbox.zip" --wait \
-            --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$TEAM_ID"
-          # A bare Mach-O cannot be stapled; Gatekeeper checks the notarization online.
+          notarize() {
+            xcrun notarytool submit "$1" --wait --output-format json \
+              --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$TEAM_ID" | tee "$RUNNER_TEMP/notary.json"
+            test "$(jq -r .status "$RUNNER_TEMP/notary.json")" = Accepted
+          }
+          app="dist/Explosive Sandbox.app"
+          scripts/package-app.sh sign dist
+          codesign --verify --deep --strict -R="anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\"" "$app"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/app.zip"
+          notarize "$RUNNER_TEMP/app.zip"
+          xcrun stapler staple "$app"
+          scripts/package-app.sh image dist
+          notarize "$IMAGE"
+          xcrun stapler staple "$IMAGE"
+          spctl --assess --type execute --verbose "$app"
+          spctl --assess --type open --context context:primary-signature --verbose "$IMAGE"
 
-      - name: Smoke test the assembled tree
-        run: |
-          export EXPLOSIVE_SANDBOX_DATA="$RUNNER_TEMP/data"
-          dist/plugin/bin/explosive-sandbox --help
-
-      - name: Archive
+      - name: Write the feed of updates
         env:
-          TEAM_ID: ${{ vars.TEAM_ID }}
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: |
-          tar -C dist/plugin -czf "explosive-sandbox-plugin-${GITHUB_REF_NAME}.tar.gz" .
-          sum=$(shasum -a 256 "explosive-sandbox-plugin-${GITHUB_REF_NAME}.tar.gz" | awk '{ print $1 }')
-          echo "${GITHUB_REF_NAME#v} $sum $TEAM_ID" > release.sha256.line
+          umask 077
+          key="$RUNNER_TEMP/sparkle.key"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$SPARKLE_PRIVATE_KEY" > "$key"
+          SPARKLE_BIN="$RUNNER_TEMP/sparkle/bin" SPARKLE_KEY_FILE="$key" \
+            scripts/package-app.sh feed dist "docs/releases/${GITHUB_REF_NAME#v}.md"
 
-      - name: Publish the release
+      - name: Leave a draft of the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          {
-            echo "Pin for \`bin/release.sha256\`:"
-            echo
-            echo '```text'
-            cat release.sha256.line
-            echo '```'
-          } > notes.md
-          gh release create "$GITHUB_REF_NAME" "explosive-sandbox-plugin-${GITHUB_REF_NAME}.tar.gz" \
-            --notes-file notes.md --generate-notes
+          gh release create "$GITHUB_REF_NAME" "$IMAGE" dist/appcast.xml --draft --verify-tag \
+            --title "Explosive Sandbox ${GITHUB_REF_NAME#v}" --notes-file "docs/releases/${GITHUB_REF_NAME#v}.md"
 
-      # The shim refuses a version whose checksum is not pinned in bin/release.sha256, and the tarball is
-      # built after the tag, so the tagged commit cannot carry it: this job commits the line to the default
-      # branch, where the marketplace entry and install.sh read the shim from. A push refused by branch
-      # protection fails the run here, visibly.
-      - name: Pin the checksum on the default branch
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          for attempt in 1 2 3 4; do
-            git fetch --quiet origin "$DEFAULT_BRANCH"
-            git checkout --quiet -B pin "origin/$DEFAULT_BRANCH"
-            # A version is pinned once: a second run for it must produce the same tarball or fail.
-            if grep -q "^$version " bin/release.sha256; then
-              if grep -qxF "$(cat release.sha256.line)" bin/release.sha256; then
-                echo "already pinned"
-                exit 0
-              fi
-              echo "$version is already pinned to another checksum; refusing to replace it" >&2
-              exit 1
-            fi
-            cat release.sha256.line >> bin/release.sha256
-            git commit --quiet -m "chore(release): pin the sha256 of $GITHUB_REF_NAME" -- bin/release.sha256
-            git push --quiet origin "pin:$DEFAULT_BRANCH" && exit 0
-            sleep $((attempt * 5))
-          done
-          echo "could not push the pin to $DEFAULT_BRANCH" >&2
-          exit 1
+      - name: Forget the certificate
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/release.keychain-db" || true

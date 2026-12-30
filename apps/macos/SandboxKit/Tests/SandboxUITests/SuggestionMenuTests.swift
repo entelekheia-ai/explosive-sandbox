@@ -180,13 +180,14 @@ import XCTest
 
   private struct FormView: View {
     @ObservedObject var edited: Edited
+    @State private var pending: [PolicyList: Exact] = [:]
     var body: some View {
       PolicyView(
-        state: .open(edited.draft),
+        .limits, state: .open(edited.draft),
         status: .init(images: ImageList(names: ["alpine:latest", "debian:trixie-slim", "node:22-alpine"])),
         actions: .init(
           edit: { $0(&edited.draft) }, save: {}, confirm: { _ in }, keepEditing: {}, reopen: {}, showFile: {},
-          chooseFolder: { nil }))
+          chooseFolder: { nil }), pending: $pending)
     }
   }
 

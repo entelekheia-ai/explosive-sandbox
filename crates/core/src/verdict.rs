@@ -111,6 +111,33 @@ pub struct Enforced {
     pub tree: TreeEnforcement,
 }
 
+/// What of a run's text was cut at the output cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Cut {
+    /// Standard output.
+    Stdout,
+    /// Standard error.
+    Stderr,
+    /// The files the run changed: the content of one, or files that are not listed.
+    Files,
+}
+
+impl Cut {
+    /// Those of the three that were cut.
+    pub fn of(stdout: bool, stderr: bool, files: bool) -> Vec<Cut> {
+        let all = [
+            (stdout, Cut::Stdout),
+            (stderr, Cut::Stderr),
+            (files, Cut::Files),
+        ];
+        all.iter()
+            .filter(|(cut, _)| *cut)
+            .map(|one| one.1)
+            .collect()
+    }
+}
+
 /// One file the run changed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -121,6 +148,9 @@ pub struct ChangedFile {
     pub content: Option<String>,
     /// The content was cut at the output cap.
     pub truncated: bool,
+    /// How many bytes the file has, a link its target; absent when an older version wrote this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
 }
 
 /// What a run returns.
@@ -148,14 +178,17 @@ pub struct Verdict {
     pub stdout: String,
     /// Captured standard error.
     pub stderr: String,
-    /// The output cap was hit; never changes `verdict`.
+    /// The output cap was hit; never changes `verdict`. `cut` says by what.
     pub truncated: bool,
+    /// What was cut when `truncated` is true; absent when nothing was, and when an older version wrote this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut: Vec<Cut>,
     /// Files the run changed.
     pub changed_files: Vec<ChangedFile>,
     /// Set exactly when `verdict` is `refused`.
     pub refusal: Option<Refusal>,
-    /// What interrupted the run, a sentence for a person; set exactly when `verdict` is `interrupted`,
-    /// absent otherwise.
+    /// What interrupted the run, a sentence for a person. Set when `verdict` is `interrupted`, and beside a limit when
+    /// the sandbox could not be ended in time after it; absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interruption: Option<String>,
     /// The backend that ran it.
@@ -179,8 +212,8 @@ pub struct RunOutcome {
     pub stdout: String,
     /// Captured standard error.
     pub stderr: String,
-    /// The output cap was hit.
-    pub truncated: bool,
+    /// What was cut at the output cap.
+    pub cut: Vec<Cut>,
     /// Files the run changed.
     pub changed_files: Vec<ChangedFile>,
 }
@@ -207,6 +240,7 @@ impl Verdict {
             stdout: String::new(),
             stderr: String::new(),
             truncated: false,
+            cut: Vec::new(),
             changed_files: Vec::new(),
             refusal: Some(refusal),
             interruption: None,
@@ -216,8 +250,8 @@ impl Verdict {
     }
 
     /// Builds the verdict of a run that started: the kind comes from [`decide`], `refusal` is
-    /// `None`. `interruption` is set exactly when the kind is `interrupted`, and `exit_code` and
-    /// `signal` are then `None`: with the sandbox gone they can be those of the host's own client
+    /// `None`. `interruption` is set when the kind is `interrupted`, and beside a limit only by `o.outlived`; `exit_code` and
+    /// `signal` are `None` for an `interrupted` one: with the sandbox gone they can be those of the host's own client
     /// rather than the command's.
     ///
     /// `o.refused` is ignored: a run that started was not refused, and a refusal needs the reason
@@ -243,14 +277,19 @@ impl Verdict {
             queued_ms: run.queued_ms,
             stdout: run.stdout,
             stderr: run.stderr,
-            truncated: run.truncated,
+            truncated: !run.cut.is_empty(),
+            cut: run.cut,
             changed_files: run.changed_files,
             refusal: None,
-            interruption: o
-                .interruption
-                .as_deref()
-                .filter(|_| interrupted)
-                .map(printable),
+            interruption: match (
+                o.interruption.as_deref().filter(|_| interrupted),
+                &o.outlived,
+            ) {
+                (None, None) => None,
+                (Some(why), None) => Some(printable(why)),
+                (None, Some(outlived)) => Some(printable(outlived)),
+                (Some(why), Some(outlived)) => Some(printable(&format!("{why}; {outlived}"))),
+            },
             backend: Some(backend),
             enforced: Some(enforced),
         }
@@ -299,6 +338,9 @@ pub struct Observations {
     pub pid_limit_hit: bool,
     /// What kept the host from seeing the run to its end, when something did.
     pub interruption: Option<String>,
+    /// Why the sandbox was up for longer than the host wanted it, when it was. Told beside a limit too, which does not
+    /// explain it.
+    pub outlived: Option<String>,
     /// The exit code, if the process exited.
     pub exit_code: Option<i32>,
     /// The terminating signal, if any.
@@ -324,7 +366,7 @@ pub fn decide(o: &Observations) -> VerdictKind {
         VerdictKind::DiskLimit
     } else if o.pid_limit_hit {
         VerdictKind::PidLimit
-    } else if o.interruption.is_some() {
+    } else if o.interruption.is_some() || o.outlived.is_some() {
         VerdictKind::Interrupted
     } else if o.exit_code == Some(0) && o.signal.is_none() {
         VerdictKind::Ok
@@ -447,7 +489,7 @@ mod tests {
         assert!(!told("\n".into()).is_empty(), "a reason is never blank");
     }
 
-    /// `interruption` stands beside `interrupted` and nothing else, and the exit code and signal of a
+    /// What lost sight of the run stands beside `interrupted` and nothing else, and the exit code and signal of a
     /// run nobody saw end are never passed on; a limit the host saw keeps them.
     #[test]
     fn an_interruption_is_told_only_when_nothing_explains_the_end_better() {
@@ -490,6 +532,25 @@ mod tests {
         let json = serde_json::to_value(&v).unwrap();
         assert!(json.get("interruption").is_none(), "{json}");
         assert!(json["peakMiB"].is_null(), "{json}");
+
+        // A sandbox that could not be ended is told whatever ended the command.
+        let outlived = |timed_out| {
+            verdict(&Observations {
+                timed_out,
+                exit_code: Some(0),
+                outlived: Some("it is still up".into()),
+                ..Default::default()
+            })
+        };
+        for (timed_out, kind) in [
+            (true, VerdictKind::Timeout),
+            (false, VerdictKind::Interrupted),
+        ] {
+            let v = outlived(timed_out);
+            assert_eq!(v.verdict, kind);
+            assert_eq!(v.interruption.as_deref(), Some("it is still up"));
+            assert_eq!(v.enforced, Some(enforced()));
+        }
     }
 
     #[test]

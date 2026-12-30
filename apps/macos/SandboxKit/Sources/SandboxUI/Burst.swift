@@ -42,18 +42,70 @@ struct BurstMark: View {
     Group {
       // Two views and not one: an animation that repeats goes on, in a window that is closed too, until its view
       // is gone.
-      if isRunning && isAnimated && !reducesMotion { drawn.modifier(Glow()) } else { drawn }
+      if isRunning && isAnimated && !reducesMotion {
+        Glow(light: NSColor(light), dark: NSColor(dark)).frame(width: 40, height: 40)
+      } else {
+        drawn
+      }
     }
     .accessibilityElement()
     .accessibilityLabel(Text(verbatim: isRunning ? "Running" : "Idle"))
   }
 
-  private struct Glow: ViewModifier {
-    @State private var isDim = false
+  /// The burst that glows, by Core Animation: one of SwiftUI's makes this process draw each of its frames.
+  private struct Glow: NSViewRepresentable {
+    let light: NSColor
+    let dark: NSColor
 
-    func body(content: Content) -> some View {
-      content.scaleEffect(isDim ? 0.88 : 1).opacity(isDim ? 0.75 : 1)
-        .onAppear { withAnimation(.easeInOut(duration: 1.2).repeatForever(autoreverses: true)) { isDim = true } }
+    func makeNSView(context: Context) -> NSView { GlowView(light: light, dark: dark) }
+    func updateNSView(_ view: NSView, context: Context) {}
+  }
+
+  private final class GlowView: NSView {
+    private let burst = CALayer()
+
+    init(light: NSColor, dark: NSColor) {
+      super.init(frame: CGRect(x: 0, y: 0, width: 40, height: 40))
+      wantsLayer = true
+      let shape = Burst().path(in: bounds).cgPath
+      let (ground, mask, line) = (CAGradientLayer(), CAShapeLayer(), CAShapeLayer())
+      mask.path = shape
+      ground.type = .radial
+      ground.colors = [light.cgColor, dark.cgColor]
+      ground.startPoint = CGPoint(x: 0.5, y: 0.5)
+      ground.endPoint = CGPoint(x: 1, y: 1)
+      ground.mask = mask
+      line.path = shape
+      line.fillColor = nil
+      line.strokeColor = dark.cgColor
+      line.lineWidth = 1.2
+      line.lineJoin = .round
+      for layer in [burst, ground, line] { layer.frame = bounds }
+      burst.addSublayer(ground)
+      burst.addSublayer(line)
+      layer?.addSublayer(burst)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var isFlipped: Bool { true }
+
+    /// A layer loses its animations with its window.
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      burst.removeAllAnimations()
+      guard let window else { return }
+      for layer in [burst] + (burst.sublayers ?? []) { layer.contentsScale = window.backingScaleFactor }
+      for (key, value) in [("transform.scale", 0.88), ("opacity", 0.75)] {
+        let glow = CABasicAnimation(keyPath: key)
+        glow.fromValue = 1
+        glow.toValue = value
+        glow.duration = 1.2
+        glow.autoreverses = true
+        glow.repeatCount = .infinity
+        glow.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        burst.add(glow, forKey: key)
+      }
     }
   }
 }

@@ -12,8 +12,52 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+/// The command under test: Cargo's binary, or the one `EXPLOSIVE_SANDBOX_TEST_BIN` names, which is how the same tests run over
+/// the app's executable.
 pub fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_explosive-sandbox"))
+    let built = env!("CARGO_BIN_EXE_explosive-sandbox").into();
+    let mut c = Command::new(std::env::var_os("EXPLOSIVE_SANDBOX_TEST_BIN").unwrap_or(built));
+    c.env(MACHINE, roomy_machine());
+    c
+}
+
+/// Names a file with the machine that the queue sees in place of this one, which only a debug build takes: the memory and what of it is
+/// available, in MiB, the kernel's level of pressure, and the processors.
+pub const MACHINE: &str = "EXPLOSIVE_SANDBOX_TEST_MACHINE";
+
+/// A machine with room for every run a test starts, so that no test waits for the memory of the one it is on.
+fn roomy_machine() -> &'static Path {
+    static WRITTEN: OnceLock<PathBuf> = OnceLock::new();
+    WRITTEN.get_or_init(|| {
+        let file = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("roomy-machine");
+        std::fs::write(&file, "65536 60000 1 16").unwrap();
+        file
+    })
+}
+
+/// Names the program that stands in for `container`, which only a debug build takes: a shipped one looks in two fixed places.
+pub const FAKE_CONTAINER: &str = "EXPLOSIVE_SANDBOX_TEST_CONTAINER";
+
+/// Whether the command under test can be given a [`FAKE_CONTAINER`]; the tests that need one are skipped over a shipped build.
+pub fn takes_a_fake() -> bool {
+    std::env::var_os("EXPLOSIVE_SANDBOX_TEST_BIN").is_none()
+}
+
+/// The two ends of a pipe made at `path`, for a test that closes the first and needs it closed everywhere. On macOS a nameless pipe is marked
+/// to be closed in other programs only after it is made, and one that another test starts meanwhile keeps its ends open.
+#[allow(dead_code)]
+pub fn pipe(path: &std::path::Path) -> (std::fs::File, std::fs::File) {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a valid path that ends in a NUL.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let mut reading = std::fs::OpenOptions::new();
+    // Else it would wait for the other end.
+    let reader = reading.read(true).custom_flags(libc::O_NONBLOCK);
+    let reader = reader.open(path).unwrap();
+    let writer = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    (reader, writer)
 }
 
 /// One test's world: a canonical temporary root holding the data directory and the projects.
@@ -102,6 +146,16 @@ impl Rig {
     }
 }
 
+/// A call of the tool `name`, with the description that a run of a model has to have, when `arguments` has none.
+#[allow(dead_code)]
+pub fn called(name: &str, arguments: &Value) -> Value {
+    let mut arguments = arguments.clone();
+    if name == "sandbox_run" && arguments.is_object() && arguments["description"].is_null() {
+        arguments["description"] = json!("A test");
+    }
+    json!({"name": name, "arguments": arguments})
+}
+
 /// A policy allowing both backends, projects under `root`, and the masks given.
 pub fn policy(root: &Path, masks: &[&str], image: &str) -> Value {
     json!({
@@ -118,6 +172,90 @@ pub fn policy(root: &Path, masks: &[&str], image: &str) -> Value {
         "masks": masks,
         "queue": {"memoryBudgetMiB": 4096, "maxConcurrent": 2}
     })
+}
+
+/// Answers the probe, and then takes as long to start a container as `gate` is absent.
+pub const FAKE: &str = r#"#!/bin/sh
+case "$1 $2" in
+"system status") echo "status running" ;;
+"image ls") echo alpine:latest ;;
+"run -d")
+  : > "$ES_FAKE_RIG/up"
+  until [ -e "$ES_FAKE_RIG/gate" ] || [ ! -d "$ES_FAKE_RIG" ]; do sleep 0.02; done
+  exit 0 ;;
+"stop --time")
+  [ ! -e "$ES_FAKE_RIG/nostop" ] ;;
+esac
+"#;
+
+/// Killed when dropped, so a failed test leaves no process behind.
+pub struct Running(pub Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < end, "waited 30 s for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub fn status(rig: &Rig) -> Value {
+    let out = rig.cmd().arg("status").output().unwrap();
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+pub fn left_in(dir: &Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |d| d.count())
+}
+
+/// A rig whose `container` is [`FAKE`], and whose policy lets `slots` runs in at once, or gives no number.
+pub fn fake_rig(slots: Option<u32>) -> Rig {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new();
+    let mut policy = policy(&rig.root, &[], "alpine");
+    let queue = policy["queue"].as_object_mut().unwrap();
+    match slots {
+        Some(slots) => queue.insert("maxConcurrent".into(), json!(slots)),
+        None => queue.remove("maxConcurrent"),
+    };
+    rig.write_policy(&policy);
+    let set = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    set(&rig.data, 0o700);
+    let bin = rig.root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(bin.join("container"), FAKE).unwrap();
+    set(&bin.join("container"), 0o755);
+    rig
+}
+
+/// `run` of `spec` in `rig`, not started.
+pub fn run(rig: &Rig, spec: &Value) -> Command {
+    let file = rig.root.join(format!("spec-{}.json", left_in(&rig.root)));
+    std::fs::write(&file, spec.to_string()).unwrap();
+    let mut c = rig.cmd();
+    let fake = rig.root.join("bin/container");
+    if fake.exists() {
+        c.env(FAKE_CONTAINER, fake);
+    }
+    c.args(["run", "--spec"])
+        .arg(file)
+        .env("ES_FAKE_RIG", &rig.root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped());
+    c
+}
+
+pub fn quick() -> Value {
+    json!({"argv": ["true"], "files": {"a": "b"}, "limits": {"timeoutMs": 60000}})
 }
 
 /// The unsigned launchers, built once per test binary by `scripts/build-launchers.sh`.
@@ -264,7 +402,7 @@ impl McpClient {
 
     /// Sends a `tools/call` without waiting; see [`McpClient::send_request`].
     pub fn send_call(&mut self, name: &str, arguments: &Value) -> u64 {
-        self.send_request("tools/call", json!({"name": name, "arguments": arguments}))
+        self.send_request("tools/call", called(name, arguments))
     }
 
     /// The structured content of the next answer to arrive, whichever call it answers.
@@ -309,7 +447,7 @@ impl McpClient {
 
     /// `tools/call` of `name`; the structured content of its result, asserting it is not a tool error.
     pub fn call(&mut self, name: &str, arguments: &Value) -> Value {
-        let reply = self.request("tools/call", json!({"name": name, "arguments": arguments}));
+        let reply = self.request("tools/call", called(name, arguments));
         assert!(reply["error"].is_null(), "{reply}");
         assert_ne!(reply["result"]["isError"], json!(true), "{reply}");
         reply["result"]["structuredContent"].clone()
