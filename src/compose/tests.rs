@@ -1054,3 +1054,37 @@ fn a_commit_is_read_of_the_folder_that_was_copied() {
         assert_eq!(found.no_commit, Some(NoCommit::Unreadable), "{project}");
     }
 }
+
+/// The repository of a linked worktree is elsewhere, and is held to be the same one too.
+#[test]
+fn a_commit_is_read_of_the_repository_that_a_worktree_had() {
+    let rig = Rig::new(&[("f", "1")]);
+    git(&rig.at("p"), &["worktree", "add", "-q", "../tree"]);
+    let project = rig.at("tree");
+    let stage = |name: &str| {
+        let none = BTreeMap::new();
+        let stage = Stage::create(&rig.at(name), "r", Some(&project), &none, None).unwrap();
+        stage.hash(&managers(None, None), &|| false);
+        stage
+    };
+    let of = |stage: &Stage| stage.members(("folder", "x"), &|| false).unwrap().clone();
+    assert_eq!(of(&stage("w1")).no_commit, None);
+
+    let copied = stage("w2");
+    std::fs::rename(rig.at("p"), rig.at("aside")).unwrap();
+    git(&rig.root, &["init", "-q", "-b", "main", "p"]);
+    rig.write(&[("f", "1")]);
+    git(&rig.at("p"), &["add", "-A"]);
+    git(&rig.at("p"), &["commit", "-q", "-m", "another"]);
+    // It knows the worktree, as the one before did.
+    std::fs::create_dir_all(rig.at("p/.git/worktrees")).unwrap();
+    let ours = "p/.git/worktrees/tree";
+    let theirs = rig.at("aside/.git/worktrees/tree");
+    std::fs::create_dir(rig.at(ours)).unwrap();
+    for file in ["gitdir", "commondir"] {
+        std::fs::copy(theirs.join(file), rig.at(ours).join(file)).unwrap();
+    }
+    std::fs::write(rig.at(ours).join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    assert_eq!(of(&stage("w3")).no_commit, None);
+    assert_eq!(of(&copied).no_commit, Some(NoCommit::Unreadable));
+}

@@ -83,6 +83,7 @@ pub fn run_text(
                     run.cwd.as_deref(),
                     &policy.masks,
                 )?;
+                named_still(context, &run)?;
                 stage.leave_to(data::trash_dir(&data));
                 let waited = started.elapsed().saturating_sub(stage.built());
                 hash_stage(&stage, context, cancelled);
@@ -105,6 +106,7 @@ pub fn run_text(
             let make_stage = |id: &str, _: Option<File>| {
                 let orphans = stopping_orphans(data::container_root(&data));
                 let stage = container_stage(&data, id, &run, &policy, &orphans)?;
+                named_still(context, &run)?;
                 stage.leave_to(data::trash_dir(&data));
                 std::thread::scope(|scope| {
                     // It takes 0.05 s, and the files are read meanwhile.
@@ -162,6 +164,17 @@ fn container_stage(
         run.cwd.as_deref(),
         &policy.masks,
     )
+}
+
+/// Refuses a run whose project was given its name before the wait, and has another by now that it is copied: the record would join the two.
+fn named_still(context: &RunContext, run: &ResolvedRun) -> Result<(), Refusal> {
+    match &run.project {
+        Some(project) if !context.is_named_by(project) => Err(Refusal::unkeyed(format!(
+            "project {} has another name or repository than when the run was asked for: ask again",
+            project.display()
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Hashes what `stage` holds and composes the members that fix it, before the run changes it.

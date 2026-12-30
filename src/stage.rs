@@ -40,7 +40,7 @@ mod source;
 pub(crate) mod trash;
 pub(crate) mod tree;
 
-use source::Source;
+use source::{Origin, Source};
 use tree::{Entry, Gap, Gaps, Id, Kind};
 
 /// The directory in a run directory that says that its stage was kept ([`Stage::keep`]). The guest of a container sees
@@ -92,8 +92,8 @@ pub struct Stage {
     project_path: Vec<CString>,
     /// The attached image of a `hard` disk run; detached before the run directory is emptied.
     image: Option<image::DiskImage>,
-    /// The project it is a copy of.
-    source: Option<Source>,
+    /// Where the project was that it is a copy of.
+    origin: Option<Origin>,
 }
 
 /// The hashes of what a stage held before its run.
@@ -304,10 +304,10 @@ impl Stage {
     ) -> Result<Stage, Refusal> {
         let mut masks = mask_matcher(masks)?;
         let source = project.map(Source::open).transpose()?;
-        masks.extend(packages::left_out(source.as_ref().map(Source::fd)));
+        masks.extend(packages::left_out(source.as_ref().map(|source| &source.fd)));
         let mut stage = Stage::open_run(work_root, run_id, &["project"])?;
-        stage.source = source;
-        stage.fill(files, cwd, &masks)?;
+        stage.fill(source.as_ref(), files, cwd, &masks)?;
+        stage.origin = source.map(|source| source.origin);
         stage.built = stage.begun.elapsed();
         Ok(stage)
     }
@@ -357,7 +357,7 @@ impl Stage {
                 .map(|c| CString::new(*c).expect("a literal without NUL"))
                 .collect(),
             image: None,
-            source: None,
+            origin: None,
         })
     }
 
@@ -385,16 +385,17 @@ impl Stage {
     ) -> Result<Stage, Refusal> {
         let mut masks = mask_matcher(masks)?;
         let source = project.map(Source::open).transpose()?;
-        masks.extend(packages::left_out(source.as_ref().map(Source::fd)));
+        masks.extend(packages::left_out(source.as_ref().map(|source| &source.fd)));
         let mut stage = Stage::open_run(work_root, run_id, &[image::MOUNT_DIR, "project"])?;
-        stage.source = source;
-        stage.fill_on_image(files, cwd, &masks, disk_mib)?;
+        stage.fill_on_image(source.as_ref(), files, cwd, &masks, disk_mib)?;
+        stage.origin = source.map(|source| source.origin);
         stage.built = stage.begun.elapsed();
         Ok(stage)
     }
 
     fn fill_on_image(
         &mut self,
+        source: Option<&Source>,
         files: &BTreeMap<String, String>,
         cwd: Option<&str>,
         masks: &[glob::Pattern],
@@ -441,16 +442,16 @@ impl Stage {
         };
         mkdir_at(&mount, &name("project"))
             .map_err(|e| full(io_refusal("create the project directory", &self.dir, &e)))?;
-        if let Some(source) = &self.source {
+        if let Some(source) = source {
             let dst = step_dir(&mount, &name("project"), false)
                 .map_err(|e| symlink_refusal("project", &e))?;
-            copy_tree(source.fd(), &dst, "", masks, 0, &mut self.masked).map_err(full)?;
+            copy_tree(&source.fd, &dst, "", masks, 0, &mut self.masked).map_err(full)?;
         }
         let project_fd = self
             .project_fd()
             .map_err(|e| symlink_refusal("project", &e))?;
         apply_masks(&project_fd, "", masks, 0, &mut self.masked)?;
-        self.claim_tests(&project_fd, files)?;
+        self.claim_tests(&project_fd, source, files)?;
         for (rel, content) in files {
             write_nofollow(&project_fd, rel, content.as_bytes()).map_err(full)?;
         }
@@ -463,12 +464,13 @@ impl Stage {
 
     fn fill(
         &mut self,
+        source: Option<&Source>,
         files: &BTreeMap<String, String>,
         cwd: Option<&str>,
         masks: &[glob::Pattern],
     ) -> Result<(), Refusal> {
         let name = |s: &str| CString::new(s).expect("a literal without NUL");
-        match &self.source {
+        match source {
             Some(source) => self.clone_project(source)?,
             None => mkdir_at(&self.root_fd, &name("project"))
                 .map_err(|e| io_refusal("create the project directory", &self.dir, &e))?,
@@ -481,7 +483,7 @@ impl Stage {
             .project_fd()
             .map_err(|e| symlink_refusal("project", &e))?;
         apply_masks(&project_fd, "", masks, 0, &mut self.masked)?;
-        self.claim_tests(&project_fd, files)?;
+        self.claim_tests(&project_fd, source, files)?;
         for (rel, content) in files {
             write_nofollow(&project_fd, rel, content.as_bytes())?;
         }
@@ -497,6 +499,7 @@ impl Stage {
     fn claim_tests(
         &mut self,
         stage: &OwnedFd,
+        source: Option<&Source>,
         files: &BTreeMap<String, String>,
     ) -> Result<(), Refusal> {
         if !files.keys().any(|key| is_test(key)) {
@@ -504,8 +507,8 @@ impl Stage {
         }
         check_place_free(stage)?;
         // The project too: a mask, and the copy to a disk image, leave things out of the stage.
-        if let Some(source) = &self.source {
-            check_place_free(source.fd())?;
+        if let Some(source) = source {
+            check_place_free(&source.fd)?;
         }
         self.tests = true;
         Ok(())
@@ -633,12 +636,12 @@ impl Stage {
                 return Err(gap);
             }
             let compose = |repo| compose::compose(subject, &self.before, contents, repo, &late);
-            let Some(source) = &self.source else {
+            let Some(origin) = &self.origin else {
                 return compose(Err(NoCommit::NoRepository));
             };
             // It is read by the project's path, so what is said of it holds only where that is still the folder that was copied.
-            let composed = compose(Repo::of(source.path(), repo::BUDGET));
-            if source.is_in_place() {
+            let composed = compose(Repo::of(&origin.path, repo::BUDGET));
+            if origin.is_in_place() {
                 return composed;
             }
             compose(Err(NoCommit::Unreadable))
@@ -898,7 +901,7 @@ impl Stage {
         // SAFETY: valid C strings and open descriptors; the call only reads the source.
         let r = unsafe {
             libc::clonefileat(
-                source.fd().as_raw_fd(),
+                source.fd.as_raw_fd(),
                 c".".as_ptr(),
                 self.root_fd.as_raw_fd(),
                 c"project".as_ptr(),
@@ -912,13 +915,13 @@ impl Stage {
         if e.raw_os_error() == Some(libc::EXDEV) {
             return Err(Refusal::unkeyed(format!(
                 "project {} is on another volume than the run directory {}: a clone cannot cross volumes, so the project is refused, not copied",
-                source.path().display(),
+                source.origin.path.display(),
                 self.root.display()
             )));
         }
         Err(Refusal::unkeyed(format!(
             "cloning {} failed: {e}",
-            source.path().display()
+            source.origin.path.display()
         )))
     }
 }

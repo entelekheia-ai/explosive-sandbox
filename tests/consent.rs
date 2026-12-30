@@ -311,6 +311,12 @@ fn a_folder_that_is_swapped_while_the_run_waits_is_not_the_one_that_runs() {
     if !common::takes_a_fake() {
         return;
     }
+    // By a link, and by a folder that is a project of another name.
+    swapped_while_it_waits(true, "leads to another folder");
+    swapped_while_it_waits(false, "has another name or repository");
+}
+
+fn swapped_while_it_waits(is_link: bool, reason: &str) {
     let rig = common::fake_rig(Some(1));
     // Beside the folder that the rig admits.
     let outside = tempfile::tempdir().unwrap();
@@ -318,6 +324,8 @@ fn a_folder_that_is_swapped_while_the_run_waits_is_not_the_one_that_runs() {
     for name in ["shown", "private"] {
         std::fs::create_dir(outside.join(name)).unwrap();
         std::fs::write(outside.join(name).join("f"), name).unwrap();
+        let manifest = json!({"name": name}).to_string();
+        std::fs::write(outside.join(name).join("package.json"), manifest).unwrap();
     }
     let project = outside.join("shown");
     let mut hold = rig.cmd();
@@ -353,11 +361,15 @@ fn a_folder_that_is_swapped_while_the_run_waits_is_not_the_one_that_runs() {
                 .is_empty()
         });
         std::fs::rename(&project, outside.join("moved")).unwrap();
-        std::os::unix::fs::symlink(outside.join("private"), &project).unwrap();
+        if is_link {
+            std::os::unix::fs::symlink(outside.join("private"), &project).unwrap();
+        } else {
+            std::fs::rename(outside.join("private"), &project).unwrap();
+        }
         let answer = run.join().unwrap();
         assert_eq!(answer["verdict"], "refused", "{answer}");
         let why = answer["refusal"]["reason"].as_str().unwrap();
-        assert!(why.contains("leads to another folder"), "{answer}");
+        assert!(why.contains(reason), "{answer}");
     });
     hold.wait().unwrap();
 }

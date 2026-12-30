@@ -35,6 +35,8 @@ pub struct RunContext {
     /// When this process started, given by one that takes a signal as a request to end this run and owns no other; `None` from
     /// [`mint`](Self::mint).
     pub owner_start: Option<String>,
+    /// What named the project, when the spec had one that can be named.
+    named: Option<BuildParts>,
 }
 
 impl RunContext {
@@ -54,6 +56,7 @@ impl RunContext {
                 },
             },
         };
+        let named = unnamed.is_none().then(|| parts.clone());
         let when = Timestamp::next();
         let secure = secure || spec.is_some_and(|s| s.secure);
         RunContext {
@@ -72,7 +75,14 @@ impl RunContext {
                 .and_then(|spec| spec.description.clone()),
             allowed_once: None,
             owner_start: None,
+            named,
         }
+    }
+
+    /// Whether the project at `path`, the folder of this run's spec, is named as when the run was. A run that was minted without its spec was given no
+    /// name to hold it to.
+    pub fn is_named_by(&self, path: &Path) -> bool {
+        self.unnamed == Some(Unnamed::UnreadableSpec) || project_parts(path) == self.named
     }
 
     /// The type and the locator of [`id`](RunContext::id): what the run is a reading of.

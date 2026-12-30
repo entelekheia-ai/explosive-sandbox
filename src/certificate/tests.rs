@@ -1236,3 +1236,40 @@ fn the_page_of_another_folder_speaks_of_no_repository_of_its_own() {
     }
     assert!(super::page(true).contains("This project is tested in"));
 }
+
+/// Class: what a declaration says of the project's place is read before a comparison that can take long.
+#[test]
+fn a_project_that_is_in_another_repository_after_the_comparison_gets_no_declaration() {
+    let w = world();
+    let outer = w.rig.at("");
+    let run = w.record(PASSED);
+    let git = |args: &[&str]| {
+        let done = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&outer)
+            .args(args)
+            .output();
+        assert!(done.unwrap().status.success(), "{args:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::rename(w.rig.at("p/.git"), w.rig.at("away")).unwrap();
+    let refused = declare(
+        &w.data(),
+        &run,
+        &w.rig.at("p"),
+        &request(),
+        None,
+        &w.policy,
+        None,
+        Consent::Own,
+        &|| {
+            std::fs::rename(w.rig.at("away"), w.rig.at("p/.git")).unwrap();
+            w.ask(&run, "p")
+        },
+        &|| false,
+    );
+    let why = refused.unwrap_err().reason;
+    assert!(why.contains("another repository, or elsewhere"), "{why}");
+    w.wrote_nothing();
+    assert!(w.rig.at(".explosive-sandbox").symlink_metadata().is_err());
+}

@@ -110,3 +110,4 @@ the release and the push. This track makes all of it ready, tried with ad hoc si
   it"; and the questions about a folder, the network and a certificate, in a real session. The key of the updates is made and stored in the repository's settings.
 - Observation: on 2026-12-29 the maintainer quit the app with changes that were not saved, and saved a certificate with "Save as…" through the system's panel. Both passed.
 - Left: the workflow on GitHub, the Developer ID and the notarisation, and a clean account.
+- Reviewed: 855b70f..3e0302b, security, two changes to what "Always allow" covers and to which folder a run is read from: no blocker, no major. What stood is mended in the commit after it.
