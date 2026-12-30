@@ -380,10 +380,11 @@ pub fn declare(
     }
     let answer = answer(&data, &entry, ask)?;
     let commit = verify::has_run_commit(&entry, project)?;
-    // The comparison can take long, and what is written says where the project is in its repository.
-    if root_of(project)? != (root.clone(), inside.clone()) {
+    // The comparison can take long, and what is written says where the project is in its repository. Where that repository is by now does not
+    // matter: the folder for the file is open.
+    if root_of(project)?.1 != inside {
         return Err(no(
-            "the project is in another repository, or elsewhere in it, than when it was asked for",
+            "the project is elsewhere in its repository, or in another one, than when it was asked for",
         ));
     }
     let folder = (!inside.is_empty()).then_some(inside.as_str());

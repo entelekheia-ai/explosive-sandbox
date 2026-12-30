@@ -1269,7 +1269,7 @@ fn a_project_that_is_in_another_repository_after_the_comparison_gets_no_declarat
         &|| false,
     );
     let why = refused.unwrap_err().reason;
-    assert!(why.contains("another repository, or elsewhere"), "{why}");
+    assert!(why.contains("elsewhere in its repository"), "{why}");
     w.wrote_nothing();
     assert!(w.rig.at(".explosive-sandbox").symlink_metadata().is_err());
 }
