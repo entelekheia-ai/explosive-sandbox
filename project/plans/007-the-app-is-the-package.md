@@ -608,7 +608,7 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
   `verify` answered it; nothing is asked of the network before the notice was seen; and the app's memory with no
   window open is recorded against the aim. The aim of 25 MB is met until a window is opened, by a setting of the system's allocator in the
   app's `Info.plist`: 15 MB at rest, 23 after the menu, 29 to 34 after the window. Nothing of the app's own was worth 1 MB.
-- [ ] **Track 7 — The release.** ([dossier](../tasks/061-the-release.md)) Launchers signed in advance,
+- [ ] **Track 7 — The release.** ([dossier](../tasks/061-the-release.md), and [that of the native runs](../tasks/063-native-runs-with-the-released-signature.md)) Launchers signed in advance,
       notarisation, the disk image, Sparkle, the notice in the public marketplace, the removal of the shim,
       `README.md` with the app's picture, and `AGENTS.md`. At the end, a notarised build runs on a clean account
       a command of each backend without `codesign` having been called there to sign; a custom data directory

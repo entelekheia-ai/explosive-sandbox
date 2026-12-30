@@ -17,7 +17,7 @@
 
 use std::ffi::CStr;
 use std::fs::File;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -26,9 +26,10 @@ use std::time::{Duration, Instant};
 use libproc::pid_rusage::{RUsageInfoV4, pidrusage};
 use libproc::processes::{ProcFilter, pids_by_type};
 
+pub(crate) mod emptying;
 pub mod launchers;
 
-use launchers::{BUNDLE_PREFIX, PROFILES, has_sandbox_entitlement, profile_name};
+use launchers::{Launcher, PROFILES, profile_name};
 
 use super::{Backend, Caller, RunReport, Stop, USED_EVERY, Used};
 use crate::capture::{capped_reader, collect};
@@ -58,37 +59,20 @@ const QUIET: Duration = Duration::from_millis(50);
 const QUIET_PASSES: u32 = 3;
 /// The per-user lock, relative to the user's home (from `getpwuid`, never `$HOME`).
 const LOCK_PATH: &str = "Library/Caches/local.explosive-sandbox.native.lock";
-/// The record of each launcher container's original `Library` links, relative to the user's home:
-/// beside the lock, outside every container, so no run can write it.
-const LINKS_RECORD_PATH: &str = "Library/Caches/local.explosive-sandbox.native.links.json";
-/// How long after its `Library` a link may be born and still count as one `containermanagerd` made.
-const ORIGINAL_LINK_WINDOW_SECS: i64 = 120;
-/// The entries of a container's `Data` that `containermanagerd` creates and the host leaves alone.
-const CONTAINER_OWN: [&str; 10] = [
-    "Desktop",
+/// The folders that macOS makes in a container's `Data` (seen on macOS 27), made again after each emptying. The links into the user's own
+/// folders, which it makes beside them, are not: no launcher needs one, and a run can put another thing under its name.
+const SKELETON: [&str; 11] = [
     "Documents",
-    "Downloads",
-    "Library",
-    "Movies",
-    "Music",
-    "Pictures",
     "SystemData",
     "tmp",
-    ".CFUserTextEncoding",
-];
-/// Entries of a container's `Data` that are kept but emptied before every run.
-const CONTAINER_EMPTIED: [&str; 2] = ["tmp", "Documents"];
-/// The real directories `containermanagerd` creates in a container's `Data/Library` (seen on macOS 27);
-/// everything else in it is a symlink into the user's own `Library`. Kept, emptied of all but those
-/// symlinks, before every run. One missing here is removed, which costs the next run nothing.
-const LIBRARY_SKELETON: [&str; 7] = [
-    "Application Scripts",
-    "Application Support",
-    "Caches",
-    "Images",
-    "Logs",
-    "Preferences",
-    "Saved Application State",
+    "Library",
+    "Library/Application Scripts",
+    "Library/Application Support",
+    "Library/Caches",
+    "Library/Images",
+    "Library/Logs",
+    "Library/Preferences",
+    "Library/Saved Application State",
 ];
 /// The `PATH` a sandboxed command sees, and the one `argv[0]` is resolved against.
 const SANDBOX_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin";
@@ -147,9 +131,14 @@ impl NativeBackend {
     ) -> Result<NativeStage, Refusal> {
         static TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path_of = container_path_fn().ok_or_else(missing_spi)?;
-        let ours = our_containers()?;
+        let ours = Containers::of_user()?;
+        // The three are signed together.
+        let team = self.check_launcher(NetworkProfile::Offline)?.team;
         clear_before_stage(|| sweep_pass(path_of, &ours), SWEEP_BUDGET)?;
-        clean_containers(&ours, &links_record()?)?;
+        match &team {
+            Some(team) => emptying::empty(team, &lock)?,
+            None => clean_containers(&containers_of(None)?)?,
+        }
         let root = self.work_root();
         // Under the lock, so nothing else is in the root: whatever the workload made of it (a file, a
         // link, a frozen directory) is replaced by an empty one, or the run is refused naming the fix.
@@ -159,6 +148,7 @@ impl NativeBackend {
         *held() = Some(Held {
             _lock: lock,
             root: stage.root().to_owned(),
+            team,
             token,
         });
         Ok(NativeStage { stage, token })
@@ -168,7 +158,7 @@ impl NativeBackend {
         launchers::of(&self.data_dir).join(profile_name(p))
     }
 
-    fn check_launcher(&self, p: NetworkProfile) -> Result<PathBuf, Refusal> {
+    fn check_launcher(&self, p: NetworkProfile) -> Result<Launcher, Refusal> {
         let bin = self.launcher(p);
         if !bin.is_file() {
             return Err(setup_refusal(format!(
@@ -177,23 +167,9 @@ impl NativeBackend {
                 bin.display()
             )));
         }
-        let ok = Command::new("/usr/bin/codesign")
-            .args(["--verify", "--strict"])
-            .arg(&bin)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok && has_sandbox_entitlement(&bin) {
-            launchers::check_version(&bin)?;
-            Ok(bin)
-        } else {
-            Err(setup_refusal(format!(
-                "the {} launcher fails codesign --verify or lacks the app-sandbox entitlement: run `setup` again",
-                profile_name(p)
-            )))
-        }
+        let launcher = launchers::read_signed(bin, p)?;
+        launchers::check_version(&launcher.bin)?;
+        Ok(launcher)
     }
 }
 
@@ -293,37 +269,48 @@ pub(crate) fn user_home() -> Option<PathBuf> {
     }
 }
 
-/// The `Data` directory of the container of launcher `p`, under the user's home.
-fn container_data(p: NetworkProfile) -> Option<PathBuf> {
-    Some(
-        user_home()?
-            .join("Library/Containers")
-            .join(format!("{BUNDLE_PREFIX}.{}", profile_name(p)))
-            .join("Data"),
-    )
+/// The containers of the native launchers of this user, whoever signed them: a run of another copy of the app is found too.
+struct Containers {
+    /// `<home>/Library/Containers`, as the SPI spells it.
+    all: PathBuf,
 }
 
-/// The three launchers' container `Data` paths, as the SPI spells them.
-fn our_containers() -> Result<Vec<Vec<u8>>, Refusal> {
-    use std::os::unix::ffi::OsStrExt;
-    PROFILES
-        .iter()
-        .map(|&p| {
-            container_data(p)
-                .map(|d| d.as_os_str().as_bytes().to_vec())
-                .ok_or_else(|| {
-                    setup_refusal("the user's home directory cannot be resolved".to_owned())
-                })
+impl Containers {
+    fn of_user() -> Result<Containers, Refusal> {
+        let home = user_home().ok_or_else(|| {
+            setup_refusal("the user's home directory cannot be resolved".to_owned())
+        })?;
+        Ok(Containers {
+            all: home.join("Library/Containers"),
         })
-        .collect()
+    }
+
+    /// Whether `data` is the `Data` of one of them: an app whose identifier only starts as ours do is no match.
+    fn has(&self, data: &[u8]) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        data.strip_prefix(self.all.as_os_str().as_bytes())
+            .and_then(|d| d.strip_prefix(b"/"))
+            .and_then(|d| d.strip_suffix(b"/Data"))
+            .and_then(|id| std::str::from_utf8(id).ok())
+            .is_some_and(launchers::is_identifier)
+    }
 }
 
-/// Calls `on_match` with every process of this user whose sandbox container `Data` path equals one of
-/// `ours` — exactly, so an app whose bundle id merely starts with ours is never a match — as soon as
-/// it is found.
+/// The `Data` of the three launchers that `team` signed, or of those signed ad hoc.
+fn containers_of(team: Option<&str>) -> Result<Vec<Vec<u8>>, Refusal> {
+    use std::os::unix::ffi::OsStrExt;
+    let all = Containers::of_user()?.all;
+    let data = |p| all.join(launchers::identifier(team, p)).join("Data");
+    Ok(PROFILES
+        .iter()
+        .map(|&p| data(p).as_os_str().as_bytes().to_vec())
+        .collect())
+}
+
+/// Calls `on_match` with every process of this user whose sandbox container is one of `ours`, as soon as it is found.
 fn each_container_pid(
     path_of: ContainerPathFn,
-    ours: &[Vec<u8>],
+    ours: &Containers,
     mut on_match: impl FnMut(libc::pid_t),
 ) {
     // SAFETY: getuid has no preconditions.
@@ -336,18 +323,14 @@ fn each_container_pid(
         // SAFETY: `buf` is writable for the length passed.
         let rc = unsafe { path_of(pid, buf.as_mut_ptr(), buf.len()) };
         // SAFETY: on success the SPI wrote a NUL-terminated string into `buf`.
-        if rc == 0
-            && ours
-                .iter()
-                .any(|o| unsafe { CStr::from_ptr(buf.as_ptr()) }.to_bytes() == o)
-        {
+        if rc == 0 && ours.has(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_bytes()) {
             on_match(pid);
         }
     }
 }
 
 /// Every process of this user in one of `ours`.
-fn container_pids(path_of: ContainerPathFn, ours: &[Vec<u8>]) -> Vec<libc::pid_t> {
+fn container_pids(path_of: ContainerPathFn, ours: &Containers) -> Vec<libc::pid_t> {
     let mut pids = Vec::new();
     each_container_pid(path_of, ours, |pid| pids.push(pid));
     pids
@@ -356,7 +339,7 @@ fn container_pids(path_of: ContainerPathFn, ours: &[Vec<u8>]) -> Vec<libc::pid_t
 /// One sweep pass: SIGSTOP each process in our containers the moment it is found — a stopped process
 /// cannot fork, so a chain that changes its pid stops where it is seen — then SIGKILL all of them.
 /// Returns the pids it found.
-fn sweep_pass(path_of: ContainerPathFn, ours: &[Vec<u8>]) -> Vec<libc::pid_t> {
+fn sweep_pass(path_of: ContainerPathFn, ours: &Containers) -> Vec<libc::pid_t> {
     let mut found = Vec::new();
     each_container_pid(path_of, ours, |pid| {
         // SAFETY: plain syscall; a process that is already gone returns ESRCH, which is fine.
@@ -428,7 +411,7 @@ impl Cleared {
 }
 
 /// Sweeps for `budget`, then — when processes are still found — drains for at most [`DRAIN_BUDGET`].
-fn clear(path_of: ContainerPathFn, ours: &[Vec<u8>], budget: Duration) -> Cleared {
+fn clear(path_of: ContainerPathFn, ours: &Containers, budget: Duration) -> Cleared {
     clear_by(|| sweep_pass(path_of, ours), budget)
 }
 
@@ -477,70 +460,44 @@ fn footprint(pids: &[libc::pid_t]) -> u64 {
         .sum()
 }
 
-/// Removes what a previous run left in the launchers' containers (`ours`): every top-level entry of
-/// `Data` that `containermanagerd` did not create, the contents of `tmp/` and `Documents/`, and all of
-/// `Library/` but its skeleton ([`crate::stage::reset_library`] with [`LIBRARY_SKELETON`] and the
-/// links `record` holds for the container). The first time a container is seen, its original links
-/// ([`crate::stage::original_mirror_links`]) are added to `record`, which only this function writes. A tool
-/// that ignores `HOME` writes there, and it must not reach the next run. Follows no symlink: most of
-/// `Library/` links into the user's own `Library`, and only the links go. A container that does not
-/// exist yet has nothing to clean. Runs under the native lock, after the sweep found the containers
-/// empty, so nothing writes there meanwhile — which is what lets every entry be unlocked by path, ACLs
-/// included, before it is opened or removed. Whatever is still there afterwards, or cannot be listed
-/// to tell, is a refusal naming it, never a leftover passed on in silence.
+/// Removes all that is in the launchers' containers (`ours`), following no link, and makes the folders of a new one ([`SKELETON`]). A tool that
+/// ignores `HOME` writes there, and it must not reach the next run. A container that does not exist yet has nothing to empty. Runs under the
+/// native lock, after the sweep found the containers empty of processes, so nothing writes there meanwhile — which is what lets every entry be
+/// unlocked by path, ACLs included, before it is opened or removed.
 ///
-/// Errors: `refused` with key `setup` naming the entries that are still there afterwards (a system
-/// flag, or an entry another user owns): a run must never read what an earlier one left.
-fn clean_containers(ours: &[Vec<u8>], record: &Path) -> Result<(), Refusal> {
+/// Errors: `refused` with key `setup` naming what is still there afterwards (a system flag, or an entry another user owns), or the container
+/// that cannot be opened to tell: a run must never read what an earlier one left.
+fn clean_containers(ours: &[Vec<u8>]) -> Result<(), Refusal> {
     use std::os::unix::ffi::OsStrExt;
     let mut left = Vec::new();
-    let mut links = read_links_record(record)?;
     for data in ours
         .iter()
         .map(|o| Path::new(std::ffi::OsStr::from_bytes(o)))
     {
-        if data.symlink_metadata().is_err() {
-            // The container does not exist yet: nothing to clean.
+        if data
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
             continue;
         }
-        // A workload can lock its own home too; unlock it before listing it.
-        crate::stage::unlock_path(data);
-        let Ok(names) = crate::stage::names_in(data) else {
-            left.push(data.to_owned());
-            continue;
-        };
-        for name in names {
-            if name == "Library" {
-                let key = data.to_string_lossy().into_owned();
-                if !links.contains_key(&key) {
-                    let first = crate::stage::original_mirror_links(
-                        data,
-                        &LIBRARY_SKELETON,
-                        ORIGINAL_LINK_WINDOW_SECS,
-                    )
-                    .map_err(|e| {
-                        setup_refusal(format!("read the links of {}: {e}", data.display()))
-                    })?;
-                    links.insert(key.clone(), first);
-                    write_links_record(record, &links)?;
-                }
-                match crate::stage::reset_library(data, &LIBRARY_SKELETON, &links[&key]) {
-                    Ok(extra) => left.extend(extra.iter().map(|e| data.join(e))),
-                    Err(_) => left.push(data.join(&name)),
-                }
-            } else if CONTAINER_EMPTIED.contains(&name.as_str()) {
-                let dir = data.join(&name);
-                let _ = crate::stage::empty_dir_unlocking(&dir);
-                // One that cannot be listed afterwards counts as kept: never a silent leftover.
-                if !crate::stage::names_in(&dir).is_ok_and(|n| n.is_empty()) {
-                    left.push(dir);
-                }
-            } else if !CONTAINER_OWN.contains(&name.as_str()) {
-                let _ = crate::stage::remove_in_unlocking(data, &name);
-                if !crate::stage::names_in(data).is_ok_and(|n| !n.contains(&name)) {
-                    left.push(data.join(&name));
-                }
+        let _ = crate::stage::empty_dir_unlocking(data);
+        match crate::stage::names_in(data) {
+            Ok(names) if names.is_empty() => {}
+            Ok(names) => {
+                left.extend(names.into_iter().map(|name| data.join(name)));
+                continue;
             }
+            Err(_) => {
+                left.push(data.to_owned());
+                continue;
+            }
+        }
+        for folder in SKELETON {
+            let folder = data.join(folder);
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&folder)
+                .map_err(|e| setup_refusal(format!("make {}: {e}", folder.display())))?;
         }
     }
     if left.is_empty() {
@@ -553,65 +510,6 @@ fn clean_containers(ours: &[Vec<u8>], record: &Path) -> Result<(), Refusal> {
             .collect::<Vec<_>>()
             .join(", ")
     )))
-}
-
-/// Where the record of the containers' original `Library` links lives: [`LINKS_RECORD_PATH`] under the
-/// user's home.
-fn links_record() -> Result<PathBuf, Refusal> {
-    user_home()
-        .map(|h| h.join(LINKS_RECORD_PATH))
-        .ok_or_else(|| setup_refusal("the user's home directory cannot be resolved".to_owned()))
-}
-
-type LinksRecord = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
-
-/// The record at `path`: per container `Data` path, the `Library` links it started with. A record
-/// that does not exist yet is empty.
-///
-/// Errors: `refused` with key `setup` naming the path when it cannot be read or parsed: without it, a
-/// link a run planted cannot be told from one the container came with.
-fn read_links_record(path: &Path) -> Result<LinksRecord, Refusal> {
-    let fix = |why: String| {
-        setup_refusal(format!(
-            "the record of the launchers' container links {} {why}; remove it and the next native run records them again",
-            path.display()
-        ))
-    };
-    let text = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-    {
-        Ok(mut f) => {
-            let mut text = String::new();
-            std::io::Read::read_to_string(&mut f, &mut text)
-                .map_err(|e| fix(format!("cannot be read ({e})")))?;
-            text
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LinksRecord::new()),
-        Err(e) => return Err(fix(format!("cannot be opened ({e})"))),
-    };
-    serde_json::from_str(&text).map_err(|e| fix(format!("is not valid ({e})")))
-}
-
-/// Writes `record` to `path`, mode 0600, replacing it in one rename. Runs under the native lock.
-fn write_links_record(path: &Path, record: &LinksRecord) -> Result<(), Refusal> {
-    let fail = |e: std::io::Error| setup_refusal(format!("write {}: {e}", path.display()));
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(fail)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)
-        .map_err(fail)?;
-    let text = serde_json::to_string_pretty(record).expect("a record serializes");
-    std::io::Write::write_all(&mut f, text.as_bytes()).map_err(fail)?;
-    std::fs::rename(&tmp, path).map_err(fail)
 }
 
 /// The result of watching a run: how the leader ended, and what the watcher saw.
@@ -640,7 +538,7 @@ impl Watched {
 fn wait_watching(
     child: &mut Child,
     path_of: ContainerPathFn,
-    ours: &[Vec<u8>],
+    ours: &Containers,
     ceiling: u64,
     timeout: Duration,
     caller: &dyn Caller,
@@ -689,14 +587,18 @@ fn wait_watching(
     }
 }
 
+fn lock_path() -> Result<PathBuf, Refusal> {
+    user_home()
+        .map(|home| home.join(LOCK_PATH))
+        .ok_or_else(|| setup_refusal("the user's home directory cannot be resolved".to_owned()))
+}
+
 /// The file at [`LOCK_PATH`] under the user's home, open and not locked: the lock on it serialises native runs, and is held for as long
 /// as the file is open. One that another process died holding is free: the kernel dropped it.
 ///
 /// Errors: `refused` with key `setup` when the home or the file cannot be resolved or opened.
 fn lock_file() -> Result<File, Refusal> {
-    let home = user_home()
-        .ok_or_else(|| setup_refusal("the user's home directory cannot be resolved".to_owned()))?;
-    let path = home.join(LOCK_PATH);
+    let path = lock_path()?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|e| setup_refusal(format!("create {}: {e}", dir.display())))?;
@@ -725,6 +627,8 @@ fn take_lock() -> File {
 struct Held {
     _lock: File,
     root: PathBuf,
+    /// Who signed the launchers whose containers were emptied for the run.
+    team: Option<String>,
     /// Which [`NativeStage`] took it, so a stage dropped later never releases another's lock.
     token: u64,
 }
@@ -811,7 +715,7 @@ impl Backend for NativeBackend {
         caller: &dyn Caller,
     ) -> Result<RunReport, Refusal> {
         // The lock this stage was built under; every return below releases it.
-        let _held = {
+        let held = {
             let mut h = held();
             if h.as_ref().map(|h| h.root.as_path()) != Some(stage.root())
                 || stage.root().parent() != Some(self.work_root().as_path())
@@ -828,11 +732,17 @@ impl Backend for NativeBackend {
             )));
         }
         let launcher = self.check_launcher(run.network)?;
+        if held.as_ref().map(|h| &h.team) != Some(&launcher.team) {
+            return Err(setup_refusal(
+                "the native launchers were changed while the run was made ready: run it again"
+                    .to_owned(),
+            ));
+        }
         let path_of = container_path_fn().ok_or_else(missing_spi)?;
-        let ours = our_containers()?;
+        let ours = Containers::of_user()?;
         let cwd = stage.cwd(run.cwd.as_deref());
         let program = resolve_program(&run.argv[0], &cwd, stage.root())?;
-        let mut cmd = Command::new(&launcher);
+        let mut cmd = Command::new(&launcher.bin);
         // App Sandbox resets the working directory and HOME and TMPDIR to the container's, so the
         // launcher takes the three as arguments and sets them after the sandbox applied.
         // The host's pid leads: the launcher refuses to start when its parent is another process, which
@@ -1114,7 +1024,7 @@ mod tests {
         let watched = wait_watching(
             &mut child,
             path_of,
-            &[],
+            &Containers::of_user().unwrap(),
             u64::MAX,
             Duration::from_secs(5),
             &|| (),
@@ -1218,89 +1128,14 @@ mod tests {
         assert!(who.contains("ended them"), "{who}");
     }
 
-    /// What a run leaves in `Data/Library` — a cache, a preference, a new directory, a link of its own,
-    /// a skeleton link swapped for one to elsewhere — never reaches the next run, while the links
-    /// `containermanagerd` made into the user's `Library`, and whatever any link points at, are kept.
-    #[test]
-    fn a_container_library_is_reset_to_its_skeleton_following_no_link() {
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::symlink;
-        let t = tempfile::tempdir().unwrap();
-        let outside = t.path().join("outside");
-        std::fs::create_dir(&outside).unwrap();
-        std::fs::write(outside.join("canary"), "keep").unwrap();
-        let data = t.path().join("Data");
-        let lib = data.join("Library");
-        for d in LIBRARY_SKELETON {
-            std::fs::create_dir_all(lib.join(d)).unwrap();
-        }
-        symlink("../../../../Keychains", lib.join("Keychains")).unwrap();
-        symlink(
-            "../../../../../Preferences/com.apple.security.plist",
-            lib.join("Preferences/com.apple.security.plist"),
-        )
-        .unwrap();
-        // What a run left.
-        std::fs::write(lib.join("Caches/cache.db"), "x").unwrap();
-        std::fs::create_dir_all(lib.join("Caches/tool/deep")).unwrap();
-        std::fs::write(lib.join("Preferences/tool.plist"), "x").unwrap();
-        std::fs::write(lib.join("note"), "x").unwrap();
-        std::fs::create_dir(lib.join("WebKit")).unwrap();
-        symlink(&outside, lib.join("Fonts")).unwrap();
-        symlink(&outside, lib.join("Logs/out")).unwrap();
-        symlink("../../../../../Caches/elsewhere", lib.join("Caches/odd")).unwrap();
-        std::fs::write(lib.join("Images/kept.png"), "x").unwrap();
-        // Frozen so that what is inside could not be removed: a flag on `Library` and on a skeleton
-        // directory, an ACL denying deletion on another, a mode that denies the owner on a third.
-        let sh = |cmd: &str| {
-            let st = Command::new("/bin/sh").arg("-c").arg(cmd).status().unwrap();
-            assert!(st.success(), "{cmd}");
-        };
-        let q = |p: &Path| format!("'{}'", p.display());
-        sh(&format!("/usr/bin/chflags uchg {}", q(&lib.join("Caches"))));
-        sh(&format!(
-            "/bin/chmod +a 'everyone deny delete_child' {}",
-            q(&lib.join("Logs"))
-        ));
-        sh(&format!("/bin/chmod 000 {}", q(&lib.join("Images"))));
-        sh(&format!("/usr/bin/chflags uchg {}", q(&lib)));
-
-        clean_containers(
-            &[data.as_os_str().as_bytes().to_vec()],
-            &t.path().join("links.json"),
-        )
-        .unwrap();
-
-        let mut names = crate::stage::names_in(&lib).unwrap();
-        names.sort();
-        let mut want: Vec<String> = LIBRARY_SKELETON.iter().map(|s| s.to_string()).collect();
-        want.push("Keychains".to_owned());
-        want.sort();
-        assert_eq!(names, want);
-        for d in LIBRARY_SKELETON.iter().filter(|d| **d != "Preferences") {
-            assert!(
-                crate::stage::names_in(&lib.join(d)).unwrap().is_empty(),
-                "{d}"
-            );
-        }
-        assert_eq!(
-            crate::stage::names_in(&lib.join("Preferences")).unwrap(),
-            ["com.apple.security.plist"]
-        );
-        assert_eq!(
-            std::fs::read_to_string(outside.join("canary")).unwrap(),
-            "keep"
-        );
-    }
-
-    /// A `Data` with a skeleton `Library` (two mirror links, the skeleton directories) and leftovers in
-    /// `Library/` and `Library/Caches/`.
+    /// A `Data` as macOS makes it, with its folders and two of its links, and leftovers in `Library/` and `Library/Caches/`.
     fn library_with_leftovers(root: &Path) -> PathBuf {
         use std::os::unix::fs::symlink;
         let lib = root.join("Data/Library");
-        for d in LIBRARY_SKELETON {
-            std::fs::create_dir_all(lib.join(d)).unwrap();
+        for d in SKELETON {
+            std::fs::create_dir_all(root.join("Data").join(d)).unwrap();
         }
+        symlink("../../../../Desktop", root.join("Data/Desktop")).unwrap();
         symlink("../../../../Keychains", lib.join("Keychains")).unwrap();
         std::fs::write(lib.join("Caches/cache.db"), "x").unwrap();
         std::fs::create_dir(lib.join("Caches/locked")).unwrap();
@@ -1314,21 +1149,64 @@ mod tests {
         assert!(st.success(), "{cmd}");
     }
 
-    /// Asserts `Library` under `data` is back to the skeleton `library_with_leftovers` made.
+    /// Asserts that `data` has the folders of a new container and nothing else, not even a link.
     fn assert_skeleton(data: &Path) {
-        let lib = data.join("Library");
-        let mut names = crate::stage::names_in(&lib).unwrap();
-        names.sort();
-        let mut want: Vec<String> = LIBRARY_SKELETON.iter().map(|s| s.to_string()).collect();
-        want.push("Keychains".to_owned());
-        want.sort();
-        assert_eq!(names, want);
-        for d in LIBRARY_SKELETON {
-            assert!(
-                crate::stage::names_in(&lib.join(d)).unwrap().is_empty(),
-                "{d}"
-            );
+        fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    walk(&entry.path(), found);
+                }
+                found.push(entry.path());
+            }
         }
+        let mut found = Vec::new();
+        walk(data, &mut found);
+        found.sort();
+        let mut want = SKELETON.map(|d| data.join(d));
+        want.sort();
+        assert_eq!(found, want);
+    }
+
+    /// Class: a name that macOS made in the container, or a folder that is made there again, with another thing under it. A folder in the place of a link, a
+    /// link or a file in the place of a folder, and nothing at all; whatever a link leads to is kept.
+    #[test]
+    fn what_a_run_puts_under_a_name_of_the_container_does_not_stay() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let outside = t.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("canary"), "keep").unwrap();
+        let data = library_with_leftovers(t.path());
+        let lib = data.join("Library");
+        std::fs::remove_file(data.join("Desktop")).unwrap();
+        std::fs::create_dir(data.join("Desktop")).unwrap();
+        std::fs::write(data.join("Desktop/note"), "x").unwrap();
+        std::fs::write(data.join(".CFUserTextEncoding"), "x").unwrap();
+        std::fs::write(data.join("SystemData/note"), "x").unwrap();
+        std::fs::remove_dir(data.join("tmp")).unwrap();
+        std::fs::write(data.join("tmp"), "x").unwrap();
+        std::fs::remove_dir(data.join("Documents")).unwrap();
+        symlink(&outside, data.join("Documents")).unwrap();
+        std::fs::remove_dir(lib.join("Logs")).unwrap();
+        symlink(&outside, lib.join("Logs")).unwrap();
+        // In the form of the container's own links, under a name that says something.
+        symlink("../../../../payload", lib.join("payload")).unwrap();
+        clean_containers(&[data.as_os_str().as_bytes().to_vec()]).unwrap();
+        assert_skeleton(&data);
+        assert_eq!(
+            std::fs::read_to_string(outside.join("canary")).unwrap(),
+            "keep"
+        );
+
+        std::fs::remove_dir_all(&lib).unwrap();
+        clean_containers(&[data.as_os_str().as_bytes().to_vec()]).unwrap();
+        assert_skeleton(&data);
+        // One that does not exist is not made.
+        let none = t.path().join("none/Data");
+        clean_containers(&[none.as_os_str().as_bytes().to_vec()]).unwrap();
+        assert!(!none.exists());
     }
 
     /// An ACL denying the owner `list` and `search` makes a directory impossible to open, whatever its
@@ -1353,10 +1231,7 @@ mod tests {
             let data = library_with_leftovers(t.path());
             let lib = data.join("Library").display().to_string();
             sh(&freeze.replace("{lib}", &lib));
-            let cleaned = clean_containers(
-                &[data.as_os_str().as_bytes().to_vec()],
-                &t.path().join("links.json"),
-            );
+            let cleaned = clean_containers(&[data.as_os_str().as_bytes().to_vec()]);
             // Whatever happened, the tempdir must be removable.
             sh(&format!(
                 "/bin/chmod -R -N '{lib}' 2>/dev/null; /bin/chmod -R u+rwx '{lib}'"
@@ -1366,68 +1241,53 @@ mod tests {
         }
     }
 
-    /// A symlink a run plants in the form of the container's own — a mirror of the user's `Library` —
-    /// still carries its name to the next run, and enough of them pile up without bound: only the
-    /// links recorded the first time the container was seen survive, and a skeleton directory swapped
-    /// for such a link is a directory again.
+    /// Class: an entry that stops the calls that read before they write, by an ACL that denies the reading of its attributes and of the ACL itself, set with the
+    /// immutable flag in one call, so that neither can be removed first.
     #[test]
-    fn a_planted_mirror_link_does_not_survive_the_reset() {
+    fn an_entry_that_cannot_be_read_is_removed_all_the_same() {
         use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::symlink;
+        let deny = "everyone deny read,write,append,execute,delete,readattr,writeattr,readextattr,writeextattr,readsecurity,writesecurity,chown";
         let t = tempfile::tempdir().unwrap();
         let data = library_with_leftovers(t.path());
-        let lib = data.join("Library");
-        let record = t.path().join("links.json");
-        let ours = [data.as_os_str().as_bytes().to_vec()];
-        clean_containers(&ours, &record).unwrap();
-        assert_skeleton(&data);
-
-        symlink("../../../../payload-1", lib.join("payload-1")).unwrap();
-        for i in 0..50 {
-            symlink(
-                format!("../../../../../Preferences/p{i}"),
-                lib.join(format!("Preferences/p{i}")),
-            )
-            .unwrap();
+        let work = t.path().join("work/native");
+        let mut left = Vec::new();
+        for folder in [
+            &data,
+            &data.join("tmp/deep"),
+            &data.join("Library"),
+            &data.join("Library/Caches"),
+            &work,
+        ] {
+            std::fs::create_dir_all(folder.join("closed-folder/in")).unwrap();
+            std::fs::write(folder.join("closed-file"), "x").unwrap();
+            std::os::unix::fs::symlink(t.path(), folder.join("closed-link")).unwrap();
+            for name in ["closed-folder", "closed-file", "closed-link"] {
+                let entry = folder.join(name);
+                sh(&format!("/bin/chmod -h +a '{deny}' '{}'", entry.display()));
+                left.push(entry);
+            }
         }
-        std::fs::remove_dir(lib.join("Caches")).unwrap();
-        symlink("../../../../Caches", lib.join("Caches")).unwrap();
-        clean_containers(&ours, &record).unwrap();
+        for entry in &left {
+            assert!(entry.symlink_metadata().is_err(), "{entry:?} can be read");
+        }
+        // The folders that are kept, from the inside out.
+        for kept in ["Library/Caches", "Library", "tmp"] {
+            sh(&format!(
+                "/bin/chmod +a '{deny}' '{}'",
+                data.join(kept).display()
+            ));
+        }
+        sh(&format!("/bin/chmod +a '{deny}' '{}'", work.display()));
+        let cleaned = clean_containers(&[data.as_os_str().as_bytes().to_vec()]);
+        let reset = crate::stage::reset_dir(&work);
+        sh(&format!(
+            "/bin/chmod -R -N '{}' 2>/dev/null; true",
+            t.path().display()
+        ));
+        cleaned.unwrap();
+        reset.unwrap();
         assert_skeleton(&data);
-        assert!(
-            lib.join("Caches").symlink_metadata().unwrap().is_dir(),
-            "Caches is a directory again"
-        );
-    }
-
-    /// The first record of a container a run already used keeps only the links born with its
-    /// `Library`: one planted later is not mistaken for the container's own.
-    #[test]
-    fn the_first_record_keeps_only_links_born_with_the_library() {
-        use std::os::unix::fs::symlink;
-        let t = tempfile::tempdir().unwrap();
-        let data = library_with_leftovers(t.path());
-        let lib = data.join("Library");
-        // A whole second later, so the birth times differ.
-        std::thread::sleep(Duration::from_millis(1100));
-        symlink("../../../../payload", lib.join("payload")).unwrap();
-        let links = crate::stage::original_mirror_links(&data, &LIBRARY_SKELETON, 0).unwrap();
-        assert_eq!(links.into_iter().collect::<Vec<_>>(), ["Keychains"]);
-    }
-
-    #[test]
-    fn a_links_record_that_cannot_be_parsed_refuses_naming_it() {
-        let t = tempfile::tempdir().unwrap();
-        let record = t.path().join("links.json");
-        std::fs::write(&record, "not json").unwrap();
-        let err = read_links_record(&record).unwrap_err();
-        assert_eq!(err.key.as_deref(), Some("setup"));
-        assert!(err.reason.contains("links.json"), "{err:?}");
-        assert!(
-            read_links_record(&t.path().join("none.json"))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(crate::stage::names_in(&work).unwrap().is_empty());
     }
 
     /// Class: an ACL the workload sets denies the owner what a cleanup needs — `list` and `search` on a
@@ -1467,24 +1327,13 @@ mod tests {
             let deny = if path.is_dir() { deny_dir } else { deny_file };
             sh(&format!("/bin/chmod +a '{deny}' '{}'", path.display()));
 
-            let cleaned = clean_containers(
-                &[data.as_os_str().as_bytes().to_vec()],
-                &t.path().join("links.json"),
-            );
+            let cleaned = clean_containers(&[data.as_os_str().as_bytes().to_vec()]);
             sh(&format!(
                 "/bin/chmod -R -N '{0}' 2>/dev/null; /bin/chmod -R u+rwx '{0}'",
                 data.display()
             ));
             cleaned.unwrap_or_else(|e| panic!("{target}: {e:?}"));
-            let mut top = crate::stage::names_in(&data).unwrap();
-            top.sort();
-            assert_eq!(top, ["Documents", "Library", "tmp"], "{target}");
-            for d in ["tmp", "Documents"] {
-                assert!(
-                    crate::stage::names_in(&data.join(d)).unwrap().is_empty(),
-                    "{target}: {d} kept something"
-                );
-            }
+            assert_skeleton(&data);
         }
 
         // The native root, which every native stage resets the same way.
@@ -1534,6 +1383,16 @@ mod acceptance {
         work: PathBuf,
     }
 
+    impl Rig {
+        /// The `Data` of the container that a run with no network starts in. The host cannot open it when the launchers have a team.
+        fn container(&self) -> PathBuf {
+            let launcher = self.backend.check_launcher(NetworkProfile::Offline);
+            let id =
+                launchers::identifier(launcher.unwrap().team.as_deref(), NetworkProfile::Offline);
+            Containers::of_user().unwrap().all.join(id).join("Data")
+        }
+    }
+
     /// Asks every test here for launchers signed as the app's are, with an exception relative to the home. The rigs are then in this checkout's
     /// `target`, which has to be in the user's home.
     const AS_IN_THE_APP: &str = "ES_LAUNCHERS_AS_IN_THE_APP";
@@ -1567,15 +1426,7 @@ mod acceptance {
                 let ent = root.join("in-home.entitlements");
                 let reach = launchers::Reach::InHome(in_home);
                 std::fs::write(&ent, launchers::entitlements(p, reach, &prefixes)).unwrap();
-                let signed = Command::new("/usr/bin/codesign")
-                    .args(["-s", "-", "-f", "--options", "runtime", "--entitlements"])
-                    .arg(&ent)
-                    .arg("-i")
-                    .arg(format!("{BUNDLE_PREFIX}.{}", profile_name(p)))
-                    .arg(data.join("launchers").join(profile_name(p)))
-                    .stderr(Stdio::null())
-                    .status();
-                assert!(signed.unwrap().success());
+                launchers::sign(&data.join("launchers").join(profile_name(p)), &ent, p).unwrap();
             }
         }
         Rig {
@@ -1606,7 +1457,7 @@ mod acceptance {
             .args(["-s", "-", "-f", "--entitlements"])
             .arg(&ent)
             .arg("-i")
-            .arg(format!("{BUNDLE_PREFIX}.offline"))
+            .arg(launchers::identifier(None, NetworkProfile::Offline))
             .arg(&bin)
             .stderr(Stdio::null())
             .status()
@@ -1827,7 +1678,7 @@ mod acceptance {
 
     /// [`survivors`] for a caller that already holds the lock.
     fn survivors_unlocked() -> usize {
-        let ours = our_containers().expect("a home");
+        let ours = Containers::of_user().unwrap();
         container_pids(container_path_fn().expect("the SPI exists"), &ours).len()
     }
 
@@ -1929,7 +1780,7 @@ mod acceptance {
     #[test]
     fn nothing_persists_between_runs() {
         let rig = rig();
-        let data = container_data(NetworkProfile::Offline).expect("HOME is set");
+        let data = rig.container();
         let planted = data.display();
         let script = format!(
             "echo $HOME $TMPDIR; echo x > $HOME/h; echo x > $TMPDIR/t; mkdir -p {planted}/tmp; echo x > {planted}/planted; echo x > {planted}/tmp/t"
@@ -2092,17 +1943,14 @@ int main(int argc, char **argv) {
         let rig = rig();
         let (t, p) = project();
         compile(HOPPER_C, t.path(), &p.join("hopper"), &[]);
-        let hb = container_data(NetworkProfile::Offline)
-            .expect("a home")
-            .join("Library")
-            .join(format!(
-                "explosive-sandbox-test-heartbeat-{}",
-                std::process::id()
-            ));
+        let hb = rig.work.join(format!(
+            "explosive-sandbox-test-heartbeat-{}",
+            std::process::id()
+        ));
         let _rm = RemoveOnDrop(hb.clone());
         let _ = std::fs::remove_file(&hb);
-        // The next run's stage empties `Library`, the heartbeat's name included: the test reads the
-        // file through a hard link of its own, outside the container.
+        // The next run's stage empties the native root, the heartbeat's name included: the test reads the
+        // file through a hard link of its own, outside it.
         let seen = t.path().join("heartbeat-seen");
         // Twenty seconds outlives the post-run sweep budget, so only killing it ends it in time.
         let run = spec(
@@ -2122,7 +1970,7 @@ int main(int argc, char **argv) {
             (r, stage)
         });
         staged_rx.recv().unwrap();
-        // After the first stage (which cleans `Library`) and before any later one: whether the chain or
+        // After the first stage (which empties the native root) and before any later one: whether the chain or
         // this open made the file, both write the one the link names.
         std::fs::OpenOptions::new()
             .create(true)
@@ -2280,7 +2128,7 @@ int main(int argc, char **argv) {
         let rig = rig();
         let t = tempfile::tempdir().unwrap();
         let dir = std::fs::canonicalize(t.path()).unwrap();
-        let id = format!("{BUNDLE_PREFIX}.zz-other-app");
+        let id = format!("{}.zz-other-app", launchers::BUNDLE_PREFIX);
         let plist = dir.join("Info.plist");
         std::fs::write(
             &plist,
@@ -2356,7 +2204,7 @@ int main(int argc, char **argv) {
     fn frozen_leftovers_do_not_reach_the_next_run() {
         let rig = rig();
         let w = rig.work.display();
-        let c = container_data(NetworkProfile::Offline).expect("a home");
+        let c = rig.container();
         let c = c.display();
         let leave = format!(
             "mkdir -p {c}/tmp; \
@@ -2388,13 +2236,145 @@ int main(int argc, char **argv) {
         }
     }
 
+    /// Freezes each entry it is given with the immutable and append-only flags and an ACL that denies everyone everything, in one call: neither
+    /// can then be removed before the other.
+    const FREEZE_C: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/attr.h>
+#include <sys/stat.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  struct {
+    uint32_t entry_flags;
+    attrreference_t at;
+    uint32_t magic;
+    unsigned char owner[16], group[16];
+    uint32_t count, flags;
+    unsigned char who[16];
+    uint32_t kind, rights;
+  } it;
+  static const unsigned char everyone[16] = {0xAB, 0xCD, 0xEF, 0xAB, 0xCD, 0xEF, 0xAB, 0xCD, 0xEF, 0xAB, 0xCD, 0xEF, 0, 0, 0, 0x0C};
+  struct attrlist what = {ATTR_BIT_MAP_COUNT, 0, ATTR_CMN_FLAGS | ATTR_CMN_EXTENDED_SECURITY, 0, 0, 0, 0};
+  for (int i = 1; i < argc; i++) {
+    memset(&it, 0, sizeof it);
+    it.entry_flags = UF_IMMUTABLE | UF_APPEND;
+    it.at.attr_dataoffset = sizeof it.at;
+    it.at.attr_length = sizeof it - sizeof it.entry_flags - sizeof it.at;
+    it.magic = 0x012cc16d;
+    it.count = 1;
+    memcpy(it.who, everyone, 16);
+    it.kind = 2;
+    it.rights = 0x1ffffe;
+    struct stat st;
+    if (setattrlist(argv[i], &what, &it, sizeof it, FSOPT_NOFOLLOW) != 0) { perror(argv[i]); return 1; }
+    if (lstat(argv[i], &st) == 0) { fprintf(stderr, "%s can still be read\n", argv[i]); return 1; }
+  }
+  return 0;
+}
+"#;
+
+    /// Class: what a run leaves where the host cannot look. Entries that nothing can read, a folder that nobody can enter, names that are options or have a
+    /// line break, a pipe, links, more entries than one listing gives, and a `Library` that is a file: none is there for the next run, nor refuses it.
+    #[test]
+    fn what_a_hostile_run_leaves_in_its_container_reaches_no_other() {
+        let rig = rig();
+        let (t, p) = project();
+        compile(FREEZE_C, t.path(), &p.join("freeze"), &[]);
+        let c = rig.container();
+        let c = c.display();
+        let shell = |project: Option<&PathBuf>, script: &str| {
+            let run = spec(&["/bin/sh", "-c", script], project.cloned(), 512, 60_000);
+            let v = go(&rig, &run, "run");
+            assert_eq!(v.verdict, VerdictKind::Ok, "{v:?}");
+            v.stdout
+        };
+        for (case, leave) in [
+            (
+                "frozen",
+                format!(
+                    "mkdir -p {c}/f1/in; echo x > {c}/f2; ln -s / {c}/f3; mkfifo {c}/f4; ./freeze {c}/f1/in {c}/f1 {c}/f2 {c}/f3 {c}/f4 {c}/tmp {c}/Library/Caches {c}/Library"
+                ),
+            ),
+            (
+                "closed",
+                format!(
+                    "mkdir -p {c}/s/in; echo x > {c}/s/in/f; chmod 000 {c}/s/in {c}/s {c}/Library {c}/tmp"
+                ),
+            ),
+            (
+                "names",
+                format!(
+                    "cd {c}; echo x > ./-rf; echo x > \"$(printf 'a\\nb')\"; echo x > '...'; mkdir './ '"
+                ),
+            ),
+            (
+                "many",
+                format!("cd {c}; /usr/bin/seq 5000 | /usr/bin/xargs /usr/bin/touch"),
+            ),
+            (
+                "no library",
+                format!(
+                    "/bin/mv {c}/Library {c}/old; echo x > {c}/Library; /bin/mv {c}/tmp {c}/Documents/"
+                ),
+            ),
+            (
+                "in the place of a link",
+                format!("rm -f {c}/Desktop; mkdir {c}/Desktop; echo x > {c}/Desktop/f"),
+            ),
+            (
+                "preferences",
+                format!("/usr/bin/defaults write {c}/Library/Preferences/probe secret one"),
+            ),
+        ] {
+            let first = shell(None, &format!("/usr/bin/find {c}"));
+            shell(Some(&p), &leave);
+            let next = shell(None, &format!("/usr/bin/find {c}"));
+            assert_eq!(first, next, "{case}");
+        }
+    }
+
+    /// Class: a second run refused, or slower, for what the first did. In a row, each with the whole of its checks.
+    #[test]
+    fn ten_runs_in_a_row_are_all_ok() {
+        let rig = rig();
+        for i in 0..10 {
+            let v = go(
+                &rig,
+                &spec(&["/bin/echo", "alive"], None, 512, 10_000),
+                &format!("row{i}"),
+            );
+            assert_eq!(
+                (v.verdict, v.stdout.trim()),
+                (VerdictKind::Ok, "alive"),
+                "{i} {v:?}"
+            );
+            assert_eq!(v.enforced.unwrap().memory, Strength::Soft);
+        }
+    }
+
+    /// Class: a run whose launcher has another container than those that were emptied for it.
+    #[test]
+    fn launchers_signed_again_after_the_stage_refuse_the_run() {
+        let rig = rig();
+        let run = spec(&["/bin/echo", "ran"], None, 512, 10_000);
+        let stage = rig
+            .backend
+            .stage("again", None, &run.files, None, &[])
+            .unwrap();
+        held().as_mut().unwrap().team = Some("ABCDE12345".to_owned());
+        let refused = rig.backend.run(&run, &stage, &|| ()).unwrap_err();
+        assert!(refused.reason.contains("changed"), "{refused:?}");
+    }
+
     /// Class: the workload makes the native root something no run can use. A file, a symlink or a
     /// frozen directory in its place is replaced; the next run starts.
     #[test]
     fn a_native_root_the_workload_broke_does_not_refuse_the_next_run() {
         let rig = rig();
         let w = rig.work.display();
-        let c = container_data(NetworkProfile::Offline).expect("a home");
+        let c = rig.container();
         for (i, break_it) in [
             format!("rm -rf {w}; echo f > {w}"),
             format!("rm -rf {w}; ln -s {} {w}", c.display()),
@@ -2449,7 +2429,7 @@ int main(int argc, char **argv) {
                 .spawn()
                 .unwrap(),
         );
-        let ours = our_containers().unwrap();
+        let ours = Containers::of_user().unwrap();
         let path_of = container_path_fn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while container_pids(path_of, &ours).len() < 3 {
