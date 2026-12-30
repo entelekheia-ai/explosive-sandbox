@@ -354,11 +354,10 @@ fn swapped_while_it_waits(is_link: bool, reason: &str) {
     let yes = format!("--folder-approved={}", project.display());
     std::thread::scope(|scope| {
         let run = scope.spawn(|| run(&rig, &[&yes], &spec(&project)));
+        // Read here, not by a program: one that starts beside the run can leave it the end of its pipe, and would then seem to last as long as the run.
+        let waiting = rig.data.join("queue/waiting");
         common::wait_for("the run waits", || {
-            !common::status(&rig)["waiters"]
-                .as_array()
-                .unwrap()
-                .is_empty()
+            std::fs::read_dir(&waiting).is_ok_and(|mut names| names.next().is_some())
         });
         std::fs::rename(&project, outside.join("moved")).unwrap();
         if is_link {
