@@ -1273,3 +1273,33 @@ fn a_project_that_is_in_another_repository_after_the_comparison_gets_no_declarat
     w.wrote_nothing();
     assert!(w.rig.at(".explosive-sandbox").symlink_metadata().is_err());
 }
+
+/// Class: the file goes to a folder that was opened before the comparison, and the run's commit is looked for by a path after it.
+#[test]
+fn a_repository_without_the_runs_commit_gets_no_declaration_whatever_the_path_leads_to_later() {
+    let w = world();
+    let run = w.record(PASSED);
+    let other = Rig::new(&[("another", "1")]);
+    let (own, aside) = (w.rig.at("p"), w.rig.at("aside"));
+    std::fs::rename(&own, &aside).unwrap();
+    std::fs::rename(other.at("p"), &own).unwrap();
+    let refused = declare(
+        &w.data(),
+        &run,
+        &own,
+        &request(),
+        None,
+        &w.policy,
+        None,
+        Consent::Own,
+        &|| {
+            std::fs::rename(&own, w.rig.at("other")).unwrap();
+            std::fs::rename(&aside, &own).unwrap();
+            w.ask(&run, "p")
+        },
+        &|| false,
+    );
+    assert!(refused.is_err());
+    w.wrote_nothing();
+    assert!(!w.rig.at("other/.explosive-sandbox").exists());
+}

@@ -342,13 +342,14 @@ pub fn declare(
         }
     }
     let (root, inside) = root_of(project)?;
-    let place = match to {
-        Some(to) => std::fs::canonicalize(to.folder),
-        None => Ok(root.clone()),
-    };
+    let root_fd = open_dir(&root)
+        .map_err(|e| no(&format!("the project's repository cannot be opened: {e}")))?;
     // Held from here on, and admitted by where it is once it is open: what is written goes to that folder, whatever its path led to before or
     // leads to later.
-    let place_fd = place.and_then(|place| open_dir(&place));
+    let place_fd = match to {
+        Some(to) => std::fs::canonicalize(to.folder).and_then(|place| open_dir(&place)),
+        None => root_fd.try_clone(),
+    };
     let place = place_fd.and_then(|fd| Ok((path_of(&fd)?, fd)));
     let (place, place_fd) =
         place.map_err(|e| no(&format!("the folder for it cannot be opened: {e}")))?;
@@ -380,11 +381,18 @@ pub fn declare(
     }
     let answer = answer(&data, &entry, ask)?;
     let commit = verify::has_run_commit(&entry, project)?;
-    // The comparison can take long, and what is written says where the project is in its repository. Where that repository is by now does not
-    // matter: the folder for the file is open.
+    // The comparison can take long. What is written says where the project is in its repository, so that has to be as it was; and the repository that
+    // was opened, wherever it is by now, has to have the run's commit too.
     if root_of(project)?.1 != inside {
         return Err(no(
             "the project is elsewhere in its repository, or in another one, than when it was asked for",
+        ));
+    }
+    let opened = path_of(&root_fd)
+        .map_err(|e| no(&format!("the project's repository cannot be found: {e}")))?;
+    if verify::has_run_commit(&entry, &opened.join(&inside))? != commit {
+        return Err(no(
+            "the project is in another repository than when it was asked for",
         ));
     }
     let folder = (!inside.is_empty()).then_some(inside.as_str());
