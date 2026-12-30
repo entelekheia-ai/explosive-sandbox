@@ -69,5 +69,5 @@ We will write, when it is asked for and the run passed, one small public file in
 
 ## Related
 
-- [Plan-009](../plans/009-a-certificate-to-share.md) — the design.
+- [Plan-009](../plans/shipped/009-a-certificate-to-share.md) — the design.
 - [ADR-0005](./0005-what-is-tested-and-what-tests-it.md) — what `verified` means when a run brings its tests.

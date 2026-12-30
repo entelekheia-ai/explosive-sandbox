@@ -20,7 +20,7 @@ vibe-ops-template: plan@3
 | Status | Backlog |
 | Created | 2026-12-27 |
 | Author | Danilo Borges |
-| Depends on | [Plan-010](./010-an-engine-for-installed-packages.md) |
+| Depends on | [Plan-010](./shipped/010-an-engine-for-installed-packages.md) |
 | Related | [ADR-0007](../adr/0007-one-scale-of-what-vouches-for-a-package.md), the measurement in task 049 (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/049-the-measurement-of-python.md`) |
 
 ---
@@ -211,5 +211,5 @@ Not decided, and of no hurry:
 
 ## Related
 
-- [Plan-010](./010-an-engine-for-installed-packages.md) — the engine, the scale and the battery.
+- [Plan-010](./shipped/010-an-engine-for-installed-packages.md) — the engine, the scale and the battery.
 - Task 049 (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/049-the-measurement-of-python.md`) — the measurement.

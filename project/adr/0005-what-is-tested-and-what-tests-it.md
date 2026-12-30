@@ -64,5 +64,5 @@ We will tell a test file from the project by its place alone, and there is one p
 
 ## Related
 
-- [Plan-009](../plans/009-a-certificate-to-share.md) — the design, and the declaration that rests on it.
+- [Plan-009](../plans/shipped/009-a-certificate-to-share.md) — the design, and the declaration that rests on it.
 - [ADR-0002](./0002-the-commit-and-what-differs-from-it.md) — how the content of a run is recorded, which stands.

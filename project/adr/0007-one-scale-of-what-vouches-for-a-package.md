@@ -82,5 +82,5 @@ We will give each package one step of one scale, the highest that was proved, an
 
 ## Related
 
-- [Plan-010](../plans/010-an-engine-for-installed-packages.md) — the engine and the scale.
+- [Plan-010](../plans/shipped/010-an-engine-for-installed-packages.md) — the engine and the scale.
 - [ADR-0002](./0002-the-commit-and-what-differs-from-it.md) — how the content of a run is recorded, which stands.

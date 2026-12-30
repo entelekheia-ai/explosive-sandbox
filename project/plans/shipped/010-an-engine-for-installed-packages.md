@@ -17,11 +17,11 @@ vibe-ops-template: plan@3
 
 | Field | Value |
 |---|---|
-| Status | In Progress |
+| Status | Shipped |
 | Created | 2026-12-25 |
 | Author | Danilo Borges |
-| Depends on | [Plan-006](./shipped/006-run-provenance.md) |
-| Related | [Plan-009](./009-a-certificate-to-share.md), [ADR-0002](../adr/0002-the-commit-and-what-differs-from-it.md) |
+| Depends on | [Plan-006](./006-run-provenance.md) |
+| Related | [Plan-009](./009-a-certificate-to-share.md), [ADR-0002](../../adr/0002-the-commit-and-what-differs-from-it.md) |
 
 ---
 
@@ -49,7 +49,7 @@ uses them. Rust's crates and Swift's packages come next, and Python's wheels are
 - An adapter for cargo, for crates vendored in the project.
 - An adapter for SwiftPM, whose packages are folders of a git commit and not archives.
 - The whole scale. An adapter comes in with every step its package manager has something for, and none is left for later.
-- A measurement of what an installed environment of Python leaves to compare. The adapter is [Plan-011](./011-the-packages-of-python.md).
+- A measurement of what an installed environment of Python leaves to compare. The adapter is [Plan-011](../011-the-packages-of-python.md).
 - One battery of hostile cases that every adapter passes.
 
 ### Out of scope
@@ -239,7 +239,7 @@ another curve than the one this program has, the signature of a public log, and 
 direct dependencies.
 
 The recommendation was to build the adapter for the plain folder, with `published` and `locked`, and to leave `signed` for a decision of its own: it costs more than all the rest, and says only which
-repository PyPI says a wheel is from. [Plan-011](./011-the-packages-of-python.md) is that adapter.
+repository PyPI says a wheel is from. [Plan-011](../011-the-packages-of-python.md) is that adapter.
 
 ## Tracks
 
@@ -271,7 +271,7 @@ the code in its new place.
       asked; a tag that now leads to another commit is `differs`; a file changed, added and removed in a package, another commit under the same version, a
       clone whose `.git` has a setting of its own and a `Package.resolved` that is not the commit's are each told; and the battery passes. A
       security review on the strongest model reads it before it merges. Dossier: 048 (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/048-the-packages-of-swift.md`).
-- [x] **Track 5 — Python.** The measurement, on five public projects and three more, and a decision recorded here: the adapter is worth it, and has [Plan-011](./011-the-packages-of-python.md) of its own. Dossier: 049 (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/049-the-measurement-of-python.md`).
+- [x] **Track 5 — Python.** The measurement, on five public projects and three more, and a decision recorded here: the adapter is worth it, and has [Plan-011](../011-the-packages-of-python.md) of its own. Dossier: 049 (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/049-the-measurement-of-python.md`).
 - [x] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file itself is
       kept. Stays unchecked until the plan is actually closed; a track list that is otherwise complete but has
       this box open is not finished.
@@ -378,7 +378,7 @@ the code in its new place.
   run `differs`. The other way was `unconfirmed`.
   Date / Author: 2026-12-26 / Danilo Borges
 
-- Decision: Python's adapter leaves this plan for [Plan-011](./011-the-packages-of-python.md), and comes after the release that has Swift.
+- Decision: Python's adapter leaves this plan for [Plan-011](../011-the-packages-of-python.md), and comes after the release that has Swift.
   Rationale: the maintainer's ruling, on the measurement. A plain folder made by `--target` can be compared, an environment cannot, and the reader of zip archives and four forms of lockfile are work of their own.
   Date / Author: 2026-12-27 / Danilo Borges
 
@@ -398,7 +398,7 @@ Against the goals:
 4. **Swift's packages against their commits, and crates against their archives, with no network.** Met. ref-id, with 25 crates, is `verified` as `locked` offline and as `published` with the
    network, and so are two public Swift projects, of 1 and 25 packages, as `git-commit` and `published`. It takes what the package manager keeps on the machine: without the archives in cargo's cache, or
    SwiftPM's repositories, nothing vouches with the network off.
-5. **One scale.** Met, in [ADR-0007](../adr/0007-one-scale-of-what-vouches-for-a-package.md).
+5. **One scale.** Met, in [ADR-0007](../../adr/0007-one-scale-of-what-vouches-for-a-package.md).
 
 **The success criteria.** The first is met for cargo and not for Swift, as goal 1 says. `docs/reference/verify.md` has a section for npm and pnpm, one for cargo and one for Swift, and one table of what
 vouches. The suites had no failure on the last code of this plan, and `./scripts/check.sh` prints `0`.
@@ -418,5 +418,5 @@ vouches. The suites had no failure on the last code of this plan, and `./scripts
 
 ## Related
 
-- [Plan-006](./shipped/006-run-provenance.md) — the comparison and the signatures of npm, as they are.
+- [Plan-006](./006-run-provenance.md) — the comparison and the signatures of npm, as they are.
 - [Plan-009](./009-a-certificate-to-share.md) — the declaration, which counts packages by manager.

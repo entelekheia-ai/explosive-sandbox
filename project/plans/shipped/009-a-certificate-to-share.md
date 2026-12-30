@@ -16,11 +16,11 @@ vibe-ops-template: plan@3
 
 | Field | Value |
 |---|---|
-| Status | In Progress |
+| Status | Shipped |
 | Created | 2026-12-25 |
 | Author | Danilo Borges |
-| Depends on | [Plan-006](./shipped/006-run-provenance.md), [Plan-010](./010-an-engine-for-installed-packages.md) Tracks 1 and 2 |
-| Related | [Plan-007](./007-the-app-is-the-package.md), [ADR-0002](../adr/0002-the-commit-and-what-differs-from-it.md) |
+| Depends on | [Plan-006](./006-run-provenance.md), [Plan-010](./010-an-engine-for-installed-packages.md) Tracks 1 and 2 |
+| Related | [Plan-007](../007-the-app-is-the-package.md), [ADR-0002](../../adr/0002-the-commit-and-what-differs-from-it.md) |
 
 ---
 
@@ -416,6 +416,6 @@ enough. And it held that nobody had to confirm: the first real use showed that t
 
 ## Related
 
-- [Plan-006](./shipped/006-run-provenance.md) — the record and `verify`.
-- [Plan-007](./007-the-app-is-the-package.md) — the certificate's screen in the app.
-- [Plan-008](./008-the-git-formats-of-3-0.md) — a commit's name of 64 digits, which `commit` in the declaration then holds.
+- [Plan-006](./006-run-provenance.md) — the record and `verify`.
+- [Plan-007](../007-the-app-is-the-package.md) — the certificate's screen in the app.
+- [Plan-008](../008-the-git-formats-of-3-0.md) — a commit's name of 64 digits, which `commit` in the declaration then holds.
