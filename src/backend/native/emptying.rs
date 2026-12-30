@@ -25,6 +25,10 @@ use crate::policy::Refusal;
 pub(crate) const COMMAND: &str = "empty-containers";
 /// Said by the process to itself, once it answers for itself.
 const AGAIN: &str = "--for-itself";
+/// What it writes when all is emptied. A program that ends well and did something else does not say it.
+const DONE: &str = "emptied";
+/// How long one that was killed has to end. What the system holds does not end, and is not waited for.
+const END: Duration = Duration::from_secs(2);
 /// How long it has. It takes about 30 ms; the time is not the run's.
 pub(super) const BUDGET: Duration = Duration::from_secs(60);
 
@@ -66,15 +70,24 @@ pub(super) fn empty(team: &str, lock: &File) -> Result<(), Refusal> {
 /// Runs `command` to its end, for no longer than `budget`. The error is what it wrote on standard error, or why there is none.
 fn wait(command: &mut Command, budget: Duration) -> Result<(), String> {
     let mut child = command
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("start the process that does it: {e}"))?;
     let said = capped_reader(child.stderr.take().expect("piped"), 4000);
+    let word = capped_reader(child.stdout.take().expect("piped"), 100);
     let by = Instant::now() + budget;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) if status.success() => {
+                return match String::from_utf8_lossy(&collect(&word).0).trim() {
+                    DONE => Ok(()),
+                    _ => Err(
+                        "the process that does it ended and did not say that it was done"
+                            .to_owned(),
+                    ),
+                };
+            }
             Ok(Some(status)) => {
                 let said = collect(&said).0;
                 let said = String::from_utf8_lossy(&said);
@@ -86,11 +99,14 @@ fn wait(command: &mut Command, budget: Duration) -> Result<(), String> {
             Ok(None) if Instant::now() < by => std::thread::sleep(Duration::from_millis(5)),
             waited => {
                 let _ = child.kill();
-                let _ = child.wait();
+                let ends_by = Instant::now() + END;
+                while matches!(child.try_wait(), Ok(None)) && Instant::now() < ends_by {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 return Err(match waited {
                     Err(e) => format!("wait for the process that does it: {e}"),
                     _ => format!(
-                        "it was not done within {} s. What was removed stays so: run it again",
+                        "it was not done within {} s. What was removed stays so: run it again, and if that ends the same, look with `mount` for a volume in one of them",
                         budget.as_secs()
                     ),
                 });
@@ -123,7 +139,9 @@ pub(crate) fn run(team: &str, is_again: bool) -> Result<(), Refusal> {
         answer_for_itself(team);
     }
     // It follows no link: this process may open what the one that started it may not.
-    clean_containers(&containers_of(Some(team))?)
+    clean_containers(&containers_of(Some(team))?)?;
+    println!("{DONE}");
+    Ok(())
 }
 
 /// Whether `file` is the native lock and holds it, which keeps every run of this program away. It is no proof against who means to run beside it. The lock is of the open file, so one that was handed down can take it again, and any other
@@ -193,7 +211,12 @@ mod tests {
     fn a_process_that_does_not_do_it_is_told() {
         let sh = |script: &str, budget| wait(Command::new("/bin/sh").args(["-c", script]), budget);
         let long = Duration::from_secs(20);
-        sh("exit 0", long).unwrap();
+        sh("echo emptied", long).unwrap();
+        assert!(
+            sh("echo running 0 tests", long)
+                .unwrap_err()
+                .contains("did not say")
+        );
         assert_eq!(sh("echo why >&2; exit 1", long).unwrap_err(), "why");
         assert!(sh("exit 3", long).unwrap_err().contains("exit status: 3"));
         let started = Instant::now();

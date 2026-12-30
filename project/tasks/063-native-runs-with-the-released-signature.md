@@ -76,6 +76,12 @@ after it; a Mac with the containers of 0.2.0 or of a local build goes on with no
   the containers, and the command itself still answers as whoever started it.
 - Reviewed: fcb12da..515db35, security, on the strongest model: no blocker. What stood is mended in the commit after it, with tests, and the native suite passed again signed with the Developer ID.
 - Observation: a container with 100,000 files is emptied in 4 s, of the 60 it has.
+- Reviewed: fcb12da..9383a8c, security, a second reading: two findings that hold a release, each reproduced with signed launchers, and mended with a test that failed before.
+- Observation: the emptying covers the container and the launcher's own entry in each of the three temporary folders that macOS keeps for the user. The entry has the launcher's identifier for name, so no
+  other program's file is touched, which the test checks with a file beside it. What is mounted in any of them is unmounted and never entered.
+- Ruling: the process that empties says a fixed word when it is done, and its exit code alone is no proof — cost if wrong: none seen; it told of the tests being run without their signed program.
+- Deferred minor: the emptying for launchers signed ad hoc and that of the native root run in the command itself, with no limit of time. They have the same guards, and 100,000 files take 4 s.
+- Deferred minor: a mounted volume whose server no longer answers can hold the emptying past its time. The run is then refused after about a minute, with what to look for, but the next one waits for the lock.
 - Deferred minor: that the emptying holds the native lock keeps the runs of this program away, and is no proof against another program of the same user that means to run beside it.
 - Left: the same proof over the installed app and the usual data directory, which is the maintainer's; it is a step before the tag now.
 

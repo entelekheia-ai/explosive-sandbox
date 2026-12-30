@@ -37,7 +37,7 @@ command emptied their containers directly. Both hold for launchers signed ad hoc
 We will name a launcher `local.explosive-sandbox.<team>.<profile>` when who signs it has a team, and keep `local.explosive-sandbox.<profile>` for one signed ad hoc.
 
 Before a run with launchers of a team, the command starts itself once more, as the hidden command `empty-containers`, in a process that answers for itself. That process
-empties the three containers of the team, makes their folders again and ends. It takes the native lock from the command that started it, names no path it was given, runs nothing of
+empties the three containers of the team and the launchers' own entries in the user's temporary folders, unmounts what is mounted there, makes the containers' folders again and ends. It takes the native lock from the command that started it, names no path it was given, runs nothing of
 the user's, and has a time of its own, outside the run's. When it does not end well the run is `refused`.
 
 The prefix stays, and so do the names of the lock and of the other files kept under it.

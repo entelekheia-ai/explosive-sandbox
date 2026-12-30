@@ -460,7 +460,8 @@ fn footprint(pids: &[libc::pid_t]) -> u64 {
         .sum()
 }
 
-/// Removes all that is in the launchers' containers (`ours`), following no link, and makes the folders of a new one ([`SKELETON`]). A tool that
+/// Removes all that is in the launchers' containers (`ours`) and in their entries of the [`temporary_folders`], following no link and entering no
+/// volume that is mounted there, which it unmounts, and makes the folders of a new one ([`SKELETON`]). A tool that
 /// ignores `HOME` writes there, and it must not reach the next run. A container that does not exist yet has nothing to empty. Runs under the
 /// native lock, after the sweep found the containers empty of processes, so nothing writes there meanwhile — which is what lets every entry be
 /// unlocked by path, ACLs included, before it is opened or removed.
@@ -471,6 +472,7 @@ fn clean_containers(ours: &[Vec<u8>]) -> Result<(), Refusal> {
     use std::os::unix::ffi::OsStrExt;
     // A home can itself be reached by a link, which the opening below would refuse.
     let home = user_home().map(|home| (crate::data::canonical(&home), home));
+    let temporary = temporary_folders();
     let mut left = Vec::new();
     for data in ours
         .iter()
@@ -491,17 +493,52 @@ fn clean_containers(ours: &[Vec<u8>]) -> Result<(), Refusal> {
             }
             Err(_) => left.push(data.to_owned()),
         }
+        // Of the folders that all programs share, the launcher's own entry alone.
+        let id = container.file_name().and_then(|id| id.to_str());
+        let Some(id) = id.filter(|id| launchers::is_identifier(id)) else {
+            continue;
+        };
+        for folder in &temporary {
+            match crate::stage::renew_dir(folder, id, &[]) {
+                Ok(None) => {}
+                Ok(Some(names)) if names.is_empty() => {}
+                _ => left.push(folder.join(id)),
+            }
+        }
     }
     if left.is_empty() {
         return Ok(());
     }
     Err(setup_refusal(format!(
-        "what an earlier run left in the launchers' containers cannot be removed: {}; remove it by hand with `chflags -R nouchg,noschg <path> ; chmod -R -N <path> ; rm -rf <path>`",
+        "what an earlier run left in the launchers' containers cannot be removed: {}; unmount with `umount -f` what `mount` shows there, and remove the rest by hand with `chflags -R nouchg,noschg <path> ; chmod -R -N <path> ; rm -rf <path>`",
         left.iter()
             .map(|p| p.display().to_string())
             .collect::<Vec<_>>()
             .join(", ")
     )))
+}
+
+/// The three folders that macOS gives this user for what is temporary: its own, for caches and for temporary files. All programs share them, and a
+/// launcher may write in the entry of each that has its identifier for name.
+fn temporary_folders() -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    [
+        libc::_CS_DARWIN_USER_DIR,
+        libc::_CS_DARWIN_USER_CACHE_DIR,
+        libc::_CS_DARWIN_USER_TEMP_DIR,
+    ]
+    .into_iter()
+    .filter_map(|which| {
+        let mut path = vec![0u8; libc::PATH_MAX as usize];
+        // SAFETY: the buffer holds `path.len()` bytes; the answer is its length with the NUL, or 0 for none.
+        let len = unsafe { libc::confstr(which, path.as_mut_ptr().cast(), path.len()) };
+        path.truncate(len.checked_sub(1)?);
+        // `/var` is a link.
+        PathBuf::from(std::ffi::OsString::from_vec(path))
+            .canonicalize()
+            .ok()
+    })
+    .collect()
 }
 
 /// The result of watching a run: how the leader ended, and what the watcher saw.
@@ -2389,6 +2426,102 @@ int main(int argc, char **argv) {
             let next = shell(None, &format!("/usr/bin/find {c}"));
             assert_eq!(first, next, "{case}");
         }
+    }
+
+    /// Class: a folder outside the container that the launcher writes in: those that macOS makes in the user's own temporary place under the
+    /// launcher's identifier. What a run leaves there reaches no other, and what is another program's stays.
+    #[test]
+    fn what_a_run_leaves_in_the_launchers_temporary_folders_reaches_no_other() {
+        let rig = rig();
+        let container = rig.container();
+        let id = container.parent().unwrap().file_name().unwrap();
+        let folders = temporary_folders();
+        assert_eq!(folders.len(), 3, "{folders:?}");
+        let mine: Vec<_> = folders
+            .iter()
+            .map(|f| format!("'{}'", f.join(id).display()))
+            .collect();
+        let others: Vec<_> = folders
+            .iter()
+            .map(|f| f.join(format!("explosive-sandbox-canary-{}", std::process::id())))
+            .collect();
+        for other in &others {
+            std::fs::write(other, "keep").unwrap();
+        }
+        let mine = mine.join(" ");
+        let leave =
+            format!("for d in {mine}; do mkdir -p $d && echo secret > $d/left || exit 1; done");
+        let look = format!("for d in {mine}; do cat $d/left; done 2>/dev/null; true");
+        let shell = |script: &str| {
+            let v = go(
+                &rig,
+                &spec(&["/bin/sh", "-c", script], None, 512, 20_000),
+                "run",
+            );
+            assert_eq!(v.verdict, VerdictKind::Ok, "{v:?}");
+            v.stdout
+        };
+        shell(&leave);
+        assert_eq!(shell(&look), "");
+        for other in &others {
+            assert_eq!(std::fs::read_to_string(other).unwrap(), "keep");
+            std::fs::remove_file(other).unwrap();
+        }
+    }
+
+    /// Class: a volume that a run mounts and leaves, where it writes: deep in the container, over the container itself, and in the
+    /// folder of the run. The next run starts and finds none.
+    #[test]
+    fn what_a_run_mounts_does_not_keep_the_next_one() {
+        let rig = rig();
+        let (_t, p) = project();
+        let c = rig.container();
+        let c = c.display();
+        for (case, mount) in [
+            (
+                "deep",
+                format!("mkdir -p {c}/tmp/a/m; /sbin/mount -t devfs devfs {c}/tmp/a/m"),
+            ),
+            ("over", format!("/sbin/mount -t devfs devfs {c}")),
+            (
+                "over and in",
+                format!(
+                    "mkdir {c}/m; /sbin/mount -t devfs devfs {c}/m; /sbin/mount -t devfs devfs {c}"
+                ),
+            ),
+        ] {
+            let left = go(
+                &rig,
+                &spec(&["/bin/sh", "-c", &mount], None, 512, 20_000),
+                "mounts",
+            );
+            assert_eq!(left.verdict, VerdictKind::Ok, "{case} {left:?}");
+            let next = go(&rig, &spec(&["/sbin/mount"], None, 512, 20_000), "next");
+            assert_eq!(next.verdict, VerdictKind::Ok, "{case} {next:?}");
+            assert!(
+                !next.stdout.contains("local.explosive-sandbox"),
+                "{case} {next:?}"
+            );
+        }
+        let in_work = "mkdir m; /sbin/mount -t devfs devfs m; echo $?; /sbin/mount";
+        let left = go(
+            &rig,
+            &spec(&["/bin/sh", "-c", in_work], Some(p), 512, 20_000),
+            "work",
+        );
+        println!(
+            "in the folder of the run: {}",
+            left.stdout.lines().next().unwrap_or("")
+        );
+        let next = go(
+            &rig,
+            &spec(&["/bin/echo", "alive"], None, 512, 20_000),
+            "after",
+        );
+        assert_eq!(next.stdout.trim(), "alive", "{next:?}");
+        let mounted = Command::new("/sbin/mount").output().unwrap().stdout;
+        let work = rig.work.to_string_lossy().into_owned();
+        assert!(!String::from_utf8_lossy(&mounted).contains(&work));
     }
 
     /// Class: a second run refused, or slower, for what the first did. In a row, each with the whole of its checks.

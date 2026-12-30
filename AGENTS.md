@@ -96,6 +96,7 @@ shaped for Linux and Windows later.
   that `-derivedDataPath`, and with `netrc`, or Xcode asks the user's keychain for github.com. An uncommitted `apps/macos/Local.xcconfig` sets one's own identifier and team.
 - `SANDBOX_TEST_CLAUDE=<folder>` before `swift test --package-path apps/macos/SandboxKit --filter ConnectAcceptance` connects the Release app over the real
   `claude`, with a configuration of its own in that folder; needs that build and the tag `v0.2.0`.
+- `scripts/prove-signed-app.sh <app>` is the proof of native runs over an app signed with a Developer ID, before each tag: it uses the usual data directory, so it is the maintainer's to run.
 - `ES_LAUNCHERS_AS_IN_THE_APP=1 cargo test --features integration --lib backend::native` runs the native acceptance with launchers signed as the app's.
 - `EXPLOSIVE_SANDBOX_TEST_IDENTITY=<identity>` before the native tests signs their launchers with it, in debug builds only, and `EXPLOSIVE_SANDBOX_TEST_PROGRAM` is then a copy of
   `target/debug/explosive-sandbox`, or the app's executable, signed with the same identity. **Ad hoc tests prove nothing of a release**: macOS treats the containers of a team otherwise, so

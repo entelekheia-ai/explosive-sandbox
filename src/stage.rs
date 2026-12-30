@@ -1263,17 +1263,62 @@ fn stat_at(parent: &OwnedFd, name: &CStr) -> Option<libc::stat> {
     }
 }
 
-/// [`stat_at`] once the entry is rid of what stops it from being read ([`clear_acl_at`]); `None` only when there is no such entry.
+/// [`stat_at`] once the entry is rid of what stops it from being read or removed: what is mounted there, and its flags and ACL ([`clear_acl_at`]). `None`
+/// only when there is no such entry.
 ///
-/// Errors: when it is there and cannot be read all the same, which is no absence.
+/// Errors: when it is there and cannot be read all the same, which is no absence, or when what is mounted there stays.
 fn thawed_at(parent: &OwnedFd, name: &CStr) -> std::io::Result<Option<libc::stat>> {
-    clear_acl_at(parent, name);
-    if let Some(st) = stat_at(parent, name) {
-        return Ok(Some(st));
+    // Volumes can lie one over the other.
+    for _ in 0..MAX_MOUNTS {
+        if stat_at(parent, name).is_some_and(|st| is_of_another_volume(parent, &st)) {
+            unmount_at(parent, name)?;
+            continue;
+        }
+        clear_acl_at(parent, name);
+        match stat_at(parent, name) {
+            // Its own root could not be read before.
+            Some(st) if is_of_another_volume(parent, &st) => unmount_at(parent, name)?,
+            Some(st) => return Ok(Some(st)),
+            None => {
+                return match std::io::Error::last_os_error() {
+                    e if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    e => Err(e),
+                };
+            }
+        }
     }
-    match std::io::Error::last_os_error() {
-        e if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        e => Err(e),
+    Err(std::io::Error::other("volumes are mounted there"))
+}
+
+/// How many volumes one cleanup takes from one place.
+const MAX_MOUNTS: usize = 1000;
+
+/// Whether the entry of `parent` that `st` tells of is the root of a volume mounted there. Nothing in it is a run's to remove.
+fn is_of_another_volume(parent: &OwnedFd, st: &libc::stat) -> bool {
+    // SAFETY: a valid descriptor; `of` is fully written when the call returns 0.
+    unsafe {
+        let mut of: libc::stat = std::mem::zeroed();
+        libc::fstat(parent.as_raw_fd(), &mut of) != 0 || of.st_dev != st.st_dev
+    }
+}
+
+unsafe extern "C" {
+    /// Sets the working directory of the calling thread alone, or with -1 gives it back that of the process (`<pthread/pthread_spis.h>`).
+    fn pthread_fchdir_np(fd: libc::c_int) -> libc::c_int;
+}
+
+/// Unmounts the volume whose root is the entry `name` of `parent`, whoever uses it. `unmount` takes a path alone, so it gets the name, from `parent` as the
+/// working directory of this thread: a path from the root could lead to another volume by now.
+fn unmount_at(parent: &OwnedFd, name: &CStr) -> std::io::Result<()> {
+    // SAFETY: a valid descriptor and C string; the thread gets the directory of the process back.
+    unsafe {
+        if pthread_fchdir_np(parent.as_raw_fd()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let done = libc::unmount(name.as_ptr(), libc::MNT_FORCE);
+        let error = std::io::Error::last_os_error();
+        pthread_fchdir_np(-1);
+        if done == 0 { Ok(()) } else { Err(error) }
     }
 }
 
@@ -1454,7 +1499,7 @@ struct Sweep {
     left: u64,
     moved: Vec<CString>,
     serial: u64,
-    /// Whether each entry's ACL is replaced by path before it is touched ([`clear_acl_at`]): only
+    /// Whether each entry's ACL is replaced by path, and what is mounted on it unmounted, before it is touched ([`thawed_at`]): only
     /// where nothing else can change the tree meanwhile.
     by_path: bool,
 }
@@ -1565,10 +1610,13 @@ fn remove_entry(parent: &OwnedFd, name: &CStr, depth: usize, sweep: &mut Sweep) 
     if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } == 0 {
         return;
     }
-    if sweep.by_path {
-        clear_acl_at(parent, name);
-    }
-    let Some(st) = stat_at(parent, name) else {
+    let st = if sweep.by_path {
+        thawed_at(parent, name).ok().flatten()
+    } else {
+        stat_at(parent, name)
+    };
+    // A volume that is mounted there is not entered.
+    let Some(st) = st.filter(|st| !is_of_another_volume(parent, st)) else {
         return;
     };
     unfreeze_at(parent, name, &st);
