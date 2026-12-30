@@ -17,7 +17,7 @@
 
 use std::ffi::CStr;
 use std::fs::File;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -469,35 +469,27 @@ fn footprint(pids: &[libc::pid_t]) -> u64 {
 /// that cannot be opened to tell: a run must never read what an earlier one left.
 fn clean_containers(ours: &[Vec<u8>]) -> Result<(), Refusal> {
     use std::os::unix::ffi::OsStrExt;
+    // A home can itself be reached by a link, which the opening below would refuse.
+    let home = user_home().map(|home| (crate::data::canonical(&home), home));
     let mut left = Vec::new();
     for data in ours
         .iter()
         .map(|o| Path::new(std::ffi::OsStr::from_bytes(o)))
     {
-        if data
-            .symlink_metadata()
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        {
-            continue;
-        }
-        let _ = crate::stage::empty_dir_unlocking(data);
-        match crate::stage::names_in(data) {
-            Ok(names) if names.is_empty() => {}
-            Ok(names) => {
-                left.extend(names.into_iter().map(|name| data.join(name)));
-                continue;
+        let container = data.parent().expect("it ends in Data");
+        let real = home
+            .as_ref()
+            .and_then(|(real, home)| Some(real.join(container.strip_prefix(home).ok()?)));
+        match crate::stage::renew_dir(real.as_deref().unwrap_or(container), "Data", &SKELETON) {
+            Ok(None) => {}
+            Ok(Some(names)) => left.extend(names.into_iter().map(|name| data.join(name))),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(setup_refusal(format!(
+                    "{} is reached by a link, which is not followed: remove the link",
+                    data.display()
+                )));
             }
-            Err(_) => {
-                left.push(data.to_owned());
-                continue;
-            }
-        }
-        for folder in SKELETON {
-            let folder = data.join(folder);
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&folder)
-                .map_err(|e| setup_refusal(format!("make {}: {e}", folder.display())))?;
+            Err(_) => left.push(data.to_owned()),
         }
     }
     if left.is_empty() {
@@ -1131,6 +1123,8 @@ mod tests {
     /// A `Data` as macOS makes it, with its folders and two of its links, and leftovers in `Library/` and `Library/Caches/`.
     fn library_with_leftovers(root: &Path) -> PathBuf {
         use std::os::unix::fs::symlink;
+        // As the home is given: with no link on the way.
+        let root = root.canonicalize().unwrap();
         let lib = root.join("Data/Library");
         for d in SKELETON {
             std::fs::create_dir_all(root.join("Data").join(d)).unwrap();
@@ -1204,9 +1198,71 @@ mod tests {
         clean_containers(&[data.as_os_str().as_bytes().to_vec()]).unwrap();
         assert_skeleton(&data);
         // One that does not exist is not made.
-        let none = t.path().join("none/Data");
+        let none = t.path().canonicalize().unwrap().join("none/Data");
         clean_containers(&[none.as_os_str().as_bytes().to_vec()]).unwrap();
         assert!(!none.exists());
+    }
+
+    /// Class: a run that leaves many files, so that emptying takes the next one's time. 100,000 are gone in a fraction of what the emptying has.
+    #[test]
+    fn many_files_do_not_keep_the_next_run() {
+        use std::os::unix::ffi::OsStrExt;
+        let t = tempfile::tempdir().unwrap();
+        let data = library_with_leftovers(t.path());
+        for d in 0..100 {
+            let d = data.join(format!("tmp/{d}"));
+            std::fs::create_dir(&d).unwrap();
+            for f in 0..1000 {
+                std::fs::File::create(d.join(f.to_string())).unwrap();
+            }
+        }
+        let started = Instant::now();
+        clean_containers(&[data.as_os_str().as_bytes().to_vec()]).unwrap();
+        println!("emptied in {:?}", started.elapsed());
+        assert!(started.elapsed() < emptying::BUDGET / 2);
+        assert_skeleton(&data);
+    }
+
+    /// Class: a container, or its `Data`, that a link leads to, there from the start or put there while the containers are emptied. What it leads to is
+    /// kept.
+    #[test]
+    fn a_link_leads_the_emptying_nowhere() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::Ordering;
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let canary = root.join("outside/Data/canary");
+        std::fs::create_dir_all(canary.parent().unwrap()).unwrap();
+        std::fs::write(&canary, "keep").unwrap();
+        let clean = |data: &Path| clean_containers(&[data.as_os_str().as_bytes().to_vec()]);
+        symlink(root.join("outside"), root.join("link")).unwrap();
+        let refused = clean(&root.join("link/Data")).unwrap_err();
+        assert!(refused.reason.contains("reached by a link"), "{refused:?}");
+        std::fs::create_dir(root.join("inner")).unwrap();
+        symlink(root.join("outside/Data"), root.join("inner/Data")).unwrap();
+        clean(&root.join("inner/Data")).unwrap_err();
+        assert!(canary.exists());
+
+        std::fs::create_dir_all(root.join("one/Data")).unwrap();
+        let name = |n: &str| std::ffi::CString::new(root.join(n).as_os_str().as_bytes()).unwrap();
+        let (one, link) = (name("one"), name("link"));
+        let is_over = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !is_over.load(Ordering::Relaxed) {
+                    // SAFETY: two C strings that outlive the call.
+                    unsafe { libc::renamex_np(one.as_ptr(), link.as_ptr(), libc::RENAME_SWAP) };
+                }
+            });
+            for _ in 0..2000 {
+                let _ = clean(&root.join("one/Data"));
+            }
+            is_over.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(std::fs::read_to_string(&canary).unwrap(), "keep");
+        let outside = std::fs::read_dir(root.join("outside/Data")).unwrap();
+        assert_eq!(outside.count(), 1, "nothing was made there");
     }
 
     /// An ACL denying the owner `list` and `search` makes a directory impossible to open, whatever its

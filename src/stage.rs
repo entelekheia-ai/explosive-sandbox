@@ -1287,33 +1287,6 @@ unsafe extern "C" {
     fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
 }
 
-/// Undoes, for `path` itself and following no symlink as its last component, what would stop it from
-/// being opened or emptied: its ACL (by path), its user flags and a mode that denies the owner. A
-/// cleanup between native runs calls it on each directory it empties before opening it; the same
-/// conditions as [`clear_acl_at_path`] hold. Nothing to do for a path that does not exist.
-pub(crate) fn unlock_path(path: &Path) {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return;
-    };
-    let Ok(parent) = open_dir(dir) else {
-        return;
-    };
-    let Ok(name) = CString::new(name.as_encoded_bytes()) else {
-        return;
-    };
-    clear_acl_at_path(path);
-    if let Some(st) = stat_at(&parent, &name) {
-        unfreeze_at(&parent, &name, &st);
-    }
-}
-
-/// [`clear_acl_at`] for a path, whose components but the last must be ones nothing else is changing meanwhile. Best effort.
-fn clear_acl_at_path(path: &Path) {
-    if let Ok(c) = CString::new(path.as_os_str().as_encoded_bytes()) {
-        thaw_at(libc::AT_FDCWD, &c);
-    }
-}
-
 /// Takes from the entry `name` of `parent` its ACL, and its flags with it, following no link and neither opening nor reading the entry: an
 /// ACL that denies the owner `list` or `search` makes a directory impossible to open, and one that denies the reading of the attributes
 /// or of the ACL stops the calls that read before they write.
@@ -1587,6 +1560,11 @@ fn remove_entry(parent: &OwnedFd, name: &CStr, depth: usize, sweep: &mut Sweep) 
         return;
     }
     sweep.left -= 1;
+    // Most entries are no directory and nothing holds them: one call, which fails for a directory.
+    // SAFETY: valid fd and C string.
+    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+        return;
+    }
     if sweep.by_path {
         clear_acl_at(parent, name);
     }
@@ -1626,15 +1604,48 @@ pub(crate) fn remove_in(dir: &Path, name: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// [`empty_dir`] for a cleanup between native runs: `dir` itself ([`unlock_path`]) and everything in it
-/// are unlocked first, ACLs included ([`Sweep::unlocking`]).
-pub(crate) fn empty_dir_unlocking(dir: &Path) -> std::io::Result<()> {
-    unlock_path(dir);
-    let fd = open_dir(dir)?;
-    let mut sweep = Sweep::unlocking(&fd)?;
-    remove_children(&fd, 0, &mut sweep);
+/// Empties the directory `name` of the directory `parent` and makes `folders` in it, each after the one that holds it. `Some` of what is still there when
+/// something is, and then no folder is made; `None` when `parent` or `name` is not there.
+///
+/// No part of the path `parent` may be a link, and all is done from the one descriptor it is opened with, so that whoever changes the path meanwhile
+/// leads the emptying nowhere else. `name` itself and all in it are unlocked first, ACLs included ([`Sweep::unlocking`]).
+///
+/// Errors: `ELOOP` for a link on the way; anything else that keeps the directory from being opened, listed or filled.
+pub(crate) fn renew_dir(
+    parent: &Path,
+    name: &str,
+    folders: &[&str],
+) -> std::io::Result<Option<Vec<String>>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let absent = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err(e),
+    };
+    let parent = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY)
+        .open(parent)
+    {
+        Ok(parent) => OwnedFd::from(parent),
+        Err(e) => return absent(e),
+    };
+    let name = CString::new(name)?;
+    let Some(st) = thawed_at(&parent, &name)? else {
+        return Ok(None);
+    };
+    unfreeze_at(&parent, &name, &st);
+    let dir = step_dir(&parent, &name, false)?;
+    let mut sweep = Sweep::unlocking(&dir)?;
+    remove_children(&dir, 0, &mut sweep);
     sweep.drain();
-    Ok(())
+    let left = list_names(&dir)?;
+    if left.is_empty() {
+        for folder in folders {
+            make_dirs_nofollow(&dir, folder).map_err(|e| std::io::Error::other(e.reason))?;
+        }
+    }
+    let left = left.iter().map(|n| n.to_string_lossy().into_owned());
+    Ok(Some(left.collect()))
 }
 
 /// Removes everything inside the directory `dir`, following no symlink. A tree nested deeper than

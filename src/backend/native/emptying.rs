@@ -10,9 +10,9 @@ use std::ffi::CString;
 use std::fs::File;
 use std::os::fd::BorrowedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,7 @@ pub(crate) const COMMAND: &str = "empty-containers";
 /// Said by the process to itself, once it answers for itself.
 const AGAIN: &str = "--for-itself";
 /// How long it has. It takes about 30 ms; the time is not the run's.
-const BUDGET: Duration = Duration::from_secs(60);
+pub(super) const BUDGET: Duration = Duration::from_secs(60);
 
 /// This program, or in a debug build the one that the tests signed with the team of their launchers.
 fn program() -> std::io::Result<PathBuf> {
@@ -89,7 +89,10 @@ fn wait(command: &mut Command, budget: Duration) -> Result<(), String> {
                 let _ = child.wait();
                 return Err(match waited {
                     Err(e) => format!("wait for the process that does it: {e}"),
-                    _ => format!("it was not done within {} s", budget.as_secs()),
+                    _ => format!(
+                        "it was not done within {} s. What was removed stays so: run it again",
+                        budget.as_secs()
+                    ),
                 });
             }
         }
@@ -110,17 +113,20 @@ pub(crate) fn run(team: &str, is_again: bool) -> Result<(), Refusal> {
             "this command is for the program itself, which holds the native lock".to_owned(),
         ));
     }
+    // The one that waits for it can be killed, and the lock is held here too: it ends by itself then.
+    // SAFETY: neither call takes a pointer; the default action of the signal ends the process.
+    unsafe {
+        libc::signal(libc::SIGALRM, libc::SIG_DFL);
+        libc::alarm(BUDGET.as_secs() as libc::c_uint + 5);
+    }
     if !is_again {
         answer_for_itself(team);
     }
-    let containers = containers_of(Some(team))?;
-    for data in &containers {
-        check_in_place(Path::new(std::ffi::OsStr::from_bytes(data)))?;
-    }
-    clean_containers(&containers)
+    // It follows no link: this process may open what the one that started it may not.
+    clean_containers(&containers_of(Some(team))?)
 }
 
-/// Whether `file` is the native lock and holds it: the lock is of the open file, so one that was handed down can take it again, and any other
+/// Whether `file` is the native lock and holds it, which keeps every run of this program away. It is no proof against who means to run beside it. The lock is of the open file, so one that was handed down can take it again, and any other
 /// only while it is free.
 fn is_native_lock(file: File) -> bool {
     let Ok(path) = lock_path() else { return false };
@@ -129,24 +135,6 @@ fn is_native_lock(file: File) -> bool {
             .is_ok_and(|real| (real.dev(), real.ino()) == (given.dev(), given.ino()))
     });
     is_it && file.try_lock().is_ok()
-}
-
-/// Refuses a container that a link leads to. This process may open what the one that started it may not, and is not to empty another folder for it.
-fn check_in_place(data: &Path) -> Result<(), Refusal> {
-    let home = super::user_home().map(|h| (crate::data::canonical(&h), h));
-    let real = home.and_then(|(real, home)| Some(real.join(data.strip_prefix(home).ok()?)));
-    let opened = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_EVTONLY | libc::O_NOFOLLOW_ANY)
-        .open(real.as_deref().unwrap_or(data));
-    match opened {
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(setup_refusal(format!(
-            "{} is reached by a link: remove the link",
-            data.display()
-        ))),
-        // One that is not there, or that a run locked, is for the cleaning to tell.
-        _ => Ok(()),
-    }
 }
 
 /// Starts this program again in the place of this process, which then answers for itself to macOS. When macOS has no such call or refuses it, the
@@ -224,17 +212,5 @@ mod tests {
         for team in ["", "../../../x", "abcde12345", "ABCDE1234", "ABCDE/2345"] {
             assert!(run(team, true).is_err(), "{team}");
         }
-    }
-
-    /// Class: a link in the place of a container leads to a folder that is not one.
-    #[test]
-    fn a_container_that_a_link_leads_to_is_not_emptied() {
-        let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
-        std::fs::create_dir_all(root.join("real/Data")).unwrap();
-        std::os::unix::fs::symlink(root.join("real"), root.join("linked")).unwrap();
-        check_in_place(&root.join("real/Data")).unwrap();
-        check_in_place(&root.join("none/Data")).unwrap();
-        assert!(check_in_place(&root.join("linked/Data")).is_err());
     }
 }

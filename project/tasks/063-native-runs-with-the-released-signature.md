@@ -74,6 +74,9 @@ after it; a Mac with the containers of 0.2.0 or of a local build goes on with no
   a team's build used the old identifiers, which no published build did.
 - Observation: of the other places where a team could matter, the launchers write in the data directory as before, the watch and the sweep see processes of every signer, an update keeps the team and so
   the containers, and the command itself still answers as whoever started it.
+- Reviewed: fcb12da..515db35, security, on the strongest model: no blocker. What stood is mended in the commit after it, with tests, and the native suite passed again signed with the Developer ID.
+- Observation: a container with 100,000 files is emptied in 4 s, of the 60 it has.
+- Deferred minor: that the emptying holds the native lock keeps the runs of this program away, and is no proof against another program of the same user that means to run beside it.
 - Left: the same proof over the installed app and the usual data directory, which is the maintainer's; it is a step before the tag now.
 
 ## Closure
