@@ -168,6 +168,8 @@ fn a_recorded_run(rig: &Rig) -> (std::path::PathBuf, Value) {
             .current_dir(&project)
             .args(["-c", "user.name=x", "-c", "user.email=x@example.com"])
             .args(["-c", "commit.gpgsign=false"])
+            // No maintenance in the background, which would write in .git while a look at the project lists it.
+            .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
             .args(args)
             .status()
             .unwrap();

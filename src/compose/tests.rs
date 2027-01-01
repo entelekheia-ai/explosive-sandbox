@@ -121,6 +121,8 @@ pub(crate) fn git(at: &Path, args: &[&str]) -> String {
         .current_dir(at)
         .args(["-c", "user.name=x", "-c", "user.email=x@example.com"])
         .args(["-c", "protocol.file.allow=always"])
+        // No maintenance in the background, which would write in .git while a look at the project lists it.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")

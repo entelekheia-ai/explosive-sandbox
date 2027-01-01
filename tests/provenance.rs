@@ -193,6 +193,8 @@ fn a_run_is_verified_against_its_commit_and_nothing_the_repository_names_runs() 
         let out = std::process::Command::new("git")
             .current_dir(&project)
             .args(["-c", "user.name=x", "-c", "user.email=x@example.com"])
+            // No maintenance in the background, which would write in .git while a look at the project lists it.
+            .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
             .args(args)
             .output()
             .unwrap();
@@ -358,6 +360,8 @@ fn a_test_file_leaves_an_unchanged_project_verified() {
         let out = std::process::Command::new("git")
             .current_dir(&project)
             .args(["-c", "user.name=x", "-c", "user.email=x@example.com"])
+            // No maintenance in the background, which would write in .git while a look at the project lists it.
+            .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
             .args(args)
             .output()
             .unwrap();

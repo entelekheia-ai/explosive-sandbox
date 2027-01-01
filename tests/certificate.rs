@@ -146,6 +146,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .current_dir(dir)
         .args(["-c", "user.name=x", "-c", "user.email=x@example.com"])
         .args(["-c", "commit.gpgsign=false"])
+        // No maintenance in the background, which would write in .git while a look at the project lists it.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .output()
         .unwrap();
