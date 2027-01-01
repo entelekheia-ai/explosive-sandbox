@@ -275,6 +275,33 @@ fn a_runs_changes_are_told_by_content_mode_and_target() {
     );
 }
 
+/// Class: a changed file that cannot be read again, taken for the one it was. Without its hash it counts as modified.
+#[test]
+fn a_changed_file_that_cannot_be_hashed_is_modified() {
+    let rig = Rig::new(&[("a", "1"), ("b", "2")]);
+    let stage = rig.stage(&[]);
+    rig.hash(&stage);
+    let dir = stage.dir();
+    std::fs::write(dir.join("a"), "changed").unwrap();
+    std::fs::set_permissions(dir.join("a"), PermissionsExt::from_mode(0o000)).unwrap();
+
+    let (listed, _) = stage.changed_files(1024);
+    let paths: Vec<_> = listed.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(paths, ["a"]);
+    let changes = changes(&stage);
+    let files = changes.files.unwrap();
+    let got: Vec<_> = files
+        .iter()
+        .map(|c| (c.path.as_str(), c.kind, &c.state))
+        .collect();
+    assert_eq!(got, [("a", ChangeKind::Modified, &None)]);
+    assert_eq!(
+        (changes.created, changes.modified, changes.deleted),
+        (0, 1, 0)
+    );
+    assert_eq!(changes.incomplete, Some(Gap::Unreadable));
+}
+
 /// Class: a list the workload makes as long as it likes.
 #[test]
 fn the_changes_are_all_counted_and_listed_up_to_a_bound() {

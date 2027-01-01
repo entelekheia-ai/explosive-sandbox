@@ -110,7 +110,9 @@ fn a_lockfile_left_unread_above_packages_leaves_a_run_no_answer() {
             world.track(".");
             let (none, p, work) = (BTreeMap::new(), world.at(""), world.rig.at("w"));
             let stage = Held::create_masked(&work, "r", Some(&p), &none, None, &[]).unwrap();
-            let gap = stage.hash(&world.managers, &|| false).gap;
+            // The bound is the count of what is read, and a slow machine would reach that of the time first: `OutOfTime`.
+            let hour = std::time::Duration::from_secs(3600);
+            let gap = stage.hash_within(&world.managers, &|| false, hour).gap;
             if gap != Some(Incomplete::TooMany) {
                 answered.push(format!("{what}: {gap:?}"));
                 continue;

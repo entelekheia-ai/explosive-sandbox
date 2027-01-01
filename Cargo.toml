@@ -83,6 +83,15 @@ zlib-rs = { opt-level = 3 }
 flate2 = { opt-level = 3 }
 miniz_oxide = { opt-level = 3 }
 
+# The same in the tests: they hash and inflate as much as a run does, and unoptimised that is most of their time.
+[profile.dev.package]
+sha1-checked = { opt-level = 3 }
+sha1 = { opt-level = 3 }
+sha2 = { opt-level = 3 }
+zlib-rs = { opt-level = 3 }
+flate2 = { opt-level = 3 }
+miniz_oxide = { opt-level = 3 }
+
 [features]
 # Tests that build and sign launchers, or start containers: cargo test --features integration
 integration = []

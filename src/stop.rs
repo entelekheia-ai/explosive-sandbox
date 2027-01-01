@@ -19,7 +19,20 @@ const WAIT: Duration = Duration::from_secs(30);
 /// Refuses a name no run can have, one no live run has, a run of a version that cannot be stopped, and one whose process does not
 /// answer within thirty seconds. Never kills: a run whose process is killed leaves its sandbox behind, and no record.
 pub fn stop(data: &Path, name: &str) -> Result<(), Refusal> {
-    stop_within(data, name, WAIT)
+    stop_within(data, name, wait())
+}
+
+/// [`WAIT`], or in a debug build the whole seconds a test gives in `EXPLOSIVE_SANDBOX_TEST_STOP_WAIT`. A shipped build never reads it.
+fn wait() -> Duration {
+    // A test of a run that does not answer would otherwise wait the product's full time.
+    #[cfg(debug_assertions)]
+    if let Some(secs) = std::env::var("EXPLOSIVE_SANDBOX_TEST_STOP_WAIT")
+        .ok()
+        .and_then(|secs| secs.parse().ok())
+    {
+        return Duration::from_secs(secs);
+    }
+    WAIT
 }
 
 fn stop_within(data: &Path, name: &str, wait: Duration) -> Result<(), Refusal> {

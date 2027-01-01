@@ -292,7 +292,7 @@ struct Told {
 
 impl World {
     fn new(tools: &[&'static dyn Tool]) -> World {
-        let rig = Rig::new(&[("src/x", "1")]);
+        let rig = Rig::of_one_file();
         crate::data::create_layout(&rig.at("data")).unwrap();
         let policy = serde_json::to_string(&Policy::default()).unwrap();
         let path = crate::data::policy_path(&rig.at("data"));

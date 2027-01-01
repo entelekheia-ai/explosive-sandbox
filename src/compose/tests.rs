@@ -27,6 +27,23 @@ impl Rig {
         rig
     }
 
+    /// A repository `p` with one commit of `src/x`, which holds `1`: what [`Rig::new`] makes of that file, as a folder of its own, cloned
+    /// from one made once for all the tests of the process. Panics when the clone fails, as on a volume that is not APFS.
+    pub(crate) fn of_one_file() -> Rig {
+        use std::os::unix::ffi::OsStrExt;
+        // Kept for the whole process and never deleted: a static is not dropped.
+        static MADE: std::sync::OnceLock<Rig> = std::sync::OnceLock::new();
+        let made = MADE.get_or_init(|| Rig::new(&[("src/x", "1")]));
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let c = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let (from, to) = (c(&made.at("p")), c(&root.join("p")));
+        // SAFETY: two paths that end in a NUL. A clone of a folder takes what is in it too.
+        let cloned = unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 0) };
+        assert_eq!(cloned, 0, "{}", std::io::Error::last_os_error());
+        Rig { _temp: temp, root }
+    }
+
     /// A folder `p` that is no repository.
     pub(crate) fn bare() -> Rig {
         let temp = tempfile::tempdir().unwrap();
@@ -121,6 +138,8 @@ pub(crate) fn git(at: &Path, args: &[&str]) -> String {
         .current_dir(at)
         .args(["-c", "user.name=x", "-c", "user.email=x@example.com"])
         .args(["-c", "protocol.file.allow=always"])
+        // No maintenance in the background, which would write in .git while a look at the project lists it.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
@@ -650,7 +669,7 @@ fn a_stage_that_was_slow_to_hash_still_has_its_members() {
     let project = rig.at("p");
     let stage = Stage::create(&rig.at("w"), "r", Some(&project), &BTreeMap::new(), None).unwrap();
     stage.hash(&managers(None, None), &|| false);
-    std::thread::sleep(crate::repo::BUDGET + Duration::from_millis(200));
+    std::thread::sleep(crate::stage::COMPOSING + Duration::from_millis(200));
     let members = stage.members(("folder", "x"), &|| false);
     assert_eq!(members.unwrap().list, [rig.head()]);
 }

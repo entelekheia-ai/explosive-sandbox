@@ -118,7 +118,7 @@ pub(crate) struct Contents {
 }
 
 /// How long composing the members of a stage may take.
-const COMPOSING: Duration = Duration::from_secs(5);
+pub(crate) const COMPOSING: Duration = Duration::from_secs(5);
 /// The most bytes the lists of [`Packages`] have together as JSON.
 const MAX_PACKAGES: usize = 64 * 1024;
 /// The most bytes [`FilesChanged::files`] has as JSON.
@@ -534,6 +534,19 @@ impl Stage {
     pub(crate) fn hash(&self, managers: &Managers, cancelled: &dyn Fn() -> bool) -> &Contents {
         self.read
             .get_or_init(|| self.hash_now(managers, cancelled, tree::BUDGET))
+    }
+
+    /// [`Stage::hash`], giving up after `budget` in the place of [`tree::BUDGET`]: for a test of another bound, which a slow machine
+    /// would otherwise see reached after the time.
+    #[cfg(test)]
+    pub(crate) fn hash_within(
+        &self,
+        managers: &Managers,
+        cancelled: &dyn Fn() -> bool,
+        budget: Duration,
+    ) -> &Contents {
+        self.read
+            .get_or_init(|| self.hash_now(managers, cancelled, budget))
     }
 
     fn hash_now(
