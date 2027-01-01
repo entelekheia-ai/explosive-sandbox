@@ -57,19 +57,6 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// The bounds of a look at a project. The tests of the product get more time, since the machine that runs them may be slower than any that runs it;
-/// the tests of the bounds give their own.
-fn bounds() -> Bounds {
-    #[cfg(test)]
-    let bounds = Bounds {
-        time: Duration::from_secs(60),
-        ..BOUNDS
-    };
-    #[cfg(not(test))]
-    let bounds = BOUNDS;
-    bounds
-}
-
 fn adapters() -> Vec<&'static dyn Adapter> {
     let all = ALL.iter().copied();
     #[cfg(test)]
@@ -81,7 +68,7 @@ fn adapters() -> Vec<&'static dyn Adapter> {
 /// the project as it is now each takes folders that are not needed and nothing else. Empty when there are none, and when the project cannot be looked at
 /// whole and within the bounds. A project that is as it was looked at is never refused for them. Nothing is written.
 pub(crate) fn left_out(project: Option<&OwnedFd>) -> Vec<glob::Pattern> {
-    let masks = project.and_then(|project| found(project, &adapters(), bounds()));
+    let masks = project.and_then(|project| found(project, &adapters(), BOUNDS));
     let masks = masks.unwrap_or_default();
     masks.iter().filter_map(Mask::pattern).collect()
 }
