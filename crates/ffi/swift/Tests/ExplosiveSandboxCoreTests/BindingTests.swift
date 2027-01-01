@@ -129,8 +129,10 @@ final class BindingTests: XCTestCase {
     XCTAssertEqual(holder.ceilingMib, 512)
     XCTAssertEqual(holder.heldSince, "2026-12-10T14:03:12Z")
     XCTAssertNil(holder.verdict)
+    // The policy's two, or half the processors of a smaller machine, and never none.
+    let mostAtOnce = UInt32(max(1, min(2, ProcessInfo.processInfo.activeProcessorCount / 2)))
     XCTAssertEqual(
-      status.budget, Budget(memoryBudgetMib: 4096, maxConcurrent: 2, heldMib: 512))
+      status.budget, Budget(memoryBudgetMib: 4096, maxConcurrent: mostAtOnce, heldMib: 512))
     XCTAssertEqual(status.machine?.memoryMib, ProcessInfo.processInfo.physicalMemory >> 20)
     XCTAssertNil(holder.usage)
     XCTAssertEqual(status.recent, [])
