@@ -74,6 +74,7 @@ build() {
 
 # From the inside out: what is signed covers the signatures of what it holds.
 sign_app() {
+  cd "$ROOT"
   [ -d "$APP" ] && [ -d "$ENTITLEMENTS" ] || fail "no app in $OUT: run the step build first"
   framework="$APP/Contents/Frameworks/Sparkle.framework"
   sign --options runtime "$framework/Versions/B/Autoupdate"
@@ -81,7 +82,7 @@ sign_app() {
   sign --options runtime "$framework"
   for launcher in "$APP/Contents/Helpers/launchers/"*; do
     name=$(basename "$launcher")
-    sign --options runtime --identifier "local.explosive-sandbox.$name" --entitlements "$ENTITLEMENTS/$name" "$launcher"
+    scripts/sign-launcher.sh "$IDENTITY" "$ENTITLEMENTS/$name" "$launcher" --timestamp
   done
   if [ "$IDENTITY" = - ]; then
     # Without a team macOS does not take Sparkle for the app's own. A release has one, and nothing of this.

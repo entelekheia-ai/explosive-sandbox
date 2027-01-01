@@ -18,6 +18,7 @@ shaped for Linux and Windows later.
 | One run by its name, with its command and what it printed, which the status leaves out | `crates/core/src/run_data.rs`; what of it says what ran, and why it can have no answer of `verify`, `crates/core/src/what_ran.rs` |
 | What is portable and what is macOS's | `crates/core` builds with no Darwin-only API and names no backend; stages, launchers, the runs of `container`, `setup`, the CLI and the MCP server are in `src/` |
 | The product's one executable: the command line is the library's `command()` in `src/lib.rs`, and the app's executable is it too when started as `explosive-sandbox` | `src/lib.rs`, `crates/ffi/src/command.rs`, `Main` in `apps/macos/App/ExplosiveSandboxApp.swift`; what else is in the bundle, `scripts/fill-bundle.sh` |
+| How the launchers' containers are named and emptied before a run, whoever called the command | `identifier` in `src/backend/native/launchers.rs`, with the same name made by `scripts/sign-launcher.sh`; `clean_containers` in `src/backend/native.rs`, and for launchers of a team the hidden command `empty-containers` in `src/backend/native/emptying.rs`; why is [ADR-0008](project/adr/0008-containers-by-signer-emptied-by-the-app-itself.md) |
 | Where the stage of an ended run goes, and who deletes it after the answer | `src/stage/trash.rs`; `src/request.rs` starts the hidden command `empty-trash`. Nothing reads from `work/trash/`, and no path in it is given to a run |
 | One run as it is asked for, from its spec to every answer about it; what a tool of a model may ask | `src/request.rs`, and `answer` in `src/mcp.rs`, which the command `tool` and the MCP server share |
 | How many runs are at work at once, and what each uses | the rule is `crates/core/src/admission.rs`, applied in `crates/core/src/queue.rs`; `src/machine.rs` reads the machine; the samples are in `usage/` of the data directory |
@@ -95,7 +96,11 @@ shaped for Linux and Windows later.
   that `-derivedDataPath`, and with `netrc`, or Xcode asks the user's keychain for github.com. An uncommitted `apps/macos/Local.xcconfig` sets one's own identifier and team.
 - `SANDBOX_TEST_CLAUDE=<folder>` before `swift test --package-path apps/macos/SandboxKit --filter ConnectAcceptance` connects the Release app over the real
   `claude`, with a configuration of its own in that folder; needs that build and the tag `v0.2.0`.
+- `scripts/prove-signed-app.sh <app>` is the proof of native runs over an app signed with a Developer ID, before each tag: it uses the usual data directory, so it is the maintainer's to run.
 - `ES_LAUNCHERS_AS_IN_THE_APP=1 cargo test --features integration --lib backend::native` runs the native acceptance with launchers signed as the app's.
+- `EXPLOSIVE_SANDBOX_TEST_IDENTITY=<identity>` before the native tests signs their launchers with it, in debug builds only, and `EXPLOSIVE_SANDBOX_TEST_PROGRAM` is then a copy of
+  `target/debug/explosive-sandbox`, or the app's executable, signed with the same identity. **Ad hoc tests prove nothing of a release**: macOS treats the containers of a team otherwise, so
+  both forms run before a tag.
 - `EXPLOSIVE_SANDBOX_TEST_BIN=<app>/Contents/MacOS/explosive-sandbox` before `cargo test --test <name>` runs that suite
   over the command in the app.
 - `EXPLOSIVE_SANDBOX_TEST_MACHINE=<file>`, with four numbers, is a made-up machine for the rule of admission, in debug builds only: the tests over the binary give one with room, so what else the Mac does decides nothing.

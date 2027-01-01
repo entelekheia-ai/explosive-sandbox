@@ -211,6 +211,14 @@ enum Command {
     /// A run starts it once it has answered.
     #[command(hide = true)]
     EmptyTrash,
+    /// Empty the containers of the native launchers that a team signed, for a run that is about to start. The program starts it itself, and it
+    /// answers for itself to macOS, whoever started the run.
+    #[command(hide = true)]
+    EmptyContainers {
+        team: String,
+        #[arg(long, hide = true)]
+        for_itself: bool,
+    },
     /// Start Apple's container system, once the user was asked and said yes. It is the word of what starts this command, and the policy is not read.
     #[command(hide = true)]
     StartContainer {
@@ -572,6 +580,15 @@ pub fn command() -> u8 {
                 Err(e) => {
                     eprintln!("mcp: {e}");
                     1
+                }
+            }
+        }
+        Command::EmptyContainers { team, for_itself } => {
+            match backend::native::emptying::run(&team, for_itself) {
+                Ok(()) => 0,
+                Err(refusal) => {
+                    eprintln!("{}", refusal.reason);
+                    2
                 }
             }
         }

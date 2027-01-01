@@ -16,6 +16,109 @@ use crate::policy::Refusal;
 use crate::spec::NetworkProfile;
 
 pub const BUNDLE_PREFIX: &str = "local.explosive-sandbox";
+
+/// The identifier that the launcher for `p` is signed with, which names its container under `~/Library/Containers`. macOS ties a container to
+/// who signed the program that made it, and asks the person when another's claims it: each team has names of its own, and the launchers
+/// signed ad hoc, which have no team, keep those they always had. The scripts that sign the app make the same name.
+pub(super) fn identifier(team: Option<&str>, p: NetworkProfile) -> String {
+    match team {
+        Some(team) => format!("{BUNDLE_PREFIX}.{team}.{}", profile_name(p)),
+        None => format!("{BUNDLE_PREFIX}.{}", profile_name(p)),
+    }
+}
+
+/// Whether `id` is what [`identifier`] makes for some team, or none, and some profile.
+pub(super) fn is_identifier(id: &str) -> bool {
+    let Some(rest) = id
+        .strip_prefix(BUNDLE_PREFIX)
+        .and_then(|r| r.strip_prefix('.'))
+    else {
+        return false;
+    };
+    let profile = match rest.split_once('.') {
+        Some((team, profile)) if is_team(team) => profile,
+        Some(_) => return false,
+        None => rest,
+    };
+    PROFILES.into_iter().any(|p| profile_name(p) == profile)
+}
+
+/// The form of Apple's team identifiers.
+pub(super) fn is_team(text: &str) -> bool {
+    text.len() == 10
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// A launcher whose signature was read.
+pub(super) struct Launcher {
+    pub bin: PathBuf,
+    /// The team of who signed it; `None` for one signed ad hoc.
+    pub team: Option<String>,
+}
+
+/// What `codesign` says of the signature of `bin`: its identifier, its team and whether it has the entitlement of App Sandbox, without which the
+/// launcher would run its command with no sandbox at all.
+struct Signature {
+    identifier: String,
+    team: Option<String>,
+    is_sandboxed: bool,
+}
+
+fn signature(bin: &Path) -> Option<Signature> {
+    let out = Command::new("/usr/bin/codesign")
+        .args(["-d", "-v", "--entitlements", "-"])
+        .arg(bin)
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    let said = String::from_utf8_lossy(&out.stderr);
+    let field = |name: &str| {
+        said.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+    };
+    Some(Signature {
+        identifier: field("Identifier")?.to_owned(),
+        team: field("TeamIdentifier")
+            .filter(|team| *team != "not set")
+            .map(str::to_owned),
+        is_sandboxed: String::from_utf8_lossy(&out.stdout)
+            .contains("com.apple.security.app-sandbox"),
+    })
+}
+
+/// Reads the signature of the launcher `bin`, for `p`, and checks that it is valid, puts its command in App Sandbox and has the identifier of
+/// who signed it.
+pub(super) fn read_signed(bin: PathBuf, p: NetworkProfile) -> Result<Launcher, Refusal> {
+    let is_valid = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict"])
+        .arg(&bin)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let signature = signature(&bin).filter(|s| is_valid && s.is_sandboxed);
+    let Some(Signature {
+        identifier: id,
+        team,
+        ..
+    }) = signature
+    else {
+        return Err(setup_refusal(format!(
+            "the {} launcher fails codesign --verify or lacks the app-sandbox entitlement: run `setup` again",
+            profile_name(p)
+        )));
+    };
+    if !is_identifier(&id) || id != identifier(team.as_deref(), p) {
+        return Err(setup_refusal(format!(
+            "the {} launcher is not signed with the identifier of who signed it: run `setup` again",
+            profile_name(p)
+        )));
+    }
+    Ok(Launcher { bin, team })
+}
 /// The read-only prefixes the launchers are signed with: where Homebrew keeps its tools, which the native backend's `PATH` includes.
 pub const RUNTIME_PREFIXES: [&str; 1] = ["/opt/homebrew/"];
 
@@ -138,22 +241,49 @@ pub fn sign_launchers(
             entitlements(p, Reach::Folder(work_root), runtime_prefixes),
         )
         .map_err(|e| setup_refusal(format!("write {}: {e}", ent.display())))?;
-        let out = Command::new("/usr/bin/codesign")
-            .args(["-s", "-", "-f", "--entitlements"])
-            .arg(&ent)
-            .arg("-i")
-            .arg(format!("{BUNDLE_PREFIX}.{name}"))
-            .arg(&bin)
-            .output()
-            .map_err(|e| setup_refusal(format!("run codesign: {e}")))?;
-        if !out.status.success() {
-            return Err(setup_refusal(format!(
-                "codesign {name}: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
+        sign(&bin, &ent, p)?;
     }
     Ok(())
+}
+
+/// In a debug build alone: who the tests sign the launchers as, in place of ad hoc, since macOS treats those of a team otherwise.
+fn test_identity() -> Option<String> {
+    cfg!(debug_assertions)
+        .then(|| std::env::var("EXPLOSIVE_SANDBOX_TEST_IDENTITY").ok())
+        .flatten()
+}
+
+/// Signs the launcher `bin`, for `p`, with the entitlements in the file `ent`.
+pub(super) fn sign(bin: &Path, ent: &Path, p: NetworkProfile) -> Result<(), Refusal> {
+    let identity = test_identity();
+    let with = |id: &str| {
+        let mut cmd = Command::new("/usr/bin/codesign");
+        cmd.args(["-f", "-s", identity.as_deref().unwrap_or("-")]);
+        if identity.is_some() {
+            cmd.args(["--timestamp=none", "--options", "runtime"]);
+        }
+        let out = cmd
+            .arg("--entitlements")
+            .arg(ent)
+            .args(["-i", id])
+            .arg(bin)
+            .output()
+            .map_err(|e| setup_refusal(format!("run codesign: {e}")))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        Err(setup_refusal(format!(
+            "codesign {}: {}",
+            profile_name(p),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )))
+    };
+    with(&identifier(None, p))?;
+    // Only a signature says the team that its identity has.
+    match signature(bin).and_then(|s| s.team) {
+        Some(team) => with(&identifier(Some(&team), p)),
+        None => Ok(()),
+    }
 }
 
 fn xml_escape(s: &str) -> String {
@@ -212,18 +342,6 @@ pub(super) fn entitlements(
     )
 }
 
-/// Whether the signature of `bin` carries `com.apple.security.app-sandbox`: a launcher signed
-/// without it would run its command with no sandbox at all.
-pub(super) fn has_sandbox_entitlement(bin: &Path) -> bool {
-    Command::new("/usr/bin/codesign")
-        .args(["-d", "--entitlements", "-"])
-        .arg(bin)
-        .stdin(Stdio::null())
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("com.apple.security.app-sandbox"))
-        .unwrap_or(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,6 +374,40 @@ mod tests {
         assert!(app_serves(&usual));
         for other in [usual.join("x"), usual.parent().unwrap().into(), "/".into()] {
             assert!(!app_serves(&other), "{other:?}");
+        }
+    }
+
+    /// Class: two signers, or a signer and none, whose launchers would share a container, and a name that is taken for one of ours.
+    #[test]
+    fn each_signer_has_containers_of_its_own() {
+        let (one, other) = ("ABCDE12345", "ABCDE12346");
+        let mut all = std::collections::BTreeSet::new();
+        for team in [None, Some(one), Some(other)] {
+            for p in PROFILES {
+                let id = identifier(team, p);
+                assert!(is_identifier(&id), "{id}");
+                all.insert(id);
+            }
+        }
+        assert_eq!(all.len(), 9);
+        assert!(
+            all.contains("local.explosive-sandbox.offline"),
+            "as in 0.2.0"
+        );
+        for id in [
+            "local.explosive-sandbox",
+            "local.explosive-sandbox.",
+            "local.explosive-sandbox.zz-other-app",
+            "local.explosive-sandbox.offline.more",
+            "local.explosive-sandbox.offlines",
+            "local.explosive-sandbox..offline",
+            "local.explosive-sandbox.short.offline",
+            "local.explosive-sandbox.abcde12345.offline",
+            "local.explosive-sandbox.ABCDE12345.x.offline",
+            "local.explosive-sandbox.ABCDE/2345.offline",
+            "xlocal.explosive-sandbox.offline",
+        ] {
+            assert!(!is_identifier(id), "{id}");
         }
     }
 

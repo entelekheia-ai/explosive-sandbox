@@ -27,8 +27,7 @@ trap 'rm -f "$entitlements"' EXIT
 for launcher in "$launchers"/*; do
   name=$(basename "$launcher")
   "$CONTENTS/MacOS/explosive-sandbox" launcher-entitlements "$name" > "$entitlements"
-  codesign --force --options runtime ${TIMESTAMP:+--timestamp} --sign "${IDENTITY:--}" --identifier "local.explosive-sandbox.$name" \
-    --entitlements "$entitlements" "$launcher"
+  "$ROOT/scripts/sign-launcher.sh" "${IDENTITY:--}" "$entitlements" "$launcher" ${TIMESTAMP:+--timestamp}
 done
 
 # What is linked in, and under which licence.

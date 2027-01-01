@@ -4,7 +4,7 @@
 // call sends that process, and no other, a signal to end its run. What needs a person's word is asked here.
 import type { EngineInterface, On } from 'claude-code'
 import { plain } from './pane'
-import { GONE, offer, program, read, READ_MS } from './program'
+import { offer, program, read, READ_MS, whyNothing } from './program'
 
 export const RUN = 'mcp__explosive-sandbox__sandbox_run'
 export const VALIDATE = 'mcp__explosive-sandbox__sandbox_validate'
@@ -165,7 +165,7 @@ export function understand(printed: string): Record<string, any> | undefined {
  * Starts the program for one call, with the model's arguments as they came, and waits for it however long it takes. Leaving the loop, as an
  * interrupted call does, ends the process with a signal.
  */
-async function carryOut($: EngineInterface, args: object, asked: Asked): Promise<Record<string, any> | { problem: string }> {
+async function carryOut($: EngineInterface, signal: AbortSignal, args: object, asked: Asked): Promise<Record<string, any> | { problem: string }> {
   let printed = ''
   let said = ''
   try {
@@ -175,7 +175,12 @@ async function carryOut($: EngineInterface, args: object, asked: Asked): Promise
       else said = (said + text).slice(-2000)
     }
   } catch {
-    if (!printed) return { problem: GONE }
+    if (signal.aborted) return { problem: CANCELLED.deny }
+    if (!printed && !said) {
+      const problem = await whyNothing($)
+      // A call that is cancelled starts no process, and the app is where it was.
+      return { problem: signal.aborted ? CANCELLED.deny : problem }
+    }
   }
   const status = asked.tool === 'sandbox_run' ? ' without a verdict; sandbox_status shows whether the run is recorded' : ' without an answer'
   return understand(printed) ?? { problem: `The program ended${status}.${said && ` It said: ${said.trim()}`}` }
@@ -217,7 +222,7 @@ const READ_ONLY = ['sandbox_validate', 'sandbox_status', 'sandbox_certificate_ch
 /** At the start of a session: the tools as the app's program describes them. Without the program there are none, and that is said. */
 export async function startTools($: EngineInterface): Promise<void> {
   const offered = await offer($)
-  if (!offered) $.ui.toast(GONE)
+  if (!offered) $.ui.toast(await whyNothing($))
   for (const { name, description, inputSchema } of offered?.tools ?? []) {
     const isReadOnly = READ_ONLY.includes(name) ? { isReadOnly: true as const } : {}
     await $.tool.register({ name, description: description ?? '', inputSchema, isConcurrencySafe: true, ...isReadOnly })
@@ -238,13 +243,13 @@ export function registerTools(on: On, options: { isSecure: boolean }): void {
       const said = await words($, next.signal, 'sandbox_run', args, options.isSecure)
       if (!said) return CANCELLED
       const asked = { tool: 'sandbox_run', isSecure: options.isSecure, words: said }
-      let verdict = await carryOut($, args, asked)
+      let verdict = await carryOut($, next.signal, args, asked)
       // Twice at most: a stopped system can also turn out to have no kernel.
       for (let turn = 0; turn < 2 && !('problem' in verdict); turn += 1) {
         const what = startFor(verdict)
         if (!what || !(await needs($, 'sandbox_run', args, options.isSecure)).container || !(await starts($, next.signal, what))) break
         if (next.signal.aborted) return CANCELLED
-        verdict = await carryOut($, args, asked)
+        verdict = await carryOut($, next.signal, args, asked)
       }
       if (typeof verdict.run === 'string') own.add(verdict.run)
       return 'problem' in verdict ? { deny: verdict.problem } : { result: JSON.stringify(verdict) }
@@ -267,7 +272,7 @@ export function registerTools(on: On, options: { isSecure: boolean }): void {
         const args = argumentsOf(e)
         const yes = asks ? await words($, next.signal, name, args, options.isSecure) : tool === OUTPUT && own.has(String(args.run)) ? ['--own-run'] : []
         if (!yes || next.signal.aborted) return CANCELLED
-        const said = await carryOut($, args, { tool: name, isSecure: options.isSecure, words: yes })
+        const said = await carryOut($, next.signal, args, { tool: name, isSecure: options.isSecure, words: yes })
         return 'problem' in said ? { deny: said.problem } : { result: JSON.stringify(said) }
       } finally {
         atWork -= 1
@@ -277,13 +282,13 @@ export function registerTools(on: On, options: { isSecure: boolean }): void {
 
   on('tool.run', { tool: VALIDATE }, async ($, e) => {
     const said = await read($, ['validate', '--spec', '-'], JSON.stringify(argumentsOf(e)))
-    return said ? { result: JSON.stringify(said) } : { deny: GONE }
+    return said ? { result: JSON.stringify(said) } : { deny: await whyNothing($) }
   })
 
   on('tool.run', { tool: STATUS }, async ($, e) => {
     const { recent } = argumentsOf(e)
     if (recent !== undefined && !(Number.isInteger(recent) && Number(recent) >= 0)) return { deny: 'recent is not a number of runs' }
     const said = await read($, ['status', ...(recent === undefined ? [] : ['--recent', String(recent)])])
-    return said ? { result: JSON.stringify(said) } : { deny: GONE }
+    return said ? { result: JSON.stringify(said) } : { deny: await whyNothing($) }
   })
 }

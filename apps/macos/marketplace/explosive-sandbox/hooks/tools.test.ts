@@ -5,6 +5,7 @@ import {
   registerTools, RUN, SAVE, SAVE_IT, START, startFor, START_QUESTION, START_WITH_KERNEL, STATUS,
   understand, VALIDATE, VERIFY,
 } from './tools'
+import { GONE, SILENT } from './program'
 
 const ok = { verdict: 'ok', exitCode: 0 }
 const stopped = { verdict: 'refused', refusal: { key: 'containerService', reason: 'stopped' } }
@@ -66,6 +67,24 @@ test('a run gets the arguments the model gave, and the ones of the plugin', asyn
     { args: ['tool', 'sandbox_run'], spec: { argv: ['true'], limits: { memoryMiB: 64 } } },
   ])
   expect(seen.questions).toEqual([])
+})
+
+test('the app is said to be gone only when it cannot be started', async ($, on) => {
+  let isThere = true
+  on('process.spawn', async function* () {
+    throw new Error('the start was interrupted')
+  })
+  on('process.run', (_: unknown, e: any) => {
+    if (!isThere) throw new Error('ENOENT')
+    if (e.argv[1] === 'needs') return { value: { exitCode: 0, stdout: '{}', stderr: '' } }
+    return { value: { exitCode: 0, stdout: e.argv[1] === '--version' ? 'explosive-sandbox 0.3.0' : '', stderr: '' } }
+  })
+  for (const [tool, input] of [[RUN, { argv: ['true'] }], [OUTPUT, { run: 'x' }], [VALIDATE, { argv: ['true'] }], [STATUS, {}]] as const) {
+    isThere = true
+    expect(await call($, tool, input)).toContain(SILENT)
+    isThere = false
+    expect(await call($, tool, input)).toContain(GONE)
+  }
 })
 
 test('secure and a yes are the plugin\'s to pass', async () => {

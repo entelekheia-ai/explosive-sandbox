@@ -16,7 +16,7 @@ vibe-ops-template: adr@2
 
 | Field | Value |
 |---|---|
-| Status | Accepted |
+| Status | Superseded by [ADR-0008](0008-containers-by-signer-emptied-by-the-app-itself.md) |
 | Date | 2026-12-05 |
 | Deciders | Danilo Borges |
 

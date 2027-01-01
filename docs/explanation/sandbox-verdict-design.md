@@ -123,7 +123,11 @@ A Linux VM cannot run them unchanged; this is why a native macOS backend is in t
 - **macos-native backend**
   - Network profiles are **fixed launchers, signed once at install**, not per call:
     `offline` (sandbox, no network), `net-client` (+ `network.client`), `net-server`
-    (+ `network.server`). Each has its own bundle id, so its own `~/Library/Containers/<id>/`.
+    (+ `network.server`). Each has its own identifier, so its own `~/Library/Containers/<id>/`, and the
+    identifier has the team of who signed it, since macOS ties a container to its signer.
+  - The containers are emptied before each run. macOS opens those of a team to that team's programs alone,
+    so the command starts itself again for that, as a process that answers for itself
+    ([ADR-0008](../../project/adr/0008-containers-by-signer-emptied-by-the-app-itself.md)).
   - Fixed exceptions in every launcher: the runtime prefix `/opt/homebrew/` read-only, and the
     tool's workdir read-write. Adding a runtime prefix is the only thing that re-signs.
   - The project enters by **APFS clone** into `<workdir>/<run-id>/` — instant, no extra disk — not
