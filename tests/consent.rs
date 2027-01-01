@@ -14,6 +14,13 @@ use serde_json::{Value, json};
 /// What the hidden command `args` prints for `arguments`, its lines as JSON.
 fn asked(rig: &Rig, args: &[&str], arguments: &Value) -> Vec<Value> {
     let mut command = rig.cmd();
+    // A rig with a stand-in for `container` runs it, and not whatever the machine has, or has not.
+    let fake = rig.root.join("bin/container");
+    if fake.exists() {
+        command
+            .env(common::FAKE_CONTAINER, fake)
+            .env(common::NO_VM.0, common::NO_VM.1);
+    }
     command.args(args).stdin(Stdio::piped());
     let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
     let _ = { child.stdin.take().unwrap() }.write_all(arguments.to_string().as_bytes());
@@ -357,9 +364,11 @@ fn swapped_while_it_waits(is_link: bool, reason: &str) {
         let run = scope.spawn(|| run(&rig, &[&yes], &spec(&project)));
         // Read here, not by a program: one that starts beside the run can leave it the end of its pipe, and would then seem to last as long as the run.
         let waiting = rig.data.join("queue/waiting");
-        common::wait_for("the run waits", || {
-            std::fs::read_dir(&waiting).is_ok_and(|mut names| names.next().is_some())
-        });
+        let waits = || std::fs::read_dir(&waiting).is_ok_and(|mut names| names.next().is_some());
+        common::wait_for("the run waits", || waits() || run.is_finished());
+        if !waits() {
+            panic!("the run ended without waiting: {}", run.join().unwrap());
+        }
         std::fs::rename(&project, outside.join("moved")).unwrap();
         if is_link {
             std::os::unix::fs::symlink(outside.join("private"), &project).unwrap();
