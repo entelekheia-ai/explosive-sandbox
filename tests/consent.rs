@@ -340,7 +340,8 @@ fn swapped_while_it_waits(is_link: bool, reason: &str) {
             "--ceiling-mib",
             "1",
             "--hold-ms",
-            "3000",
+            // Let go below once the folder is swapped: a slow machine can take longer than a short hold to queue the run.
+            "60000",
         ])
         .stdout(Stdio::piped())
         .spawn()
@@ -365,6 +366,7 @@ fn swapped_while_it_waits(is_link: bool, reason: &str) {
         } else {
             std::fs::rename(outside.join("private"), &project).unwrap();
         }
+        hold.kill().unwrap();
         let answer = run.join().unwrap();
         assert_eq!(answer["verdict"], "refused", "{answer}");
         let why = answer["refusal"]["reason"].as_str().unwrap();

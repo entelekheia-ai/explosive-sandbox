@@ -45,6 +45,18 @@ fn hold(dir: &Path, budget: u64, max: u32, ceiling: u64, hold_ms: u64) -> (Child
     (child, queued)
 }
 
+/// Once `b` waits in the queue at `dir`, lets a second pass and ends `a`, and gives how long `b` waited. What ends the wait is `a`'s end, not
+/// a hold that a slow machine could see out before `b` has even started.
+fn waited_for(a: Child, b: Child, dir: &Path) -> u64 {
+    let (mut a, mut b) = (Reaped(a), Reaped(b));
+    waiter_entry(dir);
+    std::thread::sleep(Duration::from_millis(1100));
+    a.0.kill().unwrap();
+    let queued = acquired(&mut b.0);
+    b.0.wait().unwrap();
+    queued
+}
+
 /// Kills the child when dropped, so a failed test leaves no holder behind.
 struct Reaped(Child);
 
@@ -119,12 +131,12 @@ fn a_killed_waiters_file_is_swept_by_the_next_admission() {
 #[test]
 fn second_process_waits_for_the_only_slot() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut a, a_queued) = hold(&dir.path().join("q"), 1000, 1, 100, 1500);
+    let q = dir.path().join("q");
+    let (a, a_queued) = hold(&q, 1000, 1, 100, 60_000);
     assert!(a_queued < 1000, "A had a free slot, queued {a_queued}");
-    let (mut b, b_queued) = hold(&dir.path().join("q"), 1000, 1, 100, 0);
+    let b = spawn(&q, 1000, 1, 100, 0);
+    let b_queued = waited_for(a, b, &q);
     assert!(b_queued >= 1000, "B should have waited, queued {b_queued}");
-    a.wait().unwrap();
-    b.wait().unwrap();
 }
 
 #[test]
@@ -145,14 +157,14 @@ fn a_killed_holder_releases_its_slot() {
 fn a_ceiling_over_the_remaining_budget_waits() {
     let dir = tempfile::tempdir().unwrap();
     // Each virtual machine takes 128 MiB of the budget beside its ceiling.
-    let (mut a, _) = hold(&dir.path().join("q"), 1256, 2, 700, 1500);
+    let q = dir.path().join("q");
+    let (a, _) = hold(&q, 1256, 2, 700, 60_000);
     // Fits beside A (828 + 328 <= 1256): acquires at once.
-    let (mut c, c_queued) = hold(&dir.path().join("q"), 1256, 2, 200, 0);
+    let (mut c, c_queued) = hold(&q, 1256, 2, 200, 0);
     assert!(c_queued < 1000, "C fits beside A, queued {c_queued}");
     c.wait().unwrap();
     // 828 + 429 > 1256: waits for A.
-    let (mut b, b_queued) = hold(&dir.path().join("q"), 1256, 2, 301, 0);
+    let b = spawn(&q, 1256, 2, 301, 0);
+    let b_queued = waited_for(a, b, &q);
     assert!(b_queued >= 1000, "B should have waited, queued {b_queued}");
-    a.wait().unwrap();
-    b.wait().unwrap();
 }

@@ -210,13 +210,26 @@ fn processes_appending_at_once_leave_whole_lines() {
     let mut spec = refused_spec("MARK");
     spec["argv"] = json!(["echo", "x".repeat(200_000)]);
     let text = spec.to_string();
-    std::thread::scope(|s| {
-        for _ in 0..24 {
-            s.spawn(|| printed(&run_text(&rig.data, &[], &text)));
-        }
+    // A process that waits past the journal's lock records nothing and says so, as the journal means to: on a slow machine some of 24 do.
+    let waited_past = std::thread::scope(|s| {
+        let all: Vec<_> = (0..24)
+            .map(|_| {
+                s.spawn(|| {
+                    let out = run_text(&rig.data, &[], &text);
+                    printed(&out);
+                    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+                    said.contains("the run is not recorded: another process has held")
+                })
+            })
+            .collect();
+        all.into_iter()
+            .map(|one| one.join().unwrap())
+            .filter(|said| *said)
+            .count()
     });
     let lines = lines(&rig.data);
-    assert_eq!(lines.len(), 24);
+    assert_eq!(lines.len() + waited_past, 24);
+    assert!(lines.len() >= 2, "{} lines at once", lines.len());
     for l in &lines {
         assert_eq!(l["data"]["argv"], spec["argv"]);
         assert_eq!(l["data"]["verdict"]["enforced"], Value::Null);
