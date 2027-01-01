@@ -16,10 +16,10 @@ vibe-ops-template: adr@2
 
 | Field | Value |
 |---|---|
-| Status | Proposed |
+| Status | Accepted |
 | Date | 2026-12-30 |
 | Deciders | Danilo Borges |
-| Supersedes | [ADR-0001](0001-launcher-bundle-ids-under-local-explosive-sandbox.md), once accepted |
+| Supersedes | [ADR-0001](0001-launcher-bundle-ids-under-local-explosive-sandbox.md) |
 
 ---
 
