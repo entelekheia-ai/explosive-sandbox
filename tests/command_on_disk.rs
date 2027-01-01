@@ -199,8 +199,16 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 /// The files under `dir` that hold [`SECRET`], by their path in it.
 fn files_with_the_secret(dir: &Path) -> Vec<String> {
     fn walk(dir: &Path, base: &Path, found: &mut Vec<String>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
+        // A folder of a run that ended can go while it is walked.
+        let entries = match std::fs::read_dir(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            entries => entries.unwrap(),
+        };
+        for entry in entries {
+            let path = match entry {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                entry => entry.unwrap().path(),
+            };
             // What a run uses is written anew each second, by a file that then takes the name of the old one.
             let kind = match path.symlink_metadata() {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,

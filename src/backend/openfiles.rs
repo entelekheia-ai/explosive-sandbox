@@ -124,7 +124,7 @@ impl VmProcess {
     pub fn find(clone: &Path) -> Result<VmProcess, String> {
         let clone =
             std::fs::canonicalize(clone).map_err(|e| format!("canonicalising the clone: {e}"))?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + vm_wait();
         loop {
             let hits = serving(std::slice::from_ref(&clone))?;
             match hits[..] {
@@ -183,6 +183,20 @@ impl VmProcess {
         }
         usage(self.pid).map(|u| u.ri_phys_footprint)
     }
+}
+
+/// How long [`VmProcess::find`] waits for the VM to open the share: five seconds.
+fn vm_wait() -> std::time::Duration {
+    // A test's stand-in for `container` starts no VM, and says how long to look for one, in milliseconds. A shipped
+    // build only ever waits its full time.
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("EXPLOSIVE_SANDBOX_TEST_VM_WAIT")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    std::time::Duration::from_secs(5)
 }
 
 /// What the kernel counted for `pid`; [`ProcError::Gone`] when there is no such process.

@@ -38,6 +38,10 @@ fn roomy_machine() -> &'static Path {
 /// Names the program that stands in for `container`, which only a debug build takes: a shipped one looks in two fixed places.
 pub const FAKE_CONTAINER: &str = "EXPLOSIVE_SANDBOX_TEST_CONTAINER";
 
+/// How long a debug build looks for the VM of a run, in milliseconds, in the place of five seconds: [`FAKE`] starts none, and a run
+/// over it is refused when the wait is over, as it would be after the full one.
+pub const NO_VM: (&str, &str) = ("EXPLOSIVE_SANDBOX_TEST_VM_WAIT", "200");
+
 /// Whether the command under test can be given a [`FAKE_CONTAINER`]; the tests that need one are skipped over a shipped build.
 pub fn takes_a_fake() -> bool {
     std::env::var_os("EXPLOSIVE_SANDBOX_TEST_BIN").is_none()
@@ -244,7 +248,7 @@ pub fn run(rig: &Rig, spec: &Value) -> Command {
     let mut c = rig.cmd();
     let fake = rig.root.join("bin/container");
     if fake.exists() {
-        c.env(FAKE_CONTAINER, fake);
+        c.env(FAKE_CONTAINER, fake).env(NO_VM.0, NO_VM.1);
     }
     c.args(["run", "--spec"])
         .arg(file)

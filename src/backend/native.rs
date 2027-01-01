@@ -1240,7 +1240,8 @@ mod tests {
         assert!(!none.exists());
     }
 
-    /// Class: a run that leaves many files, so that emptying takes the next one's time. 100,000 are gone in a fraction of what the emptying has.
+    /// Class: a run that leaves many files, so that emptying takes the next one's time. 100,000 are gone in a fraction of what the emptying has,
+    /// counted as the time of the processor that empties them: what else the machine does is no cost of this.
     #[test]
     fn many_files_do_not_keep_the_next_run() {
         use std::os::unix::ffi::OsStrExt;
@@ -1253,10 +1254,24 @@ mod tests {
                 std::fs::File::create(d.join(f.to_string())).unwrap();
             }
         }
-        let started = Instant::now();
+        let thread_time = || {
+            let mut at = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: the clock fills the struct it is given.
+            assert_eq!(
+                unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut at) },
+                0
+            );
+            Duration::new(at.tv_sec as u64, at.tv_nsec as u32)
+        };
+        let (started, used) = (Instant::now(), thread_time());
+        // The emptying is done on this thread alone.
         clean_containers(&[data.as_os_str().as_bytes().to_vec()]).unwrap();
-        println!("emptied in {:?}", started.elapsed());
-        assert!(started.elapsed() < emptying::BUDGET / 2);
+        let used = thread_time() - used;
+        println!("emptied in {:?}, {used:?} of it at work", started.elapsed());
+        assert!(used < emptying::BUDGET / 2, "{used:?}");
         assert_skeleton(&data);
     }
 

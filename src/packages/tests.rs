@@ -1034,12 +1034,22 @@ fn the_repositories_of_a_run_are_opened_once_and_have_one_deadline() {
 #[test]
 fn a_missing_file_is_masked_by_its_path_or_a_folder_above_it_and_many_take_little_time() {
     let rig = Rig::new(&[("masked", "1"), ("in/a/x", "1"), ("inner", "1")]);
-    for n in 0..200 {
-        let each = (0..200).map(|m| (format!("more/{n}/{m}"), "1"));
-        let each: Vec<_> = each.collect();
-        rig.write(&each.iter().map(|(at, x)| (&at[..], *x)).collect::<Vec<_>>());
-    }
-    git(&rig.at("p"), &["add", "-A"]);
+    // 40,000 files `more/{n}/{m}` that hold `1`, as two trees: each folder of `more` has the same 200 files.
+    let tree = |mode: &str, id: [u8; 20]| {
+        let mut names: Vec<_> = (0..200).map(|n| n.to_string()).collect();
+        names.sort();
+        let entries = names
+            .iter()
+            .flat_map(|name| [mode.as_bytes(), b" ", name.as_bytes(), b"\0", &id].concat());
+        std::fs::write(rig.at("tree"), entries.collect::<Vec<u8>>()).unwrap();
+        let written = git(
+            &rig.at("p"),
+            &["hash-object", "-w", "-t", "tree", "../tree"],
+        );
+        id_of(&written).unwrap()
+    };
+    let more = tree("40000", tree("100644", object("blob", b"1").unwrap()));
+    git(&rig.at("p"), &["read-tree", "--prefix=more/", &hex(&more)]);
     git(&rig.at("p"), &["commit", "-qm", "x"]);
     let name = keep_bare(&rig);
     let made = by_commit("r", name);

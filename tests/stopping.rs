@@ -164,10 +164,20 @@ fn stop_never_kills_a_run_that_does_not_answer() {
     });
     let name = live(&rig, "holders", |_| true)["localName"].clone();
     signal(child.0.id(), "-STOP");
-    let (answer, code) = stop(&rig, name.as_str().unwrap());
+    // In the place of the product's thirty seconds, which a debug build alone takes.
+    let out = rig
+        .cmd()
+        .args(["stop", name.as_str().unwrap()])
+        .env("EXPLOSIVE_SANDBOX_TEST_STOP_WAIT", "1")
+        .output()
+        .unwrap();
+    let (answer, code): (Value, _) = (
+        serde_json::from_slice(&out.stdout).unwrap(),
+        out.status.code(),
+    );
     assert_eq!(code, Some(2), "{answer}");
     let reason = answer["refusal"]["reason"].as_str().unwrap();
-    assert!(reason.contains("did not stop within 30 s"), "{reason}");
+    assert!(reason.contains("did not stop within 1 s"), "{reason}");
     assert!(child.0.try_wait().unwrap().is_none());
     signal(child.0.id(), "-CONT");
     std::fs::write(rig.root.join("gate"), "").unwrap();
@@ -201,6 +211,7 @@ fn nothing_that_ends_one_run_of_a_server_touches_another() {
     let fake = format!("{root}/bin/container");
     let env = [
         (common::FAKE_CONTAINER, fake.as_str()),
+        common::NO_VM,
         ("ES_FAKE_RIG", root.as_str()),
     ];
     let mut client = common::McpClient::start_with(&rig.data, &env, Stdio::inherit());
