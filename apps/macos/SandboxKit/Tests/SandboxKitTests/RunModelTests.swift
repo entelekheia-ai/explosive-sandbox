@@ -60,14 +60,14 @@ func oneRun(_ entry: Entry, stdout: String? = nil, argv: [String]? = nil) -> Run
   /// Between its slot and the journal a run is in neither.
   func testALiveRunThatIsNowhereStaysShownUntilItIsRecorded() async {
     answer.with { $0 = .success(live) }
-    let model = model()
+    // A grace that no machine sees out while it is asked again, however slowly.
+    let model = model(grace: 5)
     model.select(runName)
     await within(2, for: "the live run") { model.state == .found(ShownRun(live)) }
     answer.with { $0 = .success(nil) }
     model.stateChanged(answered)
-    await pause(0.15)
+    await within(2, for: "asked again") { asked.now.count > 3 }
     XCTAssertEqual(model.state, .found(ShownRun(live)))
-    XCTAssertGreaterThan(asked.now.count, 3)
     answer.with { $0 = .success(ended) }
     await within(2, for: "the end") { model.state == .found(ShownRun(ended)) }
   }
