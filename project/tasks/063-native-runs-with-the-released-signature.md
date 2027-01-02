@@ -87,4 +87,4 @@ after it; a Mac with the containers of 0.2.0 or of a local build goes on with no
 
 ## Closure
 
-- [ ] Closed through `/close-task`
+- [x] Closed through `/close-task`
