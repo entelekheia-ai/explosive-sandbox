@@ -16,7 +16,7 @@ vibe-ops-template: adr@2
 
 | Field | Value |
 |---|---|
-| Status | Proposed |
+| Status | Accepted |
 | Date | 2026-12-26 |
 | Deciders | Danilo Borges |
 
@@ -73,4 +73,4 @@ We will give each run a process of its own, the command line's `run`, and keep n
 
 ## Related
 
-- [Plan-007](../plans/007-the-app-is-the-package.md), Track 2 — the design and the measurements.
+- [Plan-007](../plans/shipped/007-the-app-is-the-package.md), Track 2 — the design and the measurements.

@@ -84,7 +84,7 @@ shaped for Linux and Windows later.
 - `claude plugin test apps/macos/marketplace/explosive-sandbox` — the tests of the hooks module of the app's plugin: its tools, its
   questions and the `/explosive-sandbox-status` pane. The notice at the root is tested from a copy, since the command also takes every test below the folder:
   `t=$(mktemp -d) && git archive HEAD .claude-plugin hooks README.md | tar -xC "$t" && claude plugin test "$t"`.
-- `scripts/package-app.sh app|image|feed <out>` makes the released app, its disk image and the feed of updates; ad hoc without `SIGN_IDENTITY`. `.github/workflows/release.yml` runs it on a `v*` tag.
+- `scripts/package-app.sh app|image|feed <out>` makes the released app, its disk image and the feed of updates; ad hoc without `SIGN_IDENTITY`. `.github/workflows/release.yml` runs it on a `v*` tag and makes a draft: its `sign` job waits for the approval of the `release` environment, and the maintainer publishes the draft once its image is tried.
 - `scripts/notices.py` prints the licences of what is linked into the app, and fails for a crate that has no text: put it in `scripts/licences/`.
 - `scripts/build-xcframework.sh`, then `swift test --package-path crates/ffi/swift` — the binding as Swift
   calls it; needs Xcode and the Rust target `aarch64-apple-darwin`. Run the script
