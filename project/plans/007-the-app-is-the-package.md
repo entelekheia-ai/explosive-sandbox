@@ -608,7 +608,7 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
   `verify` answered it; nothing is asked of the network before the notice was seen; and the app's memory with no
   window open is recorded against the aim. The aim of 25 MB is met until a window is opened, by a setting of the system's allocator in the
   app's `Info.plist`: 15 MB at rest, 23 after the menu, 29 to 34 after the window. Nothing of the app's own was worth 1 MB.
-- [ ] **Track 7 — The release.** ([dossier](../tasks/061-the-release.md), and [that of the native runs](../tasks/063-native-runs-with-the-released-signature.md)) Launchers signed in advance,
+- [x] **Track 7 — The release.** ([dossier](../tasks/061-the-release.md), and [that of the native runs](../tasks/063-native-runs-with-the-released-signature.md)) Launchers signed in advance,
       notarisation, the disk image, Sparkle, the notice in the public marketplace, the removal of the shim,
       `README.md` with the app's picture, and `AGENTS.md`. At the end, a notarised build runs on a clean account
       a command of each backend without `codesign` having been called there to sign; a custom data directory
@@ -622,12 +622,17 @@ folder of its own, from a copy of those files, and Track 7 puts the notice in th
       user stopped it"; a real session of Claude Code with the app connected, after which the app's seal is whole;
       quitting with changes that were not saved; "Save as…" through the system's panel; and
       `tests/container_service.rs`, which stops the container system. The key of the updates is made and stored in the repository's settings.
-      What is left: the release workflow on GitHub, the signature with the Developer ID and the notarisation, and a clean account.
+      On 2027-01-02 0.3.0 was released from the release workflow on GitHub, signed with the Developer ID, notarised and stapled, as a
+      draft that the maintainer tried and then published. Before that run passed, five changes made the tests hold on the runner, which is
+      slower than this Mac and has three cores: the tests' own git runs no maintenance in the background, the tests of a question use
+      their fake `container`, a hold outlasts what it holds, and two counts follow the machine they run on. With the published app
+      installed, `scripts/prove-signed-app.sh` passed, the feed served at the latest release is the draft's, signed with the key of
+      the updates, and the public marketplace serves 0.3.0. The clean account was not tried, and it goes to "After 0.3.0".
 
       What the first use asked for came in here too, before the release (dossier (closed dossier — `git show 1ed8a5f29417bf5f46f7f6b369f1b122ea249aca:project/tasks/062-what-the-first-use-asked-for.md`)): a folder that the
       policy does not admit is asked about, once or for good; a run has a description, which a model has to give; a tool reads what a run left; what was cut, and
       a disk ceiling that is `soft`, are said; the plugin has a short skill; and a certificate that a model asks for waits for a person's yes.
-- [ ] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file itself is
+- [x] Run `/vibe-ops:close-plan` — retrospective against the goals, the demotion check. The plan file itself is
       kept. Stays unchecked until the plan is actually closed; a track list that is otherwise complete but has
       this box open is not finished.
 
@@ -672,6 +677,14 @@ Smaller debts that the tracks left:
 - "Open in app", in the pane, opens the app in `/Applications` alone.
 - The lists of the app do not say that a command of more than 32 arguments is cut.
 - The workflow runs no test that draws a window: they run before the tag.
+- The proof on a clean account of a Mac: the app's image, "Connect to Claude Code" and one request, with nothing typed in a terminal.
+- A look at a project whose git is doing its maintenance at that moment gives up, and what it would have found is `unconfirmed`.
+- Three tests fail only on a machine much slower than the runner: a reader's bound of processor time, a read of references that overruns its
+  deadline, and a slot of the queue read at every moment.
+- The tag of a release is checked to be on the default branch only by the workflow that the tag brings; the approval of the `release` environment
+  is the gate.
+- The emptying of containers for launchers signed ad hoc, and that of the native root, run in the command with no limit of time; a mounted volume
+  whose server no longer answers can hold the emptying past its time, and the lock it holds keeps away the runs of this program alone.
 
 ## Success criteria
 
@@ -887,7 +900,30 @@ Smaller debts that the tracks left:
 
 ## Outcomes & Retrospective
 
-*Not started.*
+Shipped as 0.3.0 on 2027-01-02, all seven tracks. Against the goals:
+
+1. **One download.** Met. The app carries the plugin, the command line and the MCP server in one executable at one version, and the
+   shim, its pins, `install.sh` and the separate binary are gone; `git grep -n release.sha256` finds only records under `project/`.
+2. **No process at rest.** Met. With a session of Claude Code open and no run, `pgrep -f explosive-sandbox` printed nothing on
+   2027-01-02, and each run is a process of its own ([ADR-0003](../adr/0003-a-process-for-each-run-and-none-at-rest.md)).
+3. **A run answers before its copy is deleted; an idle run is cheap.** Met. On the released app, `/usr/bin/time -l` of a run of
+   `sleep 10` spent 0.36 s of processor against 0.29 s for `sleep 0`, where the aim allowed 0.5 s more.
+4. **Runs follow the machine's memory.** Met by Track 4's rule, at most half the processors and never more than four.
+5. **The app connects itself and moves a user of 0.2.0 over.** Met on the maintainer's own account, where a session of 0.2.0 was
+   moved with its policy, history and options. **Not met as the success criterion asks**: the run on a clean account, with nothing
+   typed in a terminal, was never made. It is the first item of "After 0.3.0".
+6. **"Verified" only as the answer of `verify`.** Met by Track 6, with tests.
+7. **The app updates itself.** Met on this Mac over a feed of its own, with a throwaway key: a run at work ended well and the next
+   run was the new version's. The first update over the published feed will come with the next version.
+
+The success criteria, run on 2027-01-02 on the released app: `codesign --verify --deep --strict` and `spctl --assess` accept it
+(notarised, Developer ID), `lipo -archs` prints `arm64` for both executables, `./scripts/check.sh` exits `0`, and the release
+workflow passed `cargo test --workspace`, the Swift tests of the binding and of SandboxKit. The clean account is the one left.
+
+What the plan did not predict: the release was the longest track. A build signed with a team showed that macOS treats the containers
+of a team's launchers otherwise than ad hoc signatures, which no gate until then could see
+([ADR-0008](../adr/0008-containers-by-signer-emptied-by-the-app-itself.md)); and the runner, slower than this Mac, found tests that
+held on it only by its speed.
 
 ---
 
