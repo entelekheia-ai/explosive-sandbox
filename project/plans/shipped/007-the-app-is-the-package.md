@@ -16,11 +16,11 @@ vibe-ops-template: plan@3
 
 | Field | Value |
 |---|---|
-| Status | In Progress |
+| Status | Shipped |
 | Created | 2026-12-23 |
 | Author | Danilo Borges |
-| Depends on | [Plan-005](./shipped/005-the-app-and-the-store-spike.md) (Tracks 2, 3 and 6), [Plan-006](./shipped/006-run-provenance.md) |
-| Related | [ADR-0001](../adr/0001-launcher-bundle-ids-under-local-explosive-sandbox.md); ADR-0003 is reserved for this plan |
+| Depends on | [Plan-005](./005-the-app-and-the-store-spike.md) (Tracks 2, 3 and 6), [Plan-006](./006-run-provenance.md) |
+| Related | [ADR-0001](../../adr/0001-launcher-bundle-ids-under-local-explosive-sandbox.md); ADR-0003 is reserved for this plan |
 
 ---
 
@@ -905,7 +905,7 @@ Shipped as 0.3.0 on 2027-01-02, all seven tracks. Against the goals:
 1. **One download.** Met. The app carries the plugin, the command line and the MCP server in one executable at one version, and the
    shim, its pins, `install.sh` and the separate binary are gone; `git grep -n release.sha256` finds only records under `project/`.
 2. **No process at rest.** Met. With a session of Claude Code open and no run, `pgrep -f explosive-sandbox` printed nothing on
-   2027-01-02, and each run is a process of its own ([ADR-0003](../adr/0003-a-process-for-each-run-and-none-at-rest.md)).
+   2027-01-02, and each run is a process of its own ([ADR-0003](../../adr/0003-a-process-for-each-run-and-none-at-rest.md)).
 3. **A run answers before its copy is deleted; an idle run is cheap.** Met. On the released app, `/usr/bin/time -l` of a run of
    `sleep 10` spent 0.36 s of processor against 0.29 s for `sleep 0`, where the aim allowed 0.5 s more.
 4. **Runs follow the machine's memory.** Met by Track 4's rule, at most half the processors and never more than four.
@@ -922,15 +922,15 @@ workflow passed `cargo test --workspace`, the Swift tests of the binding and of 
 
 What the plan did not predict: the release was the longest track. A build signed with a team showed that macOS treats the containers
 of a team's launchers otherwise than ad hoc signatures, which no gate until then could see
-([ADR-0008](../adr/0008-containers-by-signer-emptied-by-the-app-itself.md)); and the runner, slower than this Mac, found tests that
+([ADR-0008](../../adr/0008-containers-by-signer-emptied-by-the-app-itself.md)); and the runner, slower than this Mac, found tests that
 held on it only by its speed.
 
 ---
 
 ## Related
 
-- [Plan-005](./shipped/005-the-app-and-the-store-spike.md) — the app, and the tracks this plan takes over.
-- [Plan-006](./shipped/006-run-provenance.md) — the certificate and `verify`.
+- [Plan-005](./005-the-app-and-the-store-spike.md) — the app, and the tracks this plan takes over.
+- [Plan-006](./006-run-provenance.md) — the certificate and `verify`.
 
 - Task dossiers closed and removed per the task lifecycle (`Planned → In Progress → Done → file removed, git history is the archive`):
   - `git show 44e6607ba4ead449e2d50a4b4ca8b999960a18f8:project/tasks/061-the-release.md`

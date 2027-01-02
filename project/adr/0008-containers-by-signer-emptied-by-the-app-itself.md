@@ -63,4 +63,4 @@ The prefix stays, and so do the names of the lock and of the other files kept un
 
 ## Related
 
-- [Plan-007](../plans/007-the-app-is-the-package.md), Track 7.
+- [Plan-007](../plans/shipped/007-the-app-is-the-package.md), Track 7.
